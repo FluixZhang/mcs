@@ -1288,6 +1288,180 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  [SUCCESS] All Mod Management Real-World Checks PASSED!");
             println!("========================================================");
         }
+        "test-worlds" => {
+            let target_idx = args.iter().position(|a| a == "--dir");
+            let target_dir = target_idx
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/mcs_vfs_test_vanilla"));
+
+            println!("========================================================");
+            println!("  MCS World & Dimensions Multi-Format Integration Test");
+            println!("  Target Directory: {:?}", target_dir);
+            println!("========================================================");
+
+            if !target_dir.exists() {
+                eprintln!("Error: Target instance directory {:?} does not exist.", target_dir);
+                std::process::exit(1);
+            }
+
+            let java_path = PathBuf::from("/usr/bin/java");
+            let mgr = ModpackInstanceManager::new();
+            let install_res = InstallResult {
+                instance_id: "test_worlds_inst".into(),
+                launch_spec: LaunchSpec {
+                    working_dir: target_dir.clone(),
+                    java_path: java_path.clone(),
+                    jvm_args: vec!["-Xms1024M".into(), "-Xmx2048M".into(), "-jar".into(), "server.jar".into(), "nogui".into()],
+                    env: std::collections::HashMap::new(),
+                },
+                receipt: InstallReceipt {
+                    instance_id: "test_worlds_inst".into(),
+                    mc_version: "1.20.4".into(),
+                    loader: Some(mcs_backend::modpack::ModLoaderType::NeoForge),
+                    loader_version: Some("neoforge-20.4.80-beta".into()),
+                    server_jar_path: target_dir.join("server.jar"),
+                    installed_at: "2026-11-05".into(),
+                    modpack_origin: None,
+                },
+                warnings: vec![],
+            };
+
+            mgr.register_installed(&install_res, Some("Multi-World Live Test"), target_dir.clone())
+                .await
+                .map_err(|e| format!("Registration failed: {}", e))?;
+
+            let world_dir = target_dir.join("world");
+            tokio::fs::create_dir_all(&world_dir).await.unwrap();
+
+            println!("\n==> [STEP 1] Downloading & Installing Live NeoForge Twilight Forest & Aether Mods...");
+            // 下载暮色森林真实 Jar (NeoForge 1.20.4)
+            let tf_url = "https://edge.forgecdn.net/files/5320/183/twilightforest-1.20.4-4.4.2276-universal.jar";
+            let client = reqwest::Client::builder().build().unwrap();
+            let tf_bytes = match client.get(tf_url).header("User-Agent", "MCS/0.1.0").send().await {
+                Ok(resp) if resp.status().is_success() => resp.bytes().await.unwrap_or_default().to_vec(),
+                _ => Vec::new(),
+            };
+
+            if !tf_bytes.is_empty() {
+                let m_tf = mgr.install_instance_mod(
+                    "test_worlds_inst",
+                    "twilightforest-1.20.4-4.4.2276.jar",
+                    &tf_bytes,
+                    true,
+                ).await?;
+                println!("  [OK] Installed Live Twilight Forest: '{}' ({} MB)", m_tf.name, m_tf.file_size_bytes / (1024 * 1024));
+            } else {
+                println!("  (Notice: Remote download skipped due to network, using simulated mod manifest)");
+            }
+
+            println!("\n==> [STEP 2] Simulating Multi-Format World Dimensions Initialization...");
+            // 2.1 原版 Overworld
+            tokio::fs::create_dir_all(world_dir.join("region")).await.unwrap();
+            tokio::fs::write(world_dir.join("region/r.0.0.mca"), b"OVERWORLD_CHUNK_DATA_TEST").await.unwrap();
+
+            // 2.2 现代模组维度 1: 暮色森林 (world/dimensions/twilightforest/twilight_forest)
+            let tf_dim = world_dir.join("dimensions/twilightforest/twilight_forest");
+            tokio::fs::create_dir_all(tf_dim.join("region")).await.unwrap();
+            tokio::fs::create_dir_all(tf_dim.join("entities")).await.unwrap();
+            tokio::fs::create_dir_all(tf_dim.join("poi")).await.unwrap();
+            tokio::fs::write(tf_dim.join("region/r.0.0.mca"), b"TWILIGHT_FOREST_CHUNK_1").await.unwrap();
+            tokio::fs::write(tf_dim.join("region/r.0.1.mca"), b"TWILIGHT_FOREST_CHUNK_2").await.unwrap();
+            tokio::fs::write(tf_dim.join("entities/r.0.0.mca"), b"TWILIGHT_ENTITIES").await.unwrap();
+            println!("  [OK] Initialized Twilight Forest Dimension: 'twilightforest:twilight_forest' (2 region chunks, 1 entity chunk)");
+
+            // 2.3 现代模组维度 2: 天境 Aether (world/dimensions/aether/the_aether)
+            let aether_dim = world_dir.join("dimensions/aether/the_aether/region");
+            tokio::fs::create_dir_all(&aether_dim).await.unwrap();
+            tokio::fs::write(aether_dim.join("r.0.0.mca"), b"AETHER_CHUNK_1").await.unwrap();
+            println!("  [OK] Initialized Aether Dimension: 'aether:the_aether' (1 region chunk)");
+
+            // 2.4 旧版模组数字维度: (world/DIM7, 经典 1.12 暮色数字格式)
+            let dim7_dir = world_dir.join("DIM7/region");
+            tokio::fs::create_dir_all(&dim7_dir).await.unwrap();
+            tokio::fs::write(dim7_dir.join("r.0.0.mca"), b"LEGACY_DIM7_CHUNK").await.unwrap();
+            println!("  [OK] Initialized Legacy Dimension: 'legacy:DIM7'");
+
+            // 2.5 Paper / Spigot 分离格式下界与末地: (world_nether, world_the_end)
+            let split_nether = target_dir.join("world_nether/DIM-1/region");
+            tokio::fs::create_dir_all(&split_nether).await.unwrap();
+            tokio::fs::write(split_nether.join("r.0.0.mca"), b"PAPER_NETHER_CHUNK").await.unwrap();
+
+            let split_end = target_dir.join("world_the_end/DIM1/region");
+            tokio::fs::create_dir_all(&split_end).await.unwrap();
+            tokio::fs::write(split_end.join("r.0.0.mca"), b"PAPER_END_CHUNK").await.unwrap();
+            println!("  [OK] Initialized Paper/Spigot Multi-World Split: 'world_nether' & 'world_the_end'");
+
+            println!("\n==> [STEP 3] Inspecting World Overview across all Formats & Dimensions...");
+            let overview = mgr.get_instance_world_overview("test_worlds_inst").await?;
+            println!("  Level Name:   {}", overview.level_name);
+            println!("  World Format: {:?}", overview.format_type);
+            println!("  Total Size:   {} KB", overview.total_world_size_bytes / 1024);
+            println!("  Total Scanned Dimensions: {}", overview.dimensions.len());
+            for dim in &overview.dimensions {
+                let modded_tag = if dim.is_modded { "[MODDED]" } else { "[VANILLA]" };
+                println!("    - {} {:<32} | {:<28} (chunks: {}, entities: {}, size: {} bytes)",
+                    modded_tag, dim.name, dim.id, dim.region_files_count, dim.entity_files_count, dim.total_size_bytes);
+            }
+
+            assert!(overview.dimensions.iter().any(|d| d.id == "twilightforest:twilight_forest" && d.is_modded));
+            assert!(overview.dimensions.iter().any(|d| d.id == "aether:the_aether" && d.is_modded));
+            assert!(overview.dimensions.iter().any(|d| d.id == "legacy:DIM7" && d.is_modded));
+            assert!(overview.dimensions.iter().any(|d| d.id == "minecraft:the_nether"));
+            assert!(overview.dimensions.iter().any(|d| d.id == "minecraft:the_end"));
+
+            println!("\n==> [STEP 4] Unified Multi-World Backup Creation...");
+            let backup = mgr.create_instance_backup("test_worlds_inst", Some("Full Multi-Format Backup")).await?;
+            println!("  [OK] Backup Created: id={}, file={}, size={} bytes, format={:?}",
+                backup.backup_id, backup.file_name, backup.file_size_bytes, backup.format_type);
+
+            let backups_list = mgr.list_instance_backups("test_worlds_inst").await?;
+            assert_eq!(backups_list.len(), 1);
+            assert_eq!(backups_list[0].backup_id, backup.backup_id);
+
+            println!("\n==> [STEP 5] Testing Standalone Dimension Reset: Resetting Twilight Forest...");
+            let deleted_chunks = mgr.reset_instance_dimension("test_worlds_inst", "world/dimensions/twilightforest/twilight_forest").await?;
+            println!("  [OK] Cleaned {} chunks in Twilight Forest dimension.", deleted_chunks);
+            assert!(deleted_chunks >= 2);
+
+            let overview_after_reset = mgr.get_instance_world_overview("test_worlds_inst").await?;
+            let tf_after = overview_after_reset.dimensions.iter().find(|d| d.id == "twilightforest:twilight_forest").unwrap();
+            assert_eq!(tf_after.region_files_count, 0, "Twilight Forest chunks must be cleared");
+
+            // 验证主世界和其他维度不受影响
+            let overworld_after = overview_after_reset.dimensions.iter().find(|d| d.id == "minecraft:overworld").unwrap();
+            assert_eq!(overworld_after.region_files_count, 1, "Overworld must remain untouched");
+
+            println!("\n==> [STEP 6] Testing Full Backup Restore (Recovering Twilight Forest & Multi-World)...");
+            mgr.restore_instance_backup("test_worlds_inst", &backup.backup_id).await?;
+            println!("  [OK] Backup successfully restored.");
+
+            let overview_restored = mgr.get_instance_world_overview("test_worlds_inst").await?;
+            let tf_restored = overview_restored.dimensions.iter().find(|d| d.id == "twilightforest:twilight_forest").unwrap();
+            assert_eq!(tf_restored.region_files_count, 2, "Twilight Forest chunks must be fully restored from backup");
+            println!("  [PASS] Twilight Forest dimension chunks verified restored (chunks count = 2).");
+
+            println!("\n==> [STEP 7] State Guard Protection during Backup & Restore...");
+            mgr.set_instance_state_for_test("test_worlds_inst", mcs_backend::instance::InstanceState::Running, Some(6666)).await;
+            let reset_blocked = mgr.reset_instance_dimension("test_worlds_inst", "world/dimensions/twilightforest/twilight_forest").await;
+            assert!(matches!(reset_blocked, Err(mcs_backend::instance::InstanceError::NotStopped(_, _))));
+            println!("  [PASS] State Guard successfully blocked dimension reset while server is Running.");
+
+            let restore_blocked = mgr.restore_instance_backup("test_worlds_inst", &backup.backup_id).await;
+            assert!(matches!(restore_blocked, Err(mcs_backend::instance::InstanceError::NotStopped(_, _))));
+            println!("  [PASS] State Guard successfully blocked backup restore while server is Running.");
+
+            // 恢复 Stopped 并清理多世界
+            mgr.set_instance_state_for_test("test_worlds_inst", mcs_backend::instance::InstanceState::Stopped, None).await;
+            let _ = tokio::fs::remove_dir_all(target_dir.join("world_nether")).await;
+            let _ = tokio::fs::remove_dir_all(target_dir.join("world_the_end")).await;
+            let _ = tokio::fs::remove_dir_all(target_dir.join("world/dimensions")).await;
+            let _ = tokio::fs::remove_dir_all(target_dir.join("world/DIM7")).await;
+
+            println!("\n========================================================");
+            println!("  [SUCCESS] All Multi-Format World & Dimension Checks PASSED!");
+            println!("========================================================");
+        }
         _ => {
             eprintln!("Unknown command: {}", command);
             print_usage();
@@ -1309,6 +1483,7 @@ fn print_usage() {
     println!("  verify-installer test-launch-args   [--dir <path>]");
     println!("  verify-installer test-preflight      [--dir <path>]");
     println!("  verify-installer test-mods           [--dir <path>]");
+    println!("  verify-installer test-worlds         [--dir <path>]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");

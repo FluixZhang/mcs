@@ -4,6 +4,9 @@ pub mod vfs;
 pub mod launch_args;
 pub mod preflight;
 pub mod mod_manager;
+pub mod world_manager;
+
+pub use world_manager::*;
 
 pub use mod_manager::*;
 

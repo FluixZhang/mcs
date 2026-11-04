@@ -411,6 +411,57 @@ impl ModpackInstanceManager {
         info!("Instance '{}' ({}) stopped.", inst.name, inst.id);
         Ok(())
     }
+
+    /// 1. 获取世界与全维度概览信息 (只读操作，任何状态均可调用)
+    pub async fn get_instance_world_overview(&self, id: &str) -> Result<crate::instance::world_manager::WorldOverview, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+        crate::instance::world_manager::WorldManager::get_world_overview(&inst.instance_dir).await
+    }
+
+    /// 2. 独立重置某个指定维度 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许重置)
+    pub async fn reset_instance_dimension(&self, id: &str, dimension_rel_path: &str) -> Result<usize, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        if inst.state != InstanceState::Stopped {
+            return Err(InstanceError::NotStopped(id.to_string(), inst.state));
+        }
+
+        crate::instance::world_manager::WorldManager::reset_dimension(&inst.instance_dir, dimension_rel_path).await
+    }
+
+    /// 3. 创建世界备份 (支持运行时在线热备与停服冷备)
+    pub async fn create_instance_backup(
+        &self,
+        id: &str,
+        note: Option<&str>,
+    ) -> Result<crate::instance::world_manager::BackupRecord, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+        let is_live = inst.state == InstanceState::Running;
+
+        crate::instance::world_manager::WorldManager::create_backup(&inst.instance_dir, is_live, note).await
+    }
+
+    /// 4. 列出实例的所有备份
+    pub async fn list_instance_backups(&self, id: &str) -> Result<Vec<crate::instance::world_manager::BackupRecord>, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+        crate::instance::world_manager::WorldManager::list_backups(&inst.instance_dir).await
+    }
+
+    /// 5. 安全回滚世界备份 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许回滚)
+    pub async fn restore_instance_backup(&self, id: &str, backup_id: &str) -> Result<(), InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        if inst.state != InstanceState::Stopped {
+            return Err(InstanceError::NotStopped(id.to_string(), inst.state));
+        }
+
+        crate::instance::world_manager::WorldManager::restore_backup(&inst.instance_dir, backup_id).await
+    }
 }
 
 

@@ -32,6 +32,8 @@ echo
 "${CWD}/12_test_preflight.sh"
 echo
 "${CWD}/13_test_mod_manager.sh"
+echo
+"${CWD}/14_test_world_dimensions.sh"
 
 echo
 echo "=========================================================="
