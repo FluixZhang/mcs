@@ -78,7 +78,16 @@ impl ModpackInstanceManager {
             return Err(InstanceError::JavaNotFound(java_path.clone()));
         }
 
-        let server_jar = inst.instance_dir.join("server.jar");
+        let jar_name = inst
+            .launch_spec
+            .jvm_args
+            .iter()
+            .position(|a| a == "-jar")
+            .and_then(|idx| inst.launch_spec.jvm_args.get(idx + 1))
+            .map(|s| s.as_str())
+            .unwrap_or("server.jar");
+
+        let server_jar = inst.instance_dir.join(jar_name);
         if !server_jar.exists() {
             return Err(InstanceError::ServerJarNotFound(server_jar));
         }

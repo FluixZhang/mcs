@@ -16,6 +16,10 @@ echo
 "${CWD}/04_test_cas_cache_hit.sh"
 echo
 "${CWD}/05_test_vanilla_installer.sh"
+echo
+"${CWD}/06_test_paper_installer.sh"
+echo
+"${CWD}/07_test_eula_false_flow.sh"
 
 echo
 echo "=========================================================="

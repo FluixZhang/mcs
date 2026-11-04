@@ -4,6 +4,7 @@ use mcs_backend::config::traits::ConfigurableComponent;
 use mcs_backend::instance::ModpackInstanceManager;
 use mcs_backend::installer::{
     InMemoryInstallStore, InstallOptions, InstallRequest, InstallService, InstallTarget,
+    traits::JobLogStore,
 };
 use mcs_backend::jvm::{
     AdoptiumReleaseProvider, ArchiveDownloader, DefaultJvmRuleEngine, InMemoryJvmStore, JvmManager,
@@ -24,12 +25,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let command = args[1].as_str();
 
     match command {
-        "install-vanilla" => {
+        "install-vanilla" | "install-paper" => {
+            let is_paper = command == "install-paper";
             let ver_idx = args.iter().position(|a| a == "--version" || a == "-v");
             let mc_version = ver_idx.and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "1.20.4".to_string());
 
+            let build_idx = args.iter().position(|a| a == "--build");
+            let requested_build: Option<u32> = build_idx.and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
+
             let inst_idx = args.iter().position(|a| a == "--instance");
-            let instance_id = inst_idx.and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "vanilla_demo".to_string());
+            let instance_id = inst_idx.and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| {
+                if is_paper { "paper_demo".to_string() } else { "vanilla_demo".to_string() }
+            });
 
             let dir_idx = args.iter().position(|a| a == "--target-dir");
             let target_dir = if let Some(idx) = dir_idx {
@@ -43,12 +50,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let keep = args.contains(&"--keep".to_string());
 
             println!("========================================================");
-            println!("  MCS Vanilla Installer & InstanceManager Pipeline");
+            println!("  MCS Server Installation & InstanceManager Pipeline");
+            println!("  Target Type:       {}", if is_paper { "PaperMC" } else { "Vanilla" });
             println!("  Target MC Version: {}", mc_version);
+            if is_paper {
+                println!("  Requested Build:   {:?} (None=Latest)", requested_build);
+            }
             println!("  Instance ID:       {}", instance_id);
             println!("  Target Directory:  {:?}", target_dir);
             println!("  Agree EULA:        {}", agree_eula);
-            println!("  Test Start Subprocess: {}", do_start);
+            println!("  Test Subprocess:   {}", do_start);
             println!("========================================================");
 
             let temp_workspace = std::env::temp_dir().join(format!("mcs_inst_ws_{}", std::process::id()));
@@ -64,10 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .register_schema(fetcher_def.namespace(), fetcher_def.config_schema())
                 .await?;
 
+            let installer_def = mcs_backend::installer::InstallerConfigDef;
+            config_store
+                .register_schema(installer_def.namespace(), installer_def.config_schema())
+                .await?;
+
             let cache = Arc::new(DiskCasArtifactCache::new(cache_root));
             let fetcher = Arc::new(ReqwestModpackFetcher::new(config_store.clone(), Some(cache)));
-
-            // 2. 初始化 JvmManager (带系统探针 + 托管下载)
+            // 2. 初始化 JvmManager
             let jvm_store = Arc::new(InMemoryJvmStore::new());
             let jvm_probe = Arc::new(SystemProcessProbe::new());
             let jvm_rule = Arc::new(DefaultJvmRuleEngine::new());
@@ -83,7 +98,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runtimes_root,
             ));
 
-            // 扫描宿主已有 Java 候选
             let candidate_paths = vec![
                 PathBuf::from("/usr/bin/java"),
                 PathBuf::from("/usr/lib/jvm/default-java/bin/java"),
@@ -95,19 +109,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let service = InstallService::new(
                 install_store.clone(),
                 install_store.clone(),
+                config_store.clone(),
                 jvm_mgr.clone(),
                 fetcher.clone(),
                 staging_root.clone(),
             );
 
             // 4. 组装请求并执行
+            let target = if is_paper {
+                InstallTarget::Paper {
+                    mc_version: mc_version.clone(),
+                    build: requested_build,
+                }
+            } else {
+                InstallTarget::Vanilla {
+                    mc_version: mc_version.clone(),
+                }
+            };
+
             let req = InstallRequest {
                 instance_id: instance_id.clone(),
-                instance_name: format!("Vanilla Server {}", mc_version),
+                instance_name: format!("{} Server {}", if is_paper { "Paper" } else { "Vanilla" }, mc_version),
                 target_dir: target_dir.clone(),
-                target: InstallTarget::Vanilla {
-                    mc_version: mc_version.clone(),
-                },
+                target,
                 options: InstallOptions {
                     agree_eula,
                     max_memory_mb: Some(2048),
@@ -121,55 +145,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let elapsed = start_t.elapsed().as_secs_f64();
             println!("  [SUCCESS] Installation completed in {:.2}s!", elapsed);
 
-            // 5. 验证沙箱去硬链接独立交付成果
+            // 5. 验证物理落盘与去硬链接
             println!("\n==> [STAGE 2] Verifying Physical Files on Disk...");
-            let server_jar = target_dir.join("server.jar");
-            assert!(server_jar.exists(), "server.jar must exist in target dir");
+            let server_jar_name = if is_paper { "paper.jar" } else { "server.jar" };
+            let server_jar = target_dir.join(server_jar_name);
+            assert!(server_jar.exists(), "Server jar must exist in target dir");
             let jar_size = tokio::fs::metadata(&server_jar).await?.len();
-            println!("  server.jar size: {:.2} MB", jar_size as f64 / 1024.0 / 1024.0);
+            println!("  {} size: {:.2} MB", server_jar_name, jar_size as f64 / 1024.0 / 1024.0);
 
             let eula_file = target_dir.join("eula.txt");
             if agree_eula {
                 assert!(eula_file.exists(), "eula.txt must exist");
                 let eula_txt = tokio::fs::read_to_string(&eula_file).await?;
-                println!("  eula.txt content:\n{}", eula_txt.trim());
                 assert!(eula_txt.contains("eula=true"));
+                println!("  eula.txt verified (eula=true)");
+            } else {
+                let has_agreed = if eula_file.exists() {
+                    let s = tokio::fs::read_to_string(&eula_file).await?;
+                    s.contains("eula=true")
+                } else {
+                    false
+                };
+                assert!(!has_agreed, "When agree_eula=false, eula=true must NOT be present!");
+                println!("  eula.txt verified: NOT agreed (eula=true not written as expected)");
             }
 
-            // 6. 交付给 ModpackInstanceManager 注册就绪
-            println!("\n==> [STAGE 3] Delivering to ModpackInstanceManager...");
+            // 6. 验证分阶段日志
+            println!("\n==> [STAGE 3] Inspecting Stage-Scoped Logs...");
+            let jobs = service.list_jobs().await?;
+            let job_id = &jobs[0].job_id;
+            let full_logs = install_store.get_full_logs(job_id).await?;
+            println!("  Total log entries recorded: {}", full_logs.len());
+            for log in full_logs.iter().take(4) {
+                println!("    [{}] [{:?}] {}", log.stage_node, log.level, log.message);
+            }
+            if full_logs.len() > 4 {
+                println!("    ... (and {} more entries)", full_logs.len() - 4);
+            }
+            if !agree_eula {
+                assert!(
+                    full_logs.iter().any(|l| l.level == mcs_backend::installer::LogLevel::WARN && l.message.contains("EULA was not accepted")),
+                    "Expected warning log when EULA is not agreed"
+                );
+                println!("  Verified warning log for non-agreed EULA: YES");
+            }
+
+            // 7. 交付给 ModpackInstanceManager 注册就绪
+            println!("\n==> [STAGE 4] Delivering to ModpackInstanceManager...");
             let instance_mgr = ModpackInstanceManager::new();
             let metadata = instance_mgr
-                .register_installed(&install_result, "Vanilla Demo Instance", target_dir.clone())
+                .register_installed(&install_result, &format!("{} Demo Instance", if is_paper { "Paper" } else { "Vanilla" }), target_dir.clone())
                 .await?;
 
             println!("  Instance Registered in STOPPED state:");
             println!("    ID:          {}", metadata.id);
             println!("    Name:        {}", metadata.name);
             println!("    MC Version:  {}", metadata.mc_version);
+            println!("    Loader:      {:?}", metadata.loader);
             println!("    State:       {:?}", metadata.state);
             println!("    Working Dir: {:?}", metadata.instance_dir);
             println!("    Java Path:   {:?}", metadata.launch_spec.java_path);
             println!("    JVM Args:    {:?}", metadata.launch_spec.jvm_args);
 
-            // 7. 若开启了 --start，启动验证子进程
+            // 8. 若开启 --start，启动验证子进程
             if do_start {
-                println!("\n==> [STAGE 4] Testing Instance Subprocess Launch...");
+                println!("\n==> [STAGE 5] Testing Instance Subprocess Launch...");
                 let pid = instance_mgr.start_vanilla(&instance_id).await?;
                 println!("  Subprocess successfully spawned with PID: {}", pid);
 
-                // 短暂保持并检查子进程状态
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 println!("  Subprocess verified running. Gracefully stopping...");
                 instance_mgr.stop_instance(&instance_id).await?;
                 println!("  Instance stopped.");
             }
 
-            // 8. 验证任务删除以释放磁盘空间
-            println!("\n==> [STAGE 5] Testing InstallJob Record Deletion & Pruning...");
-            let jobs = service.list_jobs().await?;
-            assert_eq!(jobs.len(), 1);
-            let job_id = &jobs[0].job_id;
+            // 9. 验证任务删除以释放磁盘空间
+            println!("\n==> [STAGE 6] Testing InstallJob Record Deletion & Pruning...");
             let deleted = service.delete_job(job_id).await?;
             assert!(deleted);
             assert!(service.list_jobs().await?.is_empty());
@@ -185,7 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             println!("\n========================================================");
-            println!("  [SUCCESS] All Vanilla Installation Pipeline Checks PASSED!");
+            println!("  [SUCCESS] All Installation Pipeline Checks PASSED!");
             println!("========================================================");
         }
         _ => {
@@ -202,8 +253,10 @@ fn print_usage() {
     println!("MCS Server & Modpack Installer Verification CLI");
     println!("Usage:");
     println!("  verify-installer install-vanilla --version <mc_version> [--instance <id>] [--agree-eula] [--start] [--keep]");
+    println!("  verify-installer install-paper   --version <mc_version> [--build <num>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");
-    println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula --start");
+    println!("  cargo run --bin verify-installer -- install-paper --version 1.20.4 --agree-eula");
+    println!("  cargo run --bin verify-installer -- install-paper --version 1.20.4 --build 319 --agree-eula --start");
 }

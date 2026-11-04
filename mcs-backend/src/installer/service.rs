@@ -1,4 +1,6 @@
+use crate::config::traits::ConfigStore;
 use crate::fetcher::traits::ModpackFetcher;
+use crate::installer::paper::PaperPipeline;
 use crate::installer::traits::{InstallStore, JobLogStore};
 use crate::installer::types::*;
 use crate::installer::vanilla::VanillaPipeline;
@@ -11,6 +13,7 @@ use tracing::info;
 pub struct InstallService {
     store: Arc<dyn InstallStore>,
     log_store: Arc<dyn JobLogStore>,
+    config_store: Arc<dyn ConfigStore>,
     jvm_manager: Arc<JvmManager>,
     fetcher: Arc<dyn ModpackFetcher>,
     staging_root: PathBuf,
@@ -21,6 +24,7 @@ impl InstallService {
     pub fn new(
         store: Arc<dyn InstallStore>,
         log_store: Arc<dyn JobLogStore>,
+        config_store: Arc<dyn ConfigStore>,
         jvm_manager: Arc<JvmManager>,
         fetcher: Arc<dyn ModpackFetcher>,
         staging_root: PathBuf,
@@ -28,6 +32,7 @@ impl InstallService {
         Self {
             store,
             log_store,
+            config_store,
             jvm_manager,
             fetcher,
             staging_root,
@@ -90,8 +95,24 @@ impl InstallService {
                     &self.staging_root,
                     &self.jvm_manager,
                     self.fetcher.as_ref(),
+                    self.config_store.as_ref(),
                     self.log_store.clone(),
                     server_jar_override,
+                )
+                .await
+            }
+            InstallTarget::Paper { mc_version, build } => {
+                PaperPipeline::execute(
+                    &job_id,
+                    &req,
+                    mc_version,
+                    *build,
+                    &self.staging_root,
+                    &self.jvm_manager,
+                    self.fetcher.as_ref(),
+                    self.config_store.as_ref(),
+                    self.log_store.clone(),
+                    None,
                 )
                 .await
             }
@@ -134,7 +155,6 @@ impl InstallService {
     pub async fn delete_job(&self, job_id: &str) -> Result<bool, InstallerError> {
         let deleted = self.store.delete_job(job_id).await?;
         if deleted {
-            // 清理可能残留的孤儿 staging 目录
             let orphan_staging = self.staging_root.join(format!("staging_{}", job_id));
             if orphan_staging.exists() {
                 let _ = tokio::fs::remove_dir_all(&orphan_staging).await;

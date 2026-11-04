@@ -1,3 +1,4 @@
+use crate::config::traits::ConfigStore;
 use crate::fetcher::traits::ModpackFetcher;
 use crate::installer::staging::{finalize_unlink_and_commit, StagingGuard};
 use crate::installer::traits::JobLogStore;
@@ -10,24 +11,41 @@ use std::sync::Arc;
 pub struct VanillaPipeline;
 
 impl VanillaPipeline {
-    /// 从 Mojang 官方 version_manifest_v2 中查找指定版本的 server.jar URL 与 SHA1
+    /// 从 Mojang 官方 version_manifest_v2 中查找指定版本的 server.jar URL 与 SHA1 (URL 来自 ConfigStore)
     pub async fn resolve_version_meta(
+        config_store: &dyn ConfigStore,
         mc_version: &str,
     ) -> Result<(String, String), InstallerError> {
-        let manifest_url = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
+        let manifest_url = config_store
+            .get("installer", "mojang_manifest_url")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| {
+                "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json".to_string()
+            });
+
+        let timeout_secs = config_store
+            .get("installer", "api_timeout_secs")
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15);
+
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(timeout_secs))
             .build()
             .unwrap_or_default();
 
         let res = client
-            .get(manifest_url)
+            .get(&manifest_url)
             .send()
             .await
             .map_err(|e| InstallerError::FetcherError(crate::fetcher::FetcherError::HttpError {
-                url: manifest_url.to_string(),
+                url: manifest_url.clone(),
                 message: e.to_string(),
             }))?;
+
         let manifest: serde_json::Value = res.json().await.map_err(|e| {
             InstallerError::FetcherError(crate::fetcher::FetcherError::NetworkError(e))
         })?;
@@ -55,6 +73,7 @@ impl VanillaPipeline {
                 url: detail_url.to_string(),
                 message: e.to_string(),
             }))?;
+
         let detail_json: serde_json::Value = detail_res.json().await.map_err(|e| {
             InstallerError::FetcherError(crate::fetcher::FetcherError::NetworkError(e))
         })?;
@@ -87,8 +106,9 @@ impl VanillaPipeline {
         staging_root: &Path,
         jvm_manager: &JvmManager,
         fetcher: &dyn ModpackFetcher,
+        config_store: &dyn ConfigStore,
         log_store: Arc<dyn JobLogStore>,
-        server_jar_override: Option<(String, String)>, // (url, sha1) 用于单测脱网注入
+        server_jar_override: Option<(String, String)>,
     ) -> Result<InstallResult, InstallerError> {
         let mut seq: u64 = 0;
         let mut log = |stage: &str, level: LogLevel, msg: &str| {
@@ -122,12 +142,12 @@ impl VanillaPipeline {
             &format!("Matched Java runtime: {} (Path: {:?})", jvm_res.matched_jvm.display_name, java_path),
         );
 
-        // 3. 获取官方 server.jar 元数据 (允许注入以供单测离线运行)
+        // 3. 获取官方 server.jar 元数据 (通过 ConfigStore 获取 URL 配置)
         log("download_server_jar", LogLevel::INFO, "Resolving official server.jar download URL & SHA-1...");
         let (download_url, sha1) = if let Some(meta) = server_jar_override {
             meta
         } else {
-            Self::resolve_version_meta(mc_version).await?
+            Self::resolve_version_meta(config_store, mc_version).await?
         };
 
         // 4. 下载并校验 server.jar (通过 Fetcher，可享 CAS 缓存)
@@ -153,7 +173,14 @@ impl VanillaPipeline {
             log("configure", LogLevel::WARN, "EULA was not accepted; server will require EULA confirmation on first run.");
         }
 
-        let max_mb = req.options.max_memory_mb.unwrap_or(4096);
+        let default_mem = config_store
+            .get("installer", "default_memory_mb")
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4096) as u32;
+
+        let max_mb = req.options.max_memory_mb.unwrap_or(default_mem);
         let jvm_args = vec![
             format!("-Xms{}M", max_mb / 2),
             format!("-Xmx{}M", max_mb),
