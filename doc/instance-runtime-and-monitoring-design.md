@@ -1,0 +1,358 @@
+# MCS 实例启动、实时运行与监控架构设计规范 (Instance Runtime & Telemetry Architecture)
+
+## 1. 概述与核心目标
+
+在 Minecraft 服务器运维中，**实例启动、实时交互与性能监控**是生命周期管理中最为动态和复杂的环节。本组件（`Instance Runtime & Telemetry Component`）负责实例从冷状态（`Stopped`）到完全就绪（`Running`）的进程调度，接管运行期的双向交互控制台、性能遥测与异常看门狗，并协调安全关停。
+
+针对个人与小团队场景，重点解决以下核心挑战：
+1. **多 Loader 启动范式分歧**：统一抹平 Vanilla（官方原版）、Paper（Bukkit 分离世界与 Aikar 参数）、NeoForge（FML 模块路径与 `unix_args.txt`）、Forge（旧版 Java 8 与 Universal Jar）以及 Fabric（Knot 启动器）的引导差异。
+2. **实时双向通信与日志吞吐**：高频终端输出不阻塞业务线程，支持 WebSocket 实时广播、ANSI 过滤、历史日志环形回放与敏感凭据脱敏。
+3. **多维度精细监控与看门狗机制**：融合宿主机进程（CPU/RSS）、JVM 内部状态（GC/堆内存）以及游戏内部状态（TPS/MSPT/实体数/玩家列表），提供假死检测与崩溃熔断保护。
+
+---
+
+## 2. 总体运行时架构与状态机
+
+### 2.1 整体架构拓扑图
+
+```text
+                        ┌──────────────────────────────────────────────┐
+                        │      MCS Web UI (Minecraft 像素控制台面板)    │
+                        └──────────────┬───────────────────────────────┘
+                                       │ HTTP REST (管理) / WebSocket (实时流)
+                        ┌──────────────▼───────────────────────────────┐
+                        │          Axum Runtime Gateway                │
+                        │     (/api/instances/{id}/console, metrics)   │
+                        └──────────────┬───────────────────────────────┘
+                                       │
+            ┌──────────────────────────┼──────────────────────────┐
+            ▼                          ▼                          ▼
+ ┌──────────────────────┐  ┌──────────────────────┐  ┌──────────────────────┐
+ │ 进程运行器 (Runner)  │  │ 双向流中继 (Hub)     │  │ 性能遥测 (Telemetry) │
+ │ - 进程创建与参数合成 │  │ - 标准输入命令队列   │  │ - 进程物理监控 (sys) │
+ │ - 退出码与信号处理   │  │ - 标准输出广播广播流 │  │ - 游戏指标提取 (TPS) │
+ │ - 优雅关停超时编排   │  │ - 环形缓冲区 (2000行)│  │ - 僵尸/死锁看门狗    │
+ └──────────┬───────────┘  └──────────┬───────────┘  └──────────┬───────────┘
+            │                         │                         │
+ ┌──────────┴─────────────────────────┴─────────────────────────┴──────────┐
+ │                        Loader 适配层 (Loader Adapters)                   │
+ │   ┌──────────────┬──────────────┬──────────────┬──────────────┐         │
+ │   │   Vanilla    │    Paper     │   NeoForge   │    Fabric    │         │
+ │   │  server.jar  │  Aikar's/TPS │@unix_args.txt│fabric-launch │         │
+ │   └──────────────┴──────────────┴──────────────┴──────────────┘         │
+ └─────────────────────────────────────┬───────────────────────────────────┘
+                                       ▼
+ ┌─────────────────────────────────────────────────────────────────────────┐
+ │               底层隔离物理进程 (Target Minecraft Subprocess)             │
+ └─────────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 严格的实例状态流转模型 (State Machine)
+
+实例生命周期由严格的有限状态机治理，配合**状态互斥守卫（State Guard）**保障安全：
+
+```text
+          ┌──────────────────────────────────────────────────┐
+          │                                                  │
+          ▼                                                  │
+     [ STOPPED ] ────────(start / 预飞通过)────────► [ STARTING ]
+          ▲                                                  │
+          │                                           (就绪信号检测成功)
+          │                                                  │
+          │                                                  ▼
+     [ STOPPING ] ◄────────(stop / 正常退出)───────── [ RUNNING ]
+          ▲                                                  │
+          │                                           (异常退出 / 崩溃)
+          │                                                  │
+          │                                                  ▼
+          └────────────────(清理并落盘)────────────── [ CRASHED ]
+```
+
+- **`STOPPED`（已停止）**：允许所有配置修改、模组变更、世界备份与回滚；
+- **`STARTING`（启动中）**：进程已拉起，正在初始化类加载器与区块生成，尚未接收游戏连接，写操作互斥锁定；
+- **`RUNNING`（运行中）**：已检测到 `Done!` 启动完毕标志，开放控制台交互与在线热备；
+- **`STOPPING`（停止中）**：下发停机指令后等待世界数据冲刷写盘；
+- **`CRASHED`（已崩溃）**：非正常退出（Exit code != 0 或捕获严重异常），自动触发诊断分析与崩溃报告生成。
+
+---
+
+## 3. 分 Loader 类型专有启动与运行时设计 (Per-Loader Architecture)
+
+不同服务端的启动入口、参数依赖与运行特征存在本质差异，系统按 Loader 分别设立专有适配器：
+
+```
+                    ┌──────────────────────────────────┐
+                    │    Loader Launch Abstraction     │
+                    └────────────────┬─────────────────┘
+         ┌───────────────────┬───────┴───────────┬───────────────────┐
+         ▼                   ▼                   ▼                   ▼
+  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
+  │   Vanilla    │    │    Paper     │    │   NeoForge   │    │    Fabric    │
+  │   Adapter    │    │   Adapter    │    │   Adapter    │    │   Adapter    │
+  └──────────────┘    └──────────────┘    └──────────────┘    └──────────────┘
+```
+
+---
+
+### 3.1 官方原版 (Vanilla) 启动与运行设计
+
+- **核心执行体**：`server.jar`
+- **动态启动命令行**：
+  ```bash
+  {java_path} -Xms{xms} -Xmx{xmx} {custom_flags} -jar server.jar {game_args}
+  ```
+- **典型命令示例**：
+  ```bash
+  /usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xms1024M -Xmx2048M -XX:+UseG1GC -jar server.jar nogui
+  ```
+- **关键运行特征**：
+  - **单体世界模型**：下界与末地分别位于 `world/DIM-1` 和 `world/DIM1`；
+  - **就绪判定特征**：标准 Log4j 正则匹配 `.*Done \([0-9\.]+s\)! For help, type "help".*`；
+  - **优雅停机协议**：向 stdin 发送 `stop\n`，原版会自动触发 `Saving players`、`Saving worlds` 和 `ThreadedAnvilChunkStorage: All dimensions are saved`。
+
+---
+
+### 3.2 高性能服务端 (Paper / Purpur / Spigot)
+
+- **核心执行体**：`paper.jar`（或自定义命名 `paper-{version}-{build}.jar`）
+- **动态启动命令行**：
+  ```bash
+  {java_path} -Xms{xms} -Xmx{xmx} {aikar_flags} -jar paper.jar nogui
+  ```
+- **关键运行特征与专有优化**：
+  1. **Aikar's Flags 一键性能调优**：
+     针对现代 G1GC 垃圾回收器，内置 Paper 官方强烈推荐的黄金参数预设：
+     ```text
+     -XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 
+     -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch 
+     -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1ReservePercent=20 
+     -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 
+     -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 
+     -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1 -Dusing.aikars.flags=https://mcflags.emc.gs
+     ```
+  2. **多世界分离结构处理 (`BukkitMultiWorld`)**：
+     Paper 默认将下界和末地切分为同级的 `world_nether` 与 `world_the_end`，监控和备份模块必须联合感知。
+  3. **实时性能提取**：
+     通过控制台定期隐式下发 `/tps` 与 `/spark tps` 指令，解析返回输出提取 1m、5m、15m 的实时 TPS 与 MSPT 指标。
+
+---
+
+### 3.3 现代模组端 (NeoForge 1.20.2+)
+
+- **引导入口**：`libraries/net/neoforged/neoforge/{version}/unix_args.txt`
+- **动态启动命令行**：
+  ```bash
+  {java_path} -Xms{xms} -Xmx{xmx} {custom_flags} @libraries/net/neoforged/neoforge/{version}/unix_args.txt {game_args}
+  ```
+- **典型命令示例**：
+  ```bash
+  /usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.167/unix_args.txt nogui
+  ```
+- **关键运行特征与生命周期监管**：
+  1. **参数权责分离**：
+     Loader 生成的 `unix_args.txt` 声明了数百个模块路径与运行时补丁依赖（`cpw.mods.modlauncher`、`fancymodloader` 等），MCS 严格作为**只读参数源**消费，严禁覆写；用户堆内存及调优 Flags 位于指令前缀。
+  2. **分阶段启动监听（FML Lifecycle）**：
+     - `SCAN`：模组发现与 Jar 清单扫描；
+     - `CORE`：Mixin 字节码动态注入与类加载器转换；
+     - `PRE_INIT` / `REGISTRY`：方块、物品、自定义维度（如暮色森林 `twilightforest:twilight_forest`）注册；
+     - `SERVER_START`：进入 DedicatedServer 逻辑。
+  3. **模组依赖异常快速熔断**：
+     若扫描到模组缺失必须依赖（如 `Missing or unsupported mandatory dependencies`），FML 会在 2 秒内抛出 `ModLoadingException`，看门狗快速捕获该模式并自动将状态置为 `CRASHED`，提取报错模组名，避免无休止挂起。
+
+---
+
+### 3.4 传统模组端 (Legacy Forge 1.7.10 / 1.12.2 / 1.16.5)
+
+- **核心执行体**：
+  - 1.12.2 及以前：`forge-{mc}-{version}.jar`（传统独立 Universal Jar，通常由安装器直接生成）；
+  - 1.17+：`@libraries/.../unix_args.txt`。
+- **启动命令行示例 (1.12.2)**：
+  ```bash
+  /usr/lib/jvm/temurin-8-x86_64/jdk8u504-b01/bin/java -Xms2048M -Xmx4096M -jar forge-1.12.2-14.23.5.2859.jar nogui
+  ```
+- **运行特征**：
+  - **强制绑定 Java 8**：必须由 JVM 管理器严格分配 Java 8 运行时，高版本 Java 会直接导致 `ClassCastException` 崩溃；
+  - **数字维度目录感知**：模组维度（如旧版暮色 `DIM7`、星系月球 `DIM-28`）直接作为主世界子目录存在，关停与备份逻辑按 `DIM*` 匹配。
+
+---
+
+### 3.5 轻量模组端 (Fabric)
+
+- **核心执行体**：`fabric-server-launch.jar`
+- **动态启动命令行**：
+  ```bash
+  {java_path} -Xms{xms} -Xmx{xmx} {custom_flags} -jar fabric-server-launch.jar nogui
+  ```
+- **运行特征**：
+  - **基于 Knot 类加载器**：极速冷启动，通常 3~5 秒即可完成类加载；
+  - **崩溃特征**：Fabric 若缺少前置库（如缺少 Fabric API），会在 `net.fabricmc.loader.impl.FormattedException` 处立即退出进程（Exit code = 1）。
+
+---
+
+## 4. 实时管理与双向控制台架构 (Interactive Console & Control)
+
+```text
+  [Web Browser] ◄───(WebSocket: JSON Log Frame)───┐
+                                                   │
+  [Web Browser] ────(WebSocket: Input Command)───►├─► [Log & Stream Hub]
+                                                   │   ├── Broadcast Sender (tokio::broadcast)
+  [REST API]    ────(POST /command)───────────────┘   ├── Ring Buffer (最新 2000 行)
+                                                       └── Stdin Writer (AsyncWriteExt)
+```
+
+### 4.1 控制台标准输出处理管线 (Stdout / Stderr Pipeline)
+1. **流式分行解析**：
+   通过 `tokio::io::BufReader::lines()` 异步非阻塞逐行消费子进程输出流。
+2. **三轨处理机制**：
+   - **第一轨（持久化落盘）**：保持原始输出直接写入实例目录下的 `logs/latest.log`（保留 MC 原生颜色代码与时间戳）；
+   - **第二轨（内存环形缓冲区）**：维护定长 2,000 行的 `VecDeque<ConsoleLogLine>`，当新用户打开 Web 控制台时，秒级回放最近历史；
+   - **第三轨（WebSocket 实时广播）**：基于 `tokio::sync::broadcast` 通道无锁分发给当前所有连接的 Web 客户端。
+3. **敏感凭据动态脱敏 (Sensitive Redaction)**：
+   在向 WebSocket 广播与接口输出前，经由安全过滤器自动替换敏感信息：
+   - RCON 密码、数据库连接字符串、外部 API Key 统一转为 `[REDACTED]`。
+
+### 4.2 控制台命令下发通道 (Stdin Channel)
+- **并发互斥控制**：写通道由 `Mutex<ChildStdin>` 保护，避免多管理员并发输入导致命令字符交织；
+- **回车规整与编码保障**：自动校验命令尾部 `\n`，强制以 UTF-8 编码向管道冲刷（`flush()`）。
+
+---
+
+## 5. 性能监控与遥测架构 (Telemetry Architecture)
+
+性能监控系统以 **3 秒为周期** 异步采样，并在内存中保留 **最近 60 个数据点（3 分钟滑动窗口）** 供前端实时渲染性能图表。
+
+```
+                    ┌──────────────────────────────────┐
+                    │      Telemetry Sampler (3s)      │
+                    └────────────────┬─────────────────┘
+         ┌───────────────────┼───────────────────┐
+         ▼                   ▼                   ▼
+  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
+  │ 操作系统层   │    │  JVM 运行层  │    │  游戏世界层  │
+  │ CPU / RSS    │    │ 堆内存 / GC  │    │  TPS / MSPT  │
+  │ IOPS / Net   │    │ 线程总数     │    │  在线玩家/实体│
+  └──────────────┘    └──────────────┘    └──────────────┘
+```
+
+### 5.1 监控指标定义
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceMetricsSnapshot {
+    pub timestamp_secs: u64,
+    pub instance_id: String,
+    
+    // 1. 操作系统物理进程指标
+    pub cpu_usage_percent: f32,       // 进程 CPU 占用率 (0% ~ 800% 依核心数)
+    pub memory_rss_mb: u64,           // 物理常驻内存占用
+    pub memory_vms_mb: u64,           // 虚拟内存大小
+    pub disk_read_bytes_per_sec: u64, // 磁盘读速率
+    pub disk_write_bytes_per_sec: u64,// 磁盘写速率
+
+    // 2. JVM 堆内存与状态
+    pub jvm_heap_used_mb: u64,        // 当前堆内存使用量
+    pub jvm_heap_max_mb: u64,         // 设定的最大堆内存 (-Xmx)
+    pub jvm_heap_usage_percent: f32,  // 堆内存使用比率
+
+    // 3. 游戏与世界遥测指标
+    pub tps: f32,                     // 游戏 Tick 速率 (理想 20.0)
+    pub mspt: f32,                    // 单 Tick 平均耗时 (< 50ms 视为流畅)
+    pub online_players_count: usize,  // 在线玩家总数
+    pub max_players_limit: usize,     // 最大玩家容量
+    pub loaded_chunks_count: usize,   // 全球活跃区块总数
+    pub loaded_entities_count: usize, // 活跃实体总数
+}
+```
+
+### 5.2 监控采集途径设计
+1. **OS 进程级指标**：直接读取 Linux `/proc/{pid}/stat` 与 `/proc/{pid}/status`（零外部依赖，毫秒级开销），提取精确的 CPU Tick 增量与 VmRSS。
+2. **游戏性能指标（TPS / 玩家）**：
+   - **无 Mod/插件环境（Vanilla）**：控制台静默下发 `/list` 提取在线玩家列表；通过日志中的周期性警告（如 `Can't keep up! Did the system time change, or is the server overloaded? Running 2450ms or 49 ticks behind`）计算卡顿偏差；
+   - **Paper / 模组环境**：通过 RCON 或内部控制台发送 `/tps` 快速正则匹配：`§620.0, §620.0, §620.0`。
+
+### 5.3 智能看门狗与自动防护策略 (Watchdog & Health Supervisor)
+- **假死检测 (Deadlock / Hang Watchdog)**：
+  若服务器处于 `Running` 状态超过 60 秒既没有产生任何输出日志，且 CPU 占用持续接近 0% 或持续占满 100% 且不响应控制台空行命令，触发“服务疑似假死告警”；
+- **内存溢出熔断预警**：
+  当 `memory_rss_mb` 达到物理限额且持续 3 次采样堆使用率 > 95% 时，触发界面红色告警，建议扩容内存或重启；
+- **崩溃自动恢复策略 (Auto-Restart Policy)**：
+  可配置项 `auto_restart_on_crash: bool`。为防止无限循环崩溃，设立**熔断器规则**：若 5 分钟内连续崩溃超过 3 次，停止自动拉起，保持 `CRASHED` 状态并推送故障诊断报告。
+
+---
+
+## 6. 优雅停机与进程销毁编排 (Graceful Shutdown Pipeline)
+
+当管理员触发“停止服务器”或宿主机关闭容器时，执行三级安全关停流程：
+
+```text
+[触发关停] 
+    │
+    ▼
+(第一阶段: 协议停机) ──► 发送 stop\n ──► 等待世界存盘与进程自行退出 (最长 30s)
+    │                                          │ (在 30s 内退出)
+    │ (超时未退出)                              ▼
+    ▼                                      [安全退出成功]
+(第二阶段: 终止信号) ──► 发送 SIGTERM (kill -15) ──► 等待落盘 (最长 10s)
+    │                                          │ (在 10s 内退出)
+    │ (仍未退出)                                ▼
+    ▼                                      [清理退出成功]
+(第三阶段: 强制销毁) ──► 发送 SIGKILL (kill -9)  ──► 强制销毁僵尸进程
+```
+
+---
+
+## 7. RESTful & WebSocket API 接口规范
+
+所有运行时接口统一定义在 `/api/instances/{id}/runtime/`：
+
+### 7.1 生命周期控制端点
+- **`POST /api/instances/{id}/runtime/start`**
+  - **行为**：自动先执行 `PreflightChecker` 预飞自检。若有阻断性 Failed（如端口冲突/未同意 EULA），直接拒绝并返回 400 与检查项；通过后拉起进程切换为 `Starting`。
+- **`POST /api/instances/{id}/runtime/stop`**
+  - **行为**：触发 30s 优雅停服流水线。
+- **`POST /api/instances/{id}/runtime/restart`**
+  - **行为**：执行安全 stop，等待彻底停止后立即执行 start。
+- **`POST /api/instances/{id}/runtime/kill`**
+  - **行为**：紧急情况强制发送 SIGKILL。
+
+### 7.2 控制台与命令端点
+- **`POST /api/instances/{id}/runtime/command`**
+  - **请求体**：`{ "command": "op Steve" }`
+  - **响应**：`{ "success": true, "timestamp": 1716000000 }`
+- **`GET /api/instances/{id}/runtime/logs/tail?lines=500`**
+  - **响应**：返回内存环形缓冲区中最新的 500 行日志文本。
+
+### 7.3 WebSocket 实时双工信道
+- **`WS /api/instances/{id}/runtime/ws`**
+  - **协议消息帧设计**：
+    ```json
+    // 服务端下发日志帧
+    {
+      "type": "log",
+      "data": {
+        "timestamp": 1716000000,
+        "level": "INFO",
+        "raw_text": "[12:00:00] [Server thread/INFO]: Done (12.3s)! For help, type \"help\""
+      }
+    }
+    
+    // 服务端下发性能帧 (每 3 秒)
+    {
+      "type": "telemetry",
+      "data": {
+        "cpu_usage_percent": 14.5,
+        "memory_rss_mb": 2450,
+        "tps": 20.0,
+        "mspt": 18.2,
+        "online_players": 3
+      }
+    }
+    
+    // 客户端上行命令帧
+    {
+      "type": "command",
+      "data": {
+        "command": "say Hello Minecraft"
+      }
+    }
+    ```
