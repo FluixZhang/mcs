@@ -209,7 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n==> [STAGE 4] Delivering to ModpackInstanceManager...");
             let instance_mgr = ModpackInstanceManager::new();
             let metadata = instance_mgr
-                .register_installed(&install_result, &format!("{} Demo Instance", if is_paper { "Paper" } else { "Vanilla" }), target_dir.clone())
+                .register_installed(&install_result, None, target_dir.clone())
                 .await?;
 
             println!("  Instance Registered in STOPPED state:");
@@ -444,10 +444,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n==> [STAGE 4] Delivering to ModpackInstanceManager...");
             let instance_mgr = ModpackInstanceManager::new();
             let metadata = instance_mgr
-                .register_installed(&install_result, &format!("CurseForge Pack {}", mod_id), target_dir.clone())
+                .register_installed(&install_result, None, target_dir.clone())
                 .await?;
 
-            println!("  Instance Registered in STOPPED state:");
+            println!("  Instance Registered in STOPPED state (Platform Info Preserved):");
             println!("    ID:          {}", metadata.id);
             println!("    Name:        {}", metadata.name);
             println!("    MC Version:  {}", metadata.mc_version);
@@ -456,7 +456,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("    Working Dir: {:?}", metadata.instance_dir);
             println!("    Java Path:   {:?}", metadata.launch_spec.java_path);
             println!("    JVM Args:    {:?}", metadata.launch_spec.jvm_args);
+            if let Some(ref mp) = metadata.modpack_info {
+                println!("    Modpack:     {} ({:?})", mp.project_name, mp.provider);
+                println!("    Version:     {} (ID: {})", mp.version_name, mp.version_id);
+                if let Some(ref icon) = mp.icon_url {
+                    println!("    Icon URL:    {}", icon);
+                }
+            }
 
+            // 测试更新检测功能
+            println!("\n==> [STAGE 4.1] Checking Modpack Update Notice...");
+            match instance_mgr.check_for_updates(&instance_id, fetcher.as_ref()).await {
+                Ok(Some(notice)) => {
+                    println!("  Update Check: has_update={}, current={}, latest={}",
+                        notice.has_update, notice.current_version_name, notice.latest_version_name);
+                }
+                Ok(None) => {
+                    println!("  Update Check: No remote versions found or up to date.");
+                }
+                Err(e) => {
+                    println!("  Update Check Notice: (graceful) {}", e);
+                }
+            }
             // 8. 若开启 --start，启动验证子进程
             if do_start {
                 println!("\n==> [STAGE 5] Testing Instance Subprocess Launch...");

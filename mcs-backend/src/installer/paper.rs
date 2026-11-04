@@ -166,6 +166,19 @@ impl PaperPipeline {
 
         log("succeeded", LogLevel::INFO, &format!("Paper instance '{}' (build #{}) installed successfully.", req.instance_name, meta.build_id));
 
+        let modpack_origin = Some(crate::instance::ModpackOriginInfo {
+            provider: crate::modpack::ModpackProvider::Local,
+            project_id: "paper".into(),
+            project_name: "PaperMC".into(),
+            project_slug: Some("papermc".into()),
+            version_id: format!("{}", meta.build_id),
+            version_name: format!("PaperMC {} (Build #{})", mc_version, meta.build_id),
+            icon_url: Some("https://papermc.io/favicon.ico".into()),
+            summary: Some("High performance Minecraft server software".into()),
+            website_url: Some("https://papermc.io/".into()),
+            file_hashes: HashMap::new(),
+        });
+
         let receipt = InstallReceipt {
             instance_id: req.instance_id.clone(),
             mc_version: mc_version.to_string(),
@@ -173,6 +186,7 @@ impl PaperPipeline {
             loader_version: Some(format!("paper-build-{}", meta.build_id)),
             server_jar_path: req.target_dir.join("paper.jar"),
             installed_at: chrono_like_now(),
+            modpack_origin,
         };
 
         Ok(InstallResult {

@@ -61,6 +61,7 @@ pub struct InstallReceipt {
     pub loader_version: Option<String>,
     pub server_jar_path: PathBuf,
     pub installed_at: String,
+    pub modpack_origin: Option<crate::instance::ModpackOriginInfo>,
 }
 
 /// 安装最终产物

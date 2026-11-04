@@ -1,6 +1,7 @@
 use crate::installer::types::LaunchSpec;
-use crate::modpack::ModLoaderType;
+use crate::modpack::{ModLoaderType, ModpackProvider};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// 实例运行状态
@@ -14,6 +15,42 @@ pub enum InstanceState {
     Crashed,
 }
 
+/// 整合包来源与溯源元数据 (用于实例展示图标、包名、当前版本与后续检查更新)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModpackOriginInfo {
+    /// 来源分发平台 (CurseForge / Modrinth / Local 等)
+    pub provider: ModpackProvider,
+    /// 平台上的项目标识 (如 CurseForge modId "715432" 或 Modrinth project_id)
+    pub project_id: String,
+    /// 真实整合包名称 (如 "SCP Site88", "All the Mods 9")
+    pub project_name: String,
+    /// 项目 Slug 别名 (如 "scp-site88", "all-the-mods-9")
+    pub project_slug: Option<String>,
+    /// 当前安装的文件/版本标识 (如 CurseForge fileId "4423112" 或 Modrinth version_id)
+    pub version_id: String,
+    /// 当前版本展示名称 (如 "1.0.1", "All the Mods 9-1.1.1.zip")
+    pub version_name: String,
+    /// 整合包图标/Logo URL (供前端渲染)
+    pub icon_url: Option<String>,
+    /// 简要介绍说明
+    pub summary: Option<String>,
+    /// 官方主页/网页链接
+    pub website_url: Option<String>,
+    /// 安装时记录的文件哈希 (算法 -> 值)
+    pub file_hashes: HashMap<String, String>,
+}
+
+/// 整合包新版本更新提醒
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModpackUpdateNotice {
+    pub current_version_id: String,
+    pub current_version_name: String,
+    pub latest_version_id: String,
+    pub latest_version_name: String,
+    pub has_update: bool,
+    pub release_channel: String,
+}
+
 /// 实例完整元数据 (供用户和上层浏览)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceMetadata {
@@ -25,6 +62,8 @@ pub struct InstanceMetadata {
     pub launch_spec: LaunchSpec,
     pub state: InstanceState,
     pub pid: Option<u32>,
+    /// 关联的整合包来源元数据 (包含图标、真实名称、版本号及用于更新检测的来源ID)
+    pub modpack_info: Option<ModpackOriginInfo>,
     pub created_at: String,
     pub updated_at: String,
 }

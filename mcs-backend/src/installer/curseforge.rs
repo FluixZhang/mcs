@@ -98,8 +98,8 @@ impl CurseForgePipeline {
 
         // 2. 确定并下载整合包主压缩包
         log("download_modpack", LogLevel::INFO, &format!("Resolving CurseForge project metadata (mod_id: {})...", mod_id));
-        let (dl_url, original_filename, sha1_expected): (String, String, Option<String>) = if let Some(url) = file_url {
-            (url, "modpack.zip".to_string(), None)
+        let (dl_url, original_filename, sha1_expected, target_version_id, target_version_name): (String, String, Option<String>, String, String) = if let Some(url) = file_url {
+            (url, "modpack.zip".to_string(), None, "custom".to_string(), "custom.zip".to_string())
         } else {
             // 查询项目所有文件元数据
             let files = fetcher.resolve_curseforge_mod_files(mod_id).await?;
@@ -119,6 +119,13 @@ impl CurseForgePipeline {
                 files.into_iter().next().unwrap()
             };
 
+            let ver_id = target_file.id.to_string();
+            let ver_name = if target_file.display_name.is_empty() {
+                target_file.file_name.clone()
+            } else {
+                target_file.display_name.clone()
+            };
+
             // 检查是否存在绑定的专属开服包 (serverPackFileId 优先关联)
             if let Some(server_pack_id) = target_file.server_pack_file_id {
                 log(
@@ -131,18 +138,18 @@ impl CurseForgePipeline {
                     let dl = sp_file.download_url.ok_or_else(|| {
                         InstallerError::ResourceNotFound(format!("Companion server pack {} has no download URL", server_pack_id))
                     })?;
-                    (dl, sp_file.file_name, sp_file.sha1)
+                    (dl, sp_file.file_name, sp_file.sha1, ver_id, ver_name)
                 } else {
                     let dl = target_file.download_url.ok_or_else(|| {
                         InstallerError::ResourceNotFound(format!("Target file {} has no download URL", target_file.id))
                     })?;
-                    (dl, target_file.file_name, target_file.sha1)
+                    (dl, target_file.file_name, target_file.sha1, ver_id, ver_name)
                 }
             } else {
                 let dl = target_file.download_url.ok_or_else(|| {
                     InstallerError::ResourceNotFound(format!("Target file {} has no download URL", target_file.id))
                 })?;
-                (dl, target_file.file_name, target_file.sha1)
+                (dl, target_file.file_name, target_file.sha1, ver_id, ver_name)
             }
         };
 
@@ -218,8 +225,10 @@ impl CurseForgePipeline {
                 staging_dir,
                 req,
                 jvm_manager,
+                fetcher,
                 config_store,
                 log.clone(),
+                progress_tx.clone(),
             )
             .await?
         };
@@ -245,6 +254,39 @@ impl CurseForgePipeline {
             &format!("CurseForge instance '{}' (MC {}) installed successfully.", req.instance_name, mc_version),
         );
 
+        let (project_name, project_slug, icon_url, summary) = match fetcher.get_modpack_detail(crate::modpack::ModpackProvider::CurseForge, &mod_id.to_string()).await {
+            Ok(detail) => (
+                detail.summary.name,
+                Some(detail.summary.slug),
+                detail.summary.icon_url,
+                Some(detail.summary.summary),
+            ),
+            Err(_) => (
+                format!("CurseForge Modpack {}", mod_id),
+                None,
+                None,
+                None,
+            ),
+        };
+
+        let mut file_hashes = HashMap::new();
+        if let Some(ref h) = sha1_expected {
+            file_hashes.insert("sha1".to_string(), h.clone());
+        }
+
+        let modpack_origin = Some(crate::instance::ModpackOriginInfo {
+            provider: crate::modpack::ModpackProvider::CurseForge,
+            project_id: mod_id.to_string(),
+            project_name,
+            project_slug,
+            version_id: target_version_id,
+            version_name: target_version_name,
+            icon_url,
+            summary,
+            website_url: Some(format!("https://www.curseforge.com/minecraft/modpacks/{}", mod_id)),
+            file_hashes,
+        });
+
         let receipt = InstallReceipt {
             instance_id: req.instance_id.clone(),
             mc_version: mc_version.clone(),
@@ -252,6 +294,7 @@ impl CurseForgePipeline {
             loader_version: None,
             server_jar_path: req.target_dir.join("server.jar"),
             installed_at: chrono_like_now(),
+            modpack_origin,
         };
 
         Ok(InstallResult {
@@ -267,8 +310,10 @@ impl CurseForgePipeline {
         staging_dir: &Path,
         req: &InstallRequest,
         jvm_manager: &JvmManager,
+        fetcher: &dyn ArtifactFetcher,
         config_store: &dyn ConfigStore,
         log: Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>,
+        progress_tx: Option<ProgressSender>,
     ) -> Result<(String, Option<ModLoaderType>, LaunchSpec), InstallerError> {
         let mc_version = "1.20.1".to_string(); // 服务端包默认基准版本，若有 version.json 则优先读取
         let jvm_res = jvm_manager.resolve_or_ensure(&mc_version, None, None).await?;
@@ -292,6 +337,18 @@ impl CurseForgePipeline {
             }
         }
 
+        // 确保 Loader 所需的依赖库与启动参数就绪
+        let launch_config = crate::installer::loader::LoaderInstaller::ensure_loader_dependencies(
+            staging_dir,
+            &mc_version,
+            "forge",
+            &java_path,
+            fetcher,
+            log.clone(),
+            progress_tx.clone(),
+        )
+        .await?;
+
         let default_mem = config_store
             .get("installer", "default_memory_mb")
             .await
@@ -300,23 +357,11 @@ impl CurseForgePipeline {
             .unwrap_or(4096) as u32;
         let max_mb = req.options.max_memory_mb.unwrap_or(default_mem);
 
-        let jar_name = if staging_dir.join("server.jar").exists() {
-            "server.jar"
-        } else if staging_dir.join("forge.jar").exists() {
-            "forge.jar"
-        } else if staging_dir.join("neoforge.jar").exists() {
-            "neoforge.jar"
-        } else {
-            "server.jar"
-        };
-
-        let jvm_args = vec![
+        let mut jvm_args = vec![
             format!("-Xms{}M", max_mb / 2),
             format!("-Xmx{}M", max_mb),
-            "-jar".to_string(),
-            jar_name.to_string(),
-            "nogui".to_string(),
         ];
+        jvm_args.extend(launch_config.jvm_args_suffix);
 
         let launch_spec = LaunchSpec {
             working_dir: req.target_dir.clone(),
@@ -325,7 +370,7 @@ impl CurseForgePipeline {
             env: HashMap::new(),
         };
 
-        Ok((mc_version, Some(ModLoaderType::Forge), launch_spec))
+        Ok((mc_version, launch_config.loader_type.or(Some(ModLoaderType::Forge)), launch_spec))
     }
 
     /// 分支 B: 处理客户端 Manifest (manifest.json + overrides + 并发模组下载，带细粒度资源进度跟踪)
@@ -572,7 +617,19 @@ impl CurseForgePipeline {
             );
         }
 
-        // 7. 生成 LaunchSpec
+        // 7. 解析并准备 Loader 依赖库 (libraries/) 与启动参数
+        let launch_config = crate::installer::loader::LoaderInstaller::ensure_loader_dependencies(
+            staging_dir,
+            &mc_version,
+            &primary_loader_raw,
+            &java_path,
+            fetcher,
+            log.clone(),
+            progress_tx.clone(),
+        )
+        .await?;
+
+        // 8. 生成 LaunchSpec
         let default_mem = config_store
             .get("installer", "default_memory_mb")
             .await
@@ -581,13 +638,11 @@ impl CurseForgePipeline {
             .unwrap_or(4096) as u32;
         let max_mb = req.options.max_memory_mb.unwrap_or(default_mem);
 
-        let jvm_args = vec![
+        let mut jvm_args = vec![
             format!("-Xms{}M", max_mb / 2),
             format!("-Xmx{}M", max_mb),
-            "-jar".to_string(),
-            "server.jar".to_string(),
-            "nogui".to_string(),
         ];
+        jvm_args.extend(launch_config.jvm_args_suffix);
 
         let launch_spec = LaunchSpec {
             working_dir: req.target_dir.clone(),
@@ -596,7 +651,7 @@ impl CurseForgePipeline {
             env: HashMap::new(),
         };
 
-        Ok((mc_version, loader_type, launch_spec))
+        Ok((mc_version, launch_config.loader_type.or(loader_type), launch_spec))
     }
 }
 

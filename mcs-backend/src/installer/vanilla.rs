@@ -148,6 +148,19 @@ impl VanillaPipeline {
 
         log("succeeded", LogLevel::INFO, &format!("Instance '{}' installed successfully to {:?}.", req.instance_name, req.target_dir));
 
+        let modpack_origin = Some(crate::instance::ModpackOriginInfo {
+            provider: crate::modpack::ModpackProvider::Local,
+            project_id: "vanilla".into(),
+            project_name: "Minecraft Vanilla".into(),
+            project_slug: Some("minecraft-vanilla".into()),
+            version_id: mc_version.to_string(),
+            version_name: mc_version.to_string(),
+            icon_url: None,
+            summary: Some("Official Minecraft Vanilla Server".into()),
+            website_url: Some("https://www.minecraft.net/".into()),
+            file_hashes: HashMap::new(),
+        });
+
         let receipt = InstallReceipt {
             instance_id: req.instance_id.clone(),
             mc_version: mc_version.to_string(),
@@ -155,6 +168,7 @@ impl VanillaPipeline {
             loader_version: None,
             server_jar_path: req.target_dir.join("server.jar"),
             installed_at: chrono_like_now(),
+            modpack_origin,
         };
 
         Ok(InstallResult {

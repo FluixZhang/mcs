@@ -8,6 +8,7 @@ pub use types::*;
 mod tests {
     use super::*;
     use crate::installer::types::{InstallReceipt, InstallResult, LaunchSpec};
+    use crate::modpack::ModLoaderType;
     use std::collections::HashMap;
     use tempfile::tempdir;
 
@@ -42,13 +43,14 @@ mod tests {
                 loader_version: None,
                 server_jar_path: fake_jar,
                 installed_at: "2026-11-04".into(),
+                modpack_origin: None,
             },
             warnings: vec![],
         };
 
         // 1. 注册实例 (交付给 InstanceManager)
         let meta = mgr
-            .register_installed(&install_res, "Vanilla Test Server", target_dir.clone())
+            .register_installed(&install_res, Some("Vanilla Test Server"), target_dir.clone())
             .await
             .unwrap();
 
@@ -69,5 +71,119 @@ mod tests {
         // 4. 验证不存在实例的错误
         let not_found = mgr.start_vanilla("non_existent").await.unwrap_err();
         assert!(matches!(not_found, InstanceError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn test_modpack_origin_info_and_update_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = ModpackInstanceManager::new();
+
+        let origin = ModpackOriginInfo {
+            provider: crate::modpack::ModpackProvider::CurseForge,
+            project_id: "715572".into(),
+            project_name: "All the Mods 9".into(),
+            project_slug: Some("all-the-mods-9".into()),
+            version_id: "6038943".into(),
+            version_name: "1.0.2".into(),
+            icon_url: Some("https://example.com/logo.png".into()),
+            summary: Some("Big modpack".into()),
+            website_url: Some("https://curseforge.com/atm9".into()),
+            file_hashes: HashMap::new(),
+        };
+
+        let install_res = InstallResult {
+            instance_id: "atm9_inst".into(),
+            launch_spec: LaunchSpec {
+                working_dir: temp.path().to_path_buf(),
+                java_path: temp.path().join("bin/java"),
+                jvm_args: vec![],
+                env: HashMap::new(),
+            },
+            receipt: InstallReceipt {
+                instance_id: "atm9_inst".into(),
+                mc_version: "1.20.1".into(),
+                loader: Some(ModLoaderType::NeoForge),
+                loader_version: Some("neoforge-20.4.80".into()),
+                server_jar_path: temp.path().join("server.jar"),
+                installed_at: "2026-11-04".into(),
+                modpack_origin: Some(origin),
+            },
+            warnings: vec![],
+        };
+
+        // 注册时传入 None，验证自动遵守平台信息 (平台名称 + 版本)
+        let meta = mgr
+            .register_installed(&install_res, None, temp.path().to_path_buf())
+            .await
+            .unwrap();
+
+        assert_eq!(meta.name, "All the Mods 9 1.0.2");
+        assert_eq!(meta.modpack_info.as_ref().unwrap().icon_url.as_deref(), Some("https://example.com/logo.png"));
+        assert_eq!(meta.modpack_info.as_ref().unwrap().version_id, "6038943");
+
+        // 模拟远程平台有最新版本 1.1.1 (version_id: 7097953)
+        let fetcher = crate::fetcher::mock::MockModpackFetcher::new();
+        let detail = crate::modpack::ModpackDetail {
+            summary: crate::modpack::ModpackSummary {
+                id: "curseforge:715572".into(),
+                provider: crate::modpack::ModpackProvider::CurseForge,
+                raw_id: "715572".into(),
+                slug: "all-the-mods-9".into(),
+                name: "All the Mods 9".into(),
+                summary: "".into(),
+                icon_url: None,
+                banner_url: None,
+                authors: vec![],
+                download_count: 0,
+                follows_count: None,
+                categories: vec![],
+                game_versions: vec![],
+                loaders: vec![],
+                updated_at: "".into(),
+            },
+            description_markdown: "".into(),
+            website_url: None,
+            wiki_url: None,
+            issues_url: None,
+            source_url: None,
+            client_side: "optional".into(),
+            server_side: "required".into(),
+            versions: vec![
+                crate::modpack::ModpackVersionSummary {
+                    version_id: "7097953".into(),
+                    version_name: "1.1.1".into(),
+                    version_number: "1.1.1".into(),
+                    channel: crate::modpack::ReleaseChannel::Release,
+                    game_versions: vec!["1.20.1".into()],
+                    loaders: vec![],
+                    published_at: "".into(),
+                    download_count: 0,
+                    primary_file: crate::modpack::ModpackFile {
+                        file_id: "7097953".into(),
+                        filename: "All the Mods 9-1.1.1.zip".into(),
+                        size_bytes: 50000000,
+                        download_url: None,
+                        is_download_restricted: false,
+                        hashes: HashMap::new(),
+                        server_pack_kind: crate::modpack::ServerPackKind::ClientManifestOnly {
+                            mod_count: 0,
+                            has_loader_installer: false,
+                        },
+                    },
+                }
+            ],
+        };
+        fetcher.register_detail("715572", detail).await;
+
+        // 执行更新检查
+        let update_notice = mgr
+            .check_for_updates("atm9_inst", &fetcher)
+            .await
+            .unwrap()
+            .expect("Must find update notice");
+
+        assert!(update_notice.has_update, "Must detect newer version on platform");
+        assert_eq!(update_notice.current_version_name, "1.0.2");
+        assert_eq!(update_notice.latest_version_name, "1.1.1");
     }
 }

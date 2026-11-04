@@ -17,6 +17,8 @@ pub use paper::*;
 pub use vanilla::*;
 pub mod curseforge;
 pub use curseforge::*;
+pub mod loader;
+pub use loader::*;
 
 #[cfg(test)]
 mod tests {
