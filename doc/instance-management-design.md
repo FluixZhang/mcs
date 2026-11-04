@@ -2,9 +2,9 @@
 
 ## 1. 概述与定位
 
-实例管理组件（`Instance Management Component`）是 MCS (Minecraft Server Manager) 系统的核心业务中枢。它承上对接由安装流水线（`Installer Pipeline`）构建并原子交付的服务端文件集合，向下负责实例运行前的静态巡检、运行时的文件/配置/模组/存档受控管理，以及异常崩溃后的溯源诊断。
+实例管理组件（`Instance Management Component`）是 MCS (Minecraft Server Manager) 系统的核心业务中枢。它承上对接由安装流水线（`Installer Pipeline`）构建并原子交付的服务端目录，向下负责实例运行前的静态巡检、运行环境与参数定制、运行时的文件/配置/模组/存档受控管理，以及异常崩溃后的排障诊断。
 
-本设计紧密围绕**个人与小团队联机开服场景**，优先强化 **NeoForge / Forge / Fabric / Paper** 的实战运维体验，兼顾安全性（目录沙箱隔离、路径防逃逸）、可靠性（非侵入式启用/禁用、快照秒级回滚）与交互友好度（Minecraft 像素风可视化表单、智能排错提示）。
+本设计紧密围绕**个人与小团队联机开服场景**，优先强化 **NeoForge / Forge / Fabric / Paper** 的实战运维体验，严格落实**状态互斥机制（编辑与变更仅在实例停止状态允许）**、**参数源职责分工**、**模组兼容性检查**、**统一的世界备份与回滚**以及**模组自定义维度支持**。
 
 ---
 
@@ -20,18 +20,23 @@
                         │        (/api/instances/{instance_id}/...)   │
                         └──────────────────────┬───────────────────────┘
                                                │
+                        ┌──────────────────────▼───────────────────────┐
+                        │    [Guard] 状态互斥拦截器 (State Guard)       │
+                        │   (非 Stopped 状态严格拒绝任何写与编辑操作) │
+                        └──────────────────────┬───────────────────────┘
+                                               │
                ┌───────────────────────────────┼───────────────────────────────┐
                ▼                               ▼                               ▼
       ┌──────────────────┐            ┌──────────────────┐            ┌──────────────────┐
-      │  概览与预飞巡检  │            │  配置可视化引擎  │            │  虚拟文件系统    │
-      │  (Pre-flight)    │            │  (Config Engine) │            │  (Scoped VFS)    │
+      │  运行环境与参数  │            │  配置可视化引擎  │            │  虚拟文件系统    │
+      │  (JVM & Args)    │            │  (Config Engine) │            │  (Scoped VFS)    │
       └────────┬─────────┘            └────────┬─────────┘            └────────┬─────────┘
                │                               │                               │
                ├───────────────────────────────┼───────────────────────────────┤
                ▼                               ▼                               ▼
       ┌──────────────────┐            ┌──────────────────┐            ┌──────────────────┐
-      │   模组/插件管理  │            │  存档与快照系统  │            │ 崩溃与日志诊断   │
-      │  (Mod Lifecycle) │            │ (World/Snapshot) │            │ (Crash Analyzer) │
+      │  模组与兼容性    │            │ 存档与统一备份   │            │ 崩溃与日志诊断   │
+      │ (Mod Management) │            │ (World & Backup) │            │ (Crash Analyzer) │
       └────────┬─────────┘            └────────┬─────────┘            └────────┬─────────┘
                │                               │                               │
                └───────────────────────────────┼───────────────────────────────┘
@@ -44,26 +49,71 @@
 
 ---
 
-## 3. 功能模块详细设计
+## 3. 运行环境与启动参数定制设计
 
-### 3.1 启动前实例概况与预飞巡检 (Pre-flight Inspection)
+针对用户可定制的 Java 运行时以及启动命令参数，需要严格界定 Loader 生成的 `unix_args.txt` 与服务层参数的权责关系。
+
+### 3.1 `unix_args.txt` 的定位与职责划分
+- **权责分工**：
+  - `libraries/.../unix_args.txt` 由 Loader（NeoForge / Forge 官方安装器）生成，内部包含了复杂的模块路径（Module Path）、引导主类与数百个类路径 Jar 依赖。该文件**作为由安装器管理的只读依赖配置源**，MCS 服务端不直接篡改或覆写该文件，避免 Loader 升级、校验或重装时产生脏数据或启动失败。
+  - 用户自定义的启动参数（如 `-Xms`, `-Xmx`, `-XX:+UseG1GC`, `-D...` 系统属性）由 MCS 统一在实例元数据（`InstanceMetadata.jvm_options`）中集中维护，或同步持久化到标准规范文件（如 `user_jvm_args.txt`）。
+- **命令行动态合成规则**：
+  启动实例时，由 MCS 运行器统一拼装各部分参数：
+  ```bash
+  {java_path} {user_jvm_flags} @{loader_unix_args_path} {game_args}
+  ```
+  例如 NeoForge：
+  ```bash
+  /usr/lib/jvm/temurin-21/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.80/unix_args.txt nogui
+  ```
+  对于 Fabric 或 Vanilla（无 `unix_args.txt`）：
+  ```bash
+  /usr/lib/jvm/temurin-17/bin/java -Xms2048M -Xmx4096M -jar fabric-server-launch.jar nogui
+  ```
+- **配置与修改支持**：
+  - 允许在实例概览中自由切换已探测到的系统/托管 Java 运行时（Java 8/17/21 等）；
+  - 允许修改最小堆内存（`-Xms`）、最大堆内存（`-Xmx`）、额外 JVM 参数与游戏端参数（如 `nogui`）；
+  - 支持直接在前端“只读查看”由 Loader 生成的原始 `unix_args.txt` 内容，方便排查类路径依赖；
+  - **状态限制**：**仅在实例处于 `Stopped` 状态时允许保存修改**。
+
+---
+
+## 4. 严格的状态互斥准则 (State Guard)
+
+为了保证游戏服务器数据的一致性与防止文件写冲突，系统确立以下刚性状态约束：
+
+1. **写操作强互斥**：
+   - 只要实例处于 `Starting`、`Running` 或 `Stopping` 状态，**后端拦截器一律拒绝以下编辑与写操作**（返回 `HTTP 409 Conflict / InstanceNotStopped`）：
+     - 切换 Java 运行时或修改 JVM 堆内存与命令行参数；
+     - 修改、覆盖、重命名或删除任何配置文件（如 `server.properties` 等）；
+     - 上传、安装、删除、启用或禁用模组（Mods）；
+     - 回滚世界存档（Restore Backup）、切换主世界目录或重置维度；
+     - 虚拟文件系统（VFS）中的文件重命名、删除、覆盖写入与上传。
+2. **只读操作始终开放**：
+   - 即使实例正在运行，仍允许：实时控制台输出流查看、运行状态监测、文件内容预览（只读）、日志查看与统一世界备份创建。
+
+---
+
+## 5. 功能模块详细设计
+
+### 5.1 启动前实例概况与预飞巡检 (Pre-flight Inspection)
 在启动实例之前，提供全局运行态指标与健康检查，拦截可能导致启动失败的配置冲突。
 
 1. **核心元数据展示**：
    - 实例名称、版本编号、MC 核心版本与 Loader 标识（如 `Minecraft 1.20.1 (NeoForge 20.4.80-beta)`）。
    - 图标识别：展示 Modpack 来源（Modrinth / CurseForge / 自建）与对应 Logo。
-   - 运行环境绑定：当前生效的 Java 路径、发行版版本（如 `Adoptium Temurin 21.0.2`）以及架构信息（`x86_64` / `aarch64`）。
-   - 启动命令合成预览：根据内存分配（`-Xms`, `-Xmx`）、GC 调优参数（如 `G1GC`, `ZGC`, `Aikar's Flags`）、Loader 参数（`@libraries/.../unix_args.txt` 或 `fabric-server-launch.jar`）实时生成完整的可执行命令供调试核验。
+   - 运行环境绑定：展示当前绑定的 Java 路径、发行版版本（如 `Adoptium Temurin 21.0.2`）以及架构信息（`x86_64` / `aarch64`），支持一键下拉切换已注册的合法 Java 环境。
+   - 启动命令合成预览：根据内存分配（`-Xms`, `-Xmx`）、GC 调优参数、Loader 参数实时生成完整的可执行命令供调试核验。
 
 2. **预飞自检清单 (Pre-flight Health Checks)**：
    - **端口冲突检测**：读取 `server.properties` 中的 `server-port` 与 `rcon.port`，扫描系统当前所有正在监听的 TCP 端口以及其他正在运行的 MCS 实例，若冲突立即标红并预警。
    - **EULA 同意确认**：扫描 `eula.txt` 中是否声明 `eula=true`。未同意时提供一键“同意并保存”快捷操作。
-   - **核心入口可达性校验**：确认 `server.jar`、`unix_args.txt` 或 `run.sh` 确实存在且非空，规避安装不完整导致的挂死。
+   - **核心入口可达性校验**：确认 `server.jar`、`unix_args.txt` 或引导 jar 确实存在且非空，规避安装不完整导致的挂死。
    - **宿主机内存余量检查**：比对当前设定的 `-Xmx` 与宿主机实际可用物理内存，当可用内存低于设定值 80% 时给出超配预警。
 
 ---
 
-### 3.2 虚拟文件系统与安全沙箱 (Scoped VFS)
+### 5.2 虚拟文件系统与安全沙箱 (Scoped VFS)
 提供针对实例工作目录的受控文件浏览与操作功能，严格防范越权与误操作。
 
 1. **目录沙箱与防逃逸 (Path Traversal & Symlink Defense)**：
@@ -77,18 +127,16 @@
 2. **核心文件操作支持**：
    - **浏览**：分页或分层获取当前目录结构，附带元数据（文件大小、最后修改时间、MIME 识别、是否只读）。
    - **检索与过滤**：支持文件名模式搜索（如 `*.log`, `*.toml`, `*.jar`）。
-   - **新建 / 重命名 / 移动 / 批量删除**。
+   - **新建 / 重命名 / 移动 / 批量删除**（仅限 `Stopped` 状态）。
    - **文本预览与编辑**：单次限制加载不超过 5MB 文本；日志类大文件仅逆向读取最新尾部 1,000 行。
-   - **流式上传与下载**：
-     - 支持大文件断点续传与拖拽上传（单个模组、整合包文件）；
-     - 支持指定子目录（如 `world/` 或 `config/`）实时打包为 `.zip` 流式下载。
+   - **流式上传与下载**：支持大文件断点续传与拖拽上传；支持指定子目录实时打包为 `.zip` 流式下载。
 
 ---
 
-### 3.3 配置文件可视化与智能表单 (Config Engine)
+### 5.3 配置文件可视化与智能表单 (Config Engine)
 将枯燥、冗长且易错的配置文件转化为 Minecraft 风格的可视化表单与高保真代码编辑器。
 
-1. **`server.properties` 可视化表单**：
+1. **`server.properties` 可视化表单**（仅在 `Stopped` 状态允许保存）：
    - **网络与连接**：`server-port`（端口）、`online-mode`（正版验证开关）、`max-players`（最大玩家数）、`prevent-proxy-connections`。
    - **游戏机制**：`difficulty`（和平/简单/普通/困难）、`gamemode`（生存/创造/冒险/旁观）、`hardcore`（极限模式）、`pvp`（玩家对战）、`spawn-monsters`（生成怪物）、`enable-command-block`（启用命令方块）。
    - **世界与视距**：`level-name`（主存档名）、`level-seed`（世界种子）、`view-distance`（视距半径，带小团队防卡推荐标尺）、`simulation-distance`（模拟距离）。
@@ -102,58 +150,64 @@
 
 ---
 
-### 3.4 模组与插件生命周期管理 (Mod & Plugin Manager)
+### 5.4 模组管理与基本兼容性检查 (Mod Lifecycle & Compatibility Guard)
 
-针对带有 Loader 的服务端（NeoForge / Forge / Fabric / Paper），提供无损管理与依赖分析。
+支持**从远程平台（Modrinth / CurseForge）在线安装模组**与**本地上传模组 Jar**，并支持启用、禁用与物理删除。
 
-1. **非侵入式快速“启用 / 禁用”**：
-   - 传统删除文件不可逆，MCS 采用标准重命名策略：
-     - **禁用**：`mods/create-1.20.1.jar` → `mods/create-1.20.1.jar.disabled`；
-     - **启用**：`mods/create-1.20.1.jar.disabled` → `mods/create-1.20.1.jar`；
-   - 彻底解决开服调试冲突时需要反复上传/删除模组的痛点，支持全选/反选批量开关。
+1. **基本兼容性检查（Compatibility Guard）**：
+   无论模组来自远程检索安装还是本地拖拽上传，在落盘前均执行轻量静态检查：
+   - **格式合法性**：校验是否为合法的 Zip/Jar 归档；
+   - **元数据与 Loader 匹配**：
+     - 读取 Jar 包内清单（`META-INF/neoforge.mods.toml`、`META-INF/mods.toml`、`mcmod.info` 或 `fabric.mod.json`）；
+     - 比对当前实例的 Loader 类型：例如若当前实例为 `Fabric`，上传了仅含 `neoforge.mods.toml` 的 Forge 模组，立即拦截并报错 `IncompatibleLoader: Mod requires NeoForge/Forge, but current instance is Fabric`；
+   - **Minecraft 版本匹配**：比对清单内声明的兼容 MC 版本区间（如 `[1.20.1]`）；
+   - **依赖（Dependencies）缺失检测**：
+     - 提取清单中声明的必须前置（`mandatory = true` 或 `depends`）；
+     - 检查当前 `mods/` 目录下是否已有对应 Mod ID；若缺失，允许用户选择“继续安装并提示缺失依赖”或“从平台联动安装前置”。
 
-2. **模组 Jar 元数据解析**：
-   - 后端读取 Jar 包内部的元信息清单：
-     - **NeoForge / Forge**：读取 `META-INF/neoforge.mods.toml` 或 `META-INF/mods.toml`；
-     - **Fabric**：读取 `fabric.mod.json`；
-     - **Paper / Bukkit**：读取 `plugin.yml`；
-   - 提取并展示：Mod 标题、ID、版本号、作者、简短描述、环境适用性（Server / Client / Both）。
-
-3. **依赖分析与冲突预警**：
-   - 根据解析的 `dependencies` 进行拓扑比对：
-     - **缺失依赖**：标记黄警提示“缺失前置模组: cloth-config >= 11.0”；
-     - **错装客户端模组**：当检测到仅包含客户端渲染类的模组（如 `sodium`, `oculus`, `rubidium`）进入纯服务端目录时，弹出提示“建议禁用（纯客户端模组，可能导致服务端崩溃）”。
-
-4. **在线更新与一键加装**：
-   - 针对从 Modrinth / CurseForge 导入的模组，联动 `ArtifactFetcher` 查询远程是否有兼容当前 MC 版本的更新，支持一键升级并留存旧版本备份。
+2. **模组状态与文件管理**：
+   - **启用 / 禁用开关**：采用标准 `.jar` ↔ `.jar.disabled` 原子重命名无损切换；
+   - **彻底删除**：将选中的模组从 `mods/` 目录彻底清理；
+   - **在线检索加装**：基于已构建的 `ArtifactFetcher`，在管理界面直接按关键字检索 Modrinth / CurseForge 适合当前 MC 与 Loader 版本的模组一键装入。
 
 ---
 
-### 3.5 存档管理与轻量快照系统 (World & Snapshot Manager)
+### 5.5 存档管理、模组维度浏览与统一备份体系 (World & Unified Backup System)
 
-保护小团队联机时的建筑与劳动成果，提供高频、安全的数据备份手段。
+摒弃复杂快照链，采用清晰可靠的**世界管理、模组维度识别、统一备份与安全回滚**机制。
 
-1. **存档元数据解析**：
-   - 读取当前生效存档下的 `level.dat`（NBT 格式解析）：
-     - 提取地图种子（Seed）；
-     - 读取当前游戏内天数（Game Time / Days）；
-     - 提取生成器类型（Normal / Flat / LargeBiomes）与默认出生点坐标（X, Y, Z）。
+1. **主世界与模组自定义维度浏览 (Dimension Inspector)**：
+   - **主世界信息提取**：
+     - 解析主世界（由 `server.properties` 中的 `level-name` 指定）根目录下的 `level.dat`（NBT 格式）；
+     - 读取地图种子（Seed）、游戏时间与天数（Game Time / Days）、出生点坐标（X, Y, Z）；
+   - **多维度与模组自定义维度扫描**：
+     - 原版维度：主世界（`world/region`）、下界（`world/DIM-1`）、末地（`world/DIM1`）；
+     - **模组自定义维度支持**：
+       - 现代 MC (1.16+ / 1.20+)：自动递归扫描 `world/dimensions/{namespace}/{dimension_name}/`（如暮色森林 `dimensions/twilightforest/twilight_forest`、天境等）；
+       - 传统 MC (1.12.2)：自动扫描 `world/DIM*`（如 `DIM7`, `DIM-42` 等）；
+     - **维度管理指标**：展示各维度的名称、区块文件数量（`.mca` 计数）与磁盘占用体积；
+     - **独立维度重置**：支持在实例停止状态下单键重置指定维度（如地狱、末地或模组维度），在不损坏主世界建筑资产的前提下刷新探索资源。
 
-2. **多世界管理与主世界快速切换**：
-   - 扫描当前实例目录下所有符合世界特征的目录；
-   - 支持一键切换主世界（自动修改 `server.properties` 中的 `level-name`）。
+2. **统一备份体系 (Unified Backup Pipeline)**：
+   **静态备份与运行时备份保持高度逻辑一致性**，产物统一为带有清晰元数据的压缩归档 `backups/backup-{timestamp}.tar.gz`：
+   - **停止状态下备份 (Cold Backup)**：
+     - 实例处于 `Stopped` 状态，直接将世界目录及关键配置打包；
+   - **运行状态下备份 (Live Backup)**：
+     - 实例处于 `Running` 状态时，通过 RCON / 标准控制台依序执行安全落盘协议：
+       1. 发送 `save-off`（暂停自动异步写盘）；
+       2. 发送 `save-all flush`（强制将内存中所有区块数据完全冲刷到磁盘）；
+       3. 执行世界目录打包并写入 `backups/`；
+       4. 发送 `save-on`（恢复正常自动存盘）；
+   - **统一归档元数据 (`backup_meta.json`)**：
+     - 记录备份时间戳、MC 版本、备份触发模式（冷备 / 热备）、世界种子、备份体积与自定义备注。
 
-3. **轻量快照与秒级回滚 (Snapshot & Rollback)**：
-   - **手动快照**：开服前或尝试高危红石/模组实验前，支持一键生成快照，允许输入快照备注（如“下界要塞探索前”）。
-   - **底层优化**：服务停止状态下采用物理硬链接或流式 TarGz 压缩归档至 `.mcs/snapshots/{snapshot_id}/`，兼顾速度与磁盘空间。
-   - **一键回滚**：随时可指定快照一键覆盖回滚世界数据，自动保留当前状态作为安全垫（Safety Net）。
-
-4. **子维度独立重置 (Dimension Reset)**：
-   - 支持单独重置末地（`world/DIM1`）或地狱（`world/DIM-1`），在不损伤主世界建筑的前提下刷新资源与龙蛋。
+3. **安全回滚逻辑 (Restore Pipeline)**：
+   - **严格状态限制**：**仅在实例处于 `Stopped` 状态下允许执行回滚**；
+   - **回滚前自动安全防线**：在用备份包覆写世界前，自动对当前世界执行一次临终保底快照，防止误回滚导致数据永久丢失。
 
 ---
 
-### 3.6 运行前诊断与崩溃智能分析 (Crash & Log Diagnostic)
+### 5.6 运行前诊断与崩溃智能分析 (Crash & Log Diagnostic)
 
 开服失败时，免去腐竹在终端漫天翻找堆栈的困扰。
 
@@ -169,117 +223,53 @@
 
 ---
 
-### 3.7 客户端协同分发 (Client Companion Pack Export)
-
-1. **客户端模组列表清单导出**：
-   - 一键生成包含当前服务端所有模组（排除服务端专有模组，如 Dynmap、Spark、ChunkPregenerator）的 `modlist.html` 或 `.txt`。
-2. **直连配置提示**：
-   - 提供一键复制卡片，包含外部连接域名/端口、所需 Loader 版本及推荐 Java 环境，便于分发给开黑队友。
-
----
-
-## 4. RESTful 数据契约设计 (API Specification)
+## 6. RESTful 数据契约设计 (API Specification)
 
 所有接口统一挂载在 `/api/instances/{instance_id}/` 前缀下：
 
-### 4.1 概况与预飞巡检
-- **`GET /api/instances/{id}/overview`**
-  - **响应**：
+### 6.1 概况、环境与启动参数
+- **`GET /api/instances/{id}/overview`**：获取基本信息、当前 Java 绑定、启动命令预览、当前运行状态；
+- **`GET /api/instances/{id}/preflight`**：执行端口、EULA、核心入口与内存巡检；
+- **`POST /api/instances/{id}/jvm-options`**（**需 Stopped**）：
+  - **请求体**：
     ```json
     {
-      "id": "neoforge_s1",
-      "name": "Create+ NeoForge Exploration",
-      "state": "stopped",
-      "mc_version": "1.20.1",
-      "loader": { "kind": "NeoForge", "version": "20.4.80-beta" },
-      "java_runtime": {
-        "path": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
-        "version": "21.0.2",
-        "vendor": "OpenJDK"
-      },
-      "jvm_options": {
-        "xms": "2048M",
-        "xmx": "6144M",
-        "custom_flags": ["-XX:+UseZGC"]
-      },
-      "synthesized_command": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xms2048M -Xmx6144M -XX:+UseZGC @libraries/.../unix_args.txt nogui",
-      "origin": { "platform": "Modrinth", "project_name": "Create+", "icon_url": "https://..." }
+      "java_path": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
+      "xms": "2048M",
+      "xmx": "6144M",
+      "custom_flags": ["-XX:+UseG1GC"]
     }
     ```
-- **`GET /api/instances/{id}/preflight`**
-  - **响应**：
-    ```json
-    {
-      "passed": true,
-      "checks": [
-        { "name": "port_available", "status": "pass", "message": "Port 25565 is available" },
-        { "name": "eula_agreed", "status": "pass", "message": "EULA is accepted" },
-        { "name": "entrypoint_exists", "status": "pass", "message": "unix_args.txt present" },
-        { "name": "memory_headroom", "status": "warning", "message": "Host free memory (7.2 GB) is near -Xmx (6.0 GB)" }
-      ]
-    }
-    ```
+- **`GET /api/instances/{id}/unix-args`**：查看 Loader 原始 `unix_args.txt` 内容（只读）。
 
-### 4.2 虚拟文件系统 (VFS)
-- **`GET /api/instances/{id}/files?path={relative_path}`**
-  - **响应**：文件列表 `[{ "name": "mods", "is_dir": true, "size": 0, "modified_at": 1716000000 }]`
-- **`GET /api/instances/{id}/files/content?path={relative_path}`**
-  - **响应**：返回文本内容（超限则返回截断说明与只读标记）
-- **`POST /api/instances/{id}/files/content`**
-  - **请求体**：`{ "path": "server.properties", "content": "..." }`
-- **`POST /api/instances/{id}/files/rename`**
-  - **请求体**：`{ "from": "mods/a.jar", "to": "mods/a.jar.disabled" }`
-- **`POST /api/instances/{id}/files/delete`**
-  - **请求体**：`{ "paths": ["logs/old.log"] }`
+### 6.2 虚拟文件系统 (VFS)
+- **`GET /api/instances/{id}/files?path={relative_path}`**：浏览目录；
+- **`GET /api/instances/{id}/files/content?path={relative_path}`**：读取文本文件；
+- **`POST /api/instances/{id}/files/content`**（**需 Stopped**）：写入文件内容；
+- **`POST /api/instances/{id}/files/rename`**（**需 Stopped**）：文件重命名；
+- **`POST /api/instances/{id}/files/delete`**（**需 Stopped**）：删除文件/目录；
+- **`POST /api/instances/{id}/files/upload`**（**需 Stopped**）：上传文件（流式）。
 
-### 4.3 `server.properties` 可视化表单
-- **`GET /api/instances/{id}/configs/server-properties`**
-  - **响应**：解析后的强类型键值结构（含注解、取值类型与范围校验）
-- **`POST /api/instances/{id}/configs/server-properties`**
-  - **请求体**：修改后的属性字典，后端自动归一化写回 `server.properties` 并备份历史版本
+### 6.3 `server.properties` 可视化表单
+- **`GET /api/instances/{id}/configs/server-properties`**：获取解析后的配置键值；
+- **`POST /api/instances/{id}/configs/server-properties`**（**需 Stopped**）：保存配置并自动备份旧版本。
 
-### 4.4 模组与插件管理
-- **`GET /api/instances/{id}/mods`**
-  - **响应**：
-    ```json
-    {
-      "mods": [
-        {
-          "file_name": "create-1.20.1-0.5.1.f.jar",
-          "enabled": true,
-          "mod_id": "create",
-          "name": "Create",
-          "version": "0.5.1.f",
-          "loaders": ["NeoForge", "Forge"],
-          "dependencies": [{ "mod_id": "flywheel", "required": true, "satisfied": true }],
-          "is_client_only": false
-        }
-      ]
-    }
-    ```
-- **`POST /api/instances/{id}/mods/toggle`**
-  - **请求体**：`{ "file_name": "create-1.20.1-0.5.1.f.jar", "enable": false }`
+### 6.4 模组管理与兼容性检查
+- **`GET /api/instances/{id}/mods`**：列出已安装模组及启用状态、元数据与依赖；
+- **`POST /api/instances/{id}/mods/toggle`**（**需 Stopped**）：`{ "file_name": "create.jar", "enable": false }`；
+- **`POST /api/instances/{id}/mods/delete`**（**需 Stopped**）：`{ "file_names": ["bad_mod.jar"] }`；
+- **`POST /api/instances/{id}/mods/install-remote`**（**需 Stopped**）：
+  - **请求体**：`{ "platform": "Modrinth", "project_id": "create", "version_id": "..." }`；
+  - **行为**：下载前执行兼容性验证，合规后置入 `mods/`；
+- **`POST /api/instances/{id}/mods/upload`**（**需 Stopped**）：上传本地模组 Jar 并执行兼容性校验。
 
-### 4.5 存档与快照系统
-- **`GET /api/instances/{id}/worlds`**
-  - **响应**：世界存档列表、当前主世界名称、种子、游戏时间与大小
-- **`POST /api/instances/{id}/snapshots`**
-  - **请求体**：`{ "title": "Before Ender Dragon", "description": "Manual backup" }`
-- **`POST /api/instances/{id}/snapshots/{snapshot_id}/restore`**
-  - **说明**：原子恢复该快照（仅在服务停止时允许触发）
+### 6.5 存档、维度与统一备份
+- **`GET /api/instances/{id}/worlds`**：获取主世界信息与模组自定义维度列表（包含子维度路径、区块文件数、占用大小）；
+- **`POST /api/instances/{id}/worlds/reset-dimension`**（**需 Stopped**）：
+  - **请求体**：`{ "dimension_path": "dimensions/twilightforest/twilight_forest" }`；
+- **`GET /api/instances/{id}/backups`**：列出所有归档备份（时间、类型、大小、种子）；
+- **`POST /api/instances/{id}/backups`**：创建备份（支持运行时热备与停服冷备）；
+- **`POST /api/instances/{id}/backups/{backup_id}/restore`**（**需 Stopped**）：原子安全回滚。
 
-### 4.6 诊断与排错
-- **`GET /api/instances/{id}/diagnostics/latest-crash`**
-  - **响应**：分析报告（含归因模块、建议操作、精炼错误摘要与原始日志路径）
-
----
-
-## 5. 安全准则与边界
-
-1. **沙箱强制校验**：
-   任何文件操作必须经过 `validate_subpath(instance_root, requested_path)` 校验，杜绝任何未经授权的越权读写。
-2. **实例状态机互斥保护**：
-   - 处于 `Running` 或 `Starting` 状态的实例：禁止还原快照、禁止修改主核心文件、禁止直接重命名主世界目录；
-   - 处于 `Stopped` 状态的实例：全面开放配置与模组变更。
-3. **敏感凭据脱敏**：
-   在任何日志或配置导出中，若包含远程 RCON 密码、数据库连接串或外发 Token，自动执行 `[REDACTED]` 掩码替换。
+### 6.6 诊断与排错
+- **`GET /api/instances/{id}/diagnostics/latest-crash`**：分析并返回最新崩溃排查报告。
