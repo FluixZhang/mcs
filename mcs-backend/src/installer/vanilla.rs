@@ -25,6 +25,7 @@ impl VanillaPipeline {
         progress_tx: Option<ProgressSender>,
     ) -> Result<InstallResult, InstallerError> {
         let mut seq: u64 = 0;
+        let progress_tx_cloned = progress_tx.clone();
         let mut log = |stage: &str, level: LogLevel, msg: &str| {
             seq += 1;
             let entry = JobLogEntry {
@@ -35,6 +36,19 @@ impl VanillaPipeline {
                 level,
                 message: msg.to_string(),
             };
+            if let Some(ref tx) = progress_tx_cloned {
+                let _ = tx.send(InstallProgressEvent {
+                    stage: stage.to_string(),
+                    resource_name: "".to_string(),
+                    current: 0,
+                    total: 0,
+                    size_bytes: 0,
+                    is_cache_hit: false,
+                    elapsed_secs: 0.0,
+                    is_done: false,
+                    message: Some(msg.to_string()),
+                });
+            }
             let store = log_store.clone();
             tokio::spawn(async move {
                 let _ = store.append(entry).await;
@@ -99,6 +113,8 @@ impl VanillaPipeline {
                 size_bytes,
                 is_cache_hit: is_cached,
                 elapsed_secs: elapsed,
+                is_done: true,
+                message: None,
             });
         }
 

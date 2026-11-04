@@ -22,6 +22,8 @@ echo
 "${CWD}/07_test_eula_false_flow.sh"
 echo
 "${CWD}/08_test_curseforge_installer.sh"
+echo
+"${CWD}/09_test_modrinth_installer.sh"
 
 echo
 echo "=========================================================="

@@ -19,6 +19,8 @@ pub mod curseforge;
 pub use curseforge::*;
 pub mod loader;
 pub use loader::*;
+pub mod modrinth;
+pub use modrinth::*;
 
 #[cfg(test)]
 mod tests {
@@ -34,6 +36,8 @@ mod tests {
     use crate::jvm::types::{JvmRemoteAsset, JvmVendor};
     use std::sync::Arc;
     use tempfile::tempdir;
+    use crate::modpack::{ModLoaderType, ModpackProvider};
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn test_vanilla_installer_end_to_end_flow() {
@@ -790,5 +794,237 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
         assert!(!download_logs.is_empty(), "Stage-scoped logs for download_mods must exist");
         assert!(download_logs.iter().any(|l| l.message.contains("create-1.20.1.jar")));
         assert!(download_logs.iter().any(|l| l.message.contains("jei-1.20.1.jar")));
+    }
+
+    #[tokio::test]
+    async fn test_modrinth_pipeline_end_to_end_with_env_server_filter() {
+        let temp_root = tempdir().unwrap();
+        let staging_root = temp_root.path().join("staging");
+        let target_dir = temp_root.path().join("instances/mr_test_inst");
+        let runtimes_root = temp_root.path().join("runtimes");
+
+        let jvm_store = Arc::new(InMemoryJvmStore::new());
+        let jvm_probe = Arc::new(MockProbe::new());
+        let jvm_rule = Arc::new(DefaultJvmRuleEngine::new());
+        let jvm_release = Arc::new(crate::jvm::downloader::MockReleaseProvider::new());
+        let jvm_downloader = Arc::new(MockJvmDownloader::new());
+
+        let arch = std::env::consts::ARCH;
+        let expected_java = runtimes_root
+            .join(format!("temurin-17-{}", arch))
+            .join("bin")
+            .join(if cfg!(windows) { "java.bat" } else { "java" });
+
+        jvm_release
+            .register_asset(JvmRemoteAsset {
+                vendor: JvmVendor::EclipseAdoptium,
+                major_version: 17,
+                full_version: "17.0.10+7".into(),
+                os: "linux".into(),
+                architecture: arch.to_string(),
+                download_url: "https://mock.adoptium/17.tar.gz".into(),
+                checksum_sha256: "mock_sha".into(),
+                file_size: 100,
+            })
+            .await;
+
+        jvm_probe
+            .register_mock_output(
+                expected_java.clone(),
+                r#"openjdk version "17.0.10" 2024-01-16
+OpenJDK Runtime Environment Temurin-17.0.10+7 (build 17.0.10+7)
+OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
+                    .to_string(),
+            )
+            .await;
+
+        let jvm_mgr = Arc::new(JvmManager::new(
+            jvm_store,
+            jvm_probe,
+            jvm_rule,
+            jvm_release,
+            jvm_downloader,
+            runtimes_root,
+        ));
+
+        let install_store = Arc::new(InMemoryInstallStore::new());
+        let fetcher = Arc::new(MockModpackFetcher::new());
+        let config_store = Arc::new(crate::config::InMemoryConfigStore::new());
+
+        // 构造 .mrpack 压缩文件 (含 modrinth.index.json 与 overrides)
+        let mock_mrpack_path = temp_root.path().join("sample_pack.mrpack");
+        {
+            let file = std::fs::File::create(&mock_mrpack_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+
+            use std::io::Write;
+            zip.start_file("modrinth.index.json", options).unwrap();
+            let index_json = r#"{
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "v1.0.0",
+                "name": "Server Optimization Pack",
+                "summary": "Lightweight server pack",
+                "files": [
+                    {
+                        "path": "mods/server-mod.jar",
+                        "hashes": {"sha1": "sha1_server_mod"},
+                        "env": {"client": "optional", "server": "required"},
+                        "downloads": ["https://mock.cdn/server-mod.jar"]
+                    },
+                    {
+                        "path": "mods/client-only-mod.jar",
+                        "hashes": {"sha1": "sha1_client_mod"},
+                        "env": {"client": "required", "server": "unsupported"},
+                        "downloads": ["https://mock.cdn/client-only-mod.jar"]
+                    }
+                ],
+                "dependencies": {
+                    "minecraft": "1.20.1",
+                    "fabric-loader": "0.14.22"
+                }
+            }"#;
+            zip.write_all(index_json.as_bytes()).unwrap();
+
+            zip.add_directory("overrides/", options).unwrap();
+            zip.start_file("overrides/config/server.properties", options).unwrap();
+            zip.write_all(b"motd=Modrinth Server Pack Test\n").unwrap();
+            zip.finish().unwrap();
+        }
+
+        // 注册 Modrinth 项目与版本详情
+        let mr_detail = crate::modpack::ModpackDetail {
+            summary: crate::modpack::ModpackSummary {
+                id: "modrinth:server-opt".into(),
+                provider: crate::modpack::ModpackProvider::Modrinth,
+                raw_id: "proj_mr_1".into(),
+                slug: "server-opt".into(),
+                name: "Server Optimization Pack".into(),
+                summary: "Lightweight server pack".into(),
+                icon_url: Some("https://cdn.modrinth/icon.png".into()),
+                banner_url: None,
+                authors: vec![],
+                download_count: 50000,
+                follows_count: None,
+                categories: vec!["fabric".into()],
+                game_versions: vec!["1.20.1".into()],
+                loaders: vec![ModLoaderType::Fabric],
+                updated_at: "".into(),
+            },
+            description_markdown: "".into(),
+            website_url: None,
+            wiki_url: None,
+            issues_url: None,
+            source_url: None,
+            client_side: "optional".into(),
+            server_side: "required".into(),
+            versions: vec![
+                crate::modpack::ModpackVersionSummary {
+                    version_id: "v1.0.0".into(),
+                    version_name: "1.0.0 Release".into(),
+                    version_number: "1.0.0".into(),
+                    channel: crate::modpack::ReleaseChannel::Release,
+                    game_versions: vec!["1.20.1".into()],
+                    loaders: vec![ModLoaderType::Fabric],
+                    published_at: "".into(),
+                    download_count: 0,
+                    primary_file: crate::modpack::ModpackFile {
+                        file_id: "v1.0.0".into(),
+                        filename: "Server-Opt-1.0.0.mrpack".into(),
+                        size_bytes: 4096,
+                        download_url: Some(mock_mrpack_path.to_string_lossy().to_string()),
+                        is_download_restricted: false,
+                        hashes: HashMap::new(),
+                        server_pack_kind: crate::modpack::ServerPackKind::ClientManifestOnly {
+                            mod_count: 2,
+                            has_loader_installer: false,
+                        },
+                    },
+                }
+            ],
+        };
+        fetcher.register_detail("server-opt", mr_detail).await;
+
+        // 注册原版 server.jar
+        fetcher
+            .register_vanilla_meta(
+                "1.20.1",
+                crate::fetcher::types::VanillaServerMeta {
+                    mc_version: "1.20.1".into(),
+                    download_url: "https://mock.mojang/server.jar".into(),
+                    sha1: "sha1_vanilla_server".into(),
+                    size_bytes: Some(40000000),
+                },
+            )
+            .await;
+
+        let req = InstallRequest {
+            instance_id: "mr_test_inst".into(),
+            instance_name: "Modrinth Server Opt Test".into(),
+            target_dir: target_dir.clone(),
+            target: InstallTarget::Modrinth {
+                project_id_or_slug: "server-opt".into(),
+                version_id: Some("v1.0.0".into()),
+                file_url: None,
+            },
+            options: InstallOptions {
+                agree_eula: true,
+                max_memory_mb: Some(4096),
+                force_overwrite: true,
+            },
+        };
+
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgressEvent>();
+        let collector = tokio::spawn(async move {
+            let mut evts = Vec::new();
+            while let Some(evt) = progress_rx.recv().await {
+                evts.push(evt);
+            }
+            evts
+        });
+
+        let result = crate::installer::modrinth::ModrinthPipeline::execute(
+            "mr_job_1",
+            &req,
+            "server-opt",
+            Some("v1.0.0"),
+            None,
+            &staging_root,
+            &jvm_mgr,
+            fetcher.as_ref(),
+            config_store.as_ref(),
+            install_store.clone(),
+            Some(progress_tx),
+        )
+        .await
+        .expect("Modrinth pipeline must succeed");
+
+        // 1. 验证基本实例信息与收据
+        assert_eq!(result.instance_id, "mr_test_inst");
+        assert_eq!(result.receipt.mc_version, "1.20.1");
+        assert_eq!(result.receipt.loader, Some(ModLoaderType::Fabric));
+
+        // 2. 验证 overrides 目录覆盖成果
+        assert!(target_dir.join("config/server.properties").exists(), "Overrides config must be applied");
+        assert!(target_dir.join("eula.txt").exists(), "eula.txt must exist");
+
+        // 3. 验证 env.server 过滤机制：
+        // server-mod.jar 必须存在于 mods/ 目录
+        assert!(target_dir.join("mods/server-mod.jar").exists(), "Server mod must be downloaded");
+        // client-only-mod.jar 必须被正确跳过，严禁存在于服务端中
+        assert!(!target_dir.join("mods/client-only-mod.jar").exists(), "Client-only mod must be filtered out");
+
+        // 4. 验证 ModpackOriginInfo 溯源信息
+        let origin = result.receipt.modpack_origin.expect("Must have modpack origin info");
+        assert_eq!(origin.provider, ModpackProvider::Modrinth);
+        assert_eq!(origin.project_name, "Server Optimization Pack");
+        assert_eq!(origin.version_id, "v1.0.0");
+        assert_eq!(origin.icon_url.as_deref(), Some("https://cdn.modrinth/icon.png"));
+
+        // 5. 验证事件流采集
+        let events = collector.await.unwrap();
+        assert!(events.iter().any(|e| e.resource_name.contains("server-mod.jar")), "Must emit event for server-mod.jar");
+        assert!(!events.iter().any(|e| e.resource_name.contains("client-only-mod.jar")), "Must not emit event for filtered mod");
     }
 }

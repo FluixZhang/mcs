@@ -28,15 +28,28 @@ impl ModrinthArtifactFetcher {
             query.limit.clamp(1, 50)
         );
 
-        let res = client
-            .get(&url)
-            .header("User-Agent", user_agent)
-            .send()
-            .await
-            .map_err(|e| FetcherError::HttpError {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
+        let mut attempts = 0;
+        let res = loop {
+            attempts += 1;
+            match client
+                .get(&url)
+                .header("User-Agent", user_agent)
+                .send()
+                .await
+            {
+                Ok(r) => break Ok(r),
+                Err(_e) if attempts <= 3 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempts)).await;
+                    continue;
+                }
+                Err(e) => {
+                    break Err(FetcherError::HttpError {
+                        url: url.clone(),
+                        message: e.to_string(),
+                    });
+                }
+            }
+        }?;
 
         if !res.status().is_success() {
             let status = res.status().as_u16();

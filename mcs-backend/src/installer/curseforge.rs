@@ -75,6 +75,7 @@ impl CurseForgePipeline {
         let job_id_str = job_id.to_string();
         let log_store_cloned = log_store.clone();
 
+        let progress_tx_cloned = progress_tx.clone();
         let log = Arc::new(move |stage: &str, level: LogLevel, msg: &str| {
             let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
             let entry = JobLogEntry {
@@ -85,6 +86,19 @@ impl CurseForgePipeline {
                 level,
                 message: msg.to_string(),
             };
+            if let Some(ref tx) = progress_tx_cloned {
+                let _ = tx.send(InstallProgressEvent {
+                    stage: stage.to_string(),
+                    resource_name: "".to_string(),
+                    current: 0,
+                    total: 0,
+                    size_bytes: 0,
+                    is_cache_hit: false,
+                    elapsed_secs: 0.0,
+                    is_done: false,
+                    message: Some(msg.to_string()),
+                });
+            }
             let store = log_store_cloned.clone();
             tokio::spawn(async move {
                 let _ = store.append(entry).await;
@@ -183,6 +197,8 @@ impl CurseForgePipeline {
                 size_bytes: archive_size,
                 is_cache_hit: is_cached,
                 elapsed_secs: dl_elapsed,
+                is_done: true,
+                message: None,
             });
         }
 
@@ -417,6 +433,7 @@ impl CurseForgePipeline {
             &format!("Parsed manifest: Minecraft {}, Loader: {:?} ({}), Mod count: {}", mc_version, loader_type, primary_loader_raw, manifest.files.len()),
         );
 
+        log("resolving", LogLevel::INFO, &format!("Checking and ensuring Java runtime for Minecraft {}...", mc_version));
         // 2. 匹配并确保 JVM
         let jvm_res = jvm_manager.resolve_or_ensure(&mc_version, None, None).await?;
         let java_path = jvm_res.matched_jvm.java_path;
@@ -441,6 +458,7 @@ impl CurseForgePipeline {
         log("download_mods", LogLevel::INFO, &format!("Resolving metadata for {} mods via CurseForge API...", file_ids.len()));
         let file_metas = fetcher.resolve_curseforge_files(&file_ids).await?;
         let meta_map: HashMap<u64, CurseForgeFileMeta> = file_metas.into_iter().map(|m| (m.id, m)).collect();
+        log("download_mods", LogLevel::INFO, &format!("Metadata resolved for {} mods. Preparing download directory...", meta_map.len()));
 
         // 5. 并发下载所有 Mod 文件至 mods/，细粒度展示每个资源的下载进度
         let mods_dir = staging_dir.join("mods");
@@ -500,6 +518,8 @@ impl CurseForgePipeline {
                                 size_bytes,
                                 is_cache_hit: is_cached,
                                 elapsed_secs: elapsed,
+                                is_done: true,
+                                message: None,
                             });
                         }
 
@@ -607,6 +627,8 @@ impl CurseForgePipeline {
                     size_bytes,
                     is_cache_hit: is_cached,
                     elapsed_secs: elapsed,
+                    is_done: true,
+                    message: None,
                 });
             }
 

@@ -149,6 +149,26 @@ impl InstallService {
                 )
                 .await
             }
+            InstallTarget::Modrinth {
+                project_id_or_slug,
+                version_id,
+                file_url,
+            } => {
+                crate::installer::modrinth::ModrinthPipeline::execute(
+                    &job_id,
+                    &req,
+                    project_id_or_slug,
+                    version_id.as_deref(),
+                    file_url.clone(),
+                    &self.staging_root,
+                    &self.jvm_manager,
+                    self.fetcher.as_ref(),
+                    self.config_store.as_ref(),
+                    self.log_store.clone(),
+                    progress_tx.clone(),
+                )
+                .await
+            }
             other => {
                 Err(InstallerError::VersionNotFound(format!("Target {:?} not yet implemented in MVP", other)))
             }

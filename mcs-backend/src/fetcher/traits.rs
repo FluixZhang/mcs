@@ -53,6 +53,18 @@ pub trait ArtifactFetcher: Send + Sync {
         dest_path: &Path,
     ) -> Result<PathBuf, FetcherError>;
 
+    /// 带细粒度字节流进度的远程制品文件拉取 (可在控制台或 Web 展现单个文件的下载进度)
+    async fn fetch_artifact_with_progress(
+        &self,
+        url: &str,
+        expected_hash: Option<(&str, &str)>,
+        original_name: &str,
+        dest_path: &Path,
+        _progress_callback: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> Result<PathBuf, FetcherError> {
+        self.fetch_artifact(url, expected_hash, original_name, dest_path).await
+    }
+
     /// 检查指定哈希的制品是否已命中本地 CAS 缓存池
     async fn is_cached(&self, _algo: &str, _hash: &str) -> bool {
         false

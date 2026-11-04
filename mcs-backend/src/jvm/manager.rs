@@ -61,6 +61,30 @@ impl JvmManager {
                 }
             }
         }
+
+        // 同时扫描 runtimes_dir 内部已有的 Java 运行时 (如之前已下载好的 temurin-8 等)
+        if self.runtimes_dir.exists() {
+            let mut stack = vec![self.runtimes_dir.clone()];
+            while let Some(dir) = stack.pop() {
+                if let Ok(mut read) = tokio::fs::read_dir(&dir).await {
+                    while let Ok(Some(entry)) = read.next_entry().await {
+                        let path = entry.path();
+                        if path.is_file() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if name == "java" || name == "java.exe" {
+                                if let Ok(mut jvm) = self.probe.probe(&path).await {
+                                    jvm.source = JvmSource::Managed;
+                                    let _ = self.store.save(&jvm).await;
+                                    discovered.push(jvm);
+                                }
+                            }
+                        } else if path.is_dir() {
+                            stack.push(path);
+                        }
+                    }
+                }
+            }
+        }
         discovered
     }
 

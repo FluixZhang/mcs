@@ -43,7 +43,7 @@ impl UnifiedArtifactFetcher {
         secret_store: DynSecretStore,
     ) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap_or_default();
 
@@ -296,6 +296,17 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         original_name: &str,
         dest_path: &Path,
     ) -> Result<PathBuf, FetcherError> {
+        self.fetch_artifact_with_progress(url, expected_hash, original_name, dest_path, None).await
+    }
+
+    async fn fetch_artifact_with_progress(
+        &self,
+        url: &str,
+        expected_hash: Option<(&str, &str)>,
+        original_name: &str,
+        dest_path: &Path,
+        progress_callback: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> Result<PathBuf, FetcherError> {
         let strategy = self.get_delivery_strategy().await;
 
         // 1. 若配置了哈希，优先检查 CAS 缓存池
@@ -335,6 +346,9 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
             });
         }
 
+        let total_size = res.content_length().unwrap_or(0);
+        let mut downloaded_bytes: u64 = 0;
+
         let mut file = File::create(&temp_file)?;
         let mut stream = res.bytes_stream();
 
@@ -350,6 +364,11 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
             sha256_hasher.update(&chunk);
             sha1_hasher.update(&chunk);
             file.write_all(&chunk)?;
+
+            downloaded_bytes += chunk.len() as u64;
+            if let Some(ref cb) = progress_callback {
+                cb(downloaded_bytes, total_size);
+            }
         }
         file.flush()?;
         drop(file);

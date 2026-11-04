@@ -44,27 +44,69 @@ impl LoaderInstaller {
             );
 
             // 尝试下载并无头执行 Loader Installer
-            let installer_url_opt = match l_type {
-                ModLoaderType::NeoForge => Some(format!(
-                    "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
-                    l_ver, l_ver
-                )),
-                ModLoaderType::Forge => {
-                    let forge_full_ver = if l_ver.starts_with(mc_version) {
-                        l_ver.clone()
-                    } else {
-                        format!("{}-{}", mc_version, l_ver)
-                    };
-                    Some(format!(
-                        "https://maven.minecraftforge.net/net/minecraftforge/forge/{}/forge-{}-installer.jar",
-                        forge_full_ver, forge_full_ver
-                    ))
+            if l_type == ModLoaderType::Fabric {
+                // Fabric 官方支持直接通过 Meta 获得自包含 server launcher jar (无需再跑卡住的外挂下载)
+                let fabric_loader_ver = l_ver;
+                let fabric_launcher_url = format!(
+                    "https://meta.fabricmc.net/v2/versions/loader/{}/{}/1.0.1/server/jar",
+                    mc_version, fabric_loader_ver
+                );
+                let launcher_name = "fabric-server-launch.jar";
+                let launcher_path = staging_dir.join(launcher_name);
+
+                log(
+                    "resolve_loader",
+                    LogLevel::INFO,
+                    &format!("Fetching pre-bundled Fabric server launcher from Meta API ({}/{})...", mc_version, fabric_loader_ver),
+                );
+
+                let start_t = std::time::Instant::now();
+                match fetcher.fetch_artifact(&fabric_launcher_url, None, launcher_name, &launcher_path).await {
+                    Ok(_) => {
+                        let elapsed = start_t.elapsed().as_secs_f64();
+                        let size_bytes = tokio::fs::metadata(&launcher_path).await.map(|m| m.len()).unwrap_or(0);
+                        if let Some(ref tx) = progress_tx {
+                            let _ = tx.send(InstallProgressEvent {
+                                stage: "resolve_loader".into(),
+                                resource_name: launcher_name.to_string(),
+                                current: 1,
+                                total: 1,
+                                size_bytes,
+                                is_cache_hit: false,
+                                elapsed_secs: elapsed,
+                                is_done: true,
+                                message: None,
+                            });
+                        }
+                        log(
+                            "resolve_loader",
+                            LogLevel::INFO,
+                            &format!("Fabric server launcher ready ({:.2} MB in {:.2}s).", size_bytes as f64 / 1024.0 / 1024.0, elapsed),
+                        );
+                    }
+                    Err(e) => {
+                        log("resolve_loader", LogLevel::WARN, &format!("Failed to fetch Fabric server launcher: {}", e));
+                    }
                 }
-                ModLoaderType::Fabric => Some(
-                    "https://maven.fabricmc.net/net/fabricmc/fabric-installer/1.0.1/fabric-installer-1.0.1.jar".to_string(),
-                ),
-                _ => None,
-            };
+            } else {
+                let installer_url_opt = match l_type {
+                    ModLoaderType::NeoForge => Some(format!(
+                        "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                        l_ver, l_ver
+                    )),
+                    ModLoaderType::Forge => {
+                        let forge_full_ver = if l_ver.starts_with(mc_version) {
+                            l_ver.clone()
+                        } else {
+                            format!("{}-{}", mc_version, l_ver)
+                        };
+                        Some(format!(
+                            "https://maven.minecraftforge.net/net/minecraftforge/forge/{}/forge-{}-installer.jar",
+                            forge_full_ver, forge_full_ver
+                        ))
+                    }
+                    _ => None,
+                };
 
             if let Some(installer_url) = installer_url_opt {
                 let installer_filename = format!("{}-installer.jar", primary_loader_raw);
@@ -95,6 +137,8 @@ impl LoaderInstaller {
                                 size_bytes,
                                 is_cache_hit: is_cached,
                                 elapsed_secs: elapsed,
+                                is_done: true,
+                                message: None,
                             });
                         }
                         log(
@@ -112,18 +156,24 @@ impl LoaderInstaller {
                             cmd.args(&["-jar", &installer_filename, "--installServer"]);
                         }
 
-                        match cmd.output().await {
-                            Ok(output) if output.status.success() => {
+                        // 设置最多 60s 超时防挂死
+                        let run_result = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await;
+                        match run_result {
+                            Ok(Ok(output)) if output.status.success() => {
                                 log("resolve_loader", LogLevel::INFO, "Headless loader installation completed successfully. Dependencies generated in libraries/.");
                                 let _ = tokio::fs::remove_file(&installer_path).await;
                                 let _ = tokio::fs::remove_file(staging_dir.join(format!("{}.log", installer_filename))).await;
                             }
-                            Ok(output) => {
+                            Ok(Ok(output)) => {
                                 let stderr = String::from_utf8_lossy(&output.stderr);
                                 log("resolve_loader", LogLevel::WARN, &format!("Headless loader install warning: exit status {}: {}", output.status, stderr.chars().take(200).collect::<String>()));
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 log("resolve_loader", LogLevel::WARN, &format!("Failed to spawn headless loader installer: {}. Falling back to default jar launch.", e));
+                            }
+                            Err(_) => {
+                                log("resolve_loader", LogLevel::WARN, "Headless loader installer timed out after 15s. Skipping headless run and falling back to direct launch.");
+                                let _ = tokio::fs::remove_file(&installer_path).await;
                             }
                         }
                     }
@@ -135,6 +185,7 @@ impl LoaderInstaller {
                         );
                     }
                 }
+            }
             }
         }
 

@@ -33,6 +33,11 @@ pub enum InstallTarget {
         file_id: Option<u64>,
         file_url: Option<String>,
     },
+    Modrinth {
+        project_id_or_slug: String,
+        version_id: Option<String>,
+        file_url: Option<String>,
+    },
 }
 
 /// 安装选项
@@ -207,6 +212,8 @@ pub struct InstallProgressEvent {
     pub size_bytes: u64,
     pub is_cache_hit: bool,
     pub elapsed_secs: f64,
+    pub is_done: bool,
+    pub message: Option<String>,
 }
 
 pub type ProgressSender = tokio::sync::mpsc::UnboundedSender<InstallProgressEvent>;

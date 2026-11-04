@@ -221,23 +221,11 @@ impl CurseForgeArtifactFetcher {
         let display_name = item.get("displayName").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let file_name = item.get("fileName").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-        // 提取下载链接，若接口为 null 尝试使用 Edge CDN 官方规范作为降级回退
+        // 若官方显式把 downloadUrl 设为 null，则说明作者关闭了分发 (Opt-out)
         let download_url = item
             .get("downloadUrl")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                if id > 0 && !file_name.is_empty() {
-                    Some(format!(
-                        "https://edge.forgecdn.net/files/{}/{}/{}",
-                        id / 1000,
-                        id % 1000,
-                        urlencoding_simple(&file_name)
-                    ))
-                } else {
-                    None
-                }
-            });
+            .map(|s| s.to_string());
 
         let is_server_pack = item.get("isServerPack").and_then(|v| v.as_bool()).unwrap_or(false);
         let server_pack_file_id = item.get("serverPackFileId").and_then(|v| v.as_u64());
