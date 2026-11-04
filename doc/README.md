@@ -13,6 +13,7 @@
 | [modpack-install-design.md](modpack-install-design.md) | 整合包与服务端安装引擎详细设计 (Vanilla/Paper/NeoForge/Staging沙箱) |
 | [modpack-fetcher-cache-design.md](modpack-fetcher-cache-design.md) | ModpackFetcher 缓存层架构设计 (L1 TTL元数据 + L2 磁盘CAS内容寻址 + SingleFlight) |
 | [config-store-design.md](config-store-design.md) | 组件配置中心设计 (ConfigStore 强类型校验、自描述 Schema 与 Fetcher 完整配置规约) |
+| [instance-management-design.md](instance-management-design.md) | 实例管理组件架构与功能设计规范 (启动前预飞巡检、Scoped VFS、配置可视化表单、模组生命周期、快照秒级回滚与崩溃诊断) |
 
 ## 状态与优先级
 
