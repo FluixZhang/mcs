@@ -358,7 +358,54 @@ pub struct InstanceMetricsSnapshot {
 
 ---
 
-## 7. RESTful & WebSocket API 接口规范
+## 7. 运行前/运行中诊断与崩溃报告智能分析 (Crash & Diagnostic Analyzer)
+
+当服务端出现开机即退、启动中途挂死或运行期间因异常退出（状态流转为 `CRASHED`）时，系统启动智能诊断分析管线，免去管理员面对数千行晦涩 Java 报错栈的排查成本。
+
+### 7.1 双源错误定位采集机制 (Error Ingestion)
+1. **第一源（结构化崩溃报告优先）**：
+   - 自动扫描实例目录下的 `crash-reports/` 文件夹；
+   - 识别以 `crash-YYYY-MM-DD_HH.mm.ss-{server|client|fml}.txt` 命名的崩溃报告，按文件修改时间排序定位最新一份；
+   - 提取崩溃原因（`Description: ...`）、发生线程、触发模组（`-- MOD {mod_id} --`）及核心异常栈。
+2. **第二源（最新日志逆向扫描兜底）**：
+   - 若进程非零退出但未触发崩溃报告（例如 JVM 直接 OOM 退出或系统信号终止），逆向扫描 `logs/latest.log` 末尾 1,000 行；
+   - 提取带有 `[FATAL]`、`[ERROR]`、`Exception in thread` 以及 `Caused by:` 的完整异常块。
+
+### 7.2 智能故障特征知识库 (Heuristic Pattern Engine)
+
+系统内置常见 Minecraft 典型故障模式库，将技术堆栈自动翻译为**人类可读的归因分析与一键自愈建议**：
+
+| 故障类别 | 签名特征 (Regex Signature) | 故障归因分析 | 建议自愈操作 |
+| :--- | :--- | :--- | :--- |
+| **Java 版本错配** | `UnsupportedClassVersionError: .* has been compiled by a more recent version of the Java Runtime \(class file version (\d+)\)` | 模组编译于更高版本的 Java，当前实例绑定的 Java 版本过低 | 提取目标类版本（如 65 对应 Java 21），提示前往实例概览中一键切换至匹配的 Java 运行时 |
+| **Java 堆内存溢出** | `java.lang.OutOfMemoryError: Java heap space` | JVM 设定的最大堆内存不足以加载庞大模组资产 | 提示前往 JVM 参数面板将 `-Xmx` 调大（如从 2G 调整至 4G 或 6G） |
+| **端口已被占用** | `java.net.BindException: Address already in use` | `server.properties` 中指定的 `server-port` 已被其他运行中实例或宿主机进程监听 | 提示修改 `server-port` 或在管理列表中停用冲突的实例 |
+| **FML 模组依赖缺失** | `Missing or unsupported mandatory dependencies:\s+Mod ID: '([^']+)', Requested by: '([^']+)', Expected range: '([^']+)', Actual version: '([^']*)'` | 模组 B 依赖模组 A，但实例中未安装模组 A 或版本不满足要求 | 精确提取缺失的 Mod ID 与版本区间，提示前往模组管理页面在线加装或升级对应依赖 |
+| **Fabric 依赖未满足** | `net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other` | Fabric 模组前置缺失（如缺少 Fabric API 或版本冲突） | 提取冲突 Mod 列表，提示加装依赖或剔除不兼容模组 |
+| **纯客户端模组混入** | `java.lang.NoSuchMethodError: net.minecraft.client.` 或类加载失败 | 纯客户端渲染模组（如 Sodium, Oculus, Iris 等）被误装入纯服务端 | 提示前往模组管理页面将对应模组状态切换为禁用（`.disabled`） |
+| **世界存档区块损坏** | `Corrupt chunk at \[(-?\d+), (-?\d+)\]` 或 `Chunk file at .* is incomplete` | 异常掉电导致特定区块 `.mca` 损坏 | 提示定位受损维度（如 `DIM-1` 或模组维度），建议从统一备份中恢复，或单独执行维度重置 |
+
+### 7.3 诊断输出数据模型 (`DiagnosticReport`)
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticReport {
+    pub instance_id: String,
+    pub timestamp_secs: u64,
+    pub source_type: DiagnosticSourceType, // CrashReportFile | LatestLog
+    pub source_file: String,
+    pub issue_category: String,           // "JavaMismatch" | "OutOfMemory" | "MissingDependency" | "PortConflict" | "Unknown"
+    pub summary: String,                  // 人类可读简短说明
+    pub root_cause: String,               // 根因分析
+    pub suggested_actions: Vec<String>,   // 明确的修复建议清单
+    pub culprit_mod: Option<String>,      // 罪魁祸首模组名 (若有)
+    pub raw_snippet: String,              // 截取的原始核心错误日志段落
+}
+```
+
+---
+
+## 8. RESTful & WebSocket API 接口规范
 
 所有运行时接口统一定义在 `/api/instances/{id}/runtime/`：
 
@@ -413,3 +460,8 @@ pub struct InstanceMetricsSnapshot {
       }
     }
     ```
+
+
+### 8.4 智能诊断与排错端点
+- **`GET /api/instances/{id}/runtime/diagnostics/latest-crash`**
+  - **响应**：返回经知识库分析后的 `DiagnosticReport` 结构（含归因分类、定位文件、解决指引、罪魁祸首模组与日志关键段落）。

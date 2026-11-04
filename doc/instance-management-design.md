@@ -207,19 +207,8 @@
 
 ---
 
-### 5.6 运行前诊断与崩溃智能分析 (Crash & Log Diagnostic)
-
-开服失败时，免去腐竹在终端漫天翻找堆栈的困扰。
-
-1. **错误定位采集器**：
-   - 自动检测并优先读取 `crash-reports/` 目录下最新的崩溃文件；
-   - 若未生成 crash report，则逆向扫描 `logs/latest.log` 提取包含 `FATAL`、`ERROR` 及 Java 异常堆栈的错误块。
-
-2. **智能规则知识库匹配**：
-   - **Java 版本错配**：匹配 `UnsupportedClassVersionError`，提示“模组编译于高版本 Java，当前 Java 运行时不匹配，请前往概览页面升级 Java”。
-   - **内存溢出**：匹配 `OutOfMemoryError: Java heap space`，提示“堆内存耗尽，请增大最大内存参数（-Xmx）”。
-   - **端口被占**：匹配 `BindException: Address already in use`，提示具体端口已被占用。
-   - **Mixin 注入失败 / 前置缺失**：精准提取导致注入崩溃的目标 Mod ID，提示“模组 A 与模组 B 发生版本不兼容，建议禁用其中之一”。
+### 5.6 运行诊断与排错架构归属说明
+运行期日志处理、崩溃报告捕获与智能特征诊断已全面内聚并升级归属于 [instance-runtime-and-monitoring-design.md](instance-runtime-and-monitoring-design.md) 第 7 节（涵盖 FML / Fabric / JVM OOM / 端口冲突知识库与一键自愈建议）。
 
 ---
 
@@ -272,4 +261,4 @@
 - **`POST /api/instances/{id}/backups/{backup_id}/restore`**（**需 Stopped**）：原子安全回滚。
 
 ### 6.6 诊断与排错
-- **`GET /api/instances/{id}/diagnostics/latest-crash`**：分析并返回最新崩溃排查报告。
+运行时日志与崩溃诊断端点已统一由运行监控网关承载，见 `GET /api/instances/{id}/runtime/diagnostics/latest-crash`。
