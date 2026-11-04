@@ -2,6 +2,9 @@ pub mod manager;
 pub mod types;
 pub mod vfs;
 pub mod launch_args;
+pub mod preflight;
+
+pub use preflight::*;
 
 pub use launch_args::*;
 

@@ -28,6 +28,8 @@ echo
 "${CWD}/10_test_vfs_integration.sh"
 echo
 "${CWD}/11_test_launch_args.sh"
+echo
+"${CWD}/12_test_preflight.sh"
 
 echo
 echo "=========================================================="

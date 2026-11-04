@@ -257,6 +257,20 @@ impl ModpackInstanceManager {
         Ok(pid)
     }
 
+    /// 执行实例启动前的预飞健康巡检
+    pub async fn run_preflight(&self, id: &str) -> Result<crate::instance::preflight::PreflightReport, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        let others: Vec<InstanceMetadata> = lock
+            .values()
+            .filter(|other| other.id != id)
+            .cloned()
+            .collect();
+
+        Ok(crate::instance::preflight::PreflightChecker::check(inst, &others).await)
+    }
+
     /// 启动已就绪的 Vanilla 实例 (基于标准 LaunchSpec 启动 Java 子进程)
     pub async fn start_vanilla(&self, id: &str) -> Result<u32, InstanceError> {
         let mut lock = self.instances.write().await;

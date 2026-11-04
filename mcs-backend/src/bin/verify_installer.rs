@@ -1016,6 +1016,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  [SUCCESS] All Launch Arguments & Lifecycle Checks PASSED!");
             println!("========================================================");
         }
+        "test-preflight" => {
+            let target_idx = args.iter().position(|a| a == "--dir");
+            let target_dir = target_idx
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/mcs_vfs_test_vanilla"));
+
+            println!("========================================================");
+            println!("  MCS Pre-flight Inspection Real-world Integration Test");
+            println!("  Target Instance Directory: {:?}", target_dir);
+            println!("========================================================");
+
+            if !target_dir.exists() {
+                eprintln!("Error: Target instance directory {:?} does not exist. Please specify a valid instance directory.", target_dir);
+                std::process::exit(1);
+            }
+
+            let java_path = std::env::var("JAVA_HOME")
+                .map(|p| PathBuf::from(p).join("bin/java"))
+                .unwrap_or_else(|_| PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"));
+            let valid_java = if java_path.exists() {
+                java_path
+            } else {
+                PathBuf::from("/usr/bin/java")
+            };
+
+            let mgr = ModpackInstanceManager::new();
+            let install_res = InstallResult {
+                instance_id: "test_pf_inst".into(),
+                launch_spec: LaunchSpec {
+                    working_dir: target_dir.clone(),
+                    java_path: valid_java.clone(),
+                    jvm_args: vec!["-Xms1024M".into(), "-Xmx2048M".into(), "-jar".into(), "server.jar".into(), "nogui".into()],
+                    env: std::collections::HashMap::new(),
+                },
+                receipt: InstallReceipt {
+                    instance_id: "test_pf_inst".into(),
+                    mc_version: "1.20.4".into(),
+                    loader: Some(mcs_backend::modpack::ModLoaderType::NeoForge),
+                    loader_version: Some("neoforge-20.4.80-beta".into()),
+                    server_jar_path: target_dir.join("server.jar"),
+                    installed_at: "2026-11-05".into(),
+                    modpack_origin: None,
+                },
+                warnings: vec![],
+            };
+
+            mgr.register_installed(&install_res, Some("NeoForge Preflight Test"), target_dir.clone())
+                .await
+                .map_err(|e| format!("Registration failed: {}", e))?;
+
+            // 构造真实的 NeoForge libraries 依赖结构与 unix_args.txt
+            let neoforge_lib_dir = target_dir.join("libraries/net/neoforged/neoforge/20.4.80-beta");
+            tokio::fs::create_dir_all(&neoforge_lib_dir).await.unwrap();
+            let unix_args_file = neoforge_lib_dir.join("unix_args.txt");
+            tokio::fs::write(&unix_args_file, "-cp @libraries/mock.jar net.neoforged.server.Main").await.unwrap();
+
+            println!("\n==> [RUNNING PREFLIGHT INSPECTION] Executing 5 Core Checks on NeoForge Instance...");
+            let report = mgr.run_preflight("test_pf_inst").await
+                .map_err(|e| format!("Preflight check failed: {}", e))?;
+
+            println!("  Inspection Overall Result: passed={}", report.passed);
+            println!("  Detailed Check Results:");
+            for check in &report.checks {
+                let status_icon = match check.status {
+                    mcs_backend::instance::PreflightStatus::Pass => "[PASS] ",
+                    mcs_backend::instance::PreflightStatus::Warning => "[WARN] ",
+                    mcs_backend::instance::PreflightStatus::Failed => "[FAIL] ",
+                };
+                println!("    {} {:<22} | {}", status_icon, check.title, check.message);
+                if let Some(ref detail) = check.detail {
+                    println!("             -> Detail: {}", detail);
+                }
+            }
+
+            assert!(report.passed, "Preflight must pass on prepared NeoForge instance");
+            assert!(report.checks.iter().any(|c| c.name == "entrypoint_exists" && c.status == mcs_backend::instance::PreflightStatus::Pass));
+            assert!(report.checks.iter().any(|c| c.name == "eula_agreed" && c.status == mcs_backend::instance::PreflightStatus::Pass));
+            assert!(report.checks.iter().any(|c| c.name == "port_availability" && c.status == mcs_backend::instance::PreflightStatus::Pass));
+            assert!(report.checks.iter().any(|c| c.name == "java_compatibility" && c.status == mcs_backend::instance::PreflightStatus::Pass));
+            assert!(report.checks.iter().any(|c| c.name == "memory_headroom"));
+
+            println!("\n==> [VERIFYING PORT CONFLICT SIMULATION] Simulating running instance collision...");
+            let conflict_res = InstallResult {
+                instance_id: "conflict_running_inst".into(),
+                launch_spec: install_res.launch_spec.clone(),
+                receipt: install_res.receipt.clone(),
+                warnings: vec![],
+            };
+            mgr.register_installed(&conflict_res, Some("Conflict Instance"), target_dir.clone()).await.unwrap();
+            mgr.set_instance_state_for_test("conflict_running_inst", mcs_backend::instance::InstanceState::Running, Some(12345)).await;
+
+            let report_conflict = mgr.run_preflight("test_pf_inst").await.unwrap();
+            println!("  Collision Preflight Result: passed={}", report_conflict.passed);
+            assert!(!report_conflict.passed, "Must fail preflight when another running instance occupies the port");
+            let port_check = report_conflict.checks.iter().find(|c| c.name == "port_availability").unwrap();
+            println!("  Port Check Message on Collision: {}", port_check.message);
+            assert_eq!(port_check.status, mcs_backend::instance::PreflightStatus::Failed);
+            println!("  [PASS] Preflight properly caught the port conflict.");
+
+            // 清理
+            let _ = tokio::fs::remove_dir_all(target_dir.join("libraries")).await;
+
+            println!("\n========================================================");
+            println!("  [SUCCESS] All NeoForge Preflight Inspection Checks PASSED!");
+            println!("========================================================");
+        }
         _ => {
             eprintln!("Unknown command: {}", command);
             print_usage();
@@ -1035,6 +1142,7 @@ fn print_usage() {
     println!("  verify-installer install-modrinth   [--id <slug|id>] [--version-id <id>] [--file-url <url>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!("  verify-installer test-vfs           [--dir <path>]");
     println!("  verify-installer test-launch-args   [--dir <path>]");
+    println!("  verify-installer test-preflight      [--dir <path>]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");
