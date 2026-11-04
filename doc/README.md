@@ -8,6 +8,7 @@
 | [ui-design.md](ui-design.md) | MC 风格组件、页面、可访问性 |
 | [data-config-design.md](data-config-design.md) | 配置发现与编辑、世界/玩家/NBT 浏览 |
 | [deployment.md](deployment.md) | 路径、Compose、Nginx、游戏入口与验收 |
+| [modpack-browse-and-import.md](modpack-browse-and-import.md) | CurseForge / Modrinth 整合包检索、服务端包判定与统一元数据模型 |
 
 ## 状态与优先级
 

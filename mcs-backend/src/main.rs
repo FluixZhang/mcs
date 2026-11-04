@@ -1,3 +1,4 @@
+pub mod modpack;
 use axum::{
     body::Body,
     extract::Request,
