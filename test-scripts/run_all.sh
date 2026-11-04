@@ -24,6 +24,8 @@ echo
 "${CWD}/08_test_curseforge_installer.sh"
 echo
 "${CWD}/09_test_modrinth_installer.sh"
+echo
+"${CWD}/10_test_vfs_integration.sh"
 
 echo
 echo "=========================================================="

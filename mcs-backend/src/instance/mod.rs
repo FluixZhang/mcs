@@ -1,5 +1,8 @@
 pub mod manager;
 pub mod types;
+pub mod vfs;
+
+pub use vfs::*;
 
 pub use manager::*;
 pub use types::*;

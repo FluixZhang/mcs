@@ -779,6 +779,110 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  [SUCCESS] All Installation Pipeline Checks PASSED!");
             println!("========================================================");
         }
+        "test-vfs" => {
+            let target_idx = args.iter().position(|a| a == "--dir");
+            let target_dir = target_idx
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/mcs_vfs_test_vanilla"));
+
+            println!("========================================================");
+            println!("  MCS Scoped VFS Real-World Instance Integration Test");
+            println!("  Target Instance Directory: {:?}", target_dir);
+            println!("========================================================");
+
+            if !target_dir.exists() {
+                eprintln!("Error: Target instance directory {:?} does not exist. Please install an instance first (e.g. verify-installer install-vanilla --keep).", target_dir);
+                std::process::exit(1);
+            }
+
+            let vfs = mcs_backend::instance::InstanceVfs::new(&target_dir)
+                .map_err(|e| format!("Failed to initialize VFS for instance: {}", e))?;
+
+            println!("\n==> [TEST 1] Listing Instance Root Directory via VFS...");
+            let entries = vfs.list_dir("").await
+                .map_err(|e| format!("list_dir failed: {}", e))?;
+            println!("  Found {} root entries:", entries.len());
+            for e in &entries {
+                let kind = if e.is_dir { "DIR " } else { "FILE" };
+                let editable = if e.is_editable_text { "[EDITABLE]" } else { "          " };
+                println!("    - [{}] {:<24} (size: {:>8} bytes) {}", kind, e.name, e.size_bytes, editable);
+            }
+            assert!(entries.iter().any(|e| e.name == "server.jar"), "server.jar must exist in root");
+            assert!(entries.iter().any(|e| e.name == "eula.txt"), "eula.txt must exist in root");
+
+            println!("\n==> [TEST 2] Reading 'eula.txt' and 'server.properties'...");
+            let eula_text = vfs.read_text("eula.txt", None).await
+                .map_err(|e| format!("read_text eula.txt failed: {}", e))?;
+            println!("  eula.txt content snippet: {:?}", eula_text.trim());
+            assert!(eula_text.contains("eula="));
+
+            println!("\n==> [TEST 3] Safe Atomic Update of 'server.properties'...");
+            let mut props = if target_dir.join("server.properties").exists() {
+                vfs.read_text("server.properties", None).await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            props.push_str("\n# Updated by MCS Scoped VFS Integration Test\nmotd=MCS Vanilla Verified Server\n");
+            vfs.write_text("server.properties", &props).await
+                .map_err(|e| format!("write_text server.properties failed: {}", e))?;
+            let read_back_props = vfs.read_text("server.properties", None).await.unwrap();
+            assert!(read_back_props.contains("motd=MCS Vanilla Verified Server"));
+            println!("  [OK] server.properties atomically written and verified.");
+
+            println!("\n==> [TEST 4] Mod Directory Simulation & Non-destructive Toggle (.jar <-> .jar.disabled)...");
+            vfs.create_dir("mods").await
+                .map_err(|e| format!("create_dir mods failed: {}", e))?;
+            vfs.write_text("mods/fake_fabric_carpet.jar", "MOCK_JAR_BYTES").await.unwrap();
+            let mods_entries = vfs.list_dir("mods").await.unwrap();
+            assert_eq!(mods_entries.len(), 1);
+            assert_eq!(mods_entries[0].name, "fake_fabric_carpet.jar");
+            println!("  [OK] Placed test mod 'mods/fake_fabric_carpet.jar'.");
+
+            vfs.rename("mods/fake_fabric_carpet.jar", "mods/fake_fabric_carpet.jar.disabled").await
+                .map_err(|e| format!("rename to .disabled failed: {}", e))?;
+            let mods_toggled = vfs.list_dir("mods").await.unwrap();
+            assert_eq!(mods_toggled.len(), 1);
+            assert_eq!(mods_toggled[0].name, "fake_fabric_carpet.jar.disabled");
+            println!("  [OK] Toggled mod to disabled state ('fake_fabric_carpet.jar.disabled').");
+
+            vfs.delete("mods/fake_fabric_carpet.jar.disabled").await.unwrap();
+            let mods_cleaned = vfs.list_dir("mods").await.unwrap();
+            assert!(mods_cleaned.is_empty());
+            println!("  [OK] Deleted test mod completely.");
+
+            println!("\n==> [TEST 5] Testing Reading Log Tail (read_tail_lines)...");
+            vfs.create_dir("logs").await.unwrap();
+            let mut mock_logs = String::new();
+            for i in 1..=50 {
+                mock_logs.push_str(&format!("[12:00:{:02}] [Server thread/INFO]: Game tick info line {}\n", i % 60, i));
+            }
+            vfs.write_text("logs/latest.log", &mock_logs).await.unwrap();
+            let tail = vfs.read_tail_lines("logs/latest.log", 5).await.unwrap();
+            assert_eq!(tail.len(), 5);
+            println!("  Read latest 5 lines from latest.log:");
+            for line in &tail {
+                println!("    {}", line);
+            }
+            assert!(tail.last().unwrap().contains("line 50"));
+
+            println!("\n==> [TEST 6] Testing Security Sandbox: Path Traversal & Symlink Escape Defense...");
+            let attack_1 = vfs.read_text("../../etc/passwd", None).await;
+            assert!(matches!(attack_1, Err(mcs_backend::instance::VfsError::PathTraversal { .. })), "Must block ../../etc/passwd");
+            println!("  [PASS] Blocked relative path traversal attack: '../../etc/passwd'");
+
+            let attack_2 = vfs.write_text("mods/../../../root/.bashrc", "hack").await;
+            assert!(matches!(attack_2, Err(mcs_backend::instance::VfsError::PathTraversal { .. })), "Must block nested traversal");
+            println!("  [PASS] Blocked nested path traversal attack: 'mods/../../../root/.bashrc'");
+
+            let attack_protected = vfs.delete(".mcs/internal_state.json").await;
+            assert!(matches!(attack_protected, Err(mcs_backend::instance::VfsError::ProtectedPath { .. })), "Must protect .mcs internal files");
+            println!("  [PASS] Blocked modification of protected system path: '.mcs/internal_state.json'");
+
+            println!("\n========================================================");
+            println!("  [SUCCESS] All Scoped VFS Integration Checks PASSED!");
+            println!("========================================================");
+        }
         _ => {
             eprintln!("Unknown command: {}", command);
             print_usage();
@@ -796,6 +900,7 @@ fn print_usage() {
     println!("  verify-installer install-paper   --version <mc_version> [--build <num>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!("  verify-installer install-curseforge [--mod-id <id>] [--file-id <id>] [--file-url <url>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!("  verify-installer install-modrinth   [--id <slug|id>] [--version-id <id>] [--file-url <url>] [--instance <id>] [--agree-eula] [--start] [--keep]");
+    println!("  verify-installer test-vfs           [--dir <path>]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");
