@@ -1,0 +1,206 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --mc-font-pixel: 'Press Start 2P', monospace;
+    --mc-font-mono: 'JetBrains Mono', monospace;
+    --mc-bg-canvas: #121411;
+    --mc-bg-panel: #242823;
+    --mc-border-dark: #10120f;
+    --mc-border-light: #52594e;
+  }
+
+  body {
+    background-color: #121411;
+    background-image: 
+      radial-gradient(#1f241d 15%, transparent 16%),
+      radial-gradient(#1a1e19 15%, transparent 16%);
+    background-size: 16px 16px;
+    background-position: 0 0, 8px 8px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+}
+
+/* 经典 Minecraft 像素文字类 */
+.font-pixel {
+  font-family: 'Press Start 2P', monospace;
+  image-rendering: pixelated;
+  letter-spacing: -0.5px;
+}
+
+.font-mono-code {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+/* MC 经典面板 */
+.mc-panel {
+  background-color: #262b24;
+  border: 3px solid #10120f;
+  box-shadow: 
+    inset 2px 2px 0px #4d5448,
+    inset -2px -2px 0px #171a16,
+    0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.mc-panel-sub {
+  background-color: #1a1e18;
+  border: 2px solid #10120f;
+  box-shadow: 
+    inset 1px 1px 0px #383e33,
+    inset -1px -1px 0px #10120f;
+}
+
+/* 经典 MC 按钮 - 凹凸浮雕效果 */
+.mc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-transform: uppercase;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 11px;
+  padding: 8px 16px;
+  cursor: pointer;
+  user-select: none;
+  transition: filter 0.05s ease;
+  position: relative;
+  border: 2px solid #000000;
+}
+
+/* 灰色普通按钮 */
+.mc-btn-gray {
+  background-color: #4b5247;
+  color: #f1f3ec;
+  box-shadow: 
+    inset 2px 2px 0px #707a6b,
+    inset -2px -2px 0px #272a24,
+    inset 0 0 0 1px #3b4038;
+  text-shadow: 1px 1px 0px #151714;
+}
+.mc-btn-gray:hover:not(:disabled) {
+  background-color: #596155;
+}
+.mc-btn-gray:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 
+    inset 2px 2px 0px #272a24,
+    inset -2px -2px 0px #707a6b;
+}
+
+/* 绿色主要按钮 (开服/保存) */
+.mc-btn-green {
+  background-color: #447a32;
+  color: #ffffff;
+  box-shadow: 
+    inset 2px 2px 0px #6eb553,
+    inset -2px -2px 0px #223f19,
+    inset 0 0 0 1px #325a25;
+  text-shadow: 1px 1px 0px #182e11;
+}
+.mc-btn-green:hover:not(:disabled) {
+  background-color: #51913c;
+}
+.mc-btn-green:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 
+    inset 2px 2px 0px #223f19,
+    inset -2px -2px 0px #6eb553;
+}
+
+/* 红色危险按钮 (停止/击杀) */
+.mc-btn-red {
+  background-color: #8c3232;
+  color: #ffffff;
+  box-shadow: 
+    inset 2px 2px 0px #c24848,
+    inset -2px -2px 0px #4d1c1c,
+    inset 0 0 0 1px #662525;
+  text-shadow: 1px 1px 0px #331212;
+}
+.mc-btn-red:hover:not(:disabled) {
+  background-color: #a63c3c;
+}
+.mc-btn-red:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 
+    inset 2px 2px 0px #4d1c1c,
+    inset -2px -2px 0px #c24848;
+}
+
+/* 禁用按钮 */
+.mc-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  filter: grayscale(80%);
+}
+
+/* 物品槽位 Item Slot */
+.mc-slot {
+  width: 44px;
+  height: 44px;
+  background-color: #1a1c18;
+  border: 2px solid #000000;
+  box-shadow: 
+    inset 2px 2px 0px #10120f,
+    inset -2px -2px 0px #4a5245;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  cursor: pointer;
+}
+.mc-slot:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  border-color: #e5c158;
+}
+
+/* MC 经典悬浮 Tooltip (紫色边框 + 深蓝紫背景) */
+.mc-tooltip {
+  background: rgba(16, 3, 24, 0.94);
+  border: 2px solid #280a47;
+  box-shadow: 
+    0 0 0 1px #150529,
+    inset 1px 1px 0px #421575,
+    inset -1px -1px 0px #421575,
+    0 8px 24px rgba(0,0,0,0.8);
+  border-radius: 2px;
+  font-family: 'JetBrains Mono', monospace;
+  padding: 8px 12px;
+  color: #fff;
+  z-index: 50;
+}
+
+/* 凹陷输入框 */
+.mc-input {
+  background-color: #121411;
+  border: 2px solid #000000;
+  box-shadow: 
+    inset 2px 2px 0px #090a08,
+    inset -1px -1px 0px #353b31;
+  color: #e8ede3;
+  padding: 8px 12px;
+  outline: none;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+}
+.mc-input:focus {
+  border-color: #6eb553;
+  box-shadow: inset 2px 2px 0px #090a08, 0 0 0 1px #6eb553;
+}
+
+/* 进度条 */
+.mc-progress-bar {
+  background-color: #121411;
+  border: 2px solid #000;
+  box-shadow: inset 1px 1px 0 #000, inset -1px -1px 0 #3a4034;
+  height: 18px;
+  position: relative;
+  overflow: hidden;
+}
+.mc-progress-fill-green {
+  background: linear-gradient(180deg, #6eb553 0%, #447a32 50%, #2f5623 100%);
+  height: 100%;
+}
+.mc-progress-fill-purple {
+  background: linear-gradient(180deg, #b05fe6 0%, #7b2cba 50%, #4f157d 100%);
+  height: 100%;
+}

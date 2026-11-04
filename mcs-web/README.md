@@ -1,13 +1,22 @@
 # mcs-web
 
-Web 前端子项目，当前仅建立职责与视觉规范，尚未初始化 npm/Vite 工程。
+MCS 前端单页应用（SPA）。
 
-建议技术：React、TypeScript、Vite、Tailwind CSS。提供 MC 风格控件、实例概览、控制台、配置和数据浏览、文件、备份、任务页面。
+基于 React 19 + TypeScript + Tailwind CSS 构建，提供沉浸式的 Minecraft 像素视觉风格体验：
+- 经典 MC 3D 浮雕凹凸按钮（Green 草方块主要动作、Red 红石危险操作、Gray 石质中性操作）；
+- 经典物品槽位（Item Slot）与 3x9 玩家背包网格；
+- 原生 MC 悬浮 Tooltip（紫色边框与渐变底色）；
+- 服务器控制台 ANSI 日志流、配置中心（表单与 Monaco 源码切换）、世界数据与玩家详情面板。
 
-只使用已有 auth session，不设计本地登录/注册、用户管理或多角色页面。API 同源，后端负责最终授权。像素风用于控件和短标题，不牺牲日志、代码和中文正文可读性。
+## 本地开发与构建
 
-- [UI 规范](../doc/ui-design.md)
-- [auth 接入](../doc/auth-integration.md)
-- [配置与数据](../doc/data-config-design.md)
+```bash
+# 安装依赖
+npm install
 
-先建立组件展示页验证交互状态，再落业务页；实际构建命令随实现补充。
+# 启动开发服务器 (支持 HMR 热更新)
+npm run dev
+
+# 编译生产产物 (输出至 dist/，供 mcs-backend 编译嵌入)
+npm run build
+```
