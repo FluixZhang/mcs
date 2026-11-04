@@ -35,6 +35,12 @@ echo
 echo
 "${CWD}/14_test_world_dimensions.sh"
 
+# Scenario 15 needs a prepared, exact-version NeoForge seed and explicit EULA acceptance.
+if [[ -n "${MCS_BRIDGE_SERVER_SEED:-}" ]]; then
+    bash "${CWD}/15_test_neoforge_bridge.sh"
+else
+    echo "[SCENARIO 15 SKIPPED] Set MCS_BRIDGE_SERVER_SEED and MCS_ACCEPT_EULA=true to run live bridge acceptance."
+fi
 echo
 echo "=========================================================="
 echo "  [ALL SCENARIOS PASSED] Fetcher, Cache & Config Verified!"

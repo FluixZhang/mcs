@@ -1,0 +1,3 @@
+# Keep generated Gradle launchers portable while storing normalized text in Git.
+*.bat text eol=crlf
+gradlew text eol=lf

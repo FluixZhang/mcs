@@ -1,0 +1,20 @@
+modLoader="javafml"
+loaderVersion="[2,)"
+license="MIT"
+[[mods]]
+modId="mcs_bridge"
+version="0.1.1"
+displayName="MCS Bridge"
+description='''Private local MCS telemetry and server console bridge.'''
+[[dependencies.mcs_bridge]]
+modId="neoforge"
+type="required"
+versionRange="[20.4.237]"
+ordering="NONE"
+side="SERVER"
+[[dependencies.mcs_bridge]]
+modId="minecraft"
+type="required"
+versionRange="[1.20.4]"
+ordering="NONE"
+side="SERVER"

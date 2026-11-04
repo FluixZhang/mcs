@@ -1,5 +1,11 @@
 # MCS 实例启动、实时运行与监控架构设计规范 (Instance Runtime & Telemetry Architecture)
 
+> **MVP 范围（2026-07）**：当前交付是 Rust 后端 + Java 17 / Minecraft **1.20.4** / NeoForge **20.4.237** / bridge **0.1.1** / IPC **1**，没有前端实现。**bridge IPC 无需认证**，不签发或验证 secret/token；保留私有 UDS 权限，hello/ack 的 protocol、run_id 与精确版本校验仅用于正确性，不改动外部 MiniAuth。最终 no-auth 版本已通过完整 Gradle 重建（hash 一致）、**72 项 Rust all-targets 测试**、真实 Rust manager test 15、Java 真实服集成及 probes、最终 CLI import/select。JAR **20,230 bytes**，SHA-256 **`0b5a40f5872d72d345a6de76366a0b26e7b8ba995400f3803b5cab99b84de3ca`**；artifact ID 为 `mc-bridge-neoforge-1.20.4-20.4.237-0.1.1`。`BridgeCredentials` 已改名 `BridgeSession`，通过 `session()` 获取；重复 cached timestamp 不刷新采样 freshness，已修复并测试。在线 bot/player 字段、profiler 与真实负载性能未测试。没有新增 REST API、前端或持久 bridge registry，仅 core service methods 与 operator CLI；未部署或重启生产服务。完整验收和日志见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。保留的多 Loader、WebSocket/UI 与诊断背景不代表已实现。
+>
+> 代码工作区 `/data/srv/build/mcs`；运行数据根 `/data/srv/mcs`。路径、Java、资源与 bridge 限额由服务端配置治理，不允许用工作区作为实例根，亦不接受客户端任意指定制品仓库或 socket 路径。manager 使用绝对配置 `BridgeConfig.runtime_root`（默认 `/data/srv/mcs/data/bridge-runtime`）创建私有 per-run UDS 目录，不使用 `/tmp`。
+>
+> 容器部署尚未执行；现有 Compose 将 host `/data/srv/mcs/data` 映射到容器 `/data`。未来接入时须配置 `bridge_artifacts.store_dir=/data/bridge-artifacts` 与 **`bridge.runtime_root=/data/bridge-runtime`**（实际 IPC namespace 为 `bridge`，不是 `bridge_ipc`），或挂载同一绝对路径；不能落入容器临时可写层。当前 host-run 测试根路径不需因此更改。
+
 ## 1. 概述与核心目标
 
 在 Minecraft 服务器运维中，**实例启动、实时交互与性能监控**是生命周期管理中最为动态和复杂的环节。本组件（`Instance Runtime & Telemetry Component`）负责实例从冷状态（`Stopped`）到完全就绪（`Running`）的进程调度，接管运行期的双向交互控制台、性能遥测与异常看门狗，并协调安全关停。
@@ -146,7 +152,7 @@
   ```
 - **典型命令示例**：
   ```bash
-  /usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.167/unix_args.txt nogui
+  /path/to/java17/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.237/unix_args.txt nogui
   ```
 - **关键运行特征与生命周期监管**：
   1. **参数权责分离**：
@@ -161,7 +167,7 @@
 
 ---
 
-### 3.4 传统模组端 (Legacy Forge 1.7.10 / 1.12.2 / 1.16.5)
+### 3.4 传统模组端 (Legacy Forge 1.7.10 / 1.12.2 / 1.16.5；后续背景，非 bridge MVP)
 
 - **核心执行体**：
   - 1.12.2 及以前：`forge-{mc}-{version}.jar`（传统独立 Universal Jar，通常由安装器直接生成）；
@@ -171,7 +177,7 @@
   /usr/lib/jvm/temurin-8-x86_64/jdk8u504-b01/bin/java -Xms2048M -Xmx4096M -jar forge-1.12.2-14.23.5.2859.jar nogui
   ```
 - **运行特征**：
-  - **强制绑定 Java 8**：必须由 JVM 管理器严格分配 Java 8 运行时，高版本 Java 会直接导致 `ClassCastException` 崩溃；
+  - **旧版 Java 约束**：上述旧版 Forge 示例以 Java 8 为背景，实际按精确 MC/Forge/模组组合校验，不概括为所有 Forge 或 bridge 的强制要求；当前 NeoForge bridge MVP 明确使用 Java 17；
   - **数字维度目录感知**：模组维度（如旧版暮色 `DIM7`、星系月球 `DIM-28`）直接作为主世界子目录存在，关停与备份逻辑按 `DIM*` 匹配。
 
 ---
@@ -190,239 +196,33 @@
 
 ---
 
-### 3.6 各 Loader 遥测数据支持度差异与自适应降级矩阵 (Telemetry Support & Fallback Matrix)
+### 3.6 MVP 能力与降级边界
 
-并非所有 Loader 都能提供全套相同的游戏层内部指标。在操作系统物理层，所有 Loader 数据完全一致；但在游戏内部逻辑层（TPS/MSPT/玩家Ping/实体区块），各 Loader 存在显著的功能断层。
+当前只实现 NeoForge 1.20.4 伴生桥接，其他 Loader 启动示例是背景，不是支持矩阵。Java 17 与 NeoForge 20.4.237 为当前构建目标，不推广为所有 1.20.x 兼容。
 
-#### 1. 全 Loader 核心指标横向支持度矩阵
+- OS CPU/RSS、JVM、TPS/MSPT、玩家、维度指标均需注明来源、采样时间与 stale/unknown；权限、进程退出或采样失败必须可表达缺失，不能承诺 100% 采集成功。
+- 游戏数据通过桥接快照获取；按需在服务端线程读取世界、执行命令与调用 Brigadier，网络、JSON 和有界队列在 IPC 工作线程处理。不在主线程做 socket 等待或文件 I/O。
+- `/tick query` 的目标 tick rate 和平均 tick 时间不等于实测 TPS；不能用其倒数、无 `Can't keep up` 日志或 `.mca` 修改时间伪造实时 TPS、加载区块或活跃维度。
+- Vanilla 无 bridge 的控制仍可使用 stdin/RCON；二者没有原生命令补全接口。Vanilla 离线补全、Paper/Fabric/Forge 适配、聊天桥接与 UI 都延后，缺少能力时明确 unavailable。
+- 采样周期目标 1–3 秒，保留有界窗口；主线程快照与命令工作量必须限额并基准测试。预算是待测目标，不承诺“零性能损耗”“0 TPS 损耗”或确定毫秒返回。
 
-| 遥测指标分类 | 具体指标项 | Vanilla (<=1.20.2) | Vanilla (1.20.3+) | Paper / Purpur | Fabric (纯净端) | NeoForge / Forge |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **OS 物理层** | CPU 占用率 (%) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) |
-| | 常驻内存 (RSS / MB) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) |
-| | 磁盘与网络 I/O 速率 | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) | **原生** (OS /proc) |
-| **JVM 状态层** | 堆内存配额 (-Xmx/-Xms) | **原生** (启动参数) | **原生** (启动参数) | **原生** (启动参数) | **原生** (启动参数) | **原生** (启动参数) |
-| | GC 频率与停顿 | **原生** (统一GC日志)| **原生** (统一GC日志)| **原生** (统一GC日志)| **原生** (统一GC日志)| **原生** (统一GC日志)|
-| **游戏运行层** | **实时 TPS (理想 20.0)** | **不支持** ❌ | **原生** (`/tick`) | **原生** (`/tps`) | **受限** (`/tick`) | **受限** (`/tick`或依赖Mod)|
-| | **实时 MSPT (毫秒/Tick)**| **不支持** ❌ | **原生** (`/tick`) | **原生** (`/mspt`) | **受限** (`/tick`) | **受限** (`/tick`或依赖Mod)|
-| | 在线玩家人数与名字 | **原生** (`/list`) | **原生** (`/list`) | **原生** (`/list`) | **原生** (`/list`) | **原生** (`/list`) |
-| | **玩家网络延迟 (Ping ms)**| **不支持** ❌ | **不支持** ❌ | **原生** (`/ping`) | **不支持** ❌ | **不支持** ❌ |
-| | 活跃区块总数 (Chunks) | **不支持** ❌ | **受限** | **原生** (Bukkit) | **不支持** ❌ | **不支持** ❌ |
-| | 活跃实体总数 (Entities) | **不支持** ❌ | **受限** | **原生** (Bukkit) | **不支持** ❌ | **不支持** ❌ |
-| **生态专属层** | 插件列表 (`/plugins`) | ❌ (无插件体系) | ❌ (无插件体系) | **原生** (`/plugins`)| ❌ (无插件体系) | ❌ (无插件体系) |
-| | 模组生命周期阶段 | ❌ (无模组体系) | ❌ (无模组体系) | ❌ (无模组体系) | **受限** (仅Knot加载)| **原生** (完整FML阶段)|
+### 3.7 MVP 后端集成边界
 
-#### 2. 差异成因深度剖析
-- **官方原版（<= 1.20.2）的设计黑盒**：
-  Mojang 官方在 1.20.2 及之前版本中，**没有内置任何查询 TPS 或单 Tick 耗时的指令**。若下发 `/tps` 会直接返回 `Unknown command`。只有在服务器发生严重卡顿落后时，原版才会偶尔在控制台抛出一行警告：`Can't keep up! Running 2450ms or 49 ticks behind`。
-- **官方原版（1.20.3+）的指令救场**：
-  Mojang 在 1.20.3 原生引入了 `/tick` 指令集（如 `/tick query`），返回 `Target tick rate: 20.0. Average tick time: 14.2ms`，解决了高版本原版与纯净 Fabric 的 TPS 采集困难。
-- **Paper / Purpur 的天然完备性**：
-  Bukkit 架构长期面向大型服，内置了开箱即用的 `/tps`（提供 1m, 5m, 15m 三段统计）与 `/mspt`，数据最全面精准。
-- **NeoForge / Forge 的模组依赖性**：
-  底座自身不随意扩展原版命令，因此默认无专用 `/tps`，但通常小团队开服会加装性能模组（如 `Spark`、`FTB Chunks`），存在模组命令可消费。
+`BridgeRuntime` 管理每次启动独立的私有 UDS（无需 bridge IPC 认证，保留文件系统权限和 hello/ack 正确性校验）、请求关联、超时、断连及 stale 快照；`InstanceManager` 管理实例状态、运行表、启动环境注入与退出清理。制品层 `BridgeArtifactManager` 仅接受本地发布包导入和精确版本选择，由调用者持有实例生命周期/VFS 锁并提供可信 loader/Java 事实。命令回执保留 output_truncated；补全 success:false 返回 RemoteRejected，不伪装为空候选成功。`acknowledge_crash` 仅允许已回收的死亡实例从 Crashed 转为 Stopped，不能替代停止/回收。当前未接入新 REST API 或持久 bridge registry。
 
-#### 3. MCS 四级自适应降级探测流水线 (Graceful Degradation)
-为确保任何 Loader、任何版本在 MCS 控制台和监控大屏上都能正常渲染、绝不崩溃报错，监控调度器采取分级尝试策略：
+能力协商是后端状态，不通过“收到 hello 就全部支持”推断。hello/ack 协议校验就绪（不是认证）、MC 世界启动就绪、SLP 本地服务可用是三个不同信号。启动失败、超时或断连不得使旧运行快照看似新鲜。
 
-```text
-[监控数据采样请求 (每 3 秒)]
-       │
-       ▼
- [第一级: OS 进程硬指标] ──► 100% 采集成功 (CPU% / RSS常驻内存 / 磁盘IO) ──► 任何 Loader 均有真实曲线
-       │
-       ▼
- [第二级: 协议级玩家采集] ──► 提取控制台 /list ──► 100% 采集成功 (在线人数 / 玩家名称列表)
-       │
-       ▼
- [第三级: 游戏 TPS/MSPT 提取]
-       ├── (优先尝试) Paper 原生 /tps 与 /mspt ────► 命中则高保真渲染三段 TPS
-       ├── (次选尝试) 现代原版 1.20.3+ /tick query ─► 提取实时 Average tick time 并折算 TPS
-       ├── (三选尝试) 探测第三方模组命令 (/spark tps) ► 命中则提取
-       └── (保底降级) 监测日志 Can't keep up 频率 ──► 计算近似掉帧度，无卡顿时恒定显示 20.0 (估算)
-       │
-       ▼
- [第四级: 活跃区块与维度嗅探] ──► 通过 WorldManager 扫描活跃 .mca 修改时间 ──► 零性能损耗展示活跃维度
-```
+### 3.8 制品交付与安全维护
 
----
+详见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。MVP 仅 NeoForge `mods/mcs-bridge-neoforge.jar`；不自动在线下载，不在启动时无条件覆写用户 jar。安装、升级、卸载只允许 **Stopped** 且无存活子进程，并持有同一状态锁直到事务结束。
 
-### 3.7 Minecraft 自身观测与控制能力协商模型 (Capability Negotiation Model)
+**禁止热维度删除**：不存在 `prepare_dimension_unload` 成功后在线删除目录的安全协议；即使 flush/卸载 ack 也不能证明模组不再持有引用。维度重置、删除和恢复只在 Stopped 且进程回收后进行，校验维度路径、备份与 VFS 锁；本 MVP 无在线 dimension-delete/unload API。
 
-为了让前端 UI 准确知道“当前实例能看什么、能控什么”，系统建立了**动态能力协商引擎（Capability Engine）**。它在实例注册或每次启动就绪时，基于 Loader 类型、MC 版本及已安装的模组/插件动态计算出《能力集报告》，前端根据该报告动态开启/置灰/隐藏相应的功能模块。
-
-#### 1. 能力集数据模型 (`InstanceCapabilities`)
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MinecraftInstanceCapabilities {
-    pub instance_id: String,
-    pub loader: ModLoaderType,
-    pub mc_version: String,
-    
-    /// 1. 游戏内部状态观测能力 (Observation)
-    pub observation: ObservationCapabilities,
-    
-    /// 2. 游戏内部控制能力 (Control)
-    pub control: ControlCapabilities,
-    
-    /// 3. 当前激活的能力增强驱动源 (Active Providers)
-    pub active_providers: Vec<CapabilityProviderBadge>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ObservationCapabilities {
-    /// 是否具备精确到小数点的实时 TPS (如 20.0, 19.8)
-    pub has_realtime_tps: bool,
-    /// 是否具备每 Tick 耗时统计 (MSPT，毫秒/Tick)
-    pub has_realtime_mspt: bool,
-    /// 玩家列表是否携带真实往返延迟 (Ping ms)
-    pub has_player_latency_ping: bool,
-    /// 是否具备各维度详细活跃区块数拆分 (Dimension Chunk Breakdown)
-    pub has_dimension_chunk_breakdown: bool,
-    /// 是否具备实体密度分布与异常堆叠追踪
-    pub has_entity_density_tracking: bool,
-    /// 是否支持生成高级性能火焰图/采样剖析 (Profiler)
-    pub has_performance_profiler: bool,
-    /// TPS 采集的具体技术来源
-    pub tps_source: TpsSourceKind, // PaperNative | TickCommand | SparkMod | EstimatedLogFallback
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ControlCapabilities {
-    /// 标准输入控制台实时交互通道 (stdin)
-    pub has_interactive_stdin: bool,
-    /// 具备 RCON 远程指令协议支持
-    pub has_rcon: bool,
-    /// 支持原版维度级强制加载区块 (/forceload)
-    pub has_forceload_command: bool,
-    /// 支持游戏主频动态调速 (/tick rate, 1.20.3+)
-    pub has_tick_rate_control: bool,
-    /// 具备白名单增删改查管理
-    pub has_whitelist_control: bool,
-    /// 具备模组领地划分与常载区块管理 (如 FTB Chunks 提供的常载/认领管理)
-    pub has_chunk_claim_control: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CapabilityProviderBadge {
-    pub provider_name: String,     // "Paper Core", "Spark Profiler", "FTB Chunks", "Vanilla 1.20.4"
-    pub provider_type: ProviderKind,// NativePlatform | CompanionMod | BukkitPlugin
-    pub description: String,
-}
-```
-
-#### 2. 原版 (Vanilla) 极简无侵入策略 (Zero-Magic Policy)
-- **明确边界**：**原版既然原生不支持模组与插件，MCS 坚决不使用任何黑魔法（如 Java Agent 字节码动态注入）强行入侵**，以保障原版的绝对稳定与纯粹。
-- **原版基本能力界定**：
-  - **观测面**：操作系统级硬指标（CPU、RSS 物理内存、磁盘 I/O）+ 控制台 `/list` 在线玩家名录 + 1.20.3+ `/tick query` 原生查询（或日志落后报警反推）；
-  - **控制面**：标准标准输入交互通道 (`stdin`)，原版自带管理指令（`/op`, `/whitelist`, `/difficulty`, `/stop`）。
-- **前端呈现**：能力协商判定 `has_bridge: false`，自动隐藏“性能剖析”、“区块领地热图”等高级面板，界面呈现干净利落的原版仪表盘。
-
----
-
-### 3.8 统一伴生桥接工程架构 (`mc-bridge` Unified Architecture)
-
-为了彻底终结过去依赖零散第三方模组（Spark、FTB Chunks 等）导致不同 Loader 规则不一、难以维护的困境，MCS 确立了**自研统一的 `mc-bridge` 服务端伴生体系**。原 `neoforge-bridge` 升级为此统一项目，负责为所有支持模组/插件的 Loader 提供**标准统一的 IPC 接口协议与基本一致的高级观测/控制能力**。
-
-```text
-                               ┌────────────────────────────────┐
-                               │   MCS 后端 (Rust / Tokio)       │
-                               └──────────────┬─────────────────┘
-                                              │ 统一 IPC 协议 (UDS / Loopback JSON-RPC)
-                               ┌──────────────▼─────────────────┐
-                               │      mc-bridge 统一协议入口     │
-                               └──────────────┬─────────────────┘
-                                              │
-                       ┌──────────────────────┴──────────────────────┐
-                       │           bridge-common (核心跨端公共库)    │
-                       │   - 协议序列化 / 命令路由 / 环形采样缓冲区  │
-                       │   - Tick 监控抽象 / 内存指标 / 线程安全调度 │
-                       └──────┬──────────────┬──────────────┬────────┘
-                              ▼              ▼              ▼
-                       ┌─────────────┐┌─────────────┐┌─────────────┐
-                       │bridge-bukkit││bridge-neoforge│bridge-fabric│
-                       │ (Paper插件) ││(NeoForge模组)││(Fabric模组) │
-                       └─────────────┘└─────────────┘└─────────────┘
-```
-
-#### 1. 跨 Loader 代码复用架构 (Code Reuse Pattern)
-采用分层 Gradle 多项目模块化架构：
-- **`bridge-common`（公共核心层，纯 Java 编写，零平台依赖）**：
-  - 承载与 MCS 后端的**统一 IPC 通信引擎**（Unix Domain Socket 或本地 TCP 通道）；
-  - 统一数据契约的 JSON 编解码（`TelemetrySnapshot`, `CommandRequest`, `CommandResponse`）；
-  - 内存无锁环形采样器（无性能损耗采集最近 120 个 Tick 耗时曲线）；
-  - 抽象事件与服务接口（`ServerLifecycleListener`, `TickMonitor`, `DimensionAccessor`, `PlayerInspector`）。
-- **平台适配层（Platform Adapters）**：
-  - **`bridge-bukkit`**：编译为标准 Bukkit 插件（`.jar`），放入 `plugins/`，基于 Bukkit API 与 Paper 专有接口（若有）实现，服务于 Paper / Purpur / Spigot；
-  - **`bridge-neoforge`**：编译为 NeoForge 模组，放入 `mods/`，挂载在 NeoForge EventBus 上，服务于现代 NeoForge 生态；
-  - **`bridge-forge`**：编译为 Forge 模组，放入 `mods/`，挂载在 Forge EventBus 上，服务于 1.12.2 ~ 1.20.1 传统模组生态；
-  - **`bridge-fabric`**：编译为 Fabric 模组，放入 `mods/`，基于 Fabric Lifecycle Events 与轻量 Mixin 实现。
-
-#### 2. 版本兼容性抽象与防炸服保障 (Version Compatibility Guard)
-Minecraft 频繁的版本更迭会导致混淆映射（Mappings）与内部类名剧烈变动，为此设立三大兼容性铁律：
-1. **优先依赖公共官方 API**：
-   - 绝不直接依赖非稳定的私有混淆字段；
-   - 在 Bukkit 侧严格使用公共 Bukkit API，在 NeoForge/Fabric 侧严格基于 Loader 提供的稳定公共事件总线（ServerStarting, ServerStopping, ServerTickEvent）；
-2. **轻量版本适配层 (Version Shims)**：
-   - 针对不同 MC 版本（如 1.12.2 vs 1.20.4 vs 1.21）获取世界维度列表或玩家 Ping 延迟的语法差异，封装在极小的 `VersionShim` 接口中，每个大版本对应独立实现，主逻辑保持 100% 复用；
-3. **安全沙箱与主线程保护 (Thread Safety)**：
-   - 所有采集与网络 IPC 通信均在独立的守护线程运行，仅在需要访问游戏世界状态时通过 Loader 的调度器（如 `ServerTickEvent` 尾部）进行毫秒级快照读取，**绝对禁止阻塞游戏主线程**，保障 0 TPS 损耗。
-
-#### 3. 模组/插件的一键注入与交付逻辑 (Seamless Deployment)
-- **开箱即用（一键伴生）**：
-  - 当实例为 Paper / NeoForge / Forge / Fabric 且用户启用增强监控时，MCS 安装与启动器会自动从预构建的发行库中，将对应 Loader 版本的 `mc-bridge-{loader}.jar` 原子放置到实例的 `plugins/` 或 `mods/` 目录；
-  - 命名统一规范为 `.mcs_bridge_{loader}.jar`；
-- **状态自检与热握手**：
-  - 实例开机后，`mc-bridge` 会在 1 秒内通过 UDS 向 MCS 发送握手包（`HandshakeHello`）；
-  - MCS 收到握手后，自动将实例能力集标记为 `has_bridge: true`，前端瞬间点亮高保真监控大屏；若未安装，平滑降级为原版基础视图。
-
-
-#### 4. MCS 与 mc-bridge 统一 IPC 协议契约规范 (IPC Protocol Specification)
-MCS 后端（Rust）与位于 JVM 内部的 `mc-bridge` 之间统一通过 **实例私有 Unix Domain Socket (`.mcs/bridge.sock`)** 交换结构化数据帧。启动时 MCS 动态签发一次性握手密钥并注入环境变量 `MCS_BRIDGE_SECRET`。
-
-- **握手鉴权帧 (Handshake)**：
-  ```json
-  // Client (mc-bridge) -> Server (MCS)
-  {
-    "type": "hello",
-    "secret": "d8a1c9e...",
-    "loader": "NeoForge",
-    "loader_version": "20.4.167",
-    "mc_version": "1.20.4",
-    "bridge_version": "0.1.0"
-  }
-  ```
-- **遥测数据推送帧 (Telemetry Push，每 3 秒自动上报)**：
-  ```json
-  // Client (mc-bridge) -> Server (MCS)
-  {
-    "type": "telemetry",
-    "timestamp": 1716000000,
-    "tps": 20.0,
-    "mspt": 14.2,
-    "online_players": [
-      { "name": "Steve", "uuid": "...", "ping_ms": 28, "dimension": "minecraft:overworld" }
-    ],
-    "dimensions": [
-      { "id": "minecraft:overworld", "loaded_chunks": 441, "loaded_entities": 85 },
-      { "id": "twilightforest:twilight_forest", "loaded_chunks": 121, "loaded_entities": 34 }
-    ]
-  }
-  ```
-- **结构化控制请求与响应 (Command & Maintenance)**：
-  ```json
-  // Server (MCS) -> Client (mc-bridge)
-  { "id": "req_101", "type": "exec_command", "command": "whitelist add Alex" }
-
-  // Client (mc-bridge) -> Server (MCS)
-  { "id": "req_101", "type": "command_result", "success": true, "output": "Added Alex to the whitelist" }
-  ```
-- **安全维度卸载握手帧 (Dimension Reset Preparation)**：
-  当执行独立维度重置前，MCS 发送 `{ "type": "prepare_dimension_unload", "dimension_id": "twilightforest:twilight_forest" }`，`mc-bridge` 负责先在主线程将该维度的区块安全踢出内存并 flush 写盘，返回 ack 后 MCS 才执行物理文件清理，彻底规避文件被 JVM 锁死或内存脏写。
 ---
 
 ## 4. 实时管理与双向控制台架构 (Interactive Console & Control)
+
+> 除 4.5 后端补全外，本节 Web/UI/聊天描述为后续设计，不属于当前交付。
 
 ```text
   [Web Browser] ◄───(WebSocket: JSON Log Frame)───┐
@@ -437,7 +237,7 @@ MCS 后端（Rust）与位于 JVM 内部的 `mc-bridge` 之间统一通过 **实
 1. **流式分行解析**：
    通过 `tokio::io::BufReader::lines()` 异步非阻塞逐行消费子进程输出流。
 2. **三轨处理机制**：
-   - **第一轨（持久化落盘）**：保持原始输出直接写入实例目录下的 `logs/latest.log`（保留 MC 原生颜色代码与时间戳）；
+   - **第一轨（持久化边界）**：`logs/latest.log` 由 Minecraft/Log4j 自行维护，MCS 不覆盖或并发追加该文件。需要捕获 stdout/stderr 时使用独立的受限、轮转 MCS 文件，避免和游戏原生日志冲突；
    - **第二轨（内存环形缓冲区）**：维护定长 2,000 行的 `VecDeque<ConsoleLogLine>`，当新用户打开 Web 控制台时，秒级回放最近历史；
    - **第三轨（WebSocket 实时广播）**：基于 `tokio::sync::broadcast` 通道无锁分发给当前所有连接的 Web 客户端。
 3. **敏感凭据动态脱敏 (Sensitive Redaction)**：
@@ -455,7 +255,7 @@ MCS 后端（Rust）与位于 JVM 内部的 `mc-bridge` 之间统一通过 **实
   - 单实例每秒广播限制阈值（如单秒最多 200 行日志）；
   - 当检测到同一错误特征高频重现超过阈值时，自动开启合并抑制，向客户端下发汇总提示行：
     `[MCS LogGuard] Suppressed 1,420 rapid duplicate error lines in 1.0s...`
-  - 原始无损日志仍全量异步刷盘至 `logs/latest.log`，保障排查完整性的同时守护网络与前端 UI 稳定性；
+  - 游戏原生日志由 Minecraft 自行写入 `logs/latest.log`；MCS 捕获日志独立轮转并设磁盘上限，满载时显式报告截断，不能承诺无限无损落盘；
 - **前端虚拟滚动渲染 (Virtual Windowing)**：
   - Web 终端组件采用虚拟化渲染，固定只挂载当前视口对应的 50~80 个 DOM 节点，海量日志回放毫秒级丝滑无卡顿。
 
@@ -465,74 +265,20 @@ MCS 后端（Rust）与位于 JVM 内部的 `mc-bridge` 之间统一通过 **实
   - 服主在 Web 专属聊天框输入内容，桥接器自动以 `[Server / Admin] <Message>` 的原生广播格式下发给全服玩家。
 
 
-### 4.5 原生级指令 `/tab` 自动补全架构 (Brigadier Tab-Completion Engine)
+### 4.5 后端 Brigadier 补全（MVP，无前端）
 
-在传统网页管理面板中，控制台通常只能“黑框盲打”或仅能在前端生硬写死几条原版基础命令，一旦面对模组服（如 `/create`, `/ftbchunks`, `/execute in ...`）以及动态参数（在线玩家名、已注册维度、方块/物品ID）时便彻底失效。
+命令执行与补全均使用 **server console `CommandSourceStack`**，不是玩家位置、权限、维度或客户端上下文，不能承诺与玩家 Tab 100% 相同。按服务器线程调度解析和 suggestions，返回 `text`、每项 `start/end` 及可选 tooltip。
 
-为了在 Web 浏览器中**百分之百复刻 Minecraft 原生客户端按 Tab 补全的无缝体验**，MCS 构建了**基于 Brigadier 抽象语法树（AST）的动态双轨补全管线**。
+调用边界统一处理至多一个前导 `/`；wire 使用无 slash 的 canonical buffer，命令同样去除前导 slash 并拒绝换行/NUL。cursor、range 都是 **UTF-16 code units**，不是 UTF-8 字节或 Unicode scalar 数，须验证合法范围及 surrogate 边界。低层 `BridgeRuntime.complete` 拒绝带 slash 的 buffer；如上层接收原始输入，应先归一化并变换 cursor，应用结果时再映射回原始输入坐标。
 
-```text
-  [Web 控制台输入框] ────(按 Tab / 输入变化)────► [WebSocket Client]
-                                                      │
-                                                      ▼
-  [MCS 后端 Gateway] ◄───(JSON: tab_complete)─────────┘
-          │
-          ├──► (实例装载 mc-bridge 时) ──► 派发给 JVM 原生 Brigadier 引擎 ──► 100% 官方一致补全
-          │                                     │
-          │                                     ▼
-          │                            [返回 Suggestions 候选集]
-          │                            (包含 text / tooltip / range)
-          │                                     │
-          └──► (Vanilla 纯净无桥接时) ──► 降级为离线语法树 + 动态参数注入 ──────┘
-                                                │
-                                                ▼
-  [Web 前端像素浮层渲染] ◄───(WS: tab_suggestions)───┘
+校正示例：`/execute in twi` 长度 **15**；移除 `/` 后 `execute in twi` 长度 **14**，wire cursor=14，替换范围 **[11,14)**（`twi`）。原输入范围则为 [12,15)。暮色维度只有在实际注册时才可作为候选，不能凭文件夹名注入。
+
+```json
+{"type":"complete","id":2,"buffer":"execute in twi","cursor":14}
+{"type":"complete_result","id":2,"success":true,"suggestions":[{"text":"twilightforest:twilight_forest","start":11,"end":14,"tooltip":null}],"truncated":false}
 ```
 
-#### 1. 通道 A：装载 `mc-bridge` 时的原生级完全复刻 (100% Native Fidelity)
-- **底层原理**：
-  Minecraft 1.13+ 全面采用 Mojang 自研的 **Brigadier** 作为命令分发器，每个指令都是树状节点（字面量节点、实体参数、维度参数等）。游戏客户端在聊天框按 Tab 时，本质上也是向服务端请求获取 `Suggestions`。
-- **协议链路**：
-  1. 用户在 Web 控制台输入 `/execute in twi` 并按下 `Tab`；
-  2. 前端通过 WebSocket 向 MCS 发送补全请求帧：
-     ```json
-     { "type": "tab_complete", "buffer": "/execute in twi", "cursor": 18 }
-     ```
-  3. MCS 通过 UDS 发送给 `mc-bridge`，桥接器直接调用服务端主线程的 `CommandDispatcher`：
-     ```java
-     ParseResults<CommandSourceStack> parse = dispatcher.parse(buffer, server.createCommandSourceStack());
-     CompletableFuture<Suggestions> suggestions = dispatcher.getCompletionSuggestions(parse, cursor);
-     ```
-  4. 几毫秒内即可得到官方引擎计算出的 `Suggestions`，原样序列化回传给前端：
-     ```json
-     {
-       "type": "tab_suggestions",
-       "range": { "start": 12, "end": 18 },
-       "suggestions": [
-         { "text": "twilightforest:twilight_forest", "tooltip": "暮色森林自定义维度" }
-       ]
-     }
-     ```
-- **核心体验优势**：
-  - **动态感知全模组**：无论是原版还是任何第三方模组添加的指令、子参数、实体选择器（`@a`, `@p[distance=..5]`），补全结果与你在游戏客户端中按 Tab **逐字逐句完全一致**！
-  - **动态参数补全**：实时感知当前在线玩家名、当前加载的全部维度 ID、当前安装的模组物品 ID。
-
-#### 2. 通道 B：Vanilla 纯净原版无桥接时的智能降级补全
-- 原版服务端未安装 `mc-bridge` 时，MCS 采用**离线语法树 + 运行时动态探测**：
-  - **离线语法树**：MCS 后台内置对应 MC 版本的原版 Brigadier 命令定义清单，覆盖原版全量基础命令与子参数；
-  - **动态参数注入**：将已通过 `/list` 采集的在线玩家名注入到 `<targets>` 节点，将通过 `WorldManager` 扫描到的已知维度注入到 `<dimension>` 节点；
-  - 同样保证原版服拥有极高的补全可用度。
-
-#### 3. Web 前端像素风浮层与键盘交互高保真复刻
-- **视觉风格**：严格采用 Minecraft 原生深灰色半透明、像素描边样式浮层，跟随输入框光标动态定位；
-- **双行提示排版**：
-  - 候选列表项（左侧显示命令补全词，右侧显示黄色方括号参数说明，如 `<targets> [location]`）；
-  - 若有官方悬浮提示，在浮层下方显示原生的详细 Tooltip 文本；
-- **全套快捷键操作**：
-  - `Tab` / `Shift+Tab`：在候选列表中循环正向/逆向高亮下一个词；
-  - `↑` / `↓` 方向键：直接上下导航选择候选项；
-  - `Enter`（有补全时）：确认上屏补全（光标自动后移一位并补全空格），不立即发送执行命令；再次按下 `Enter` 才是发送执行；
-  - `Esc`：关闭补全候选浮层。
+RCON/stdin 无原生补全；Vanilla 离线语法树和任何 Web UI 都不在本 MVP。
 
 ---
 
@@ -554,6 +300,8 @@ MCS 后端（Rust）与位于 JVM 内部的 `mc-bridge` 之间统一通过 **实
 ```
 
 ### 5.1 监控指标定义
+
+> 下方 Rust 结构是后续示意模型，不是当前 IPC schema。实现时缺失字段必须用 Option/unknown 表达，并附来源与 stale 标记，禁止将未知值默认为 0。
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,24 +346,25 @@ pub struct InstanceMetricsSnapshot {
   可配置项 `auto_restart_on_crash: bool`。为防止无限循环崩溃，设立**熔断器规则**：若 5 分钟内连续崩溃超过 3 次，停止自动拉起，保持 `CRASHED` 状态并推送故障诊断报告。
 
 
-### 5.4 进程退出码 (Exit Codes) 诊断矩阵
-当子进程退出时，看门狗通过退出码快速定性事故级别：
+### 5.4 进程退出与诊断证据
 
-| 退出码 | 信号/含义 | 事故归因分析 | 实例最终状态 |
-| :--- | :--- | :--- | :--- |
-| **0** | `SUCCESS` | 正常执行 `/stop` 关机完成 | `STOPPED` |
-| **130** | `SIGINT (128+2)` | 收到键盘 Ctrl+C 信号平滑退出 | `STOPPED` |
-| **143** | `SIGTERM (128+15)` | 收到系统优雅终止信号停机 | `STOPPED` |
-| **137** | `SIGKILL (128+9)` | **Linux OOM Killer 强杀**（常驻物理内存超出宿主机极限或容器限制） | `CRASHED` (高亮提示 OOM 杀进程) |
-| **1** | `GENERAL_ERROR` | 模组依赖缺失、配置语法严重错误、Java 主版本不匹配 | `CRASHED` (触发诊断器解析最新日志) |
-| **2** | `INVALID_ARGS` | 命令行参数格式不合法（如 Loader 参数缺失、非法 flag） | `CRASHED` (提示检查启动参数) |
-| **139** | `SIGSEGV (128+11)`| JVM 发生底层段错误/JNI Native 崩溃（如底层图形库/加速模组冲突） | `CRASHED` (提示检查 hs_err_pid 日志) |
+Unix 直接等待子进程时使用 `ExitStatusExt::signal()` 识别终止信号，`status.code()` 在信号退出时通常为 `None`。`128+signal` 是 shell/容器包装层常用约定，不是 Rust 直接子进程的固有退出码。
+
+| 证据 | 解释与处理 |
+| :--- | :--- |
+| code=0 | 进程正常退出；结合是否请求 stop 记录原因 |
+| code=1/2 | 一般失败/可能参数错误，须结合日志，不凭数字断言根因 |
+| signal=SIGINT/SIGTERM | 结合管理器停机意图判断预期终止；不能证明世界已完整保存 |
+| signal=SIGKILL | 强杀，可能来自管理员、超时升级、容器或 OOM；**不是 OOM 证据** |
+| signal=SIGSEGV | native 崩溃线索，检查 `hs_err_pid` 与系统证据 |
+
+只有 cgroup `memory.events` 的 oom_kill 增量、内核事件等关联证据才支持 OOM-kill 归因；缺少证据标 unknown。JVM `OutOfMemoryError` 与内核 OOM kill 是不同事件。
 
 ### 5.5 网络层在线嗅探探针 (Minecraft SLP Probe)
 除了内部进程和 UDS 遥测，MCS 定期通过本地 TCP 对 `server-port` 发起一次轻量级 **Minecraft Server List Ping (SLP 原生协议握手)**：
 - 发送原版 `0x00` 握手与 `0x00` 状态请求包；
 - 提取返回的原版 JSON 状态：当前 MOTD、真实在线/最大人数、协议版本与游戏服务器往返响应延迟（Ping RTT）；
-- **公网可达性确证**：只有当 SLP 探针成功握手且进程存活时，系统才正式点亮前端的“网络已就绪 (Connectable)”绿灯。
+- **本地可用性限定**：本机 SLP 成功仅证明该探测地址可响应，不能证明公网防火墙、NAT、端口映射或 DNS 正确。公网可达需独立外部探测，本 MVP 不宣称已验证公网可达。
 
 ---
 
@@ -635,7 +384,7 @@ pub struct InstanceMetricsSnapshot {
     │                                          │ (在 10s 内退出)
     │ (仍未退出)                                ▼
     ▼                                      [清理退出成功]
-(第三阶段: 强制销毁) ──► 发送 SIGKILL (kill -9)  ──► 强制销毁僵尸进程
+(第三阶段: 强制销毁) ──► 发送 SIGKILL (kill -9)  ──► 等待并回收子进程（无法保证存盘）
 ```
 
 ---
@@ -689,9 +438,11 @@ pub struct DiagnosticReport {
 
 ## 8. RESTful & WebSocket API 接口规范
 
+> 本节为后续接口草案，当前交付是后端 Rust API，无前端；路由注册与鉴权需另行实现和测试。
+
 所有运行时接口统一定义在 `/api/instances/{id}/runtime/`：
 
-### 7.1 生命周期控制端点
+### 8.1 生命周期控制端点
 - **`POST /api/instances/{id}/runtime/start`**
   - **行为**：自动先执行 `PreflightChecker` 预飞自检。若有阻断性 Failed（如端口冲突/未同意 EULA），直接拒绝并返回 400 与检查项；通过后拉起进程切换为 `Starting`。
 - **`POST /api/instances/{id}/runtime/stop`**
@@ -701,14 +452,14 @@ pub struct DiagnosticReport {
 - **`POST /api/instances/{id}/runtime/kill`**
   - **行为**：紧急情况强制发送 SIGKILL。
 
-### 7.2 控制台与命令端点
+### 8.2 控制台与命令端点
 - **`POST /api/instances/{id}/runtime/command`**
   - **请求体**：`{ "command": "op Steve" }`
   - **响应**：`{ "success": true, "timestamp": 1716000000 }`
 - **`GET /api/instances/{id}/runtime/logs/tail?lines=500`**
   - **响应**：返回内存环形缓冲区中最新的 500 行日志文本。
 
-### 7.3 WebSocket 实时双工信道
+### 8.3 WebSocket 实时双工信道
 - **`WS /api/instances/{id}/runtime/ws`**
   - **协议消息帧设计**：
     ```json
@@ -749,15 +500,6 @@ pub struct DiagnosticReport {
   - **响应**：返回经知识库分析后的 `DiagnosticReport` 结构（含归因分类、定位文件、解决指引、罪魁祸首模组与日志关键段落）。
 
 
-### 8.5 指令自动补全端点 (Tab Completion)
-- **`GET /api/instances/{id}/runtime/command/tab-complete?buffer={buffer}&cursor={cursor}`**
-  - **响应**：
-    ```json
-    {
-      "range": { "start": 12, "end": 18 },
-      "suggestions": [
-        { "text": "twilightforest:twilight_forest", "tooltip": "暮色森林自定义维度" },
-        { "text": "minecraft:the_nether", "tooltip": "下界" }
-      ]
-    }
-    ```
+### 8.5 指令自动补全边界
+
+MVP 暴露后端 Rust command/complete API，具体签名与 wire 示例见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。本节以前的 REST/WS 端点是后续接口草案，不宣称已注册或已有前端。补全范围采用 canonical UTF-16 [start,end)，不是旧示例的 12..18。

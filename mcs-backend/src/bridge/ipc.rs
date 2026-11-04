@@ -1,0 +1,1210 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fmt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
+
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+#[derive(Clone, Debug)]
+pub struct BridgeIdentity {
+    pub run_id: String,
+    /// Exact NeoForge version expected from this run.
+    pub loader_version: String,
+    /// Exact Minecraft and bridge versions from the selected artifact manifest/receipt.
+    pub mc_version: String,
+    pub bridge_version: String,
+}
+#[derive(Clone, Debug)]
+pub struct BridgeConfig {
+    pub identity: BridgeIdentity,
+    /// Manager resolves and secures this root, then chooses a per-run socket.
+    pub runtime_root: PathBuf,
+    pub handshake_timeout: Duration,
+    /// Maximum time without a complete connected frame (also bounds slow framing).
+    pub frame_timeout: Duration,
+    pub ready_timeout: Duration,
+    pub request_timeout: Duration,
+    pub write_timeout: Duration,
+    pub telemetry_stale_after: Duration,
+    /// Requested Java sampling interval, advertised in hello_ack.
+    pub telemetry_interval: Duration,
+    pub max_frame_bytes: usize,
+    pub queue_capacity: usize,
+    pub max_pending: usize,
+}
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            identity: BridgeIdentity {
+                run_id: String::new(),
+                loader_version: String::new(),
+                mc_version: String::new(),
+                bridge_version: String::new(),
+            },
+            runtime_root: PathBuf::from("/data/srv/mcs/data/bridge-runtime"),
+            handshake_timeout: Duration::from_secs(5),
+            frame_timeout: Duration::from_secs(30),
+            ready_timeout: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(5),
+            telemetry_stale_after: Duration::from_secs(15),
+            telemetry_interval: Duration::from_secs(1),
+            max_frame_bytes: MAX_FRAME_BYTES,
+            queue_capacity: 64,
+            max_pending: 128,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+/// Local IPC session metadata only; this is not peer authentication.
+pub struct BridgeSession {
+    pub socket_path: PathBuf,
+    pub run_id: String,
+}
+impl BridgeSession {
+    /// Environment for the local bridge; contains no authentication credential.
+    pub fn env_vars(&self) -> [(std::ffi::OsString, std::ffi::OsString); 2] {
+        [
+            (
+                "MCS_BRIDGE_SOCKET".into(),
+                self.socket_path.as_os_str().to_owned(),
+            ),
+            ("MCS_BRIDGE_RUN_ID".into(), self.run_id.clone().into()),
+        ]
+    }
+}
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum BridgeError {
+    #[error("bridge I/O failure: {0}")]
+    Io(String),
+    #[error("invalid bridge configuration or request")]
+    InvalidInput,
+    #[error("bridge run identity mismatch")]
+    IdentityMismatch,
+    #[error("invalid bridge protocol frame")]
+    Protocol,
+    #[error("bridge frame exceeds configured limit")]
+    FrameTooLarge,
+    #[error("bridge operation timed out")]
+    Timeout,
+    #[error("bridge disconnected")]
+    Disconnected,
+    #[error("bridge is closed")]
+    Closed,
+    #[error("bridge request queue is full")]
+    Busy,
+    #[error("bridge rejected the request")]
+    RemoteRejected,
+}
+impl From<std::io::Error> for BridgeError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CommandResult {
+    pub success: bool,
+    pub output: Vec<String>,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    pub result: Option<i32>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Suggestion {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompletionResult {
+    /// Required in protocol replies; false is surfaced as RemoteRejected.
+    pub success: bool,
+    pub suggestions: Vec<Suggestion>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub data: Value,
+    /// Monotonic receipt instant of the last distinct sample timestamp.
+    /// Re-sending a cached sample does not refresh this instant.
+    pub received_at: Instant,
+    /// Latest transport receipt, including repeated cached samples.
+    pub transport_received_at: Instant,
+    pub stale: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Waiting,
+    Ready,
+    Closed,
+}
+struct Pending {
+    kind: &'static str,
+    tx: oneshot::Sender<Result<Value, BridgeError>>,
+}
+struct State {
+    generation: u64,
+    next_id: u64,
+    sender: Option<mpsc::Sender<Value>>,
+    pending: HashMap<u64, Pending>,
+    telemetry: Option<TelemetrySnapshot>,
+}
+pub struct BridgeRuntime {
+    config: BridgeConfig,
+    session: BridgeSession,
+    state: Arc<Mutex<State>>,
+    status: watch::Sender<Status>,
+    shutdown: watch::Sender<bool>,
+    socket_inode: (u64, u64),
+}
+impl fmt::Debug for BridgeRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BridgeRuntime")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+impl BridgeRuntime {
+    /// Binds a fresh socket; never removes an existing filesystem entry. The parent
+    /// directory must be owned by the manager and inaccessible to other users.
+    pub async fn bind(
+        path: impl AsRef<Path>,
+        config: BridgeConfig,
+    ) -> Result<Arc<Self>, BridgeError> {
+        if config.identity.run_id.is_empty()
+            || config.identity.loader_version.is_empty()
+            || config.identity.mc_version.is_empty()
+            || config.identity.bridge_version.is_empty()
+            || config.max_frame_bytes == 0
+            || config.max_frame_bytes > MAX_FRAME_BYTES
+            || config.queue_capacity == 0
+            || config.queue_capacity > 4096
+            || config.max_pending == 0
+            || config.max_pending > 4096
+            || [
+                config.handshake_timeout,
+                config.frame_timeout,
+                config.ready_timeout,
+                config.request_timeout,
+                config.write_timeout,
+                config.telemetry_stale_after,
+                config.telemetry_interval,
+            ]
+            .iter()
+            .any(|d| d.is_zero() || *d > Duration::from_secs(86400))
+        {
+            return Err(BridgeError::InvalidInput);
+        }
+        let listener = UnixListener::bind(path.as_ref())?;
+        let meta = std::fs::symlink_metadata(path.as_ref())?;
+        if let Err(e) =
+            std::fs::set_permissions(path.as_ref(), std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(path.as_ref());
+            return Err(e.into());
+        }
+        let (status, _) = watch::channel(Status::Waiting);
+        let (shutdown, rx) = watch::channel(false);
+        let runtime = Arc::new(Self {
+            session: BridgeSession {
+                socket_path: path.as_ref().to_owned(),
+                run_id: config.identity.run_id.clone(),
+            },
+            config,
+            state: Arc::new(Mutex::new(State {
+                generation: 0,
+                next_id: 1,
+                sender: None,
+                pending: HashMap::new(),
+                telemetry: None,
+            })),
+            status,
+            shutdown,
+            socket_inode: (meta.dev(), meta.ino()),
+        });
+        tokio::spawn(serve(Arc::downgrade(&runtime), listener, rx));
+        Ok(runtime)
+    }
+    pub fn session(&self) -> &BridgeSession {
+        &self.session
+    }
+    pub async fn wait_ready(&self) -> Result<(), BridgeError> {
+        let mut status = self.status.subscribe();
+        timeout(self.config.ready_timeout, async {
+            loop {
+                let current = *status.borrow_and_update();
+                match current {
+                    Status::Ready => return Ok(()),
+                    Status::Closed => return Err(BridgeError::Closed),
+                    Status::Waiting => {}
+                }
+                status.changed().await.map_err(|_| BridgeError::Closed)?;
+            }
+        })
+        .await
+        .map_err(|_| BridgeError::Timeout)?
+    }
+    /// A timeout does not imply a command already sent to Java was cancelled.
+    pub async fn command(&self, command: impl Into<String>) -> Result<CommandResult, BridgeError> {
+        let command = command.into();
+        if command.contains(['\r', '\n', '\0']) {
+            return Err(BridgeError::InvalidInput);
+        }
+        let value = self
+            .request(
+                "command_result",
+                json!({"type":"command", "command": command}),
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|_| BridgeError::Protocol)
+    }
+    /// Cursor and returned ranges are UTF-16 code units, as used by Brigadier.
+    pub async fn complete(
+        &self,
+        buffer: impl Into<String>,
+        cursor: usize,
+    ) -> Result<CompletionResult, BridgeError> {
+        let buffer = buffer.into();
+        let boundaries = utf16_boundaries(&buffer);
+        if buffer.starts_with('/') || !boundaries.get(cursor).copied().unwrap_or(false) {
+            return Err(BridgeError::InvalidInput);
+        }
+        let value = self
+            .request(
+                "complete_result",
+                json!({"type":"complete", "buffer": &buffer,"cursor":cursor}),
+            )
+            .await?;
+        let result: CompletionResult =
+            serde_json::from_value(value).map_err(|_| BridgeError::Protocol)?;
+        if !result.success {
+            return Err(BridgeError::RemoteRejected);
+        }
+        if result.suggestions.iter().any(|suggestion| {
+            suggestion.start > suggestion.end
+                || !boundaries.get(suggestion.start).copied().unwrap_or(false)
+                || !boundaries.get(suggestion.end).copied().unwrap_or(false)
+        }) {
+            return Err(BridgeError::Protocol);
+        }
+        Ok(result)
+    }
+    async fn request(&self, kind: &'static str, mut value: Value) -> Result<Value, BridgeError> {
+        let (tx, rx) = oneshot::channel();
+        let id;
+        {
+            let mut state = self.state.lock().unwrap();
+            if *self.status.borrow() == Status::Closed {
+                return Err(BridgeError::Closed);
+            }
+            let sender = state.sender.clone().ok_or(BridgeError::Disconnected)?;
+            if state.pending.len() >= self.config.max_pending {
+                return Err(BridgeError::Busy);
+            }
+            id = state.next_id;
+            state.next_id = state.next_id.checked_add(1).ok_or(BridgeError::Closed)?;
+            value["id"] = json!(id);
+            if serde_json::to_vec(&value)
+                .map_err(|_| BridgeError::Protocol)?
+                .len()
+                + 1
+                > self.config.max_frame_bytes
+            {
+                return Err(BridgeError::FrameTooLarge);
+            }
+            state.pending.insert(id, Pending { kind, tx });
+            if let Err(e) = sender.try_send(value) {
+                state.pending.remove(&id);
+                return Err(match e {
+                    mpsc::error::TrySendError::Full(_) => BridgeError::Busy,
+                    _ => BridgeError::Disconnected,
+                });
+            }
+        }
+        let _guard = PendingGuard { runtime: self, id };
+        timeout(self.config.request_timeout, rx)
+            .await
+            .map_err(|_| BridgeError::Timeout)?
+            .map_err(|_| BridgeError::Disconnected)?
+    }
+    pub fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+        let state = self.state.lock().unwrap();
+        state.telemetry.clone().map(|mut t| {
+            t.stale = state.sender.is_none()
+                || t.received_at.elapsed() > self.config.telemetry_stale_after;
+            t
+        })
+    }
+    pub async fn close(&self) {
+        self.shutdown.send_replace(true);
+        self.status.send_replace(Status::Closed);
+        self.disconnect();
+        self.unlink();
+    }
+    fn disconnect(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.sender = None;
+        for (_, pending) in state.pending.drain() {
+            let _ = pending.tx.send(Err(BridgeError::Disconnected));
+        }
+        if *self.status.borrow() != Status::Closed {
+            self.status.send_replace(Status::Waiting);
+        }
+    }
+    fn unlink(&self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.session.socket_path) {
+            if (meta.dev(), meta.ino()) == self.socket_inode {
+                let _ = std::fs::remove_file(&self.session.socket_path);
+            }
+        }
+    }
+}
+impl Drop for BridgeRuntime {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+        self.unlink();
+    }
+}
+struct PendingGuard<'a> {
+    runtime: &'a BridgeRuntime,
+    id: u64,
+}
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.state.lock().unwrap().pending.remove(&self.id);
+    }
+}
+
+async fn frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    max: usize,
+) -> Result<Value, BridgeError> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Err(BridgeError::Disconnected);
+        }
+        let count = available
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(available.len(), |i| i + 1);
+        if bytes.len() + count > max {
+            return Err(BridgeError::FrameTooLarge);
+        }
+        let done = available[count - 1] == b'\n';
+        bytes.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if done {
+            let result = serde_json::from_slice(bytes).map_err(|_| BridgeError::Protocol);
+            bytes.clear();
+            return result;
+        }
+    }
+}
+async fn send<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: Value,
+    config: &BridgeConfig,
+) -> Result<(), BridgeError> {
+    let mut bytes = serde_json::to_vec(&value).map_err(|_| BridgeError::Protocol)?;
+    bytes.push(b'\n');
+    if bytes.len() > config.max_frame_bytes {
+        return Err(BridgeError::FrameTooLarge);
+    }
+    timeout(config.write_timeout, writer.write_all(&bytes))
+        .await
+        .map_err(|_| BridgeError::Timeout)??;
+    Ok(())
+}
+#[derive(Deserialize)]
+struct Hello {
+    #[serde(rename = "type")]
+    kind: String,
+    protocol: u32,
+    run_id: String,
+    mc_version: String,
+    loader: String,
+    loader_version: String,
+    bridge_version: String,
+    capabilities: Vec<String>,
+}
+// Actor state never owns a runtime handle, so dropping the last external Arc
+// cancels even a connected session and removes the socket.
+struct ConnectionContext {
+    config: BridgeConfig,
+    session: BridgeSession,
+    state: Arc<Mutex<State>>,
+    status: watch::Sender<Status>,
+}
+/// Checks local session consistency, not peer authentication.
+fn validate_hello(value: Value, runtime: &ConnectionContext) -> Result<(), BridgeError> {
+    let hello: Hello = serde_json::from_value(value).map_err(|_| BridgeError::Protocol)?;
+    if hello.run_id != runtime.config.identity.run_id {
+        return Err(BridgeError::IdentityMismatch);
+    }
+    if hello.kind != "hello"
+        || hello.protocol != 1
+        || hello.mc_version != runtime.config.identity.mc_version
+        || hello.loader != "neoforge"
+        || hello.loader_version != runtime.config.identity.loader_version
+        || hello.bridge_version != runtime.config.identity.bridge_version
+    {
+        return Err(BridgeError::Protocol);
+    }
+    if ["command", "complete", "telemetry"].iter().any(|required| {
+        !hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == required)
+    }) {
+        return Err(BridgeError::Protocol);
+    }
+    Ok(())
+}
+async fn serve(
+    runtime: Weak<BridgeRuntime>,
+    listener: UnixListener,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! { biased; _ = shutdown.changed() => break, accepted = listener.accept() => accepted };
+        let Ok((stream, _)) = accepted else { break };
+        let Some(handle) = runtime.upgrade() else {
+            break;
+        };
+        let context = ConnectionContext {
+            config: handle.config.clone(),
+            session: handle.session.clone(),
+            state: handle.state.clone(),
+            status: handle.status.clone(),
+        };
+        drop(handle);
+        tokio::select! { biased; _ = shutdown.changed() => {}, _ = connection(&context, stream) => {} }
+        if let Some(handle) = runtime.upgrade() {
+            handle.disconnect();
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+    }
+}
+async fn connection(runtime: &ConnectionContext, stream: UnixStream) -> Result<(), BridgeError> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let mut bytes = Vec::new();
+    let hello = timeout(
+        runtime.config.handshake_timeout,
+        frame(&mut reader, &mut bytes, runtime.config.max_frame_bytes),
+    )
+    .await
+    .map_err(|_| BridgeError::Timeout)??;
+    validate_hello(hello, runtime)?;
+    send(&mut write, json!({"type":"hello_ack","protocol":1,"run_id":runtime.session.run_id,"telemetry_interval_ms":runtime.config.telemetry_interval.as_millis() as u64}), &runtime.config).await?;
+    let (tx, mut rx) = mpsc::channel(runtime.config.queue_capacity);
+    {
+        let mut state = runtime.state.lock().unwrap();
+        if *runtime.status.borrow() == Status::Closed {
+            return Err(BridgeError::Closed);
+        }
+        state.generation += 1;
+        state.sender = Some(tx);
+        // A reconnect must not make telemetry from an earlier connection look fresh.
+        state.telemetry = None;
+        runtime.status.send_replace(Status::Ready);
+    }
+    let mut frame_deadline = tokio::time::Instant::now() + runtime.config.frame_timeout;
+    loop {
+        tokio::select! {
+            outgoing = rx.recv() => { let Some(value) = outgoing else { return Err(BridgeError::Disconnected) }; send(&mut write, value, &runtime.config).await?; }
+            incoming = tokio::time::timeout_at(frame_deadline, frame(&mut reader, &mut bytes, runtime.config.max_frame_bytes)) => {
+                let value = incoming.map_err(|_| BridgeError::Timeout)??;
+                frame_deadline = tokio::time::Instant::now() + runtime.config.frame_timeout;
+                let kind = value.get("type").and_then(Value::as_str).ok_or(BridgeError::Protocol)?;
+                let mut state = runtime.state.lock().unwrap();
+                if kind == "telemetry" {
+                    let now = Instant::now();
+                    // Java may keep sending a cached snapshot while the tick thread is
+                    // hung. Marker equality, not wall-clock age/order, identifies repeats:
+                    // a backward clock adjustment still produces a distinct fresh sample.
+                    let received_at = state.telemetry.as_ref().filter(|previous| {
+                        match (previous.data.get("timestamp"), value.get("timestamp")) {
+                            (Some(old), Some(new)) => old == new,
+                            // Compatibility for timestamp-less mock/legacy snapshots:
+                            // identical payloads must not masquerade as fresh samples.
+                            (None, None) => previous.data == value,
+                            _ => false,
+                        }
+                    }).map_or(now, |previous| previous.received_at);
+                    state.telemetry = Some(TelemetrySnapshot { data: value, received_at, transport_received_at: now, stale: false });
+                }
+                else if kind == "command_result" || kind == "complete_result" || kind == "suggestions" {
+                    let id = value.get("id").and_then(Value::as_u64).ok_or(BridgeError::Protocol)?;
+                    if let Some(pending) = state.pending.remove(&id) { let result = if kind == pending.kind || (pending.kind == "complete_result" && kind == "suggestions") { Ok(value) } else { Err(BridgeError::Protocol) }; let _ = pending.tx.send(result); }
+                    // Unknown IDs are late/cancelled replies, never replies to a newer request.
+                } else { return Err(BridgeError::Protocol); }
+            }
+        }
+    }
+}
+
+pub const BRIDGE_CONFIG_NAMESPACE: &str = "bridge";
+impl BridgeConfig {
+    pub fn schema() -> Vec<crate::config::ConfigFieldDef> {
+        use crate::config::{ConfigFieldDef, ConfigFieldType, ConfigValue};
+        let mut fields: Vec<ConfigFieldDef> = [
+            ("handshake_timeout_ms", 5000, 1, 300000),
+            ("ready_timeout_ms", 60000, 1, 3600000),
+            ("request_timeout_ms", 10000, 1, 300000),
+            ("write_timeout_ms", 5000, 1, 300000),
+            ("telemetry_stale_after_ms", 15000, 1, 3600000),
+            ("frame_timeout_ms", 30000, 1, 3600000),
+            ("telemetry_interval_ms", 1000, 50, 300000),
+            (
+                "max_frame_bytes",
+                MAX_FRAME_BYTES as i64,
+                1,
+                MAX_FRAME_BYTES as i64,
+            ),
+            ("queue_capacity", 64, 1, 4096),
+            ("max_pending", 128, 1, 4096),
+        ]
+        .into_iter()
+        .map(|(key, default, min, max)| ConfigFieldDef {
+            key: key.into(),
+            label: key.into(),
+            description: "Applied to new bridge runs; time values are milliseconds.".into(),
+            field_type: ConfigFieldType::Integer {
+                min: Some(min),
+                max: Some(max),
+            },
+            default_value: ConfigValue::Integer(default),
+            requires_restart: false,
+            group: "Bridge IPC".into(),
+        })
+        .collect();
+        fields.push(ConfigFieldDef {
+            key: "runtime_root".into(),
+            label: "Runtime socket root".into(),
+            description:
+                "Private manager-owned directory for per-run Unix sockets; applied to new runs."
+                    .into(),
+            field_type: ConfigFieldType::Path,
+            default_value: ConfigValue::String("/data/srv/mcs/data/bridge-runtime".into()),
+            requires_restart: false,
+            group: "Bridge IPC".into(),
+        });
+        fields
+    }
+    pub async fn register_schema(
+        store: &dyn crate::config::ConfigStore,
+    ) -> Result<(), crate::config::ConfigError> {
+        store
+            .register_schema(BRIDGE_CONFIG_NAMESPACE, Self::schema())
+            .await
+    }
+    /// Call register_schema first. Invalid/unregistered settings fail closed.
+    pub async fn from_store(
+        store: &dyn crate::config::ConfigStore,
+        identity: BridgeIdentity,
+    ) -> Result<Self, crate::config::ConfigError> {
+        use crate::config::ConfigError;
+        let mut values = HashMap::new();
+        let mut runtime_root = PathBuf::new();
+        for field in Self::schema() {
+            let value = store.get(BRIDGE_CONFIG_NAMESPACE, &field.key).await?;
+            crate::config::validate_field_value(&field, &value)?;
+            if field.key == "runtime_root" {
+                let path = value
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                    .ok_or_else(|| ConfigError::ValidationError {
+                        key: field.key.clone(),
+                        reason: "expected nonempty runtime directory path".into(),
+                    })?;
+                runtime_root = PathBuf::from(path);
+                continue;
+            }
+            let number = value.as_u64().ok_or_else(|| ConfigError::ValidationError {
+                key: field.key.clone(),
+                reason: "expected positive integer".into(),
+            })?;
+            values.insert(field.key, number);
+        }
+        let duration = |key: &str| Duration::from_millis(values[key]);
+        Ok(Self {
+            identity,
+            runtime_root,
+            handshake_timeout: duration("handshake_timeout_ms"),
+            frame_timeout: duration("frame_timeout_ms"),
+            ready_timeout: duration("ready_timeout_ms"),
+            request_timeout: duration("request_timeout_ms"),
+            write_timeout: duration("write_timeout_ms"),
+            telemetry_stale_after: duration("telemetry_stale_after_ms"),
+            telemetry_interval: duration("telemetry_interval_ms"),
+            max_frame_bytes: values["max_frame_bytes"] as usize,
+            queue_capacity: values["queue_capacity"] as usize,
+            max_pending: values["max_pending"] as usize,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+    type Peer = (BufReader<OwnedReadHalf>, OwnedWriteHalf);
+    async fn setup() -> (tempfile::TempDir, Arc<BridgeRuntime>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = BridgeConfig {
+            identity: BridgeIdentity {
+                run_id: "run-7".into(),
+                loader_version: "20.4.237".into(),
+                mc_version: "1.20.4".into(),
+                bridge_version: "0.1.0".into(),
+            },
+            request_timeout: Duration::from_millis(150),
+            ready_timeout: Duration::from_millis(250),
+            telemetry_stale_after: Duration::from_millis(20),
+            handshake_timeout: Duration::from_millis(50),
+            ..BridgeConfig::default()
+        };
+        let runtime = BridgeRuntime::bind(dir.path().join("bridge.sock"), config)
+            .await
+            .unwrap();
+        (dir, runtime)
+    }
+    fn hello(runtime: &BridgeRuntime) -> Value {
+        json!({"type":"hello","protocol":1,"run_id":runtime.config.identity.run_id,"mc_version":runtime.config.identity.mc_version,"loader":"neoforge","loader_version":runtime.config.identity.loader_version,"bridge_version":runtime.config.identity.bridge_version,"capabilities":["command","complete","telemetry"]})
+    }
+    async fn read(peer: &mut Peer) -> Value {
+        timeout(
+            Duration::from_secs(2),
+            frame(&mut peer.0, &mut Vec::new(), MAX_FRAME_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+    async fn connect(runtime: &BridgeRuntime) -> Peer {
+        let stream = UnixStream::connect(&runtime.session.socket_path)
+            .await
+            .unwrap();
+        let (r, w) = stream.into_split();
+        let mut peer = (BufReader::new(r), w);
+        send(&mut peer.1, hello(runtime), &runtime.config)
+            .await
+            .unwrap();
+        assert_eq!(read(&mut peer).await["type"], "hello_ack");
+        runtime.wait_ready().await.unwrap();
+        peer
+    }
+    async fn eventually(mut predicate: impl FnMut() -> bool) {
+        timeout(Duration::from_secs(2), async {
+            while !predicate() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn hello_identity_and_malformed_frames() {
+        let (_dir, runtime) = setup().await;
+        for field in ["run_id", "mc_version", "loader_version", "bridge_version"] {
+            let mut value = hello(&runtime);
+            value[field] = json!("incorrect");
+            let stream = UnixStream::connect(&runtime.session.socket_path)
+                .await
+                .unwrap();
+            let (r, mut w) = stream.into_split();
+            send(&mut w, value, &runtime.config).await.unwrap();
+            assert!(
+                frame(&mut BufReader::new(r), &mut Vec::new(), MAX_FRAME_BYTES)
+                    .await
+                    .is_err()
+            );
+        }
+        let mut stream = UnixStream::connect(&runtime.session.socket_path)
+            .await
+            .unwrap();
+        stream.write_all(b"not-json\n").await.unwrap();
+        assert!(frame(
+            &mut BufReader::new(stream),
+            &mut Vec::new(),
+            MAX_FRAME_BYTES
+        )
+        .await
+        .is_err());
+        let _peer = connect(&runtime).await;
+        runtime.close().await;
+    }
+    #[tokio::test]
+    async fn correlated_requests_utf16_and_late_response() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        let rt = runtime.clone();
+        let old = tokio::spawn(async move { rt.command("say old").await });
+        let first = read(&mut peer).await;
+        assert!(matches!(old.await.unwrap(), Err(BridgeError::Timeout)));
+        let rt = runtime.clone();
+        let new = tokio::spawn(async move { rt.command("say new").await });
+        let second = read(&mut peer).await;
+        assert_ne!(first["id"], second["id"]);
+        send(
+            &mut peer.1,
+            json!({"id": first["id"],"type":"command_result","success":true,"output":["old"]}),
+            &runtime.config,
+        )
+        .await
+        .unwrap();
+        send(
+            &mut peer.1,
+            json!({"id": second["id"],"type":"command_result","success":true,"output":["new"]}),
+            &runtime.config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(new.await.unwrap().unwrap().output, ["new"]);
+        let rt = runtime.clone();
+        let complete = tokio::spawn(async move { rt.complete("say 😀", 6).await });
+        let request = read(&mut peer).await;
+        assert_eq!(request["cursor"], 6);
+        send(&mut peer.1, json!({"id": request["id"],"type":"suggestions","success":true,"suggestions":[{"text":"hello","start":4,"end":6,"tooltip":null}]}), &runtime.config).await.unwrap();
+        assert_eq!(complete.await.unwrap().unwrap().suggestions[0].end, 6);
+        assert!(matches!(
+            runtime.complete("/help", 5).await,
+            Err(BridgeError::InvalidInput)
+        ));
+        runtime.close().await;
+    }
+    #[tokio::test]
+    async fn disconnect_fails_pending_and_telemetry_goes_stale() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        send(
+            &mut peer.1,
+            json!({"type":"telemetry","players":3}),
+            &runtime.config,
+        )
+        .await
+        .unwrap();
+        eventually(|| runtime.latest_telemetry().is_some()).await;
+        assert!(!runtime.latest_telemetry().unwrap().stale);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(runtime.latest_telemetry().unwrap().stale);
+        let rt = runtime.clone();
+        let command = tokio::spawn(async move { rt.command("list").await });
+        read(&mut peer).await;
+        drop(peer);
+        assert!(matches!(
+            command.await.unwrap(),
+            Err(BridgeError::Disconnected)
+        ));
+        assert!(runtime.latest_telemetry().unwrap().stale);
+        let _peer = connect(&runtime).await;
+        assert!(runtime.latest_telemetry().is_none());
+        runtime.close().await;
+        assert!(!runtime.session.socket_path.exists());
+        assert!(matches!(
+            runtime.wait_ready().await,
+            Err(BridgeError::Closed)
+        ));
+    }
+    #[tokio::test]
+    async fn framing_and_handshake_timeout() {
+        let mut input = BufReader::new(&b"123456789\n"[..]);
+        assert!(matches!(
+            frame(&mut input, &mut Vec::new(), 8).await,
+            Err(BridgeError::FrameTooLarge)
+        ));
+        let (_dir, runtime) = setup().await;
+        let stream = UnixStream::connect(&runtime.session.socket_path)
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(
+                Duration::from_secs(1),
+                frame(
+                    &mut BufReader::new(stream),
+                    &mut Vec::new(),
+                    MAX_FRAME_BYTES
+                )
+            )
+            .await
+            .unwrap(),
+            Err(BridgeError::Disconnected)
+        ));
+        assert!(matches!(
+            runtime.wait_ready().await,
+            Err(BridgeError::Timeout)
+        ));
+        let _peer = connect(&runtime).await;
+        runtime.close().await;
+    }
+    #[tokio::test]
+    async fn cancelled_frame_read_preserves_partial_bytes() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        peer.1.write_all(b"{\"type\":\"tele").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let rt = runtime.clone();
+        let command = tokio::spawn(async move { rt.command("list").await });
+        let request = read(&mut peer).await;
+        peer.1.write_all(b"metry\",\"players\":2}\n").await.unwrap();
+        send(
+            &mut peer.1,
+            json!({"id": request["id"], "type":"command_result","success":true,"output":[]}),
+            &runtime.config,
+        )
+        .await
+        .unwrap();
+        assert!(command.await.unwrap().unwrap().success);
+        assert_eq!(runtime.latest_telemetry().unwrap().data["players"], 2);
+        runtime.close().await;
+    }
+    #[tokio::test]
+    async fn config_store_roundtrip_and_validation() {
+        use crate::config::{ConfigStore, ConfigValue, InMemoryConfigStore};
+        let store = InMemoryConfigStore::new();
+        BridgeConfig::register_schema(&store).await.unwrap();
+        store
+            .set("bridge", "queue_capacity", ConfigValue::Integer(7))
+            .await
+            .unwrap();
+        let config = BridgeConfig::from_store(
+            &store,
+            BridgeIdentity {
+                run_id: "r".into(),
+                loader_version: "v".into(),
+                mc_version: "1.20.4".into(),
+                bridge_version: "0.1.0".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.queue_capacity, 7);
+        assert!(store
+            .set(
+                "bridge",
+                "max_frame_bytes",
+                ConfigValue::Integer(MAX_FRAME_BYTES as i64 + 1)
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_pending_cancel_and_last_handle_drop() {
+        let (dir, initial) = setup().await;
+        let config = BridgeConfig {
+            max_pending: 1,
+            queue_capacity: 1,
+            ..initial.config.clone()
+        };
+        initial.close().await;
+        let runtime = BridgeRuntime::bind(dir.path().join("bridge.sock"), config)
+            .await
+            .unwrap();
+        let mut peer = connect(&runtime).await;
+        let rt = runtime.clone();
+        let task = tokio::spawn(async move { rt.command("first").await });
+        read(&mut peer).await;
+        assert!(matches!(
+            runtime.command("second").await,
+            Err(BridgeError::Busy)
+        ));
+        task.abort();
+        let _ = task.await;
+        assert!(runtime.state.lock().unwrap().pending.is_empty());
+        let weak = Arc::downgrade(&runtime);
+        let socket = runtime.session.socket_path.clone();
+        drop(runtime);
+        assert!(weak.upgrade().is_none());
+        assert!(!socket.exists());
+        assert!(matches!(
+            timeout(
+                Duration::from_secs(1),
+                frame(&mut peer.0, &mut Vec::new(), MAX_FRAME_BYTES)
+            )
+            .await
+            .unwrap(),
+            Err(BridgeError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn close_never_unlinks_a_replacement_socket() {
+        let (_dir, runtime) = setup().await;
+        let path = runtime.session.socket_path.clone();
+        std::fs::remove_file(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        runtime.close().await;
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn command_controls_and_split_surrogate_cursor_are_rejected_before_send() {
+        let (_dir, runtime) = setup().await;
+        for command in ["say a\rb", "say a\nb", "say a\0b"] {
+            assert!(matches!(
+                runtime.command(command).await,
+                Err(BridgeError::InvalidInput)
+            ));
+        }
+        for cursor in [1, 4, usize::MAX] {
+            assert!(matches!(
+                runtime.complete("😀x", cursor).await,
+                Err(BridgeError::InvalidInput)
+            ));
+        }
+        // Invalid requests never allocate a correlation ID or occupy the queue.
+        assert_eq!(runtime.state.lock().unwrap().next_id, 1);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn returned_completion_ranges_are_checked_against_original_buffer() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        // UTF-16 boundaries in "a😀z": 0, 1, 3, 4. Offset 2 splits a surrogate pair.
+        for (start, end) in [(3, 1), (0, 5), (2, 3), (1, 2), (usize::MAX, usize::MAX)] {
+            let rt = runtime.clone();
+            let request_task = tokio::spawn(async move { rt.complete("a😀z", 4).await });
+            let request = read(&mut peer).await;
+            send(&mut peer.1, json!({"id":request["id"], "type":"complete_result", "success":true,"suggestions":[{"text":"x", "start":start, "end":end, "tooltip":null}]}), &runtime.config).await.unwrap();
+            assert!(matches!(
+                request_task.await.unwrap(),
+                Err(BridgeError::Protocol)
+            ));
+        }
+        let rt = runtime.clone();
+        let request_task = tokio::spawn(async move { rt.complete("a😀z", 3).await });
+        let request = read(&mut peer).await;
+        send(&mut peer.1, json!({"id":request["id"], "type":"complete_result", "success":true,"suggestions":[{"text":"x", "start":1, "end":3, "tooltip":null}]}), &runtime.config).await.unwrap();
+        assert_eq!(request_task.await.unwrap().unwrap().suggestions[0].start, 1);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn selected_artifact_version_and_required_capabilities_are_enforced() {
+        let (dir, initial) = setup().await;
+        let mut config = initial.config.clone();
+        config.identity.bridge_version = "0.1.1".into();
+        initial.close().await;
+        let runtime = BridgeRuntime::bind(dir.path().join("upgraded.sock"), config)
+            .await
+            .unwrap();
+        for required in ["command", "complete", "telemetry"] {
+            let stream = UnixStream::connect(&runtime.session.socket_path)
+                .await
+                .unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut value = hello(&runtime);
+            value["capabilities"] = json!(["command", "complete", "telemetry"]
+                .into_iter()
+                .filter(|cap| *cap != required)
+                .collect::<Vec<_>>());
+            send(&mut w, value, &runtime.config).await.unwrap();
+            assert!(
+                frame(&mut BufReader::new(r), &mut Vec::new(), MAX_FRAME_BYTES)
+                    .await
+                    .is_err()
+            );
+            assert_ne!(*runtime.status.borrow(), Status::Ready);
+        }
+        let stream = UnixStream::connect(&runtime.session.socket_path)
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut old = hello(&runtime);
+        old["bridge_version"] = json!("0.1.0");
+        send(&mut w, old, &runtime.config).await.unwrap();
+        assert!(
+            frame(&mut BufReader::new(r), &mut Vec::new(), MAX_FRAME_BYTES)
+                .await
+                .is_err()
+        );
+        let _peer = connect(&runtime).await;
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn empty_expected_identity_versions_fail_before_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        for missing in ["mc_version", "bridge_version"] {
+            let mut config = BridgeConfig::default();
+            config.identity = BridgeIdentity {
+                run_id: "r".into(),
+                loader_version: "20.4.237".into(),
+                mc_version: "1.20.4".into(),
+                bridge_version: "0.1.1".into(),
+            };
+            if missing == "mc_version" {
+                config.identity.mc_version.clear();
+            } else {
+                config.identity.bridge_version.clear();
+            }
+            let socket = dir.path().join("invalid.sock");
+            assert!(matches!(
+                BridgeRuntime::bind(&socket, config).await,
+                Err(BridgeError::InvalidInput)
+            ));
+            assert!(!socket.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_requires_success_and_rejects_errors_without_echo() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        for success in [Some(false), None] {
+            let rt = runtime.clone();
+            let task = tokio::spawn(async move { rt.complete("he", 2).await });
+            let request = read(&mut peer).await;
+            let mut reply = json!({"id":request["id"], "type":"complete_result", "error":"sensitive remote details", "suggestions":[]});
+            if let Some(success) = success {
+                reply["success"] = json!(success);
+            }
+            send(&mut peer.1, reply, &runtime.config).await.unwrap();
+            let error = task.await.unwrap().unwrap_err();
+            if success == Some(false) {
+                assert!(matches!(error, BridgeError::RemoteRejected));
+            } else {
+                assert!(matches!(error, BridgeError::Protocol));
+            }
+            assert!(!format!("{error:?} {error}").contains("sensitive"));
+        }
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn command_and_completion_preserve_truncation_and_numeric_result() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        let rt = runtime.clone();
+        let task = tokio::spawn(async move { rt.command("list").await });
+        let request = read(&mut peer).await;
+        send(&mut peer.1, json!({"id":request["id"], "type":"command_result", "success":true, "output":["partial"], "output_truncated":true, "result":42}), &runtime.config).await.unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert!(result.output_truncated);
+        assert_eq!(result.result, Some(42));
+        let rt = runtime.clone();
+        let task = tokio::spawn(async move { rt.complete("he", 2).await });
+        let request = read(&mut peer).await;
+        send(&mut peer.1, json!({"id":request["id"], "type":"complete_result", "success":true, "suggestions":[], "truncated":true}), &runtime.config).await.unwrap();
+        assert!(task.await.unwrap().unwrap().truncated);
+        let command: CommandResult =
+            serde_json::from_value(json!({"success":true,"output":[]})).unwrap();
+        assert!(!command.output_truncated);
+        assert!(command.result.is_none());
+        let completion: CompletionResult =
+            serde_json::from_value(json!({"success":true,"suggestions":[]})).unwrap();
+        assert!(!completion.truncated);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_cached_telemetry_does_not_refresh_sample_freshness() {
+        let (_dir, runtime) = setup().await;
+        let mut peer = connect(&runtime).await;
+        send(
+            &mut peer.1,
+            json!({"type":"telemetry", "timestamp":1000, "players":1}),
+            &runtime.config,
+        )
+        .await
+        .unwrap();
+        eventually(|| runtime.latest_telemetry().is_some()).await;
+        let first = runtime.latest_telemetry().unwrap();
+        for players in 2..=7 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            send(
+                &mut peer.1,
+                json!({"type":"telemetry", "timestamp":1000, "players":players}),
+                &runtime.config,
+            )
+            .await
+            .unwrap();
+            eventually(|| runtime.latest_telemetry().unwrap().data["players"] == players).await;
+        }
+        let repeated = runtime.latest_telemetry().unwrap();
+        assert_eq!(repeated.received_at, first.received_at);
+        assert!(repeated.transport_received_at > first.transport_received_at);
+        assert!(
+            repeated.stale,
+            "cached samples must become stale despite a live IPC connection"
+        );
+        assert_eq!(repeated.data["players"], 7, "keep the full latest payload");
+        assert_eq!(*runtime.status.borrow(), Status::Ready);
+        // A new marker is fresh even if the Java wall clock moved backwards.
+        send(
+            &mut peer.1,
+            json!({"type":"telemetry", "timestamp":500, "players":8}),
+            &runtime.config,
+        )
+        .await
+        .unwrap();
+        eventually(|| runtime.latest_telemetry().unwrap().data["timestamp"] == 500).await;
+        let changed = runtime.latest_telemetry().unwrap();
+        assert!(changed.received_at > first.received_at);
+        assert!(!changed.stale);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn local_session_environment_and_private_socket_permissions() {
+        let (dir, runtime) = setup().await;
+        let environment = runtime.session().env_vars();
+        assert_eq!(environment.len(), 2);
+        assert_eq!(environment[0].0, "MCS_BRIDGE_SOCKET");
+        assert_eq!(
+            environment[0].1,
+            runtime.session.socket_path.as_os_str()
+        );
+        assert_eq!(environment[1].0, "MCS_BRIDGE_RUN_ID");
+        assert_eq!(environment[1].1, "run-7");
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&runtime.session.socket_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let _peer = connect(&runtime).await;
+        runtime.close().await;
+    }
+}
+
+/// Boolean lookup avoids quadratic validation when a frame contains many suggestions.
+fn utf16_boundaries(buffer: &str) -> Vec<bool> {
+    let mut boundaries = vec![false; buffer.encode_utf16().count() + 1];
+    boundaries[0] = true;
+    let mut offset = 0;
+    for ch in buffer.chars() {
+        offset += ch.len_utf16();
+        boundaries[offset] = true;
+    }
+    boundaries
+}

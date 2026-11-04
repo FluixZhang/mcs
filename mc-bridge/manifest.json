@@ -1,0 +1,17 @@
+{
+    "schema": 1,
+    "artifact_id": "mc-bridge-neoforge-1.20.4-20.4.237-0.1.1",
+    "bridge_version": "0.1.1",
+    "protocol": 1,
+    "loader": "neoforge",
+    "mc_versions": [
+        "1.20.4"
+    ],
+    "loader_versions": [
+        "20.4.237"
+    ],
+    "java_major": 17,
+    "sha256": "0b5a40f5872d72d345a6de76366a0b26e7b8ba995400f3803b5cab99b84de3ca",
+    "size": 20230,
+    "file": "mc-bridge-neoforge-1.20.4-0.1.1.jar"
+}

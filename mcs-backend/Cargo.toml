@@ -23,6 +23,14 @@ path = "src/bin/verify_fetcher.rs"
 name = "verify-installer"
 path = "src/bin/verify_installer.rs"
 
+
+[[bin]]
+name = "bridge-artifact"
+path = "src/bin/bridge_artifact.rs"
+
+[[bin]]
+name = "verify-bridge"
+path = "src/bin/verify_bridge.rs"
 [dependencies]
 axum = { version = "0.7", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }

@@ -5,3 +5,5 @@ pub mod config;
 pub mod jvm;
 pub mod modpack;
 pub mod secret;
+#[cfg(unix)]
+pub mod bridge;
