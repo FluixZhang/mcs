@@ -244,6 +244,125 @@
        ▼
  [第四级: 活跃区块与维度嗅探] ──► 通过 WorldManager 扫描活跃 .mca 修改时间 ──► 零性能损耗展示活跃维度
 ```
+
+---
+
+### 3.7 Minecraft 自身观测与控制能力协商模型 (Capability Negotiation Model)
+
+为了让前端 UI 准确知道“当前实例能看什么、能控什么”，系统建立了**动态能力协商引擎（Capability Engine）**。它在实例注册或每次启动就绪时，基于 Loader 类型、MC 版本及已安装的模组/插件动态计算出《能力集报告》，前端根据该报告动态开启/置灰/隐藏相应的功能模块。
+
+#### 1. 能力集数据模型 (`InstanceCapabilities`)
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MinecraftInstanceCapabilities {
+    pub instance_id: String,
+    pub loader: ModLoaderType,
+    pub mc_version: String,
+    
+    /// 1. 游戏内部状态观测能力 (Observation)
+    pub observation: ObservationCapabilities,
+    
+    /// 2. 游戏内部控制能力 (Control)
+    pub control: ControlCapabilities,
+    
+    /// 3. 当前激活的能力增强驱动源 (Active Providers)
+    pub active_providers: Vec<CapabilityProviderBadge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObservationCapabilities {
+    /// 是否具备精确到小数点的实时 TPS (如 20.0, 19.8)
+    pub has_realtime_tps: bool,
+    /// 是否具备每 Tick 耗时统计 (MSPT，毫秒/Tick)
+    pub has_realtime_mspt: bool,
+    /// 玩家列表是否携带真实往返延迟 (Ping ms)
+    pub has_player_latency_ping: bool,
+    /// 是否具备各维度详细活跃区块数拆分 (Dimension Chunk Breakdown)
+    pub has_dimension_chunk_breakdown: bool,
+    /// 是否具备实体密度分布与异常堆叠追踪
+    pub has_entity_density_tracking: bool,
+    /// 是否支持生成高级性能火焰图/采样剖析 (Profiler)
+    pub has_performance_profiler: bool,
+    /// TPS 采集的具体技术来源
+    pub tps_source: TpsSourceKind, // PaperNative | TickCommand | SparkMod | EstimatedLogFallback
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlCapabilities {
+    /// 标准输入控制台实时交互通道 (stdin)
+    pub has_interactive_stdin: bool,
+    /// 具备 RCON 远程指令协议支持
+    pub has_rcon: bool,
+    /// 支持原版维度级强制加载区块 (/forceload)
+    pub has_forceload_command: bool,
+    /// 支持游戏主频动态调速 (/tick rate, 1.20.3+)
+    pub has_tick_rate_control: bool,
+    /// 具备白名单增删改查管理
+    pub has_whitelist_control: bool,
+    /// 具备模组领地划分与常载区块管理 (如 FTB Chunks 提供的常载/认领管理)
+    pub has_chunk_claim_control: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilityProviderBadge {
+    pub provider_name: String,     // "Paper Core", "Spark Profiler", "FTB Chunks", "Vanilla 1.20.4"
+    pub provider_type: ProviderKind,// NativePlatform | CompanionMod | BukkitPlugin
+    pub description: String,
+}
+```
+
+#### 2. NeoForge 激进增强模式：联动 FTB Chunks 与 Spark
+针对 **NeoForge 1.20.4 / 1.20.1 重点生态**，系统支持激进挖掘模组深度能力：
+
+1. **FTB Chunks 领地与区块增强**：
+   - **痛点解决**：原版指令无法得知全服“谁在哪个维度常载了哪些区块”、“领地边界如何分布”；
+   - **双轨联动机制**：
+     - *控制台指令轨*：执行 `/ftbchunks admin extra_force_load ...` 统一管理后台常载；
+     - *世界存档数据轨*：FTB Chunks 在 `world/ftbchunks/` 维护了结构化 SNBT 领地文件。MCS 直接在后台无锁解析该文件，直接读取各维度的领地所有者、区块坐标矩阵与强制加载标记；
+   - **能力解锁**：将 `has_chunk_claim_control` 与 `has_dimension_chunk_breakdown` 激活为 `true`，前端在地图界面直接渲染**区块领地矩阵热力图**。
+2. **Spark 模组性能遥测**：
+   - **痛点解决**：模组服无原生 `/tps` 且卡顿原因复杂难以定位；
+   - **联动机制**：控制台静默交互 `/spark tps` 返回毫秒级高精度统计；支持一键通过 Web 触发 `/spark sampler` 生成 30 秒性能火焰图链接；
+   - **能力解锁**：`has_realtime_tps = true`, `has_realtime_mspt = true`, `has_performance_profiler = true`。
+
+---
+
+### 3.8 增强模组（Companion Mods）规划与注入逻辑 (Mod Injection Strategy)
+
+为了让用户享受开箱即用的高级监控，同时绝不强制污染追求纯净的原版服，系统设立**三层渐进式模组交付与注入规划**：
+
+```text
+[实例创建/运行环境确定]
+       │
+       ├──► [模式 A: 被动自动嗅探 (Passive Sniffing)] ──► 检测 mods/ 已有模组 ──► 自动激活对应能力
+       │
+       ├──► [模式 B: 伴生套件一键推荐注入 (Opt-in Companion)] ──► 用户勾选 ──► CAS 秒级置入 mods/
+       │
+       └──► [模式 C: 专属桥接模组 (neoforge-bridge / 进阶规划)] ──► 原生通道 ──► 内存直接暴露指标
+```
+
+#### 1. 模式 A：被动自动嗅探（Passive Sniffing）
+- **完全零侵入**：当实例每次启动或执行刷新时，由 `ModManager` 扫描 `mods/` 目录；
+- 若检测到 `spark-*.jar`，自动点亮 Web 界面的“性能火焰图”与“精确 TPS 仪表盘”；
+- 若检测到 `ftb-chunks-*.jar`，自动点亮 Web 界面的“领地与常载区块管理面板”；
+- 若模组被用户禁用或删除，能力集自动回退，前端平滑隐藏对应高级入口。
+
+#### 2. 模式 B：运维伴生套件一键推荐注入（Opt-in Companion Suite）
+- **交互入口**：在实例创建流程或概览配置面板中，提供清晰的复选框：
+  `[√] 开启 MCS 运维增强伴生套件 (推荐: 自动部署 Spark 性能分析器)`
+- **底层注入流水线**：
+  1. 通过 `ConfigStore` 预置的官方验证指纹库，由 `ArtifactFetcher` 在 CAS 缓存池中秒级寻址对应的 `spark-neoforge.jar` 或 `spark-fabric.jar`；
+  2. 原子软链/写入到实例 `mods/.mcs_companion_spark.jar`；
+  3. 在模组列表中标注特殊徽标 `[系统运维插件]`，既可随时一键开启/停用，又避免与服主的手动模组混淆。
+
+#### 3. 模式 C：未来专属桥接端规划（`neoforge-bridge` 原生扩展）
+在工程根目录已有预留目录 `neoforge-bridge/`，作为中远期演进规划：
+- **目标场景**：当小团队需要“免指令交互”、“零日志刷屏”、“毫秒级读取游戏内实体实时坐标/玩家背包数据”时；
+- **技术实现**：
+  - 基于 NeoForge 事件总线（Event Bus）编写极轻量 Headless 探针；
+  - 探针在开服后在本地暴露一个受 Unix Domain Socket (UDS) 保护的只读遥测端口；
+  - MCS 后台通过 UDS 直接与游戏主线程交换结构化二进制数据，彻底告别基于控制台正则抓取的传统笨重交互。
 ---
 
 ## 4. 实时管理与双向控制台架构 (Interactive Console & Control)
