@@ -3,6 +3,18 @@ name = "mcs-backend"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "mcs_backend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcs-backend"
+path = "src/main.rs"
+
+[[bin]]
+name = "verify-jvm"
+path = "src/bin/verify_jvm.rs"
+
 [dependencies]
 axum = { version = "0.7", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }

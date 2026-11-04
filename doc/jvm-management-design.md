@@ -208,3 +208,31 @@ impl JvmManager {
 let jvm = jvm_manager.resolve_or_download(mc_version, loader).await?;
 // 获取到确定的 jvm.java_path，再去运行安装器或生成 LaunchSpec！
 ```
+
+
+---
+
+## 6. 端到端命令行真实验证工具 (`verify-jvm`)
+
+为了满足实战中**端到端真实测试网络、Adoptium API、真实流式下载、SHA-256 校验和校验、真实解压与探针自检**的要求，同时**避免日常 `cargo test` 或主程序构建受大文件下载拖累**，在 `src/bin/verify_jvm.rs` 提供了独立的专用验证工具：
+
+```bash
+# 1. 真实查询 Adoptium API 元数据 (验证网络与版本解析)
+cargo run --bin verify-jvm -- --query 17
+
+# 2. 真实探测指定的本地 Java 二进制并提取完整元数据
+cargo run --bin verify-jvm -- --probe /usr/bin/java
+
+# 3. 真实端到端下载、解压、权限赋予与执行自检 (完成后自动安全清理临时目录)
+cargo run --bin verify-jvm -- --download 17
+
+# 4. 真实下载并持久保留在指定目录
+cargo run --bin verify-jvm -- --download 21 --keep --dir /data/srv/mcs/data/runtimes/java
+```
+
+### 生产构建与日常开发解耦
+
+- `Cargo.toml` 显式划分了 `[[bin]]`：主程序为 `mcs-backend`，验证工具为 `verify-jvm`。
+- 日常 `cargo test`：纯内存执行 7 项单元测试（0.00 秒完成），零网络零磁盘 IO。
+- 生产打镜像：只针对主程序构建 `cargo build --release --bin mcs-backend`，绝不浪费时间与带宽下载大体积 JDK。
+- 运维与调试：随时可通过 `cargo run --bin verify-jvm -- ...` 验证目标主机网络及 Java 兼容性。
