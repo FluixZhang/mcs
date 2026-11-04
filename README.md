@@ -1,0 +1,50 @@
+# MCS
+
+面向个人使用、NeoForge 优先的 Minecraft 服务器管理平台。
+
+目标是连接 **实例导入 → 启停与控制台 → 配置和数据浏览 → 备份恢复 → 自动安装**，而不只是提供 Web 启动器。
+
+> 当前阶段：需求整理与工程规划。子项目目前只有职责说明，没有可运行的业务代码、构建脚本或已验证的版本兼容承诺。
+
+## 已确定的设计
+
+- 后端 Rust，前端 Tailwind CSS；建议使用 Axum/Tokio/SQLite 与 React/TypeScript/Vite。
+- 使用已有 auth 应用的 `auth_session`，只支持应用内 `admin` 角色；不维护本地用户表、密码或登录 session。
+- Minecraft 风格方角、像素边框、凹凸按钮与物品槽；正文、日志和编辑器以可读性为先。
+- 配置采用源码兜底、无损结构编辑与 NeoForge Schema 增强；游戏数据第一版只读。
+- 先接管真实已有实例，再扩展 Bridge 和自动安装；基础运维不依赖 Bridge。
+
+## 目录
+
+```text
+mcs/
+├── mcs-backend/       # Rust API、认证、Supervisor、配置/数据、备份与任务
+├── mcs-web/           # Web 前端和 MC 风格组件
+├── neoforge-bridge/   # NeoForge 服务端伴生模组
+├── doc/              # 产品、架构、接入、UI、配置数据与部署设计
+└── reference/        # 原始讨论 PDF
+```
+
+统一使用一个 Git 仓库，不使用 Git submodule；各子项目独立构建，具体构建命令随实现补充，不提供虚构的启动命令。
+
+## 文档导航
+
+建议按以下顺序阅读：
+
+1. [产品范围与 Roadmap](doc/product-roadmap.md)
+2. [架构与子项目边界](doc/architecture.md)
+3. [auth session 接入契约](doc/auth-integration.md)
+4. [MC 风格 UI 规范](doc/ui-design.md)
+5. [数据与配置浏览设计](doc/data-config-design.md)
+6. [部署约束与验收](doc/deployment.md)
+7. [文档维护约定](doc/README.md)
+
+原始参考：[t1.pdf](reference/t1.pdf)。原始讨论不等于实施承诺，有冲突时以当前确认范围及设计文档为准。
+
+## 开始实现前
+
+需要确定首批 MC/NeoForge/Java 版本与整合包、已有存档样例、面板域名与 auth 中的 mcs 应用授权，以及游戏 TCP/UDP 入口。详见 Roadmap 的待决定项。
+
+## 凭据与数据
+
+禁止提交 auth cookie、API key、Gitea token、私钥、真实存档及运行数据。Git remote 不携带凭据；运行时配置与数据存放在服务目录而非源码目录。

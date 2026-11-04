@@ -1,0 +1,39 @@
+# Local extraction tools and generated reference text
+.tools/
+t1.extracted.txt
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Runtime data and logs (not source)
+/data/
+/conf/
+/logs/
+/backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+
+# Rust / frontend / Gradle outputs
+**/target/
+**/node_modules/
+**/dist/
+**/coverage/
+**/.gradle/
+**/build/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
