@@ -376,6 +376,50 @@ Minecraft 频繁的版本更迭会导致混淆映射（Mappings）与内部类�
 - **状态自检与热握手**：
   - 实例开机后，`mc-bridge` 会在 1 秒内通过 UDS 向 MCS 发送握手包（`HandshakeHello`）；
   - MCS 收到握手后，自动将实例能力集标记为 `has_bridge: true`，前端瞬间点亮高保真监控大屏；若未安装，平滑降级为原版基础视图。
+
+
+#### 4. MCS 与 mc-bridge 统一 IPC 协议契约规范 (IPC Protocol Specification)
+MCS 后端（Rust）与位于 JVM 内部的 `mc-bridge` 之间统一通过 **实例私有 Unix Domain Socket (`.mcs/bridge.sock`)** 交换结构化数据帧。启动时 MCS 动态签发一次性握手密钥并注入环境变量 `MCS_BRIDGE_SECRET`。
+
+- **握手鉴权帧 (Handshake)**：
+  ```json
+  // Client (mc-bridge) -> Server (MCS)
+  {
+    "type": "hello",
+    "secret": "d8a1c9e...",
+    "loader": "NeoForge",
+    "loader_version": "20.4.167",
+    "mc_version": "1.20.4",
+    "bridge_version": "0.1.0"
+  }
+  ```
+- **遥测数据推送帧 (Telemetry Push，每 3 秒自动上报)**：
+  ```json
+  // Client (mc-bridge) -> Server (MCS)
+  {
+    "type": "telemetry",
+    "timestamp": 1716000000,
+    "tps": 20.0,
+    "mspt": 14.2,
+    "online_players": [
+      { "name": "Steve", "uuid": "...", "ping_ms": 28, "dimension": "minecraft:overworld" }
+    ],
+    "dimensions": [
+      { "id": "minecraft:overworld", "loaded_chunks": 441, "loaded_entities": 85 },
+      { "id": "twilightforest:twilight_forest", "loaded_chunks": 121, "loaded_entities": 34 }
+    ]
+  }
+  ```
+- **结构化控制请求与响应 (Command & Maintenance)**：
+  ```json
+  // Server (MCS) -> Client (mc-bridge)
+  { "id": "req_101", "type": "exec_command", "command": "whitelist add Alex" }
+
+  // Client (mc-bridge) -> Server (MCS)
+  { "id": "req_101", "type": "command_result", "success": true, "output": "Added Alex to the whitelist" }
+  ```
+- **安全维度卸载握手帧 (Dimension Reset Preparation)**：
+  当执行独立维度重置前，MCS 发送 `{ "type": "prepare_dimension_unload", "dimension_id": "twilightforest:twilight_forest" }`，`mc-bridge` 负责先在主线程将该维度的区块安全踢出内存并 flush 写盘，返回 ack 后 MCS 才执行物理文件清理，彻底规避文件被 JVM 锁死或内存脏写。
 ---
 
 ## 4. 实时管理与双向控制台架构 (Interactive Console & Control)
@@ -403,6 +447,92 @@ Minecraft 频繁的版本更迭会导致混淆映射（Mappings）与内部类�
 ### 4.2 控制台命令下发通道 (Stdin Channel)
 - **并发互斥控制**：写通道由 `Mutex<ChildStdin>` 保护，避免多管理员并发输入导致命令字符交织；
 - **回车规整与编码保障**：自动校验命令尾部 `\n`，强制以 UTF-8 编码向管道冲刷（`flush()`）。
+
+
+### 4.3 日志洪峰反压与抑制保护 (Log Flood & Backpressure Guard)
+- **痛点场景**：某些报错模组或死循环 Bug 会在 1 秒内向终端狂刷数万行错误堆栈，导致 Tokio 广播队列滞后丢包（`Lagged`），并直接击垮前端浏览器的 DOM 渲染导致网页崩溃。
+- **服务端抑制器 (Flood Throttler)**：
+  - 单实例每秒广播限制阈值（如单秒最多 200 行日志）；
+  - 当检测到同一错误特征高频重现超过阈值时，自动开启合并抑制，向客户端下发汇总提示行：
+    `[MCS LogGuard] Suppressed 1,420 rapid duplicate error lines in 1.0s...`
+  - 原始无损日志仍全量异步刷盘至 `logs/latest.log`，保障排查完整性的同时守护网络与前端 UI 稳定性；
+- **前端虚拟滚动渲染 (Virtual Windowing)**：
+  - Web 终端组件采用虚拟化渲染，固定只挂载当前视口对应的 50~80 个 DOM 节点，海量日志回放毫秒级丝滑无卡顿。
+
+### 4.4 网页与游戏内双向聊天桥接 (Web-to-Game Chat Bridge)
+- 当实例装载了 `mc-bridge` 时，控制台交互从单纯的“黑底终端”升级为带有“游戏聊天室”的协同体验：
+  - 游戏内玩家聊天触发 `PlayerChatEvent`，通过 UDS 秒级推送到 Web 端，服主无需开游戏即可在手机/网页端清晰查看玩家聊天上下文；
+  - 服主在 Web 专属聊天框输入内容，桥接器自动以 `[Server / Admin] <Message>` 的原生广播格式下发给全服玩家。
+
+
+### 4.5 原生级指令 `/tab` 自动补全架构 (Brigadier Tab-Completion Engine)
+
+在传统网页管理面板中，控制台通常只能“黑框盲打”或仅能在前端生硬写死几条原版基础命令，一旦面对模组服（如 `/create`, `/ftbchunks`, `/execute in ...`）以及动态参数（在线玩家名、已注册维度、方块/物品ID）时便彻底失效。
+
+为了在 Web 浏览器中**百分之百复刻 Minecraft 原生客户端按 Tab 补全的无缝体验**，MCS 构建了**基于 Brigadier 抽象语法树（AST）的动态双轨补全管线**。
+
+```text
+  [Web 控制台输入框] ────(按 Tab / 输入变化)────► [WebSocket Client]
+                                                      │
+                                                      ▼
+  [MCS 后端 Gateway] ◄───(JSON: tab_complete)─────────┘
+          │
+          ├──► (实例装载 mc-bridge 时) ──► 派发给 JVM 原生 Brigadier 引擎 ──► 100% 官方一致补全
+          │                                     │
+          │                                     ▼
+          │                            [返回 Suggestions 候选集]
+          │                            (包含 text / tooltip / range)
+          │                                     │
+          └──► (Vanilla 纯净无桥接时) ──► 降级为离线语法树 + 动态参数注入 ──────┘
+                                                │
+                                                ▼
+  [Web 前端像素浮层渲染] ◄───(WS: tab_suggestions)───┘
+```
+
+#### 1. 通道 A：装载 `mc-bridge` 时的原生级完全复刻 (100% Native Fidelity)
+- **底层原理**：
+  Minecraft 1.13+ 全面采用 Mojang 自研的 **Brigadier** 作为命令分发器，每个指令都是树状节点（字面量节点、实体参数、维度参数等）。游戏客户端在聊天框按 Tab 时，本质上也是向服务端请求获取 `Suggestions`。
+- **协议链路**：
+  1. 用户在 Web 控制台输入 `/execute in twi` 并按下 `Tab`；
+  2. 前端通过 WebSocket 向 MCS 发送补全请求帧：
+     ```json
+     { "type": "tab_complete", "buffer": "/execute in twi", "cursor": 18 }
+     ```
+  3. MCS 通过 UDS 发送给 `mc-bridge`，桥接器直接调用服务端主线程的 `CommandDispatcher`：
+     ```java
+     ParseResults<CommandSourceStack> parse = dispatcher.parse(buffer, server.createCommandSourceStack());
+     CompletableFuture<Suggestions> suggestions = dispatcher.getCompletionSuggestions(parse, cursor);
+     ```
+  4. 几毫秒内即可得到官方引擎计算出的 `Suggestions`，原样序列化回传给前端：
+     ```json
+     {
+       "type": "tab_suggestions",
+       "range": { "start": 12, "end": 18 },
+       "suggestions": [
+         { "text": "twilightforest:twilight_forest", "tooltip": "暮色森林自定义维度" }
+       ]
+     }
+     ```
+- **核心体验优势**：
+  - **动态感知全模组**：无论是原版还是任何第三方模组添加的指令、子参数、实体选择器（`@a`, `@p[distance=..5]`），补全结果与你在游戏客户端中按 Tab **逐字逐句完全一致**！
+  - **动态参数补全**：实时感知当前在线玩家名、当前加载的全部维度 ID、当前安装的模组物品 ID。
+
+#### 2. 通道 B：Vanilla 纯净原版无桥接时的智能降级补全
+- 原版服务端未安装 `mc-bridge` 时，MCS 采用**离线语法树 + 运行时动态探测**：
+  - **离线语法树**：MCS 后台内置对应 MC 版本的原版 Brigadier 命令定义清单，覆盖原版全量基础命令与子参数；
+  - **动态参数注入**：将已通过 `/list` 采集的在线玩家名注入到 `<targets>` 节点，将通过 `WorldManager` 扫描到的已知维度注入到 `<dimension>` 节点；
+  - 同样保证原版服拥有极高的补全可用度。
+
+#### 3. Web 前端像素风浮层与键盘交互高保真复刻
+- **视觉风格**：严格采用 Minecraft 原生深灰色半透明、像素描边样式浮层，跟随输入框光标动态定位；
+- **双行提示排版**：
+  - 候选列表项（左侧显示命令补全词，右侧显示黄色方括号参数说明，如 `<targets> [location]`）；
+  - 若有官方悬浮提示，在浮层下方显示原生的详细 Tooltip 文本；
+- **全套快捷键操作**：
+  - `Tab` / `Shift+Tab`：在候选列表中循环正向/逆向高亮下一个词；
+  - `↑` / `↓` 方向键：直接上下导航选择候选项；
+  - `Enter`（有补全时）：确认上屏补全（光标自动后移一位并补全空格），不立即发送执行命令；再次按下 `Enter` 才是发送执行；
+  - `Esc`：关闭补全候选浮层。
 
 ---
 
@@ -466,6 +596,26 @@ pub struct InstanceMetricsSnapshot {
   当 `memory_rss_mb` 达到物理限额且持续 3 次采样堆使用率 > 95% 时，触发界面红色告警，建议扩容内存或重启；
 - **崩溃自动恢复策略 (Auto-Restart Policy)**：
   可配置项 `auto_restart_on_crash: bool`。为防止无限循环崩溃，设立**熔断器规则**：若 5 分钟内连续崩溃超过 3 次，停止自动拉起，保持 `CRASHED` 状态并推送故障诊断报告。
+
+
+### 5.4 进程退出码 (Exit Codes) 诊断矩阵
+当子进程退出时，看门狗通过退出码快速定性事故级别：
+
+| 退出码 | 信号/含义 | 事故归因分析 | 实例最终状态 |
+| :--- | :--- | :--- | :--- |
+| **0** | `SUCCESS` | 正常执行 `/stop` 关机完成 | `STOPPED` |
+| **130** | `SIGINT (128+2)` | 收到键盘 Ctrl+C 信号平滑退出 | `STOPPED` |
+| **143** | `SIGTERM (128+15)` | 收到系统优雅终止信号停机 | `STOPPED` |
+| **137** | `SIGKILL (128+9)` | **Linux OOM Killer 强杀**（常驻物理内存超出宿主机极限或容器限制） | `CRASHED` (高亮提示 OOM 杀进程) |
+| **1** | `GENERAL_ERROR` | 模组依赖缺失、配置语法严重错误、Java 主版本不匹配 | `CRASHED` (触发诊断器解析最新日志) |
+| **2** | `INVALID_ARGS` | 命令行参数格式不合法（如 Loader 参数缺失、非法 flag） | `CRASHED` (提示检查启动参数) |
+| **139** | `SIGSEGV (128+11)`| JVM 发生底层段错误/JNI Native 崩溃（如底层图形库/加速模组冲突） | `CRASHED` (提示检查 hs_err_pid 日志) |
+
+### 5.5 网络层在线嗅探探针 (Minecraft SLP Probe)
+除了内部进程和 UDS 遥测，MCS 定期通过本地 TCP 对 `server-port` 发起一次轻量级 **Minecraft Server List Ping (SLP 原生协议握手)**：
+- 发送原版 `0x00` 握手与 `0x00` 状态请求包；
+- 提取返回的原版 JSON 状态：当前 MOTD、真实在线/最大人数、协议版本与游戏服务器往返响应延迟（Ping RTT）；
+- **公网可达性确证**：只有当 SLP 探针成功握手且进程存活时，系统才正式点亮前端的“网络已就绪 (Connectable)”绿灯。
 
 ---
 
@@ -597,3 +747,17 @@ pub struct DiagnosticReport {
 ### 8.4 智能诊断与排错端点
 - **`GET /api/instances/{id}/runtime/diagnostics/latest-crash`**
   - **响应**：返回经知识库分析后的 `DiagnosticReport` 结构（含归因分类、定位文件、解决指引、罪魁祸首模组与日志关键段落）。
+
+
+### 8.5 指令自动补全端点 (Tab Completion)
+- **`GET /api/instances/{id}/runtime/command/tab-complete?buffer={buffer}&cursor={cursor}`**
+  - **响应**：
+    ```json
+    {
+      "range": { "start": 12, "end": 18 },
+      "suggestions": [
+        { "text": "twilightforest:twilight_forest", "tooltip": "暮色森林自定义维度" },
+        { "text": "minecraft:the_nether", "tooltip": "下界" }
+      ]
+    }
+    ```
