@@ -26,6 +26,8 @@ echo
 "${CWD}/09_test_modrinth_installer.sh"
 echo
 "${CWD}/10_test_vfs_integration.sh"
+echo
+"${CWD}/11_test_launch_args.sh"
 
 echo
 echo "=========================================================="

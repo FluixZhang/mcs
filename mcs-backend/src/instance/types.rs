@@ -60,6 +60,8 @@ pub struct InstanceMetadata {
     pub loader: Option<ModLoaderType>,
     pub instance_dir: PathBuf,
     pub launch_spec: LaunchSpec,
+    /// 结构化的 JVM 启动配置与参数
+    pub jvm_options: Option<crate::instance::launch_args::InstanceJvmOptions>,
     pub state: InstanceState,
     pub pid: Option<u32>,
     /// 关联的整合包来源元数据 (包含图标、真实名称、版本号及用于更新检测的来源ID)
@@ -88,4 +90,10 @@ pub enum InstanceError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Instance '{0}' is not stopped (current state: {1:?}). Operation rejected by State Guard.")]
+    NotStopped(String, InstanceState),
+
+    #[error("JVM options error: {0}")]
+    JvmOptions(#[from] crate::instance::launch_args::JvmOptionsError),
 }

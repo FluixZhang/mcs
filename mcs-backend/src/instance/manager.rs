@@ -24,6 +24,15 @@ impl ModpackInstanceManager {
         }
     }
 
+    /// 仅供测试/内部使用：手动强制设置实例状态与 PID
+    pub async fn set_instance_state_for_test(&self, id: &str, state: InstanceState, pid: Option<u32>) {
+        let mut lock = self.instances.write().await;
+        if let Some(inst) = lock.get_mut(id) {
+            inst.state = state;
+            inst.pid = pid;
+        }
+    }
+
     /// 接收 Installer 安装交付的成果并注册为新实例 (初始状态为 STOPPED)
     /// 名称严格遵循平台信息生成真实展示名（如 "平台整合包名称 + 版本号"）
     pub async fn register_installed(
@@ -62,6 +71,14 @@ impl ModpackInstanceManager {
             loader: res.receipt.loader,
             instance_dir,
             launch_spec: res.launch_spec.clone(),
+            jvm_options: Some(crate::instance::launch_args::InstanceJvmOptions {
+                java_path: res.launch_spec.java_path.clone(),
+                xms: "1024M".to_string(),
+                xmx: "2048M".to_string(),
+                custom_flags: vec!["-XX:+UseG1GC".to_string()],
+                game_args: vec!["nogui".to_string()],
+                env: res.launch_spec.env.clone(),
+            }),
             state: InstanceState::Stopped,
             pid: None,
             modpack_info: res.receipt.modpack_origin.clone(),
@@ -123,6 +140,123 @@ impl ModpackInstanceManager {
         lock.get(id).cloned()
     }
 
+    /// 更新实例的 JVM 启动配置与参数 (受 State Guard 严格互斥保护: 只有 Stopped 状态才允许修改)
+    pub async fn update_jvm_options(
+        &self,
+        id: &str,
+        new_opts: crate::instance::launch_args::InstanceJvmOptions,
+        check_java_exists: bool,
+    ) -> Result<InstanceMetadata, InstanceError> {
+        new_opts.validate(check_java_exists)?;
+
+        let mut lock = self.instances.write().await;
+        let inst = lock.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        // State Guard 校验：必须处于 Stopped 状态
+        if inst.state != InstanceState::Stopped {
+            return Err(InstanceError::NotStopped(id.to_string(), inst.state));
+        }
+
+        // 重新同步 launch_spec 中的参数列表
+        let unix_args_path = find_unix_args_file(&inst.instance_dir).await;
+        let target_jar = find_server_jar_file(&inst.instance_dir).await;
+
+        let synthesized = new_opts.synthesize_args(
+            &inst.instance_dir,
+            unix_args_path.as_deref(),
+            target_jar.as_deref(),
+        );
+
+        inst.launch_spec.java_path = new_opts.java_path.clone();
+        inst.launch_spec.jvm_args = synthesized;
+        inst.launch_spec.env = new_opts.env.clone();
+        inst.jvm_options = Some(new_opts);
+        inst.updated_at = format!(
+            "timestamp:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        );
+
+        info!("Updated JVM options for instance '{}' ({}).", inst.name, inst.id);
+        Ok(inst.clone())
+    }
+
+    /// 获取实例当前的启动命令单行预览字符串
+    pub async fn get_command_preview(&self, id: &str) -> Result<String, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        let preview = if let Some(ref opts) = inst.jvm_options {
+            let unix_args_path = find_unix_args_file(&inst.instance_dir).await;
+            let target_jar = find_server_jar_file(&inst.instance_dir).await;
+            opts.synthesize_command_preview(
+                &inst.instance_dir,
+                unix_args_path.as_deref(),
+                target_jar.as_deref(),
+            )
+        } else {
+            format!(
+                "{} {}",
+                inst.launch_spec.java_path.display(),
+                inst.launch_spec.jvm_args.join(" ")
+            )
+        };
+
+        Ok(preview)
+    }
+
+    /// 统一启动实例 (适用于 Vanilla / Paper / NeoForge / Fabric 各类服务端)
+    pub async fn start_instance(&self, id: &str) -> Result<u32, InstanceError> {
+        let mut lock = self.instances.write().await;
+        let inst = lock.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        if inst.state == InstanceState::Running {
+            if let Some(pid) = inst.pid {
+                return Err(InstanceError::AlreadyRunning(id.to_string(), pid));
+            }
+        }
+
+        if !inst.launch_spec.java_path.exists() {
+            return Err(InstanceError::JavaNotFound(inst.launch_spec.java_path.clone()));
+        }
+
+        // 如果用户配置了结构化 jvm_options，则实时刷新一次合成参数
+        if let Some(ref opts) = inst.jvm_options {
+            let unix_args_path = find_unix_args_file(&inst.instance_dir).await;
+            let target_jar = find_server_jar_file(&inst.instance_dir).await;
+            inst.launch_spec.jvm_args = opts.synthesize_args(
+                &inst.instance_dir,
+                unix_args_path.as_deref(),
+                target_jar.as_deref(),
+            );
+        }
+
+        let mut cmd = tokio::process::Command::new(&inst.launch_spec.java_path);
+        cmd.current_dir(&inst.launch_spec.working_dir);
+        cmd.args(&inst.launch_spec.jvm_args);
+        cmd.envs(&inst.launch_spec.env);
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+
+        let child = cmd.spawn()?;
+        let pid = child.id().unwrap_or(0);
+
+        inst.state = InstanceState::Running;
+        inst.pid = Some(pid);
+        inst.updated_at = format!(
+            "timestamp:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        );
+
+        info!("Instance '{}' ({}) started successfully with PID {}.", inst.name, inst.id, pid);
+        Ok(pid)
+    }
+
     /// 启动已就绪的 Vanilla 实例 (基于标准 LaunchSpec 启动 Java 子进程)
     pub async fn start_vanilla(&self, id: &str) -> Result<u32, InstanceError> {
         let mut lock = self.instances.write().await;
@@ -181,4 +315,48 @@ impl ModpackInstanceManager {
         info!("Instance '{}' ({}) stopped.", inst.name, inst.id);
         Ok(())
     }
+}
+
+
+/// 探测实例目录下是否存在 Loader 生成的只读 unix_args.txt
+async fn find_unix_args_file(instance_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let libraries = instance_dir.join("libraries");
+    if !libraries.exists() {
+        return None;
+    }
+
+    let mut stack = vec![libraries];
+    while let Some(dir) = stack.pop() {
+        if let Ok(mut read) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = read.next_entry().await {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name() == "unix_args.txt" {
+                        if let Ok(rel) = path.strip_prefix(instance_dir) {
+                            return Some(rel.to_path_buf());
+                        }
+                    }
+                } else if path.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 探测实例目录下的核心 jar 文件 (server.jar / paper.jar / fabric-server-launch.jar)
+async fn find_server_jar_file(instance_dir: &std::path::Path) -> Option<String> {
+    let candidates = [
+        "fabric-server-launch.jar",
+        "paper.jar",
+        "server.jar",
+    ];
+
+    for name in &candidates {
+        if instance_dir.join(name).exists() {
+            return Some(name.to_string());
+        }
+    }
+    None
 }

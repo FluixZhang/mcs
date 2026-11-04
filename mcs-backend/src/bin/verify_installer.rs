@@ -3,8 +3,8 @@ use mcs_backend::fetcher::{DiskCasArtifactCache, ModpackFetcherConfigDef, Reqwes
 use mcs_backend::config::traits::ConfigurableComponent;
 use mcs_backend::instance::ModpackInstanceManager;
 use mcs_backend::installer::{
-    InMemoryInstallStore, InstallOptions, InstallRequest, InstallService, InstallTarget,
-    traits::JobLogStore,
+    InMemoryInstallStore, InstallOptions, InstallReceipt, InstallRequest, InstallResult,
+    InstallService, InstallTarget, LaunchSpec, traits::JobLogStore,
 };
 use mcs_backend::jvm::{
     AdoptiumReleaseProvider, ArchiveDownloader, DefaultJvmRuleEngine, InMemoryJvmStore, JvmManager,
@@ -489,7 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 8. 若开启 --start，启动验证子进程
             if do_start {
                 println!("\n==> [STAGE 5] Testing Instance Subprocess Launch...");
-                let pid = instance_mgr.start_vanilla(&instance_id).await?;
+                let pid = instance_mgr.start_instance(&instance_id).await?;
                 println!("  Subprocess successfully spawned with PID: {}", pid);
 
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -883,6 +883,139 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  [SUCCESS] All Scoped VFS Integration Checks PASSED!");
             println!("========================================================");
         }
+        "test-launch-args" => {
+            let target_idx = args.iter().position(|a| a == "--dir");
+            let target_dir = target_idx
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/mcs_vfs_test_vanilla"));
+
+            println!("========================================================");
+            println!("  MCS Launch Arguments & Lifecycle Integration Test");
+            println!("  Target Directory: {:?}", target_dir);
+            println!("========================================================");
+
+            if !target_dir.exists() {
+                eprintln!("Error: Target instance directory {:?} does not exist. Please run with a valid installed instance.", target_dir);
+                std::process::exit(1);
+            }
+
+            let java_path = std::env::var("JAVA_HOME")
+                .map(|p| PathBuf::from(p).join("bin/java"))
+                .unwrap_or_else(|_| PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"));
+            let valid_java = if java_path.exists() {
+                java_path
+            } else {
+                PathBuf::from("/usr/bin/java")
+            };
+
+            let mgr = ModpackInstanceManager::new();
+            let install_res = InstallResult {
+                instance_id: "test_args_inst".into(),
+                launch_spec: LaunchSpec {
+                    working_dir: target_dir.clone(),
+                    java_path: valid_java.clone(),
+                    jvm_args: vec!["-Xms1024M".into(), "-Xmx2048M".into(), "-jar".into(), "server.jar".into(), "nogui".into()],
+                    env: std::collections::HashMap::new(),
+                },
+                receipt: InstallReceipt {
+                    instance_id: "test_args_inst".into(),
+                    mc_version: "1.20.4".into(),
+                    loader: None,
+                    loader_version: None,
+                    server_jar_path: target_dir.join("server.jar"),
+                    installed_at: "2026-11-05".into(),
+                    modpack_origin: None,
+                },
+                warnings: vec![],
+            };
+
+            mgr.register_installed(&install_res, Some("Launch Args Live Test"), target_dir.clone())
+                .await
+                .map_err(|e| format!("Registration failed: {}", e))?;
+
+            println!("\n==> [TEST 1] Initial Command Preview Generation...");
+            let initial_preview = mgr.get_command_preview("test_args_inst").await
+                .map_err(|e| format!("Failed preview: {}", e))?;
+            println!("  Initial Command: {}", initial_preview);
+            assert!(initial_preview.contains("-Xms1024M -Xmx2048M"));
+
+            println!("\n==> [TEST 2] Updating Custom JVM Options (Stopped State)...");
+            let custom_opts = mcs_backend::instance::InstanceJvmOptions {
+                java_path: valid_java.clone(),
+                xms: "1536M".to_string(),
+                xmx: "3072M".to_string(),
+                custom_flags: vec![
+                    "-XX:+UseG1GC".to_string(),
+                    "-XX:G1ReservePercent=15".to_string(),
+                    "-Dfile.encoding=UTF-8".to_string(),
+                ],
+                game_args: vec!["nogui".to_string()],
+                env: std::collections::HashMap::new(),
+            };
+
+            let updated_meta = mgr.update_jvm_options("test_args_inst", custom_opts, true).await
+                .map_err(|e| format!("Update options failed: {}", e))?;
+            println!("  Updated Options: Xms={}, Xmx={}", updated_meta.jvm_options.as_ref().unwrap().xms, updated_meta.jvm_options.as_ref().unwrap().xmx);
+
+            let new_preview = mgr.get_command_preview("test_args_inst").await?;
+            println!("  New Command Preview:\n    {}", new_preview);
+            assert!(new_preview.contains("-Xms1536M -Xmx3072M -XX:+UseG1GC -XX:G1ReservePercent=15 -Dfile.encoding=UTF-8 -jar server.jar nogui"));
+            println!("  [OK] Successfully validated parameter synthesis and flags ordering.");
+
+            println!("\n==> [TEST 3] Real Process Start with Updated Custom JVM Options...");
+            let pid = mgr.start_instance("test_args_inst").await
+                .map_err(|e| format!("start_instance failed: {}", e))?;
+            println!("  [OK] Process successfully launched with PID: {}", pid);
+
+            let inst_running = mgr.get_instance("test_args_inst").await.unwrap();
+            assert_eq!(inst_running.state, mcs_backend::instance::InstanceState::Running);
+            assert_eq!(inst_running.pid, Some(pid));
+
+            println!("\n==> [TEST 4] State Guard Interception While Running...");
+            let attempted_opts = mcs_backend::instance::InstanceJvmOptions {
+                java_path: valid_java.clone(),
+                xms: "2G".to_string(),
+                xmx: "4G".to_string(),
+                custom_flags: vec![],
+                game_args: vec!["nogui".to_string()],
+                env: std::collections::HashMap::new(),
+            };
+            let guard_res = mgr.update_jvm_options("test_args_inst", attempted_opts, true).await;
+            match guard_res {
+                Err(mcs_backend::instance::InstanceError::NotStopped(_, st)) => {
+                    println!("  [PASS] State Guard successfully blocked modification in state: {:?}", st);
+                }
+                other => panic!("Expected NotStopped error, got: {:?}", other),
+            }
+
+            println!("\n==> [TEST 5] Gracefully Stopping Instance...");
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            mgr.stop_instance("test_args_inst").await
+                .map_err(|e| format!("stop_instance failed: {}", e))?;
+            let inst_stopped = mgr.get_instance("test_args_inst").await.unwrap();
+            assert_eq!(inst_stopped.state, mcs_backend::instance::InstanceState::Stopped);
+            assert_eq!(inst_stopped.pid, None);
+            println!("  [OK] Instance confirmed stopped and PID cleared.");
+
+            println!("\n==> [TEST 6] NeoForge / Loader @unix_args.txt Resolution Simulation...");
+            let unix_args_dir = target_dir.join("libraries/net/neoforged/neoforge/test_ver");
+            tokio::fs::create_dir_all(&unix_args_dir).await.unwrap();
+            let unix_args_file = unix_args_dir.join("unix_args.txt");
+            tokio::fs::write(&unix_args_file, "-cp @libraries/mock.jar net.neoforged.server.Main").await.unwrap();
+
+            let preview_with_unix_args = mgr.get_command_preview("test_args_inst").await?;
+            println!("  Synthesized Command with @unix_args.txt:\n    {}", preview_with_unix_args);
+            assert!(preview_with_unix_args.contains("@libraries/net/neoforged/neoforge/test_ver/unix_args.txt"));
+            println!("  [PASS] Loader unix_args.txt recognized as read-only argument source.");
+
+            // 清理测试目录
+            let _ = tokio::fs::remove_dir_all(target_dir.join("libraries")).await;
+
+            println!("\n========================================================");
+            println!("  [SUCCESS] All Launch Arguments & Lifecycle Checks PASSED!");
+            println!("========================================================");
+        }
         _ => {
             eprintln!("Unknown command: {}", command);
             print_usage();
@@ -901,6 +1034,7 @@ fn print_usage() {
     println!("  verify-installer install-curseforge [--mod-id <id>] [--file-id <id>] [--file-url <url>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!("  verify-installer install-modrinth   [--id <slug|id>] [--version-id <id>] [--file-url <url>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!("  verify-installer test-vfs           [--dir <path>]");
+    println!("  verify-installer test-launch-args   [--dir <path>]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");

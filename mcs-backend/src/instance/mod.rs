@@ -1,6 +1,9 @@
 pub mod manager;
 pub mod types;
 pub mod vfs;
+pub mod launch_args;
+
+pub use launch_args::*;
 
 pub use vfs::*;
 
@@ -188,5 +191,82 @@ mod tests {
         assert!(update_notice.has_update, "Must detect newer version on platform");
         assert_eq!(update_notice.current_version_name, "1.0.2");
         assert_eq!(update_notice.latest_version_name, "1.1.1");
+    }
+
+    #[tokio::test]
+    async fn test_instance_jvm_options_update_and_state_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let target_dir = temp.path().join("guard_test");
+        tokio::fs::create_dir_all(&target_dir).await.unwrap();
+
+        let fake_java = temp.path().join("bin/java");
+        tokio::fs::create_dir_all(fake_java.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&fake_java, b"mock java").await.unwrap();
+
+        let fake_jar = target_dir.join("server.jar");
+        tokio::fs::write(&fake_jar, b"mock jar").await.unwrap();
+
+        let mgr = ModpackInstanceManager::new();
+        let install_res = InstallResult {
+            instance_id: "guard_inst".into(),
+            launch_spec: LaunchSpec {
+                working_dir: target_dir.clone(),
+                java_path: fake_java.clone(),
+                jvm_args: vec!["-Xmx1G".into(), "-jar".into(), "server.jar".into()],
+                env: HashMap::new(),
+            },
+            receipt: InstallReceipt {
+                instance_id: "guard_inst".into(),
+                mc_version: "1.20.4".into(),
+                loader: None,
+                loader_version: None,
+                server_jar_path: fake_jar,
+                installed_at: "2026-11-04".into(),
+                modpack_origin: None,
+            },
+            warnings: vec![],
+        };
+
+        mgr.register_installed(&install_res, Some("Guard Test Server"), target_dir.clone())
+            .await
+            .unwrap();
+
+        // 1. Stopped 状态下允许更新 JVM 参数
+        let new_opts = InstanceJvmOptions {
+            java_path: fake_java.clone(),
+            xms: "2048M".to_string(),
+            xmx: "4096M".to_string(),
+            custom_flags: vec!["-XX:+UseZGC".to_string(), "-Dtest.prop=1".to_string()],
+            game_args: vec!["nogui".to_string()],
+            env: HashMap::new(),
+        };
+
+        let updated = mgr.update_jvm_options("guard_inst", new_opts.clone(), false).await.unwrap();
+        assert_eq!(updated.jvm_options.unwrap().xmx, "4096M");
+
+        // 验证合成后的命令行预览
+        let preview = mgr.get_command_preview("guard_inst").await.unwrap();
+        assert!(preview.contains("-Xms2048M -Xmx4096M -XX:+UseZGC -Dtest.prop=1 -jar server.jar nogui"));
+
+        // 2. 模拟运行中状态 (Running)
+        mgr.set_instance_state_for_test("guard_inst", InstanceState::Running, Some(9999)).await;
+
+        // 3. State Guard 必须拦截运行状态下的修改请求
+        let guard_err = mgr.update_jvm_options("guard_inst", new_opts, false).await.unwrap_err();
+        assert!(matches!(guard_err, InstanceError::NotStopped(_, InstanceState::Running)));
+
+        // 4. 模拟非法参数 (如 xms > xmx) 拦截
+        mgr.set_instance_state_for_test("guard_inst", InstanceState::Stopped, None).await;
+
+        let bad_opts = InstanceJvmOptions {
+            java_path: fake_java.clone(),
+            xms: "8192M".to_string(),
+            xmx: "2048M".to_string(),
+            custom_flags: vec![],
+            game_args: vec!["nogui".to_string()],
+            env: HashMap::new(),
+        };
+        let bad_res = mgr.update_jvm_options("guard_inst", bad_opts, false).await.unwrap_err();
+        assert!(matches!(bad_res, InstanceError::JvmOptions(_)));
     }
 }
