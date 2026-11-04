@@ -7,9 +7,11 @@ use crate::fetcher::traits::ArtifactFetcher;
 use crate::fetcher::types::*;
 use crate::fetcher::vanilla::VanillaArtifactFetcher;
 use crate::modpack::*;
+use crate::secret::{DynSecretStore, EnvSecretStore};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ pub struct UnifiedArtifactFetcher {
     client: reqwest::Client,
     config_store: Arc<dyn ConfigStore>,
     cache_store: Option<Arc<dyn ArtifactCacheStore>>,
+    secret_store: DynSecretStore,
 }
 
 /// 兼容别名
@@ -31,6 +34,14 @@ impl UnifiedArtifactFetcher {
         config_store: Arc<dyn ConfigStore>,
         cache_store: Option<Arc<dyn ArtifactCacheStore>>,
     ) -> Self {
+        Self::with_secret_store(config_store, cache_store, Arc::new(EnvSecretStore::new()))
+    }
+
+    pub fn with_secret_store(
+        config_store: Arc<dyn ConfigStore>,
+        cache_store: Option<Arc<dyn ArtifactCacheStore>>,
+        secret_store: DynSecretStore,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
@@ -40,6 +51,7 @@ impl UnifiedArtifactFetcher {
             client,
             config_store,
             cache_store,
+            secret_store,
         }
     }
 
@@ -50,6 +62,22 @@ impl UnifiedArtifactFetcher {
             .ok()
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| default.to_string())
+    }
+
+    /// 获取 CurseForge API 密钥 (优先 ConfigStore，其次从 SecretStore 环境变量加载)
+    async fn get_curseforge_api_key(&self) -> Result<String, FetcherError> {
+        // 1. ConfigStore
+        if let Ok(val) = self.config_store.get("fetcher", "curseforge_api_key").await {
+            if let Some(s) = val.as_str() {
+                if !s.trim().is_empty() {
+                    return Ok(s.to_string());
+                }
+            }
+        }
+
+        // 2. SecretStore 从环境变量获取
+        let sec = self.secret_store.get_secret("curseforge_api_key")?;
+        Ok(sec.expose_secret().to_string())
     }
 
     async fn get_delivery_strategy(&self) -> DeliveryStrategy {
@@ -85,8 +113,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         let base_url = self
             .get_config_str("papermc_api_base_url", "https://fill.papermc.io/v3")
             .await;
-        PaperArtifactFetcher::resolve_build_meta(&self.client, &base_url, mc_version, requested_build)
-            .await
+        PaperArtifactFetcher::resolve_build_meta(&self.client, &base_url, mc_version, requested_build).await
     }
 
     async fn search_modpacks(
@@ -109,12 +136,12 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                 let base_url = self
                     .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
                     .await;
-                let api_key = self.get_config_str("curseforge_api_key", "").await;
+                let api_key = self.get_curseforge_api_key().await?;
                 CurseForgeArtifactFetcher::search(&self.client, &base_url, &api_key, query).await
             }
             ModpackProvider::Local => Ok(ModpackSearchResult {
                 total: 0,
-                offset: 0,
+                offset: query.offset,
                 limit: query.limit,
                 hits: vec![],
             }),
@@ -136,11 +163,130 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                     .await;
                 ModrinthArtifactFetcher::get_detail(&self.client, &base_url, &user_agent, raw_id).await
             }
+            ModpackProvider::CurseForge => {
+                let base_url = self
+                    .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+                    .await;
+                let api_key = self.get_curseforge_api_key().await?;
+                let clean_id = raw_id.trim_start_matches("curseforge:");
+                let mod_id: u64 = clean_id.parse().map_err(|_| {
+                    FetcherError::NotFound(format!("Invalid CurseForge mod ID '{}'", raw_id))
+                })?;
+
+                let mod_info = CurseForgeArtifactFetcher::get_mod(&self.client, &base_url, &api_key, mod_id).await?;
+                let files = CurseForgeArtifactFetcher::get_mod_files(&self.client, &base_url, &api_key, mod_id).await?;
+
+                let name = mod_info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let slug = mod_info.get("slug").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let summary = mod_info.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let icon_url = mod_info
+                    .get("logo")
+                    .and_then(|l| l.get("thumbnailUrl"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let download_count = mod_info.get("downloadCount").and_then(|v| v.as_u64()).unwrap_or(0);
+
+                let mut versions = Vec::new();
+                for f in &files {
+                    let mut hashes = HashMap::new();
+                    if let Some(h) = &f.sha1 {
+                        hashes.insert("sha1".to_string(), h.clone());
+                    }
+
+                    let server_pack_kind = if f.is_server_pack {
+                        ServerPackKind::StandaloneServerPack
+                    } else if let Some(sp_id) = f.server_pack_file_id {
+                        ServerPackKind::LinkedServerPack {
+                            companion_file_id: sp_id.to_string(),
+                            companion_download_url: None,
+                            companion_filename: "server_pack.zip".into(),
+                            companion_size: 0,
+                        }
+                    } else {
+                        ServerPackKind::ClientManifestOnly {
+                            mod_count: 0,
+                            has_loader_installer: false,
+                        }
+                    };
+
+                    let primary_file = ModpackFile {
+                        file_id: f.id.to_string(),
+                        filename: f.file_name.clone(),
+                        size_bytes: f.size_bytes,
+                        download_url: f.download_url.clone(),
+                        is_download_restricted: f.download_url.is_none(),
+                        hashes,
+                        server_pack_kind,
+                    };
+
+                    versions.push(ModpackVersionSummary {
+                        version_id: f.id.to_string(),
+                        version_name: f.display_name.clone(),
+                        version_number: f.file_name.clone(),
+                        channel: ReleaseChannel::Release,
+                        game_versions: f.game_versions.clone(),
+                        loaders: vec![],
+                        published_at: "".to_string(),
+                        download_count: 0,
+                        primary_file,
+                    });
+                }
+
+                Ok(ModpackDetail {
+                    summary: ModpackSummary {
+                        id: format!("curseforge:{}", mod_id),
+                        provider: ModpackProvider::CurseForge,
+                        raw_id: mod_id.to_string(),
+                        slug,
+                        name,
+                        summary,
+                        icon_url,
+                        banner_url: None,
+                        authors: vec![],
+                        download_count,
+                        follows_count: None,
+                        categories: vec![],
+                        game_versions: vec![],
+                        loaders: vec![],
+                        updated_at: "".to_string(),
+                    },
+                    description_markdown: "".to_string(),
+                    website_url: None,
+                    wiki_url: None,
+                    issues_url: None,
+                    source_url: None,
+                    client_side: "optional".to_string(),
+                    server_side: "required".to_string(),
+                    versions,
+                })
+            }
             _ => Err(FetcherError::CacheError(format!(
                 "Provider {:?} detail not fully implemented yet",
                 provider
             ))),
         }
+    }
+
+    async fn resolve_curseforge_files(
+        &self,
+        file_ids: &[u64],
+    ) -> Result<Vec<CurseForgeFileMeta>, FetcherError> {
+        let base_url = self
+            .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+            .await;
+        let api_key = self.get_curseforge_api_key().await?;
+        CurseForgeArtifactFetcher::batch_get_files(&self.client, &base_url, &api_key, file_ids).await
+    }
+
+    async fn resolve_curseforge_mod_files(
+        &self,
+        mod_id: u64,
+    ) -> Result<Vec<CurseForgeFileMeta>, FetcherError> {
+        let base_url = self
+            .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+            .await;
+        let api_key = self.get_curseforge_api_key().await?;
+        CurseForgeArtifactFetcher::get_mod_files(&self.client, &base_url, &api_key, mod_id).await
     }
 
     async fn fetch_artifact(
@@ -154,7 +300,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
 
         // 1. 若配置了哈希，优先检查 CAS 缓存池
         if let (Some((algo, hash)), Some(ref cache)) = (expected_hash, &self.cache_store) {
-            let key = format!("{}:{}", algo, hash.to_lowercase());
+            let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
             if let Ok(Some(cached_path)) = cache.get(&key).await {
                 info!("CAS Cache HIT for {} ({})", original_name, key);
                 DiskCasArtifactCache::deliver_file(&cached_path, dest_path, strategy).await?;
@@ -215,7 +361,10 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                 "sha1" => hex::encode(sha1_hasher.finalize()),
                 other => {
                     let _ = tokio::fs::remove_file(&temp_file).await;
-                    return Err(FetcherError::CacheError(format!("Unsupported hash algorithm: {}", other)));
+                    return Err(FetcherError::CacheError(format!(
+                        "Unsupported hash algorithm: {}",
+                        other
+                    )));
                 }
             };
 
@@ -230,7 +379,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
 
         // 4. 若开启了缓存，原子入库
         if let (Some((algo, hash)), Some(ref cache)) = (expected_hash, &self.cache_store) {
-            let key = format!("{}:{}", algo, hash.to_lowercase());
+            let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
             let cached_path = cache.put(&key, &temp_file, original_name).await?;
             DiskCasArtifactCache::deliver_file(&cached_path, dest_path, strategy).await?;
         } else {
@@ -239,6 +388,18 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         }
 
         Ok(dest_path.to_path_buf())
+    }
+
+    async fn is_cached(&self, algo: &str, hash: &str) -> bool {
+        if let Some(ref cache) = self.cache_store {
+            let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
+            match cache.get(&key).await {
+                Ok(Some(path)) => path.exists(),
+                _ => false,
+            }
+        } else {
+            false
+        }
     }
 }
 

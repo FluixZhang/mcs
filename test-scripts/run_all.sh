@@ -20,6 +20,8 @@ echo
 "${CWD}/06_test_paper_installer.sh"
 echo
 "${CWD}/07_test_eula_false_flow.sh"
+echo
+"${CWD}/08_test_curseforge_installer.sh"
 
 echo
 echo "=========================================================="

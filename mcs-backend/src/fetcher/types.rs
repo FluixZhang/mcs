@@ -41,6 +41,21 @@ pub struct PaperServerMeta {
     pub size_bytes: u64,
 }
 
+/// CurseForge 文件元数据
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurseForgeFileMeta {
+    pub id: u64,
+    pub mod_id: u64,
+    pub display_name: String,
+    pub file_name: String,
+    pub download_url: Option<String>,
+    pub is_server_pack: bool,
+    pub server_pack_file_id: Option<u64>,
+    pub sha1: Option<String>,
+    pub size_bytes: u64,
+    pub game_versions: Vec<String>,
+}
+
 /// Fetcher 模块统一错误定义
 #[derive(Debug, thiserror::Error)]
 pub enum FetcherError {
@@ -80,4 +95,7 @@ pub enum FetcherError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Secret error: {0}")]
+    SecretError(#[from] crate::secret::SecretError),
 }

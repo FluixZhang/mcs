@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let temp_workspace = std::env::temp_dir().join(format!("mcs_inst_ws_{}", std::process::id()));
             let staging_root = temp_workspace.join("staging");
             let runtimes_root = temp_workspace.join("runtimes");
-            let cache_root = temp_workspace.join("cache");
+            let cache_root = std::env::temp_dir().join("mcs_shared_cas_cache");
 
             // 1. 初始化 ConfigStore 与 Fetcher
             let config_store = Arc::new(InMemoryConfigStore::new());
@@ -139,9 +139,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             };
 
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<mcs_backend::installer::InstallProgressEvent>();
+            let progress_printer = tokio::spawn(async move {
+                while let Some(evt) = progress_rx.recv().await {
+                    let bar = mcs_backend::installer::render_progress_bar(evt.current, evt.total, 20);
+                    let hit_tag = if evt.is_cache_hit {
+                        "[CAS CACHE HIT - Zero-Network Instant Delivery]".to_string()
+                    } else {
+                        format!("[DOWNLOADED in {:.2}s]", evt.elapsed_secs)
+                    };
+                    let size_str = format!("{:.2} MB", evt.size_bytes as f64 / 1024.0 / 1024.0);
+                    println!("  {} [{:>2}/{}] {:<25} ({:>9}) {}", bar, evt.current, evt.total, evt.resource_name, size_str, hit_tag);
+                }
+            });
+
             let start_t = std::time::Instant::now();
             println!("\n==> [STAGE 1] Running Installation Workflow...");
-            let install_result = service.install(req, None).await?;
+            let install_result = service.install_with_progress(req, None, Some(progress_tx)).await?;
+            let _ = progress_printer.await;
             let elapsed = start_t.elapsed().as_secs_f64();
             println!("  [SUCCESS] Installation completed in {:.2}s!", elapsed);
 
@@ -239,6 +254,241 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  [SUCCESS] All Installation Pipeline Checks PASSED!");
             println!("========================================================");
         }
+        "install-curseforge" => {
+            let mod_id_idx = args.iter().position(|a| a == "--mod-id" || a == "-m");
+            let mod_id: u64 = mod_id_idx
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(715432); // 默认轻量整合包 SCP Site88 (13个mods)
+
+            let file_id_idx = args.iter().position(|a| a == "--file-id");
+            let file_id: Option<u64> = file_id_idx.and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
+
+            let url_idx = args.iter().position(|a| a == "--file-url");
+            let file_url: Option<String> = url_idx.and_then(|i| args.get(i + 1)).cloned();
+
+            let inst_idx = args.iter().position(|a| a == "--instance");
+            let instance_id = inst_idx.and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "curseforge_demo".to_string());
+
+            let dir_idx = args.iter().position(|a| a == "--target-dir");
+            let target_dir = if let Some(idx) = dir_idx {
+                args.get(idx + 1).map(PathBuf::from).expect("Missing path after --target-dir")
+            } else {
+                std::env::temp_dir().join(format!("mcs_verify_inst_{}", instance_id))
+            };
+
+            let agree_eula = args.contains(&"--agree-eula".to_string());
+            let do_start = args.contains(&"--start".to_string());
+            let keep = args.contains(&"--keep".to_string());
+
+            println!("========================================================");
+            println!("  MCS CurseForge Modpack Installation Pipeline");
+            println!("  Mod ID:            {}", mod_id);
+            println!("  File ID:           {:?}", file_id);
+            println!("  File URL:          {:?}", file_url);
+            println!("  Instance ID:       {}", instance_id);
+            println!("  Target Directory:  {:?}", target_dir);
+            println!("  Agree EULA:        {}", agree_eula);
+            println!("  Test Subprocess:   {}", do_start);
+            println!("========================================================");
+
+            let temp_workspace = std::env::temp_dir().join(format!("mcs_inst_cf_ws_{}", std::process::id()));
+            let staging_root = temp_workspace.join("staging");
+            let runtimes_root = temp_workspace.join("runtimes");
+            let cache_root = std::env::temp_dir().join("mcs_shared_cas_cache");
+
+            // 1. 初始化 ConfigStore 与 Fetcher (集成 SecretStore 从环境变量获取 CURSE_FORGE_API_KEY)
+            let config_store = Arc::new(InMemoryConfigStore::new());
+            let fetcher_def = ModpackFetcherConfigDef;
+            use mcs_backend::config::ConfigStore;
+            config_store
+                .register_schema(fetcher_def.namespace(), fetcher_def.config_schema())
+                .await?;
+            let installer_def = mcs_backend::installer::InstallerConfigDef;
+            config_store
+                .register_schema(installer_def.namespace(), installer_def.config_schema())
+                .await?;
+
+            let cache = Arc::new(DiskCasArtifactCache::new(cache_root));
+            let fetcher = Arc::new(ReqwestModpackFetcher::new(config_store.clone(), Some(cache)));
+
+            // 2. 初始化 JvmManager
+            let jvm_store = Arc::new(InMemoryJvmStore::new());
+            let jvm_probe = Arc::new(SystemProcessProbe::new());
+            let jvm_rule = Arc::new(DefaultJvmRuleEngine::new());
+            let jvm_release = Arc::new(AdoptiumReleaseProvider::default());
+            let jvm_downloader = Arc::new(ArchiveDownloader::new());
+
+            let jvm_mgr = Arc::new(JvmManager::new(
+                jvm_store,
+                jvm_probe,
+                jvm_rule,
+                jvm_release,
+                jvm_downloader,
+                runtimes_root,
+            ));
+
+            let candidate_paths = vec![
+                PathBuf::from("/usr/bin/java"),
+                PathBuf::from("/usr/lib/jvm/default-java/bin/java"),
+                PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"),
+                PathBuf::from("/usr/lib/jvm/java-17-openjdk-amd64/bin/java"),
+                PathBuf::from("/usr/lib/jvm/java-8-openjdk-amd64/bin/java"),
+            ];
+            let _ = jvm_mgr.scan_system_candidates(&candidate_paths).await;
+
+            // 3. 初始化 InstallService
+            let install_store = Arc::new(InMemoryInstallStore::new());
+            let service = InstallService::new(
+                install_store.clone(),
+                install_store.clone(),
+                config_store.clone(),
+                jvm_mgr.clone(),
+                fetcher.clone(),
+                staging_root.clone(),
+            );
+
+            // 4. 组装请求并执行
+            let target = InstallTarget::CurseForge {
+                mod_id,
+                file_id,
+                file_url,
+            };
+
+            let req = InstallRequest {
+                instance_id: instance_id.clone(),
+                instance_name: format!("CurseForge Modpack {}", mod_id),
+                target_dir: target_dir.clone(),
+                target,
+                options: InstallOptions {
+                    agree_eula,
+                    max_memory_mb: Some(4096),
+                    force_overwrite: true,
+                },
+            };
+
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<mcs_backend::installer::InstallProgressEvent>();
+            let progress_printer = tokio::spawn(async move {
+                while let Some(evt) = progress_rx.recv().await {
+                    let bar = mcs_backend::installer::render_progress_bar(evt.current, evt.total, 20);
+                    let hit_tag = if evt.is_cache_hit {
+                        "[CAS CACHE HIT]".to_string()
+                    } else {
+                        format!("[DOWNLOADED in {:.2}s]", evt.elapsed_secs)
+                    };
+                    let size_str = if evt.size_bytes >= 1024 * 1024 {
+                        format!("{:.2} MB", evt.size_bytes as f64 / 1024.0 / 1024.0)
+                    } else {
+                        format!("{:.1} KB", evt.size_bytes as f64 / 1024.0)
+                    };
+                    println!("  {} [{:>2}/{}] {:<35} ({:>9}) {}", bar, evt.current, evt.total, evt.resource_name, size_str, hit_tag);
+                }
+            });
+
+            let start_t = std::time::Instant::now();
+            println!("\n==> [STAGE 1] Running Installation Workflow...");
+            let install_result = service.install_with_progress(req, None, Some(progress_tx)).await?;
+            let _ = progress_printer.await;
+            let elapsed = start_t.elapsed().as_secs_f64();
+            println!("  [SUCCESS] Installation completed in {:.2}s!", elapsed);
+
+            // 5. 验证物理落盘与去硬链接
+            println!("\n==> [STAGE 2] Verifying Physical Files on Disk...");
+            let server_jar = target_dir.join("server.jar");
+            if server_jar.exists() {
+                let jar_size = tokio::fs::metadata(&server_jar).await?.len();
+                println!("  server.jar size: {:.2} MB", jar_size as f64 / 1024.0 / 1024.0);
+            }
+
+            let mods_dir = target_dir.join("mods");
+            if mods_dir.exists() {
+                let mut count = 0;
+                let mut read = tokio::fs::read_dir(&mods_dir).await?;
+                while let Some(e) = read.next_entry().await? {
+                    if e.path().is_file() {
+                        count += 1;
+                    }
+                }
+                println!("  mods/ folder present with {} installed mod jar files.", count);
+            }
+
+            let eula_file = target_dir.join("eula.txt");
+            if agree_eula {
+                assert!(eula_file.exists(), "eula.txt must exist");
+                let eula_txt = tokio::fs::read_to_string(&eula_file).await?;
+                assert!(eula_txt.contains("eula=true"), "eula=true must be written");
+                println!("  eula.txt verified (eula=true)");
+            }
+
+            if !install_result.warnings.is_empty() {
+                println!("  Recorded Warnings ({}):", install_result.warnings.len());
+                for w in &install_result.warnings {
+                    println!("    - {}", w);
+                }
+            }
+
+            // 6. 验证分阶段日志
+            println!("\n==> [STAGE 3] Inspecting Stage-Scoped Logs...");
+            let jobs = service.list_jobs().await?;
+            let job_id = &jobs[0].job_id;
+            let full_logs = install_store.get_full_logs(job_id).await?;
+            println!("  Total log entries recorded: {}", full_logs.len());
+            for log in full_logs.iter().take(6) {
+                println!("    [{}] [{:?}] {}", log.stage_node, log.level, log.message);
+            }
+            if full_logs.len() > 6 {
+                println!("    ... (and {} more entries)", full_logs.len() - 6);
+            }
+
+            // 7. 交付给 ModpackInstanceManager 注册就绪
+            println!("\n==> [STAGE 4] Delivering to ModpackInstanceManager...");
+            let instance_mgr = ModpackInstanceManager::new();
+            let metadata = instance_mgr
+                .register_installed(&install_result, &format!("CurseForge Pack {}", mod_id), target_dir.clone())
+                .await?;
+
+            println!("  Instance Registered in STOPPED state:");
+            println!("    ID:          {}", metadata.id);
+            println!("    Name:        {}", metadata.name);
+            println!("    MC Version:  {}", metadata.mc_version);
+            println!("    Loader:      {:?}", metadata.loader);
+            println!("    State:       {:?}", metadata.state);
+            println!("    Working Dir: {:?}", metadata.instance_dir);
+            println!("    Java Path:   {:?}", metadata.launch_spec.java_path);
+            println!("    JVM Args:    {:?}", metadata.launch_spec.jvm_args);
+
+            // 8. 若开启 --start，启动验证子进程
+            if do_start {
+                println!("\n==> [STAGE 5] Testing Instance Subprocess Launch...");
+                let pid = instance_mgr.start_vanilla(&instance_id).await?;
+                println!("  Subprocess successfully spawned with PID: {}", pid);
+
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                println!("  Subprocess verified running. Gracefully stopping...");
+                instance_mgr.stop_instance(&instance_id).await?;
+                println!("  Instance stopped.");
+            }
+
+            // 9. 验证任务删除以释放磁盘空间
+            println!("\n==> [STAGE 6] Testing InstallJob Record Deletion & Pruning...");
+            let deleted = service.delete_job(job_id).await?;
+            assert!(deleted);
+            assert!(service.list_jobs().await?.is_empty());
+            println!("  Job record {} deleted & temporary staging cleaned: YES", job_id);
+
+            // 清理临时文件
+            if !keep {
+                let _ = tokio::fs::remove_dir_all(&target_dir).await;
+                let _ = tokio::fs::remove_dir_all(&temp_workspace).await;
+                println!("\n  Temporary directories automatically cleaned up.");
+            } else {
+                println!("\n  Kept instance directory at: {:?}", target_dir);
+            }
+
+            println!("\n========================================================");
+            println!("  [SUCCESS] All Installation Pipeline Checks PASSED!");
+            println!("========================================================");
+        }
         _ => {
             eprintln!("Unknown command: {}", command);
             print_usage();
@@ -254,6 +504,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  verify-installer install-vanilla --version <mc_version> [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!("  verify-installer install-paper   --version <mc_version> [--build <num>] [--instance <id>] [--agree-eula] [--start] [--keep]");
+    println!("  verify-installer install-curseforge [--mod-id <id>] [--file-id <id>] [--file-url <url>] [--instance <id>] [--agree-eula] [--start] [--keep]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");

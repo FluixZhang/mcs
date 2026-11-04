@@ -28,6 +28,11 @@ pub enum InstallTarget {
         loader: ModLoaderType,
         loader_version: Option<String>,
     },
+    CurseForge {
+        mod_id: u64,
+        file_id: Option<u64>,
+        file_url: Option<String>,
+    },
 }
 
 /// 安装选项
@@ -172,4 +177,35 @@ pub enum InstallerError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Resource not found: {0}")]
+    ResourceNotFound(String),
+
+    #[error("Installation execution failed: {0}")]
+    ExecutionFailed(String),
 }
+
+/// 渲染终端/日志可视化进度条
+pub fn render_progress_bar(current: usize, total: usize, width: usize) -> String {
+    if total == 0 {
+        return format!("[{}] 100.0%", "▓".repeat(width));
+    }
+    let pct = (current as f64 / total as f64).clamp(0.0, 1.0);
+    let filled = (pct * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    format!("[{}{}] {:>5.1}%", "▓".repeat(filled), "░".repeat(empty), pct * 100.0)
+}
+
+/// 安装任务实时细粒度进度事件 (供终端 CLI 渲染进度条、或 Web 端 WebSocket 推送)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallProgressEvent {
+    pub stage: String,
+    pub resource_name: String,
+    pub current: usize,
+    pub total: usize,
+    pub size_bytes: u64,
+    pub is_cache_hit: bool,
+    pub elapsed_secs: f64,
+}
+
+pub type ProgressSender = tokio::sync::mpsc::UnboundedSender<InstallProgressEvent>;

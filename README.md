@@ -16,6 +16,8 @@
 - 外部网络资源统一收敛：所有资源拉取与检索必须统一走 `ArtifactFetcher` 门面及子组件（Vanilla, Paper, Modrinth, CurseForge），严禁各业务模块私自发起裸 HTTP 请求。
 - 零硬编码原则：所有外部端点 URL、API 超时与默认参数统一由 `ConfigStore` 治理。
 - 实例物理文件独立原则：缓存采用 CAS 内容寻址与阶段性硬链接加速，但交付到实例目录时彻底去硬链接，防止全局缓存池被污染。
+- 机密与凭据治理：引入专用 `secret` 模块，敏感凭据（如 `CURSE_FORGE_API_KEY`）严格从环境变量加载，缺失时即刻熔断报错，禁止在代码库或日志中明文存储；所有 Secret 类型在 Debug/Display 中均自动脱敏显示 `[REDACTED]`。
+- 关注点分离（UI 渲染与 Installer 核心解耦）：下载进度条（终端进度条、Web 端像素进度条）由应用层（CMD 消费者、WebSocket 订阅者）接收细粒度事件 `InstallProgressEvent` 后独立渲染；Installer 核心只输出语义化阶段日志，避免终端控制符污染持久化数据库。
 
 ## 目录
 

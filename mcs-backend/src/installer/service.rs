@@ -4,6 +4,7 @@ use crate::installer::paper::PaperPipeline;
 use crate::installer::traits::{InstallStore, JobLogStore};
 use crate::installer::types::*;
 use crate::installer::vanilla::VanillaPipeline;
+use crate::installer::curseforge::CurseForgePipeline;
 use crate::jvm::manager::JvmManager;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +46,16 @@ impl InstallService {
         &self,
         req: InstallRequest,
         server_jar_override: Option<(String, String)>,
+    ) -> Result<InstallResult, InstallerError> {
+        self.install_with_progress(req, server_jar_override, None).await
+    }
+
+    /// 提交并以独占方式执行安装任务，支持通过 channel 实时广播细粒度下载与阶段进度
+    pub async fn install_with_progress(
+        &self,
+        req: InstallRequest,
+        server_jar_override: Option<(String, String)>,
+        progress_tx: Option<ProgressSender>,
     ) -> Result<InstallResult, InstallerError> {
         let _guard = match self.active_lock.try_lock() {
             Ok(lock) => lock,
@@ -98,6 +109,7 @@ impl InstallService {
                     self.config_store.as_ref(),
                     self.log_store.clone(),
                     server_jar_override,
+                    progress_tx.clone(),
                 )
                 .await
             }
@@ -113,6 +125,27 @@ impl InstallService {
                     self.config_store.as_ref(),
                     self.log_store.clone(),
                     None,
+                    progress_tx.clone(),
+                )
+                .await
+            }
+            InstallTarget::CurseForge {
+                mod_id,
+                file_id,
+                file_url,
+            } => {
+                CurseForgePipeline::execute(
+                    &job_id,
+                    &req,
+                    *mod_id,
+                    *file_id,
+                    file_url.clone(),
+                    &self.staging_root,
+                    &self.jvm_manager,
+                    self.fetcher.as_ref(),
+                    self.config_store.as_ref(),
+                    self.log_store.clone(),
+                    progress_tx.clone(),
                 )
                 .await
             }

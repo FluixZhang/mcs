@@ -32,6 +32,7 @@ impl PaperPipeline {
         config_store: &dyn ConfigStore,
         log_store: Arc<dyn JobLogStore>,
         build_override: Option<PaperBuildMeta>,
+        progress_tx: Option<ProgressSender>,
     ) -> Result<InstallResult, InstallerError> {
         let mut seq: u64 = 0;
         let mut log = |stage: &str, level: LogLevel, msg: &str| {
@@ -87,8 +88,15 @@ impl PaperPipeline {
         );
 
         // 4. 下载并校验 paper.jar (走 CAS 缓存与 SHA-256 校验)
-        log("download_server_jar", LogLevel::INFO, &format!("Fetching Paper JAR from {}...", meta.download_url));
+        let is_cached = fetcher.is_cached("sha256", &meta.sha256).await;
+        if is_cached {
+            log("download_server_jar", LogLevel::INFO, &format!("{} cached in CAS pool (zero-network instant delivery).", meta.filename));
+        } else {
+            log("download_server_jar", LogLevel::INFO, &format!("Fetching Paper JAR from PaperMC CDN (Build #{}, SHA256: {})...", meta.build_id, meta.sha256));
+        }
+
         let staging_paper_jar = staging_dir.join("paper.jar");
+        let start_t = std::time::Instant::now();
         fetcher
             .fetch_artifact(
                 &meta.download_url,
@@ -97,7 +105,26 @@ impl PaperPipeline {
                 &staging_paper_jar,
             )
             .await?;
-        log("download_server_jar", LogLevel::INFO, "Paper JAR verified and ready in sandbox.");
+        let elapsed = start_t.elapsed().as_secs_f64();
+        let size_bytes = tokio::fs::metadata(&staging_paper_jar).await.map(|m| m.len()).unwrap_or(0);
+
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(InstallProgressEvent {
+                stage: "download_server_jar".into(),
+                resource_name: meta.filename.clone(),
+                current: 1,
+                total: 1,
+                size_bytes,
+                is_cache_hit: is_cached,
+                elapsed_secs: elapsed,
+            });
+        }
+
+        log(
+            "download_server_jar",
+            LogLevel::INFO,
+            &format!("Paper JAR ready ({:.2} MB, cache_hit: {}, took {:.2}s).", size_bytes as f64 / 1024.0 / 1024.0, is_cached, elapsed),
+        );
 
         // 5. 配置环境 (EULA 与启动参数)
         log("configure", LogLevel::INFO, "Configuring instance environment and EULA agreement...");

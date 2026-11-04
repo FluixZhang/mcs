@@ -32,6 +32,18 @@ pub trait ArtifactFetcher: Send + Sync {
         raw_id: &str,
     ) -> Result<ModpackDetail, FetcherError>;
 
+    /// 批量查询 CurseForge 文件元数据 (包含下载链接与哈希)
+    async fn resolve_curseforge_files(
+        &self,
+        file_ids: &[u64],
+    ) -> Result<Vec<CurseForgeFileMeta>, FetcherError>;
+
+    /// 查询 CurseForge 模组/整合包的所有文件元数据
+    async fn resolve_curseforge_mod_files(
+        &self,
+        mod_id: u64,
+    ) -> Result<Vec<CurseForgeFileMeta>, FetcherError>;
+
     /// 安全拉取单个远程制品文件 (自动透传 CAS 缓存、哈希校验与 Hardlink 极速交付)
     async fn fetch_artifact(
         &self,
@@ -40,6 +52,11 @@ pub trait ArtifactFetcher: Send + Sync {
         original_name: &str,
         dest_path: &Path,
     ) -> Result<PathBuf, FetcherError>;
+
+    /// 检查指定哈希的制品是否已命中本地 CAS 缓存池
+    async fn is_cached(&self, _algo: &str, _hash: &str) -> bool {
+        false
+    }
 }
 
 /// 兼容别名

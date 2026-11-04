@@ -15,6 +15,8 @@ pub use types::*;
 pub use schema::*;
 pub use paper::*;
 pub use vanilla::*;
+pub mod curseforge;
+pub use curseforge::*;
 
 #[cfg(test)]
 mod tests {
@@ -285,6 +287,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             config_store.as_ref(),
             install_store.clone(),
             None,
+            None,
         )
         .await
         .expect("Paper installation must succeed");
@@ -408,6 +411,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             config_store.as_ref(),
             install_store.clone(),
             None,
+            None,
         )
         .await
         .expect_err("Must fail on checksum mismatch");
@@ -424,5 +428,365 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
         assert!(!target_dir.join("paper.jar").exists());
         // 验证 Staging 临时沙箱已被 StagingGuard 自动清理
         assert!(!staging_root.join("staging_paper_err_job").exists());
+    }
+
+    #[tokio::test]
+    async fn test_curseforge_standalone_server_pack_with_flattening() {
+        let temp_root = tempdir().unwrap();
+        let staging_root = temp_root.path().join("staging");
+        let target_dir = temp_root.path().join("instances/cf_server_pack");
+        let runtimes_root = temp_root.path().join("runtimes");
+
+        // 构建离线 JVM 与依赖
+        let jvm_store = Arc::new(InMemoryJvmStore::new());
+        let jvm_probe = Arc::new(MockProbe::new());
+        let jvm_rule = Arc::new(DefaultJvmRuleEngine::new());
+        let jvm_release = Arc::new(crate::jvm::downloader::MockReleaseProvider::new());
+        let jvm_downloader = Arc::new(MockJvmDownloader::new());
+
+        let arch = std::env::consts::ARCH;
+        let expected_java = runtimes_root
+            .join(format!("temurin-17-{}", arch))
+            .join("bin")
+            .join(if cfg!(windows) { "java.bat" } else { "java" });
+        jvm_release
+            .register_asset(JvmRemoteAsset {
+                vendor: JvmVendor::EclipseAdoptium,
+                major_version: 17,
+                full_version: "17.0.10+7".into(),
+                os: "linux".into(),
+                architecture: arch.to_string(),
+                download_url: "https://mock.adoptium/17.tar.gz".into(),
+                checksum_sha256: "mock_sha".into(),
+                file_size: 100,
+            })
+            .await;
+
+        jvm_probe
+            .register_mock_output(
+                expected_java.clone(),
+                r#"openjdk version "17.0.10" 2024-01-16
+OpenJDK Runtime Environment Temurin-17.0.10+7 (build 17.0.10+7)
+OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
+                    .to_string(),
+            )
+            .await;
+
+        let jvm_mgr = Arc::new(JvmManager::new(
+            jvm_store,
+            jvm_probe,
+            jvm_rule,
+            jvm_release,
+            jvm_downloader,
+            runtimes_root,
+        ));
+
+        let install_store = Arc::new(InMemoryInstallStore::new());
+        let fetcher = Arc::new(MockModpackFetcher::new());
+        let config_store = Arc::new(crate::config::InMemoryConfigStore::new());
+
+        // 生成带单层嵌套的 Server Pack Zip 压缩包
+        let mock_zip_path = temp_root.path().join("server_pack_mock.zip");
+        {
+            let file = std::fs::File::create(&mock_zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+
+            zip.add_directory("ATM9-Server-Pack-1.0/", options).unwrap();
+            zip.start_file("ATM9-Server-Pack-1.0/server.properties", options).unwrap();
+            use std::io::Write;
+            zip.write_all(b"motd=CurseForge Server Pack Test\n").unwrap();
+            zip.start_file("ATM9-Server-Pack-1.0/server.jar", options).unwrap();
+            zip.write_all(b"mock server jar content").unwrap();
+            zip.start_file("ATM9-Server-Pack-1.0/run.sh", options).unwrap();
+            zip.write_all(b"#!/bin/bash\njava -jar server.jar\n").unwrap();
+            zip.finish().unwrap();
+        }
+
+        // 注册 CurseForge 文件与开服包
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 1001,
+                mod_id: 5555,
+                display_name: "Mock Server Pack".into(),
+                file_name: "server_pack_mock.zip".into(),
+                download_url: Some(mock_zip_path.to_string_lossy().to_string()),
+                is_server_pack: true,
+                server_pack_file_id: None,
+                sha1: None,
+                size_bytes: 1024,
+                game_versions: vec!["1.20.1".into()],
+            })
+            .await;
+
+        let req = InstallRequest {
+            instance_id: "cf_server_pack".into(),
+            instance_name: "CurseForge Server Pack Test".into(),
+            target_dir: target_dir.clone(),
+            target: InstallTarget::CurseForge {
+                mod_id: 5555,
+                file_id: Some(1001),
+                file_url: None,
+            },
+            options: InstallOptions {
+                agree_eula: true,
+                max_memory_mb: Some(4096),
+                force_overwrite: true,
+            },
+        };
+
+        let result = CurseForgePipeline::execute(
+            "cf_job_1",
+            &req,
+            5555,
+            Some(1001),
+            None,
+            &staging_root,
+            &jvm_mgr,
+            fetcher.as_ref(),
+            config_store.as_ref(),
+            install_store.clone(),
+            None,
+        )
+        .await
+        .expect("Server pack installation must succeed");
+
+        assert_eq!(result.instance_id, "cf_server_pack");
+        // 验证多层嵌套扁平化 (文件被提升至根目录，而非留在 ATM9-Server-Pack-1.0/ 内部)
+        assert!(target_dir.join("server.jar").exists(), "server.jar must exist in root");
+        assert!(target_dir.join("server.properties").exists(), "server.properties must exist in root");
+        assert!(target_dir.join("eula.txt").exists(), "eula.txt must exist");
+        assert!(!target_dir.join("ATM9-Server-Pack-1.0").exists(), "Nested directory must be flattened");
+    }
+
+    #[tokio::test]
+    async fn test_curseforge_manifest_branch_with_per_resource_progress_and_opt_out() {
+        let temp_root = tempdir().unwrap();
+        let staging_root = temp_root.path().join("staging");
+        let target_dir = temp_root.path().join("instances/cf_manifest_test");
+        let runtimes_root = temp_root.path().join("runtimes");
+
+        let jvm_store = Arc::new(InMemoryJvmStore::new());
+        let jvm_probe = Arc::new(MockProbe::new());
+        let jvm_rule = Arc::new(DefaultJvmRuleEngine::new());
+        let jvm_release = Arc::new(crate::jvm::downloader::MockReleaseProvider::new());
+        let jvm_downloader = Arc::new(MockJvmDownloader::new());
+
+        let arch = std::env::consts::ARCH;
+        let expected_java = runtimes_root
+            .join(format!("temurin-17-{}", arch))
+            .join("bin")
+            .join(if cfg!(windows) { "java.bat" } else { "java" });
+        jvm_release
+            .register_asset(JvmRemoteAsset {
+                vendor: JvmVendor::EclipseAdoptium,
+                major_version: 17,
+                full_version: "17.0.10+7".into(),
+                os: "linux".into(),
+                architecture: arch.to_string(),
+                download_url: "https://mock.adoptium/17.tar.gz".into(),
+                checksum_sha256: "mock_sha".into(),
+                file_size: 100,
+            })
+            .await;
+
+        jvm_probe
+            .register_mock_output(
+                expected_java.clone(),
+                r#"openjdk version "17.0.10" 2024-01-16
+OpenJDK Runtime Environment Temurin-17.0.10+7 (build 17.0.10+7)
+OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
+                    .to_string(),
+            )
+            .await;
+
+        let jvm_mgr = Arc::new(JvmManager::new(
+            jvm_store,
+            jvm_probe,
+            jvm_rule,
+            jvm_release,
+            jvm_downloader,
+            runtimes_root,
+        ));
+
+        let install_store = Arc::new(InMemoryInstallStore::new());
+        let fetcher = Arc::new(MockModpackFetcher::new());
+        let config_store = Arc::new(crate::config::InMemoryConfigStore::new());
+
+        // 构造包含 manifest.json 与 overrides 的压缩包
+        let mock_zip_path = temp_root.path().join("client_manifest.zip");
+        {
+            let file = std::fs::File::create(&mock_zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+
+            use std::io::Write;
+            zip.start_file("manifest.json", options).unwrap();
+            let manifest_json = r#"{
+                "minecraft": {
+                    "version": "1.20.1",
+                    "modLoaders": [{"id": "forge-47.2.0", "primary": true}]
+                },
+                "manifestType": "minecraftModpack",
+                "manifestVersion": 1,
+                "name": "Test Mini Pack",
+                "version": "1.0.0",
+                "author": "tester",
+                "files": [
+                    {"projectID": 100, "fileID": 2001, "required": true},
+                    {"projectID": 101, "fileID": 2002, "required": true},
+                    {"projectID": 102, "fileID": 2003, "required": true}
+                ],
+                "overrides": "overrides"
+            }"#;
+            zip.write_all(manifest_json.as_bytes()).unwrap();
+
+            zip.add_directory("overrides/", options).unwrap();
+            zip.start_file("overrides/config/test.toml", options).unwrap();
+            zip.write_all(b"# Override Config\nkey = \"value\"\n").unwrap();
+            zip.finish().unwrap();
+        }
+
+        // 注册整合包主文件
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 9999,
+                mod_id: 8888,
+                display_name: "Test Mini Pack".into(),
+                file_name: "client_manifest.zip".into(),
+                download_url: Some(mock_zip_path.to_string_lossy().to_string()),
+                is_server_pack: false,
+                server_pack_file_id: None,
+                sha1: None,
+                size_bytes: 2048,
+                game_versions: vec!["1.20.1".into()],
+            })
+            .await;
+
+        // 注册 3 个依赖 Mod：
+        // 2001: 正常下载
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 2001,
+                mod_id: 100,
+                display_name: "Create Mod".into(),
+                file_name: "create-1.20.1.jar".into(),
+                download_url: Some("https://mock.cf/create.jar".into()),
+                is_server_pack: false,
+                server_pack_file_id: None,
+                sha1: Some("sha1_create".into()),
+                size_bytes: 5000000,
+                game_versions: vec!["1.20.1".into()],
+            })
+            .await;
+
+        // 2002: 正常下载
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 2002,
+                mod_id: 101,
+                display_name: "JEI Mod".into(),
+                file_name: "jei-1.20.1.jar".into(),
+                download_url: Some("https://mock.cf/jei.jar".into()),
+                is_server_pack: false,
+                server_pack_file_id: None,
+                sha1: Some("sha1_jei".into()),
+                size_bytes: 1000000,
+                game_versions: vec!["1.20.1".into()],
+            })
+            .await;
+
+        // 2003: 作者开启版权保护 (Opt-out, download_url 为 None)
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 2003,
+                mod_id: 102,
+                display_name: "Restricted Mod".into(),
+                file_name: "optout-1.20.1.jar".into(),
+                download_url: None, // Opt-out!
+                is_server_pack: false,
+                server_pack_file_id: None,
+                sha1: None,
+                size_bytes: 200000,
+                game_versions: vec!["1.20.1".into()],
+            })
+            .await;
+
+        // 注册官方 Vanilla server.jar (供客户端 manifest 补齐基础服务端)
+        fetcher
+            .register_vanilla_meta(
+                "1.20.1",
+                crate::fetcher::types::VanillaServerMeta {
+                    mc_version: "1.20.1".into(),
+                    download_url: "https://mock.mojang/server.jar".into(),
+                    sha1: "sha1_vanilla_server".into(),
+                    size_bytes: Some(40000000),
+                },
+            )
+            .await;
+
+        let req = InstallRequest {
+            instance_id: "cf_manifest_test".into(),
+            instance_name: "CurseForge Manifest Modpack Test".into(),
+            target_dir: target_dir.clone(),
+            target: InstallTarget::CurseForge {
+                mod_id: 8888,
+                file_id: Some(9999),
+                file_url: None,
+            },
+            options: InstallOptions {
+                agree_eula: true,
+                max_memory_mb: Some(4096),
+                force_overwrite: true,
+            },
+        };
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgressEvent>();
+        let collector_handle = tokio::spawn(async move {
+            let mut evts = Vec::new();
+            while let Some(evt) = progress_rx.recv().await {
+                evts.push(evt);
+            }
+            evts
+        });
+
+        let result = CurseForgePipeline::execute(
+            "cf_job_2",
+            &req,
+            8888,
+            Some(9999),
+            None,
+            &staging_root,
+            &jvm_mgr,
+            fetcher.as_ref(),
+            config_store.as_ref(),
+            install_store.clone(),
+            Some(progress_tx),
+        )
+        .await
+        .expect("Manifest modpack installation must complete");
+
+        // 1. 验证 overrides 生效
+        assert!(target_dir.join("config/test.toml").exists(), "Overrides config must be applied");
+        // 2. 验证 mods/ 包含正常下载的模组
+        assert!(target_dir.join("mods/create-1.20.1.jar").exists());
+        assert!(target_dir.join("mods/jei-1.20.1.jar").exists());
+        // 3. 验证基础服务端已就绪
+        assert!(target_dir.join("server.jar").exists());
+        // 4. 验证 Opt-out 产生警告而没有崩溃整个安装任务
+        assert!(!result.warnings.is_empty(), "Must record Opt-out warning");
+        assert!(result.warnings.iter().any(|w| w.contains("Opt-out")));
+
+        // 5. 验证独立事件流 (供终端 CLI 渲染进度条或 Web WebSocket 推送)
+        let events = collector_handle.await.unwrap();
+        assert!(!events.is_empty(), "Must emit fine-grained progress events for CLI/Web");
+        assert!(events.iter().any(|e| e.resource_name == "create-1.20.1.jar"));
+        assert!(events.iter().any(|e| e.resource_name == "jei-1.20.1.jar"));
+
+        // 6. 验证持久化阶段日志完整记录下载结果与耗时
+        let logs = install_store.get_full_logs("cf_job_2").await.unwrap();
+        let download_logs: Vec<_> = logs.iter().filter(|l| l.stage_node == "download_mods").collect();
+        assert!(!download_logs.is_empty(), "Stage-scoped logs for download_mods must exist");
+        assert!(download_logs.iter().any(|l| l.message.contains("create-1.20.1.jar")));
+        assert!(download_logs.iter().any(|l| l.message.contains("jei-1.20.1.jar")));
     }
 }

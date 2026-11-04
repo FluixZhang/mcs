@@ -22,6 +22,7 @@ impl VanillaPipeline {
         config_store: &dyn ConfigStore,
         log_store: Arc<dyn JobLogStore>,
         server_jar_override: Option<(String, String)>,
+        progress_tx: Option<ProgressSender>,
     ) -> Result<InstallResult, InstallerError> {
         let mut seq: u64 = 0;
         let mut log = |stage: &str, level: LogLevel, msg: &str| {
@@ -69,8 +70,15 @@ impl VanillaPipeline {
         };
 
         // 4. 下载并校验 server.jar (通过 Fetcher，可享 CAS 缓存)
-        log("download_server_jar", LogLevel::INFO, &format!("Fetching server.jar (SHA1: {})...", meta.sha1));
+        let is_cached = fetcher.is_cached("sha1", &meta.sha1).await;
+        if is_cached {
+            log("download_server_jar", LogLevel::INFO, &format!("server.jar (SHA1: {}) cached in CAS pool (zero-network instant delivery).", meta.sha1));
+        } else {
+            log("download_server_jar", LogLevel::INFO, &format!("Fetching official server.jar from Mojang CDN (SHA1: {})...", meta.sha1));
+        }
+
         let staging_server_jar = staging_dir.join("server.jar");
+        let start_t = std::time::Instant::now();
         fetcher
             .fetch_artifact(
                 &meta.download_url,
@@ -79,7 +87,26 @@ impl VanillaPipeline {
                 &staging_server_jar,
             )
             .await?;
-        log("download_server_jar", LogLevel::INFO, "server.jar verified and ready in sandbox.");
+        let elapsed = start_t.elapsed().as_secs_f64();
+        let size_bytes = tokio::fs::metadata(&staging_server_jar).await.map(|m| m.len()).unwrap_or(0);
+
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(InstallProgressEvent {
+                stage: "download_server_jar".into(),
+                resource_name: "server.jar".into(),
+                current: 1,
+                total: 1,
+                size_bytes,
+                is_cache_hit: is_cached,
+                elapsed_secs: elapsed,
+            });
+        }
+
+        log(
+            "download_server_jar",
+            LogLevel::INFO,
+            &format!("server.jar ready ({:.2} MB, cache_hit: {}, took {:.2}s).", size_bytes as f64 / 1024.0 / 1024.0, is_cached, elapsed),
+        );
 
         // 5. 配置环境 (EULA 与启动参数)
         log("configure", LogLevel::INFO, "Configuring instance environment...");
