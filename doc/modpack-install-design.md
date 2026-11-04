@@ -1,360 +1,339 @@
-# 整合包与服务端安装组件设计 (Server & Modpack Installation Engine)
+# 整合包与服务端安装引擎设计 (Graph-Based Installation Workflow)
 
-状态：技术方案与架构详细设计阶段；为自动化开服与实例准备的核心基石。本组件全面依赖已实现的 **`JvmManager`** 组件。
-
----
-
-## 1. 目标与设计原则
-
-整合包与服务端安装组件负责将**抽象的安装请求**转化为**磁盘上完整就绪、可被 Supervisor 直接接管运行的服务器实例**。
-
-### 核心支持目标：
-1. **原版服务端 (Vanilla)**：支持全版本官方 `server.jar` 自动获取、校验与初始化。
-2. **Paper 服务端**：对接 PaperMC API v2，支持指定版本与构建号（或最新稳定构建）的纯净开服。
-3. **NeoForge 独立服务端**：支持官方 Maven 无头安装（`--installServer`）与启动脚本参数提取。
-4. **Modrinth 整合包 (`.mrpack`)**：标准规范解析、严格依据 `env.server` 过滤客户端专属 Mod、并发下载补全、`overrides` 覆盖、Loader 无头安装。
-5. **CurseForge 整合包**：
-   - 官方成品服务端包（Standalone Server Pack）自动识别与环境准备；
-   - 客户端 Manifest 包（`manifest.json`）自动依赖补全与 Loader 安装；
-   - 尊重作者授权限制（Opt-out），对受限文件提供友好的用户补全入口。
-
-### 四大架构原则：
-- **强类型与确定性输出**：最终输出标准化的 `LaunchSpec`（包含绝对路径 java 二进制、确切参数数组、工作目录、环境变量），彻底摒弃对黑盒 `run.sh` / `start.bat` 的任意执行。
-- **Staging 沙箱事务隔离**：整个安装流程在隔离的临时目录完成，成功才提交至目标目录；失败自动回滚清理，绝不污染现有实例世界。
-- **可测试性优先**：全链路外部依赖（下载、外部进程、持久化存储）完全接口抽象，支持纯内存测试套件在 0 秒内模拟各种成功与失败分支。
-- **清晰细粒度日志与进度流**：每个阶段广播结构化进度（0% ~ 100%）、子步骤名称与详细日志，便于 Web 终端实时展示与事后诊断。
+状态：技术方案深入设计；采用**动态图状状态机 (Statechart / DAG)**、**阻塞挂起唤醒协议**与**分阶段作用域日志模型**。本组件强依赖已实现的 **`JvmManager`** 与 **`CachedModpackFetcher`**。
 
 ---
 
-## 2. 组件依赖拓扑与系统边界
+## 1. 为什么安装流转绝不能是固定的线性流程？
+
+在真实的 Minecraft 服务端与整合包生态中，**安装流程的路径完全取决于包的内部特征**：
+1. **天然存在巨大的分支分流**：
+   - 安装 **Vanilla / Paper**：下载核心 JAR 即可，**根本不需要解压，更不需要执行任何模组安装器**。
+   - 安装 **CurseForge 成品开服包**：解压后已包含全部数百个模组，**无需拉取 mods**；若已包含成品 libraries，甚至**无需运行 installer.jar**。
+   - 安装 **CurseForge 客户端 Manifest** 或 **Modrinth `.mrpack`**：解压后只有配置文件和索引，必须动态规划并批量拉取所有模组，再无头安装 Loader。
+2. **客观存在异步人机阻塞点 (Blockers)**：
+   - **EULA 确认阻塞**：用户未在创建时勾选同意 EULA，流转必须挂起并展示 EULA 协议正文，等待管理员在 Web 界面明确确认后恢复；
+   - **Opt-out 受限模组阻塞**：遇到作者关闭第三方分发的模组（下载直链为 null），流水线不能直接抛错中断，也不能盲目跳过导致游戏缺依赖崩溃；必须安全挂起，列出缺失清单，等待用户上传补齐后无缝继续；
+   - **多启动入口选择阻塞**：某些复合整合包解压后内含多个版本的启动器（如 Java 8 与 Java 17 双脚本），需要暂停等待用户决策。
+
+因此，安装引擎必须基于**动态图状状态机（Graph-based Dynamic Workflow）**设计，由**决策节点（Inspectors）**根据实时上下文动态决定下一阶段跃迁，并原生支持**断点挂起与唤醒（Suspend & Resume）**。
+3. **单任务独占执行模型 (Single Active Execution)**：针对个人自用与小团队管理，安装器一次只接收并执行一个安装任务，**彻底摒弃排队队列（Queued）**。提交即执行；若当前已有活跃任务，直接返回冲突拒绝（`Conflict: Another installation is active`），保持架构极致简洁、状态确定。
+
+---
+
+## 2. 动态安装状态流转图 (Workflow Graph)
+
+```text
+                                 ┌───────────────┐
+                                 │  [Resolving]  │ (提交即执行：解析目标、准备 JVM 环境)
+                                 └───────┬───────┘
+                                         │
+                   ┌─────────────────────┴─────────────────────┐
+                   ▼                                           ▼
+          [Vanilla / Paper]                                 [Modded]
+                   │                                           │
+                   ▼                                           ▼
+      ┌─────────────────────────┐                 ┌─────────────────────────┐
+      │    DownloadServerJar    │                 │     DownloadArchive     │
+      └────────────┬────────────┘                 │  (zip / mrpack / maven) │
+                   │                              └────────────┬────────────┘
+                   │                                           │
+                   │                                           ▼
+                   │                              ┌─────────────────────────┐
+                   │                              │  UnpackArchiveStaging   │
+                   │                              └────────────┬────────────┘
+                   │                                           │
+                   │                                           ▼
+                   │                              ┌─────────────────────────┐
+                   │                              │  <<InspectPackageType>> │ (动态分支决策节点)
+                   │                              └──────┬──────────┬───────┘
+                   │                                     │          │
+                   │          ┌──────────────────────────┘          └──────────────────────────┐
+                   │          ▼ (纯 Manifest / mrpack)                                         ▼ (成品开服包)
+                   │  ┌───────────────────────────────┐                                ┌───────────────────────────────┐
+                   │  │ ResolveDependenciesManifest   │                                │  <<InspectStandaloneEntry>>   │
+                   │  └───────────────┬───────────────┘                                └───────┬───────────────┬───────┘
+                   │                  │                                                        │               │
+                   │                  ▼ (存在 Opt-out 受限模组?)                                │ (有 installer)│ (仅 libraries)
+                   │       ┌──────────┴──────────┐                                             ▼               ▼
+                   │       ▼ (是)                ▼ (否)                              ┌──────────┐              │
+                   │ ┌───────────────┐           │                                   │ExecInst..│              │
+                   │ │   [BLOCKED]   │           │                                   └────┬─────┘              │
+                   │ │ AwaitingMods  │           │                                        │                    │
+                   │ └───────┬───────┘           │                                        │                    │
+                   │         │ (用户上传后Resume) │                                        │                    │
+                   │         └─────────►┌────────┴────────┐                               │                    │
+                   │                    │ FetchModsBatch  │                               │                    │
+                   │                    └────────┬────────┘                               │                    │
+                   │                             │                                        │                    │
+                   │                             ▼                                        │                    │
+                   │                    ┌─────────────────┐                               │                    │
+                   │                    │ ExecLoaderInst..│                               │                    │
+                   │                    └────────┬────────┘                               │                    │
+                   │                             │                                        │                    │
+                   └─────────────────────┬───────┴────────────────────────────────────────┴────────────────────┘
+                                         │
+                                         ▼
+                               ┌───────────────────┐
+                               │  <<InspectEula>>  │ (EULA 校验节点)
+                               └─────────┬─────────┘
+                                         │
+                         ┌───────────────┴───────────────┐
+                         ▼ (agree_eula == false)         ▼ (agree_eula == true)
+                 ┌───────────────┐                       │
+                 │   [BLOCKED]   │                       │
+                 │ AwaitingEula  │                       │
+                 └───────┬───────┘                       │
+                         │ (用户勾选同意后 Resume)         │
+                         └───────────────►┌──────────────┴──────────────┐
+                                          │     ConfigureEnvironment    │ (写入配置、生成 LaunchSpec)
+                                          └──────────────┬──────────────┘
+                                                         │
+                                                         ▼
+                                          ┌─────────────────────────────┐
+                                          │     FinalizeAndCommit       │ (沙箱事务原子移入正式实例目录)
+                                          └──────────────┬──────────────┘
+                                                         │
+                                                         ▼
+                                                  ┌─────────────┐
+                                                  │ [Succeeded] │ (就绪，交付 Supervisor)
+                                                  └─────────────┘
+```
+
+---
+
+## 3. 阻塞挂起与恢复协议 (Suspension & Resume Protocol)
+
+当流水线进入阻塞状态时，任务**不中断、不报错退出，而是安全挂起并等待外部输入**：
+
+### 3.1 阻塞原因与挂起上下文 (`BlockerDetail`)
+
+```rust
+use serde::{Deserialize, Serialize};
+
+/// 挂起阻塞原因与待决载荷
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", content = "payload", rename_all = "snake_case")]
+pub enum BlockerDetail {
+    /// 1. 等待管理员确认接受 Minecraft EULA
+    AwaitingEulaAgreement {
+        eula_url: String,
+        prompt: String,
+    },
+    /// 2. 等待补齐受作者版权保护禁止直链下载的模组文件 (CurseForge Opt-out)
+    AwaitingRestrictedMods {
+        missing_mods: Vec<RestrictedModRequirement>,
+    },
+    /// 3. 等待启动入口决策确认
+    AwaitingEntrypointSelection {
+        candidates: Vec<String>,
+        default_choice: String,
+    },
+}
+
+/// 待补齐受限模组描述
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestrictedModRequirement {
+    pub project_id: u32,
+    pub file_id: u32,
+    pub filename: String,
+    pub download_page_url: String,
+    pub target_relative_path: String, // 如 "mods/jei-1.20.4.jar"
+    pub expected_sha1: Option<String>,
+}
+```
+
+### 3.2 恢复唤醒请求 (`ResumeJobRequest`)
+
+用户在 Web 前端完成交互后，调用统一的 Resume 端点：
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+pub enum ResumePayload {
+    /// 同意 EULA 协议
+    ConfirmEula { agree: bool },
+    /// 用户补齐已上传的文件指引
+    ProvidedRestrictedMods {
+        uploaded_files: Vec<UploadedModMapping>,
+    },
+    /// 选择指定的启动入口
+    SelectedEntrypoint { choice: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadedModMapping {
+    pub file_id: u32,
+    pub temp_uploaded_path: String,
+}
+```
+
+- **唤醒逻辑**：
+  引擎加载该 Job 的执行快照，校验传入的 `ResumePayload`（如校验补齐的 JAR 哈希），校验通过后将状态由 `Blocked` 切换为下一步可执行节点，**直接从断点继续**，无需重跑前置大文件下载！
+
+---
+
+## 4. 任务状态信息记录与存储模型 (Job Storage)
+
+为了向用户提供清晰的执行全貌、排查故障与历史溯源，任务状态持久化采用**三重视角结构**：
 
 ```text
  ┌────────────────────────────────────────────────────────────────────────┐
- │                         InstallService                                 │
- │  (协调流水线编排、分流路由器、事务提交、生成统一 LaunchSpec)            │
- └───────┬──────────────┬──────────────┬──────────────┬──────────────┬────┘
-         │              │              │              │              │
-         ▼              ▼              ▼              ▼              ▼
- ┌──────────────┐┌──────────────┐┌──────────────┐┌──────────────┐┌──────────────┐
- │  JvmManager  ││ InstallStore ││ModpackFetcher││ArchiveEngine ││ProcessRunner │
- └──────────────┘└──────────────┘└──────────────┘└──────────────┘└──────────────┘
-         │              │              │              │              │
-    (已就绪组件)   (状态与日志)   (网络与缓存)   (解压与过滤)   (执行安装器)
-    提供匹配Java   - InMemory     - Reqwest      - Zip/Mrpack   - Tokioprocess
-    及自动下载     - Sqlite       - Mock         - ZipSlip防护  - MockRunner
+ │                      InstallJob (任务全局实体)                          │
+ │  - id, instance_id, current_stage, status (Running/Blocked/Succeeded)  │
+ └───────────────────┬────────────────────────────────┬───────────────────┘
+                     │ 1:N                            │ 1:N
+                     ▼                                ▼
+       ┌───────────────────────────┐    ┌───────────────────────────┐
+       │ StateTransition (流转拓扑) │    │ StageLogScope (分阶段日志) │
+       │ - from_stage -> to_stage  │    │ - stage_id: "exec_install"│
+       │ - trigger, duration_ms    │    │ - entries: [LogEntry, ..] │
+       └───────────────────────────┘    └───────────────────────────┘
 ```
 
-### 依赖关系说明：
-- **`JvmManager` (强依赖)**：在执行安装器前（如 NeoForge `--installServer`）及生成 `LaunchSpec` 时，调用 `jvm_manager.resolve_or_ensure(mc_version, loader)`，获取确定可用的 `java` 路径（若本地缺失则自动拉取托管版本）。
-- **`InstallStore` (状态持久化抽象)**：记录安装工单 `InstallJob`、阶段跃迁与实时日志流。
-- **`ModpackFetcher` (外部网络抽象)**：负责下载 Mojang manifest、Paper API、Modrinth `.mrpack`、CurseForge 整合包及单个 `.jar` 依赖。
-- **`ArchiveEngine` (解压与文件系统抽象)**：负责 ZIP 格式解压，强制校验解压路径防止 ZipSlip 穿越攻击，并处理 `overrides/` 覆盖。
-- **`ProcessRunner` (子进程执行抽象)**：负责调用 `java -jar <installer>.jar --installServer` 执行无头安装并捕获全部 stdout/stderr。
-
----
-
-## 3. 输入与输出模型 (Data Contracts)
-
-### 3.1 输入：安装工单请求 (`InstallRequest`)
+### 4.1 任务核心状态模型 (`InstallJobRecord`)
 
 ```rust
-use std::path::PathBuf;
-use crate::modpack::ModLoaderType;
-
-/// 整合包与服务端安装总请求
-#[derive(Debug, Clone)]
-pub struct InstallRequest {
-    /// 目标实例唯一标识 (如 "instance-s1")
-    pub instance_id: String,
-    /// 实例显示名称 (如 "NeoForge 1.20.4 生存一服")
-    pub instance_name: String,
-    /// 目标最终安装路径 (如 "/data/srv/mcs/data/instances/s1")
-    pub target_dir: PathBuf,
-    /// 安装目标与来源规约
-    pub target: InstallTarget,
-    /// 安装运行策略选项
-    pub options: InstallOptions,
-}
-
-/// 安装目标类型与来源规约
-#[derive(Debug, Clone)]
-pub enum InstallTarget {
-    /// 1. 原版纯净服务端
-    Vanilla {
-        mc_version: String,
-    },
-    /// 2. PaperMC 插件服务端
-    Paper {
-        mc_version: String,
-        /// 可选指定特定构建号，若为 None 则自动获取最新稳定构建
-        build: Option<u32>,
-    },
-    /// 3. 模组服务端 (NeoForge / Forge / Fabric)
-    Modded {
-        mc_version: String,
-        loader: ModLoaderType,
-        loader_version: Option<String>,
-        source: InstallSource,
-    },
-}
-
-/// 模组来源分类
-#[derive(Debug, Clone)]
-pub enum InstallSource {
-    /// 仅安装纯净 Loader 运行时环境 (无第三方整合包)
-    PureLoader,
-    /// Modrinth 整合包源
-    Modrinth {
-        project_id: String,
-        version_id: String,
-    },
-    /// CurseForge 整合包源
-    CurseForge {
-        project_id: u32,
-        file_id: u32,
-    },
-    /// 本地已上传的文件 (zip 或 mrpack)
-    LocalArchive {
-        archive_path: PathBuf,
-    },
-}
-
-/// 安装策略配置选项
-#[derive(Debug, Clone)]
-pub struct InstallOptions {
-    /// 是否在安装完成后自动同意 EULA 并写入 eula=true
-    pub agree_eula: bool,
-    /// 预设分配的 JVM 堆内存限制 (例如 "-Xmx6G")
-    pub max_memory_mb: Option<u32>,
-    /// 模组文件批量下载的最大并发数 (默认 10)
-    pub download_concurrency: usize,
-    /// 若目标目录已存在非空文件，是否允许覆盖清理
-    pub force_overwrite: bool,
-}
-```
-
-### 3.2 输出：安装成果与标准启动规约 (`InstallResult`)
-
-```rust
-use std::collections::HashMap;
-
-/// 安装结果输出
-#[derive(Debug, Clone)]
-pub struct InstallResult {
-    pub instance_id: String,
-    /// 标准化生成且经过验证的启动规约 (用于交付 Supervisor)
-    pub launch_spec: LaunchSpec,
-    /// 安装收据清单 (记录所有安装的文件哈希、MC版本、Loader版本，用于审计与升级对比)
-    pub receipt: InstallReceipt,
-    /// 过程诊断与非致命告警 (例如：自动剔除了 3 个客户端专属 Mod、部分 Mod 需手动补齐等)
-    pub warnings: Vec<String>,
-}
-
-/// 标准启动规约 (零黑盒 shell 脚本依赖)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LaunchSpec {
-    /// 工作目录 (绝对路径)
-    pub working_dir: PathBuf,
-    /// 匹配解析出的准确 Java 可执行文件 (绝对路径)
-    pub java_path: PathBuf,
-    /// 最终切分好的 JVM 启动参数数组
-    pub jvm_args: Vec<String>,
-    /// 环境变量注入
-    pub env: HashMap<String, String>,
-}
-
-/// 安装制品收据
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstallReceipt {
-    pub instance_id: String,
-    pub mc_version: String,
-    pub loader: Option<ModLoaderType>,
-    pub loader_version: Option<String>,
-    pub installed_files_count: usize,
-    pub total_size_bytes: u64,
-    pub installed_at: String,
-}
-```
-
----
-
-## 4. 状态机模型与生命周期 (State Machine)
-
-安装属于典型的**有界、多阶段、可取消、支持断点重试的长任务**。
-
-### 4.1 阶段状态枚举 (`InstallStage`)
-
-```text
- ┌─────────────┐
- │   Queued    │ 0%: 任务已入队，等待资源调度
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │  Resolving  │ 10%: 解析目标版本、依赖 Loader 与匹配 JVM 环境
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │ Downloading │ 30%: 下载核心服务端 JAR 或整合包主压缩包
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │  Unpacking  │ 50%: 在 Staging 隔离沙箱中安全解压并检验 ZipSlip
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │FetchingMods │ 70%: 针对 Manifest/Index 包，并发下载补齐服务端依赖 Mod
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │ExecInstaller│ 85%: 针对 NeoForge/Forge，执行外部 --installServer 无头安装
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │ Configuring │ 95%: 写入 EULA、整合 overrides 覆盖、生成 LaunchSpec
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │ Finalizing  │ 99%: 事务提交：将 Staging 成果原子移入目标实例目录
- └──────┬──────┘
-        │
-        ▼
- ┌─────────────┐
- │  Succeeded  │ 100%: 成功就绪，交付 Supervisor
- └─────────────┘
-```
-
-### 4.2 异常与特殊终态：
-- **`Failed`**：任何一步致命错误（如网络断开重试耗尽、SHA 校验失败、安装器非零退出），触发回滚并记录错误日志。
-- **`WaitingForUser`**：遇到作者关闭第三方下载分发的 Opt-out 模组时，流水线安全暂停，列出需补齐的文件名与目标路径，等待用户补传后无缝继续。
-- **`Cancelled`**：管理员主动取消，触发临时目录清理。
-
-### 4.3 实时日志与进度广播结构 (`InstallEvent`)
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstallEvent {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstallJobRecord {
     pub job_id: String,
-    pub timestamp: String,
-    pub stage: InstallStage,
-    pub percent: f32, // 0.0 ~ 100.0
-    pub message: String,
-    pub level: EventLogLevel, // INFO, WARN, ERROR
+    pub instance_id: String,
+    pub instance_name: String,
+    /// 任务全局生命周期大状态
+    pub overall_status: JobStatus,
+    /// 当前所在的图节点标识
+    pub current_node: String,
+    /// 当前若处于阻塞挂起状态，记录其阻塞详情
+    pub active_blocker: Option<BlockerDetail>,
+    /// 整体百分比进度 (0.0 ~ 100.0)
+    pub progress_percent: f32,
+    /// 工作流走过的所有历史跃迁链条
+    pub transition_history: Vec<StateTransitionRecord>,
+    pub staging_dir: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub error_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// 任务处于执行中 (正处于图中的某个活动节点)
+    Running,
+    /// 任务挂起阻塞 (等待用户交互输入，如同意 EULA 或补齐受限 Mod)
+    Blocked,
+    /// 任务成功完成并提交至实例目录
+    Succeeded,
+    /// 任务执行失败并触发回滚清理
+    Failed,
+    /// 任务被主动取消
+    Cancelled,
+}
+
+/// 状态机跃迁历史记录
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateTransitionRecord {
+    pub from_node: String,
+    pub to_node: String,
+    pub reason: String,
+    pub entered_at: String,
+    pub duration_ms: Option<u64>,
 }
 ```
 
 ---
 
-## 5. 分流流水线实现细节 (Pipelines)
+## 5. 分阶段作用域日志模型 (Stage-Scoped Log Architecture)
 
-### 5.1 原版 (Vanilla) 流水线
-1. 调用 Mojang v2 Manifest API 获取 `mc_version` 对应的元数据 JSON；
-2. 提取 `downloads.server.url` 及 `downloads.server.sha1`；
-3. 调用 `JvmManager` 解析对应 Java（如 1.20.4 -> Java 17）；
-4. 下载保存至 Staging 的 `server.jar` 并通过 SHA-1 比对；
-5. 若 `agree_eula=true`，写入 `eula.txt` (`eula=true`)；
-6. 生成 `LaunchSpec`: `[java_path, -Xmx4G, -jar, server.jar, nogui]`；
-7. 提交至正式目录。
+### 5.1 痛点与设计思路
+传统流水线把所有日志无脑塞进一个巨大的字符串流，导致几百个 Mod 下载日志混在一起，用户极难找到“究竟是无头安装器报错，还是某个 Mod 损坏”。
+因此，日志系统采用 **双维索引 (Dual-Index Logging)**：
+- **维度 1：连续全局序列 (`global_seq_id`)**：用于控制台从头到尾以时间流方式实时滚屏。
+- **维度 2：节点作用域 (`stage_id`)**：每条日志都精确绑定到当前执行的图节点上。用户在前端点击图上的任意节点（如 `ExecLoaderInstaller`），前端直接拉取该节点内部产生的日志切片！
 
-### 5.2 Paper 流水线
-1. 调用 PaperMC API `https://api.papermc.io/v2/projects/paper/versions/{mc_version}/builds`；
-2. 提取目标 build（默认取最后一个 release build）的 `downloads.application.name` 与 `sha256`；
-3. 调用 `JvmManager` 解析对应 Java；
-4. 下载保存至 Staging 的 `paper.jar` 并校验 SHA-256；
-5. 处理 `agree_eula`，生成 `LaunchSpec`: `[java_path, -Xmx4G, -jar, paper.jar, nogui]`；
-6. 提交至正式目录。
+### 5.2 日志条目模型 (`JobLogEntry`)
 
-### 5.3 NeoForge 纯 Loader 流水线
-1. 查询 NeoForge Maven 获取对应版本的 `neoforge-{version}-installer.jar`；
-2. 调用 `JvmManager` 确保满足版本的真实 Java 可用；
-3. 将安装器放入 Staging 目录；
-4. 调用 `ProcessRunner` 执行无头安装：
-   `java -jar neoforge-installer.jar --installServer`
-5. 安装器会在目录生成 `libraries/`、`run.sh` 以及 `win_args.txt` / `unix_args.txt`；
-6. 解析 `unix_args.txt`（包含完整的 class-path 与模块引导参数），构建准确的 `LaunchSpec`；
-7. 清理 `neoforge-installer.jar` 与临时缓存，提交至正式目录。
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobLogEntry {
+    pub job_id: String,
+    /// 全局自增序列号 (保证严格时间线排序)
+    pub seq_id: u64,
+    /// 所属的图节点/阶段标识 (如 "unpack_staging", "exec_installer")
+    pub stage_node: String,
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub message: String,
+    /// 结构化元数据 (如模组名称、下载耗时、进程退出码等)
+    pub metadata: Option<serde_json::Value>,
+}
 
-### 5.4 Modrinth 整合包 (`.mrpack`) 流水线
-1. 从 Modrinth CDN 下载 `.mrpack` 文件；
-2. 解压提取根目录的 `modrinth.index.json`；
-3. 解析 `dependencies` 提取 `minecraft` 版本与 `neoforge` / `fabric` 版本；
-4. 并发拉取模组清单：
-   - **严格侧别过滤**：检查每个文件的 `env.server`，若等于 `"unsupported"` 则**立即跳过**（绝不误将客户端 GUI/音效 Mod 放入服务端导致开服死锁）；
-   - 对 `"required"` 与 `"optional"` 文件，并发下载至指定相对路径（如 `mods/create.jar`），并比对 SHA-1 / SHA-512；
-5. 解压并覆盖 `overrides/` 目录中的文件（包含模组默认配置文件、预制地图等）；
-6. 根据解析出的 loader，在当前目录执行对应 Loader 的无头安装；
-7. 生成最终 `LaunchSpec`，提交至正式目录。
-
-### 5.5 CurseForge 整合包流水线
-1. 获取 CurseForge 整合包文件并解压至 Staging：
-2. **分支判断**：
-   - **分支 A（成品开服包 / Linked Server Pack）**：
-     根目录下已存在 `run.sh`、`ServerStart.sh` 或带有 `installer.jar`：
-     - 跳过逐个 Mod 的下载；
-     - 若有 `*-installer.jar`，执行 `--installServer`；
-     - 分析启动参数，生成标准 `LaunchSpec`。
-   - **分支 B（纯 Manifest 包）**：
-     根目录只有 `manifest.json` 与 `overrides/`：
-     - 解析 `minecraft.version` 与 Loader 版本；
-     - 提取 `files` 数组的 `(project_id, file_id)` 列表；
-     - 批量查询 CurseForge API 获取直接下载链接；
-     - 遇到 `allowModDistribution = false` 的 Opt-out 文件，转为 `WaitingForUser` 提示补充；
-     - 下载完成后解压 `overrides/`；
-     - 触发对应 Loader 的无头安装；
-     - 生成标准 `LaunchSpec`。
-
----
-
-## 6. 磁盘管理与 Staging 沙箱隔离设计
-
-为避免安装意外中断导致原本完好的实例目录变成“半死不活的废弃状态”，强制采用 **Staging 沙箱机制**：
-
-```text
-/data/srv/mcs/data/
-├── runtimes/java/                 # 由 JvmManager 统一管理的 JDK 目录
-├── staging/                       # 安装隔离沙箱根目录
-│   └── job-install-1001/          # 专用沙箱临时目录
-│       ├── .staging_lock          # 锁文件
-│       ├── installer.jar          # 下载与解压的全部过程文件
-│       └── mods/
-└── instances/                     # 正式实例目录
-    └── s1/                        # 只有成功时才将成果同步至此
-        ├── eula.txt
-        ├── config/
-        ├── mods/
-        └── libraries/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "uppercase")]
+pub enum LogLevel {
+    DEBUG,
+    INFO,
+    WARN,
+    ERROR,
+}
 ```
 
-### 沙箱安全守则：
-1. **RAII 异常守护者 (`StagingGuard`)**：
-   在任务启动时创建 `StagingGuard`。如果任务因 panic、错误返回、网络断开等非成功状态提前退出，`StagingGuard` 在 `Drop` 中自动清理临时目录，零磁盘垃圾。
-2. **ZipSlip 路径穿越彻底防御**：
-   解压 ZIP / mrpack 时，每一个文件的规范化相对路径必须通过校验，禁止包含 `..` 或绝对路径。
-3. **原子提交**：
-   只有所有文件就绪、自检通过，才将沙箱目录更名/移入目标 `instance_dir`。
+### 5.3 日志存储与流转特征 (`JobLogStore`)
+
+```rust
+use async_trait::async_trait;
+
+#[async_trait]
+pub trait JobLogStore: Send + Sync {
+    /// 追加一条日志
+    async fn append(&self, entry: JobLogEntry) -> Result<(), JvmError>;
+
+    /// 批量追加日志
+    async fn append_batch(&self, entries: Vec<JobLogEntry>) -> Result<(), JvmError>;
+
+    /// 获取任务全部日志 (按时间序列)
+    async fn get_full_logs(&self, job_id: &str) -> Result<Vec<JobLogEntry>, JvmError>;
+
+    /// 仅获取特定阶段作用域内的日志 (如只看安装器输出)
+    async fn get_stage_logs(&self, job_id: &str, stage_node: &str) -> Result<Vec<JobLogEntry>, JvmError>;
+
+    /// 获取特定序列号之后的增量日志 (供 Web 前端轮询或 WebSocket 断点续传)
+    async fn get_logs_after(&self, job_id: &str, after_seq: u64, limit: usize) -> Result<Vec<JobLogEntry>, JvmError>;
+}
+```
+
+- **`InMemoryJobLogStore`**：单测零磁盘 IO，基于 `RwLock<HashMap<String, Vec<JobLogEntry>>>`；
+- **`FileJobLogStore`**：生产环境下每个任务保存一份结构化日志文件 `/data/srv/mcs/data/logs/jobs/{job_id}.jsonl`，兼顾高性能顺序追加与低资源开销。
 
 ---
 
-## 7. 抽象解耦与独立测试能力 (Testability)
+## 6. 前端可视化与交互映射 (UI Mapping)
 
-为了能够脱离数据库、脱离外网、脱离实际真实 Java 执行单元测试，提供以下抽象：
+这种图状状态与分阶段日志模型与前面设计的 **Minecraft 风格 UI** 完美契合：
 
-| 生产实现 | 测试实现 (Mock) | 测试验证场景 |
-|---|---|---|
-| `SqliteInstallStore` | **`InMemoryInstallStore`** | 验证状态机跃迁、事件日志顺序、多并发任务隔离 |
-| `ReqwestModpackFetcher` | **`MockModpackFetcher`** | 模拟网络断开重试、SHA 哈希不匹配熔断、Opt-out 受限处理、离线 manifest 解析 |
-| `SystemProcessRunner` | **`MockProcessRunner`** | 模拟安装器成功退出码 0、模拟异常退出码 2 并捕获错误日志 |
-| 生产文件系统 | **`tempfile::TempDir`** | 验证 Staging 隔离、ZipSlip 路径穿越防御、文件覆盖策略 |
+1. **工作流进度节点树 (Interactive Pipeline Tree)**：
+   - 界面上以 MC 像素方块/进度连线展示动态生成的任务图；
+   - 节点颜色状态：灰（未到达）、蓝（运行中，带粒子转动）、黄（挂起等待用户输入）、绿（完成并显示耗时 `2.4s`）、红（失败）；
+   - **分阶段折叠日志**：用户点击任意已完成的节点，右侧立刻展开该节点内部的日志输出；
+2. **挂起交互弹窗 (Blocker Modal)**：
+   - 当节点进入 `Blocked: AwaitingEula`：弹出 MC 风格协议书窗口，提供 `[同意协议并继续]` 按钮；
+   - 当节点进入 `Blocked: AwaitingMods`：界面渲染凹陷槽位列表，标出缺失的 Opt-out 模组名称与作者原页面链接，并提供 `[拖拽上传 .jar 补齐]` 区域，用户补齐后点击 `[继续安装]`。
 
 ---
 
-## 8. 下一步确认
+## 7. 磁盘隔离与生命周期管理
 
-请确认以上关于 **整合包与服务端 Install 组件** 的整体详细设计是否符合你的期望。
-确认后我将按照此规范进行代码实现与全量单测套件验证！
+- **Staging 隔离沙箱**：无论经历多少个分支和挂起等待，所有中间态文件均被封印在 `/data/srv/mcs/data/staging/{job_id}/` 内；
+- **挂起状态保护**：进入 `Blocked` 状态时，保留沙箱目录，并在数据库中标记锁；
+- **终止清理**：
+  - 任务 `Succeeded`：成果原子同步/重命名至目标 `instances/{instance_id}/`，随后清理沙箱；
+  - 任务 `Failed` 或超时废弃：触发 `StagingGuard` 自动清理沙箱，实例目录保持初始状态。
+
+---
+
+## 8. 总结与下步规划
+
+通过将安装引擎升级为**动态图状状态机**并引入**分阶段日志与挂起协议**，系统彻底摆脱了线性流水线的呆板脆弱：
+- 能够无缝应对原版、Paper、纯 NeoForge、CurseForge 成品包、Modrinth mrpack 的天然差异；
+- 对 EULA 与 Opt-out 受限模组具备优雅的人机交互恢复能力；
+- 用户可以在控制台上对每个步骤的输入、耗时与日志进行细致查看。

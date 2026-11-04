@@ -40,7 +40,7 @@ Java/Gradle NeoForge 服务端模组，针对明确的 MC/NeoForge 版本构建�
 ## 3. 契约建议
 
 - Web API：按 instances、console、configs、data、jobs、backups、metrics 组织；错误含稳定错误码、可读信息和请求 ID，不带凭据。
-- 长任务独立持久化：Queued、Running、WaitingForUser、Succeeded、Failed、Cancelled；外部安装器按阶段决定是否可取消；服务重启需协调，不假设所有任务可从任意位置续跑。
+- 长任务独立持久化：Running、Blocked（等待用户输入）、Succeeded、Failed、Cancelled；采用单任务独占模型（不设排队状态，并发冲突直接拒绝）；服务重启需协调，不假设所有任务可从任意位置续跑。
 - Bridge：本机 IPC 或受限内部连接，具体传输在版本试走中确定；不能假设所有 Java 目标支持相同 Unix Socket 能力。
 - Bridge 协议需要实例级凭据、版本、capabilities、请求 ID、超时、消息大小、事件序号和重连策略；不携带浏览器 auth session。
 - 世界 API 访问遵守游戏线程模型；有界 DTO 快照与异步传输；不每秒扫全地图。
