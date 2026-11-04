@@ -30,6 +30,8 @@ echo
 "${CWD}/11_test_launch_args.sh"
 echo
 "${CWD}/12_test_preflight.sh"
+echo
+"${CWD}/13_test_mod_manager.sh"
 
 echo
 echo "=========================================================="

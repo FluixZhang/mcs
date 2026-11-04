@@ -271,6 +271,88 @@ impl ModpackInstanceManager {
         Ok(crate::instance::preflight::PreflightChecker::check(inst, &others).await)
     }
 
+    /// 1. 获取指定实例所有已安装模组列表 (只读操作，任何状态均可调用)
+    pub async fn list_instance_mods(&self, id: &str) -> Result<Vec<crate::instance::mod_manager::InstalledModInfo>, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+        crate::instance::mod_manager::ModManager::list_mods(&inst.instance_dir).await
+    }
+
+    /// 2. 切换模组启用/禁用 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许操作)
+    pub async fn toggle_instance_mod(
+        &self,
+        id: &str,
+        file_name: &str,
+        enable: bool,
+    ) -> Result<String, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        if inst.state != InstanceState::Stopped {
+            return Err(InstanceError::NotStopped(id.to_string(), inst.state));
+        }
+
+        crate::instance::mod_manager::ModManager::toggle_mod(&inst.instance_dir, file_name, enable).await
+    }
+
+    /// 3. 删除指定模组 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许操作)
+    pub async fn delete_instance_mod(&self, id: &str, file_name: &str) -> Result<(), InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        if inst.state != InstanceState::Stopped {
+            return Err(InstanceError::NotStopped(id.to_string(), inst.state));
+        }
+
+        crate::instance::mod_manager::ModManager::delete_mod(&inst.instance_dir, file_name).await
+    }
+
+    /// 4. 检查待安装模组的兼容性 (Loader/依赖/纯客户端)
+    pub async fn check_mod_compatibility(
+        &self,
+        id: &str,
+        file_name: &str,
+        jar_bytes: &[u8],
+    ) -> Result<crate::instance::mod_manager::ModCompatibilityReport, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        crate::instance::mod_manager::ModManager::check_compatibility(
+            &inst.instance_dir,
+            inst.loader,
+            &inst.mc_version,
+            jar_bytes,
+            file_name,
+        )
+        .await
+    }
+
+    /// 5. 安装模组文件 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许操作)
+    pub async fn install_instance_mod(
+        &self,
+        id: &str,
+        file_name: &str,
+        jar_bytes: &[u8],
+        force: bool,
+    ) -> Result<crate::instance::mod_manager::InstalledModInfo, InstanceError> {
+        let lock = self.instances.read().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+
+        if inst.state != InstanceState::Stopped {
+            return Err(InstanceError::NotStopped(id.to_string(), inst.state));
+        }
+
+        crate::instance::mod_manager::ModManager::install_mod(
+            &inst.instance_dir,
+            inst.loader,
+            &inst.mc_version,
+            file_name,
+            jar_bytes,
+            force,
+        )
+        .await
+    }
+
     /// 启动已就绪的 Vanilla 实例 (基于标准 LaunchSpec 启动 Java 子进程)
     pub async fn start_vanilla(&self, id: &str) -> Result<u32, InstanceError> {
         let mut lock = self.instances.write().await;

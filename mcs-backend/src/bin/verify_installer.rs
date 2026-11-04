@@ -1123,6 +1123,171 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  [SUCCESS] All NeoForge Preflight Inspection Checks PASSED!");
             println!("========================================================");
         }
+        "test-mods" => {
+            let target_idx = args.iter().position(|a| a == "--dir");
+            let target_dir = target_idx
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/mcs_vfs_test_vanilla"));
+
+            println!("========================================================");
+            println!("  MCS Mod Management Real-World Integration Test");
+            println!("  Target Directory: {:?}", target_dir);
+            println!("========================================================");
+
+            if !target_dir.exists() {
+                eprintln!("Error: Target instance directory {:?} does not exist.", target_dir);
+                std::process::exit(1);
+            }
+
+            let java_path = PathBuf::from("/usr/bin/java");
+            let mgr = ModpackInstanceManager::new();
+            let install_res = InstallResult {
+                instance_id: "test_mods_inst".into(),
+                launch_spec: LaunchSpec {
+                    working_dir: target_dir.clone(),
+                    java_path: java_path.clone(),
+                    jvm_args: vec!["-Xms1024M".into(), "-Xmx2048M".into(), "-jar".into(), "server.jar".into(), "nogui".into()],
+                    env: std::collections::HashMap::new(),
+                },
+                receipt: InstallReceipt {
+                    instance_id: "test_mods_inst".into(),
+                    mc_version: "1.20.4".into(),
+                    loader: Some(mcs_backend::modpack::ModLoaderType::NeoForge),
+                    loader_version: Some("neoforge-20.4.80-beta".into()),
+                    server_jar_path: target_dir.join("server.jar"),
+                    installed_at: "2026-11-05".into(),
+                    modpack_origin: None,
+                },
+                warnings: vec![],
+            };
+
+            mgr.register_installed(&install_res, Some("Mod Lifecycle Live Test"), target_dir.clone())
+                .await
+                .map_err(|e| format!("Registration failed: {}", e))?;
+
+            // 辅助函数：构造测试用的 Jar 二进制
+            fn make_neoforge_mod_jar(mod_id: &str, display_name: &str, dep_mod: Option<&str>) -> Vec<u8> {
+                let mut buf = Vec::new();
+                {
+                    let mut zip = zip::write::ZipWriter::new(std::io::Cursor::new(&mut buf));
+                    zip.start_file("META-INF/neoforge.mods.toml", zip::write::FileOptions::<()>::default()).unwrap();
+                    let dep_block = if let Some(dep) = dep_mod {
+                        format!("[[dependencies.{}]]\nmodId=\"{}\"\nmandatory=true\nversionRange=\"[1.0,]\"\n", mod_id, dep)
+                    } else {
+                        String::new()
+                    };
+                    let toml = format!(
+                        "[[mods]]\nmodId=\"{}\"\ndisplayName=\"{}\"\nversion=\"1.2.0\"\nauthors=\"Fluix\"\ndescription=\"Test mod\"\n\n{}",
+                        mod_id, display_name, dep_block
+                    );
+                    std::io::Write::write_all(&mut zip, toml.as_bytes()).unwrap();
+                    zip.finish().unwrap();
+                }
+                buf
+            }
+
+            println!("\n==> [SCENARIO 1] Clean Mods Initial State...");
+            let initial_mods = mgr.list_instance_mods("test_mods_inst").await?;
+            println!("  Currently installed mods count: {}", initial_mods.len());
+
+            println!("\n==> [SCENARIO 2] Installing Base Mod 'flywheel' (Dependency Provider)...");
+            let flywheel_bytes = make_neoforge_mod_jar("flywheel", "Flywheel Renderer", None);
+            let m_flywheel = mgr.install_instance_mod(
+                "test_mods_inst",
+                "flywheel-1.20.4-0.6.10.jar",
+                &flywheel_bytes,
+                false,
+            ).await?;
+            println!("  [OK] Installed '{}' ({}) - enabled={}", m_flywheel.name, m_flywheel.mod_id, m_flywheel.enabled);
+            assert_eq!(m_flywheel.mod_id, "flywheel");
+            assert!(m_flywheel.enabled);
+
+            println!("\n==> [SCENARIO 3] Installing Dependent Mod 'create' with Dependency Satisfied Verification...");
+            let create_bytes = make_neoforge_mod_jar("create", "Create Mechanical Power", Some("flywheel"));
+            let m_create = mgr.install_instance_mod(
+                "test_mods_inst",
+                "create-1.20.4-0.5.1.f.jar",
+                &create_bytes,
+                false,
+            ).await?;
+            println!("  [OK] Installed '{}' ({}) with {} dependencies", m_create.name, m_create.mod_id, m_create.dependencies.len());
+            assert_eq!(m_create.mod_id, "create");
+            assert_eq!(m_create.dependencies[0].mod_id, "flywheel");
+            assert!(m_create.dependencies[0].satisfied, "Flywheel is installed, so dependency must be satisfied");
+
+            println!("\n==> [SCENARIO 4] Non-destructive Mod Toggle (.jar <-> .jar.disabled)...");
+            println!("  Disabling 'create-1.20.4-0.5.1.f.jar'...");
+            let toggled_disabled = mgr.toggle_instance_mod("test_mods_inst", "create-1.20.4-0.5.1.f.jar", false).await?;
+            assert_eq!(toggled_disabled, "create-1.20.4-0.5.1.f.jar.disabled");
+            println!("  [OK] Mod renamed to '{}'", toggled_disabled);
+
+            let mods_after_disable = mgr.list_instance_mods("test_mods_inst").await?;
+            let disabled_entry = mods_after_disable.iter().find(|m| m.mod_id == "create").unwrap();
+            assert!(!disabled_entry.enabled);
+            println!("  [OK] Verified mod state in manager list: enabled={}", disabled_entry.enabled);
+
+            println!("  Re-enabling 'create-1.20.4-0.5.1.f.jar.disabled'...");
+            let toggled_enabled = mgr.toggle_instance_mod("test_mods_inst", "create-1.20.4-0.5.1.f.jar.disabled", true).await?;
+            assert_eq!(toggled_enabled, "create-1.20.4-0.5.1.f.jar");
+            println!("  [OK] Mod re-enabled successfully as '{}'", toggled_enabled);
+
+            println!("\n==> [SCENARIO 5] Compatibility Guard: Incompatible Loader Interception...");
+            let fabric_mod_bytes = {
+                let mut b = Vec::new();
+                let mut zip = zip::write::ZipWriter::new(std::io::Cursor::new(&mut b));
+                zip.start_file("fabric.mod.json", zip::write::FileOptions::<()>::default()).unwrap();
+                let json = r#"{"id":"fabric_sodium","name":"Sodium","version":"0.5.8","environment":"client"}"#;
+                std::io::Write::write_all(&mut zip, json.as_bytes()).unwrap();
+                zip.finish().unwrap();
+                b
+            };
+
+            let compat_report = mgr.check_mod_compatibility("test_mods_inst", "sodium-fabric.jar", &fabric_mod_bytes).await?;
+            println!("  Compatibility Report for Fabric Mod on NeoForge Instance:");
+            println!("    - is_compatible: {}", compat_report.is_compatible);
+            println!("    - detected_loaders: {:?}", compat_report.detected_loaders);
+            println!("    - errors: {:?}", compat_report.errors);
+            println!("    - warnings: {:?}", compat_report.warnings);
+            assert!(!compat_report.is_compatible);
+            assert!(compat_report.errors.iter().any(|e| e.contains("模组 Loader 不匹配")));
+            assert!(compat_report.warnings.iter().any(|w| w.contains("纯客户端模组")));
+
+            // 尝试未加 force 安装不兼容模组必须被拒绝
+            let install_blocked_res = mgr.install_instance_mod(
+                "test_mods_inst",
+                "sodium-fabric.jar",
+                &fabric_mod_bytes,
+                false,
+            ).await;
+            assert!(install_blocked_res.is_err(), "Must reject incompatible loader without force");
+            println!("  [PASS] Installation successfully blocked by Compatibility Guard.");
+
+            println!("\n==> [SCENARIO 6] State Guard Interception While Server is Running...");
+            mgr.set_instance_state_for_test("test_mods_inst", mcs_backend::instance::InstanceState::Running, Some(5555)).await;
+
+            let attempt_toggle = mgr.toggle_instance_mod("test_mods_inst", "create-1.20.4-0.5.1.f.jar", false).await;
+            assert!(matches!(attempt_toggle, Err(mcs_backend::instance::InstanceError::NotStopped(_, _))));
+            println!("  [PASS] State Guard successfully blocked mod toggle while instance is Running.");
+
+            let attempt_delete = mgr.delete_instance_mod("test_mods_inst", "create-1.20.4-0.5.1.f.jar").await;
+            assert!(matches!(attempt_delete, Err(mcs_backend::instance::InstanceError::NotStopped(_, _))));
+            println!("  [PASS] State Guard successfully blocked mod deletion while instance is Running.");
+
+            // 恢复 Stopped
+            mgr.set_instance_state_for_test("test_mods_inst", mcs_backend::instance::InstanceState::Stopped, None).await;
+
+            println!("\n==> [SCENARIO 7] Deleting Mods and Cleanup Verification...");
+            mgr.delete_instance_mod("test_mods_inst", "create-1.20.4-0.5.1.f.jar").await?;
+            mgr.delete_instance_mod("test_mods_inst", "flywheel-1.20.4-0.6.10.jar").await?;
+            let mods_cleared = mgr.list_instance_mods("test_mods_inst").await?;
+            assert!(mods_cleared.is_empty(), "All mods must be cleanly removed");
+            println!("  [OK] Both mods deleted cleanly. Remaining mod count: 0");
+
+            println!("\n========================================================");
+            println!("  [SUCCESS] All Mod Management Real-World Checks PASSED!");
+            println!("========================================================");
+        }
         _ => {
             eprintln!("Unknown command: {}", command);
             print_usage();
@@ -1143,6 +1308,7 @@ fn print_usage() {
     println!("  verify-installer test-vfs           [--dir <path>]");
     println!("  verify-installer test-launch-args   [--dir <path>]");
     println!("  verify-installer test-preflight      [--dir <path>]");
+    println!("  verify-installer test-mods           [--dir <path>]");
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-installer -- install-vanilla --version 1.20.4 --agree-eula");
