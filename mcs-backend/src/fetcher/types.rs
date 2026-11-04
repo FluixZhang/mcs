@@ -1,0 +1,60 @@
+use serde::{Deserialize, Serialize};
+
+/// 缓存元数据记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheEntry {
+    pub key: String,
+    pub file_size: u64,
+    pub original_filename: String,
+    pub created_at: String,
+    pub last_accessed_at: String,
+    pub access_count: u64,
+    pub is_pinned: bool,
+}
+
+/// 缓存交付策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryStrategy {
+    /// 优先尝试文件系统硬链接，跨卷或失败时回退为复制
+    HardlinkWithCopyFallback,
+    /// 强制执行文件物理复制
+    CopyOnly,
+}
+
+/// Fetcher 模块统一错误定义
+#[derive(Debug, thiserror::Error)]
+pub enum FetcherError {
+    #[error("HTTP request failed for {url}: {message}")]
+    HttpError {
+        url: String,
+        message: String,
+    },
+
+    #[error("API returned status {status} from {url}: {body}")]
+    HttpStatusError {
+        url: String,
+        status: u16,
+        body: String,
+    },
+
+    #[error("Network error: {0}")]
+    NetworkError(#[from] reqwest::Error),
+
+    #[error("Serialization / JSON parse error: {0}")]
+    JsonError(#[from] serde_json::Error),
+
+    #[error("Checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        expected: String,
+        actual: String,
+    },
+
+    #[error("Cache error: {0}")]
+    CacheError(String),
+
+    #[error("Configuration error: {0}")]
+    ConfigError(#[from] crate::config::ConfigError),
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}

@@ -1,0 +1,120 @@
+use crate::config::traits::ConfigurableComponent;
+use crate::config::types::*;
+
+pub struct ModpackFetcherConfigDef;
+
+impl ConfigurableComponent for ModpackFetcherConfigDef {
+    fn namespace(&self) -> &'static str {
+        "fetcher"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "整合包网络与下载组件 (ModpackFetcher)"
+    }
+
+    fn config_schema(&self) -> Vec<ConfigFieldDef> {
+        vec![
+            ConfigFieldDef {
+                key: "curseforge_api_key".into(),
+                label: "CurseForge API 密钥".into(),
+                description: "用于访问 CurseForge Eternal API 的密钥凭据，可在 CF 后台免费申请".into(),
+                field_type: ConfigFieldType::Secret,
+                default_value: ConfigValue::String("".into()),
+                requires_restart: false,
+                group: "平台认证".into(),
+            },
+            ConfigFieldDef {
+                key: "modrinth_base_url".into(),
+                label: "Modrinth API 基础地址".into(),
+                description: "Modrinth 官方 API 端点，支持配置加速反代".into(),
+                field_type: ConfigFieldType::String {
+                    min_len: Some(10),
+                    max_len: Some(255),
+                },
+                default_value: ConfigValue::String("https://api.modrinth.com/v2".into()),
+                requires_restart: false,
+                group: "平台接入".into(),
+            },
+            ConfigFieldDef {
+                key: "curseforge_base_url".into(),
+                label: "CurseForge API 基础地址".into(),
+                description: "CurseForge 官方 API 端点，支持配置加速反代".into(),
+                field_type: ConfigFieldType::String {
+                    min_len: Some(10),
+                    max_len: Some(255),
+                },
+                default_value: ConfigValue::String("https://api.curseforge.com/v1".into()),
+                requires_restart: false,
+                group: "平台接入".into(),
+            },
+            ConfigFieldDef {
+                key: "user_agent".into(),
+                label: "User-Agent 客户端标识".into(),
+                description: "发起 HTTP 请求时的客户端标识说明".into(),
+                field_type: ConfigFieldType::String {
+                    min_len: Some(5),
+                    max_len: Some(120),
+                },
+                default_value: ConfigValue::String("mcs-platform/0.1.0".into()),
+                requires_restart: false,
+                group: "网络传输".into(),
+            },
+            ConfigFieldDef {
+                key: "request_timeout_secs".into(),
+                label: "请求超时时间 (秒)".into(),
+                description: "单个 HTTP API 请求超时秒数".into(),
+                field_type: ConfigFieldType::Integer {
+                    min: Some(3),
+                    max: Some(300),
+                },
+                default_value: ConfigValue::Integer(30),
+                requires_restart: false,
+                group: "网络传输".into(),
+            },
+            ConfigFieldDef {
+                key: "download_concurrency".into(),
+                label: "最大下载并发数".into(),
+                description: "批量补全依赖模组时的最大并发协程数量 (推荐 5 ~ 20)".into(),
+                field_type: ConfigFieldType::Integer {
+                    min: Some(1),
+                    max: Some(50),
+                },
+                default_value: ConfigValue::Integer(10),
+                requires_restart: false,
+                group: "性能并发".into(),
+            },
+            ConfigFieldDef {
+                key: "cache_enabled".into(),
+                label: "启用 CAS 内容寻址缓存".into(),
+                description: "开启后自动对下载的 JAR 及整合包进行基于 SHA 哈希的内容寻址复用".into(),
+                field_type: ConfigFieldType::Boolean,
+                default_value: ConfigValue::Boolean(true),
+                requires_restart: false,
+                group: "缓存优化".into(),
+            },
+            ConfigFieldDef {
+                key: "cache_max_size_gb".into(),
+                label: "缓存配额上限 (GB)".into(),
+                description: "磁盘 CAS 缓存的最大允许大小，超过 90% 将自动触发 LRU 淘汰清理".into(),
+                field_type: ConfigFieldType::Integer {
+                    min: Some(1),
+                    max: Some(2000),
+                },
+                default_value: ConfigValue::Integer(20),
+                requires_restart: false,
+                group: "缓存优化".into(),
+            },
+            ConfigFieldDef {
+                key: "delivery_strategy".into(),
+                label: "缓存交付策略".into(),
+                description: "从缓存交付到实例目录的方式 (hardlink_with_copy: 优先硬链接零拷贝; copy_only: 强制复制)".into(),
+                field_type: ConfigFieldType::Enum {
+                    options: vec!["hardlink_with_copy".into(), "copy_only".into()],
+                },
+                default_value: ConfigValue::String("hardlink_with_copy".into()),
+                requires_restart: false,
+                group: "缓存优化".into(),
+            },
+        ]
+    }
+}

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CWD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "=========================================================="
+echo "    Running All MCS Real-world Verification Scenarios     "
+echo "=========================================================="
+
+"${CWD}/01_test_config_store.sh"
+echo
+"${CWD}/02_test_modrinth_search.sh"
+echo
+"${CWD}/03_test_modpack_detail.sh"
+echo
+"${CWD}/04_test_cas_cache_hit.sh"
+
+echo
+echo "=========================================================="
+echo "  [ALL SCENARIOS PASSED] Fetcher, Cache & Config Verified!"
+echo "=========================================================="
