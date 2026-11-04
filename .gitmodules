@@ -1,0 +1,4 @@
+[submodule "mc-bridge"]
+	path = mc-bridge
+	url = https://gitea.fluix.site/fluix/mc-bridge.git
+	branch = main

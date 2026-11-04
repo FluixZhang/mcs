@@ -9,9 +9,7 @@ The **verified no-auth acceptance tuple** is Minecraft **1.20.4**, loader **neof
 Other Loader adapters, Vanilla completion, Java agents, hot dimension deletion, chat bridging and all frontend work are deferred.
 
 ## 1. Source and release boundary
-
-`mc-bridge/` is currently a source directory. If an actual separately hosted repository is established, it may become an optional pinned Git submodule with an intentional `.gitmodules` URL and gitlink. No remote currently exists: do not invent one, initialize a naked nested `.git`, or manufacture a submodule now. Backend users can consume a prebuilt local release without a Java source checkout.
-
+`mc-bridge/` is maintained as a dedicated Git repository (`https://gitea.fluix.site/fluix/mc-bridge.git`) and pinned in MCS via a Git submodule (`.gitmodules` + gitlink commit). Standalone development, builds and version tags live in that repository; MCS pins tested commits. Backend deployments can also consume a prebuilt local release artifact (JAR + manifest) without checking out Java source.
 A local release consists of a JAR and its JSON manifest. The operator obtains it through a trusted release process and explicitly imports both local files. There is **no raw HTTP/URL download API**, startup network fetch or trust-on-first-download. A hash detects altered bytes but is not a publisher signature; authority to import is an administrator/service responsibility.
 
 ## 2. Manifest schema 1 and immutable import

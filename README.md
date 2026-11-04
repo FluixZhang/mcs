@@ -4,7 +4,7 @@
 
 目标是连接 **实例导入 → 启停与控制台 → 配置和数据浏览 → 备份恢复 → 自动安装**，而不只是提供 Web 启动器。
 
-> 当前阶段：需求整理与工程规划。子项目目前只有职责说明，没有可运行的业务代码、构建脚本或已验证的版本兼容承诺。
+> 当前阶段：后端核心组件与验证 CLI 已实现；mc-bridge 已验证 Minecraft 1.20.4 / NeoForge 20.4.237 / Java 17。前端及生产 HTTP 路由的完整串联仍分阶段推进，具体边界以设计文档和测试证据为准。
 
 ## 已确定的设计
 
@@ -25,12 +25,12 @@
 mcs/
 ├── mcs-backend/       # Rust API、认证、Supervisor、配置/数据、备份与任务
 ├── mcs-web/           # Web 前端和 MC 风格组件
-├── neoforge-bridge/   # NeoForge 服务端伴生模组
+├── mc-bridge/         # 服务端伴生模组（Git 子模块：https://gitea.fluix.site/fluix/mc-bridge.git）
 ├── doc/              # 产品、架构、接入、UI、配置数据与部署设计
 └── reference/        # 原始讨论 PDF
 ```
 
-统一使用一个 Git 仓库，不使用 Git submodule；各子项目独立构建，具体构建命令随实现补充，不提供虚构的启动命令。
+主仓库统一管理 MCS 后端、前端与文档；`mc-bridge` 服务端伴生项目作为独立的 Git 子模块（`https://gitea.fluix.site/fluix/mc-bridge.git`）引入，通过固定 commit 保证构建可复现。各子项目独立构建。
 
 ## 文档导航
 
