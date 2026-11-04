@@ -312,57 +312,70 @@ pub struct CapabilityProviderBadge {
 }
 ```
 
-#### 2. NeoForge 激进增强模式：联动 FTB Chunks 与 Spark
-针对 **NeoForge 1.20.4 / 1.20.1 重点生态**，系统支持激进挖掘模组深度能力：
-
-1. **FTB Chunks 领地与区块增强**：
-   - **痛点解决**：原版指令无法得知全服“谁在哪个维度常载了哪些区块”、“领地边界如何分布”；
-   - **双轨联动机制**：
-     - *控制台指令轨*：执行 `/ftbchunks admin extra_force_load ...` 统一管理后台常载；
-     - *世界存档数据轨*：FTB Chunks 在 `world/ftbchunks/` 维护了结构化 SNBT 领地文件。MCS 直接在后台无锁解析该文件，直接读取各维度的领地所有者、区块坐标矩阵与强制加载标记；
-   - **能力解锁**：将 `has_chunk_claim_control` 与 `has_dimension_chunk_breakdown` 激活为 `true`，前端在地图界面直接渲染**区块领地矩阵热力图**。
-2. **Spark 模组性能遥测**：
-   - **痛点解决**：模组服无原生 `/tps` 且卡顿原因复杂难以定位；
-   - **联动机制**：控制台静默交互 `/spark tps` 返回毫秒级高精度统计；支持一键通过 Web 触发 `/spark sampler` 生成 30 秒性能火焰图链接；
-   - **能力解锁**：`has_realtime_tps = true`, `has_realtime_mspt = true`, `has_performance_profiler = true`。
+#### 2. 原版 (Vanilla) 极简无侵入策略 (Zero-Magic Policy)
+- **明确边界**：**原版既然原生不支持模组与插件，MCS 坚决不使用任何黑魔法（如 Java Agent 字节码动态注入）强行入侵**，以保障原版的绝对稳定与纯粹。
+- **原版基本能力界定**：
+  - **观测面**：操作系统级硬指标（CPU、RSS 物理内存、磁盘 I/O）+ 控制台 `/list` 在线玩家名录 + 1.20.3+ `/tick query` 原生查询（或日志落后报警反推）；
+  - **控制面**：标准标准输入交互通道 (`stdin`)，原版自带管理指令（`/op`, `/whitelist`, `/difficulty`, `/stop`）。
+- **前端呈现**：能力协商判定 `has_bridge: false`，自动隐藏“性能剖析”、“区块领地热图”等高级面板，界面呈现干净利落的原版仪表盘。
 
 ---
 
-### 3.8 增强模组（Companion Mods）规划与注入逻辑 (Mod Injection Strategy)
+### 3.8 统一伴生桥接工程架构 (`mc-bridge` Unified Architecture)
 
-为了让用户享受开箱即用的高级监控，同时绝不强制污染追求纯净的原版服，系统设立**三层渐进式模组交付与注入规划**：
+为了彻底终结过去依赖零散第三方模组（Spark、FTB Chunks 等）导致不同 Loader 规则不一、难以维护的困境，MCS 确立了**自研统一的 `mc-bridge` 服务端伴生体系**。原 `neoforge-bridge` 升级为此统一项目，负责为所有支持模组/插件的 Loader 提供**标准统一的 IPC 接口协议与基本一致的高级观测/控制能力**。
 
 ```text
-[实例创建/运行环境确定]
-       │
-       ├──► [模式 A: 被动自动嗅探 (Passive Sniffing)] ──► 检测 mods/ 已有模组 ──► 自动激活对应能力
-       │
-       ├──► [模式 B: 伴生套件一键推荐注入 (Opt-in Companion)] ──► 用户勾选 ──► CAS 秒级置入 mods/
-       │
-       └──► [模式 C: 专属桥接模组 (neoforge-bridge / 进阶规划)] ──► 原生通道 ──► 内存直接暴露指标
+                               ┌────────────────────────────────┐
+                               │   MCS 后端 (Rust / Tokio)       │
+                               └──────────────┬─────────────────┘
+                                              │ 统一 IPC 协议 (UDS / Loopback JSON-RPC)
+                               ┌──────────────▼─────────────────┐
+                               │      mc-bridge 统一协议入口     │
+                               └──────────────┬─────────────────┘
+                                              │
+                       ┌──────────────────────┴──────────────────────┐
+                       │           bridge-common (核心跨端公共库)    │
+                       │   - 协议序列化 / 命令路由 / 环形采样缓冲区  │
+                       │   - Tick 监控抽象 / 内存指标 / 线程安全调度 │
+                       └──────┬──────────────┬──────────────┬────────┘
+                              ▼              ▼              ▼
+                       ┌─────────────┐┌─────────────┐┌─────────────┐
+                       │bridge-bukkit││bridge-neoforge│bridge-fabric│
+                       │ (Paper插件) ││(NeoForge模组)││(Fabric模组) │
+                       └─────────────┘└─────────────┘└─────────────┘
 ```
 
-#### 1. 模式 A：被动自动嗅探（Passive Sniffing）
-- **完全零侵入**：当实例每次启动或执行刷新时，由 `ModManager` 扫描 `mods/` 目录；
-- 若检测到 `spark-*.jar`，自动点亮 Web 界面的“性能火焰图”与“精确 TPS 仪表盘”；
-- 若检测到 `ftb-chunks-*.jar`，自动点亮 Web 界面的“领地与常载区块管理面板”；
-- 若模组被用户禁用或删除，能力集自动回退，前端平滑隐藏对应高级入口。
+#### 1. 跨 Loader 代码复用架构 (Code Reuse Pattern)
+采用分层 Gradle 多项目模块化架构：
+- **`bridge-common`（公共核心层，纯 Java 编写，零平台依赖）**：
+  - 承载与 MCS 后端的**统一 IPC 通信引擎**（Unix Domain Socket 或本地 TCP 通道）；
+  - 统一数据契约的 JSON 编解码（`TelemetrySnapshot`, `CommandRequest`, `CommandResponse`）；
+  - 内存无锁环形采样器（无性能损耗采集最近 120 个 Tick 耗时曲线）；
+  - 抽象事件与服务接口（`ServerLifecycleListener`, `TickMonitor`, `DimensionAccessor`, `PlayerInspector`）。
+- **平台适配层（Platform Adapters）**：
+  - **`bridge-bukkit`**：编译为标准 Bukkit 插件（`.jar`），放入 `plugins/`，基于 Bukkit API 与 Paper 专有接口（若有）实现，服务于 Paper / Purpur / Spigot；
+  - **`bridge-neoforge`**：编译为 NeoForge 模组，放入 `mods/`，挂载在 NeoForge EventBus 上，服务于现代 NeoForge 生态；
+  - **`bridge-forge`**：编译为 Forge 模组，放入 `mods/`，挂载在 Forge EventBus 上，服务于 1.12.2 ~ 1.20.1 传统模组生态；
+  - **`bridge-fabric`**：编译为 Fabric 模组，放入 `mods/`，基于 Fabric Lifecycle Events 与轻量 Mixin 实现。
 
-#### 2. 模式 B：运维伴生套件一键推荐注入（Opt-in Companion Suite）
-- **交互入口**：在实例创建流程或概览配置面板中，提供清晰的复选框：
-  `[√] 开启 MCS 运维增强伴生套件 (推荐: 自动部署 Spark 性能分析器)`
-- **底层注入流水线**：
-  1. 通过 `ConfigStore` 预置的官方验证指纹库，由 `ArtifactFetcher` 在 CAS 缓存池中秒级寻址对应的 `spark-neoforge.jar` 或 `spark-fabric.jar`；
-  2. 原子软链/写入到实例 `mods/.mcs_companion_spark.jar`；
-  3. 在模组列表中标注特殊徽标 `[系统运维插件]`，既可随时一键开启/停用，又避免与服主的手动模组混淆。
+#### 2. 版本兼容性抽象与防炸服保障 (Version Compatibility Guard)
+Minecraft 频繁的版本更迭会导致混淆映射（Mappings）与内部类名剧烈变动，为此设立三大兼容性铁律：
+1. **优先依赖公共官方 API**：
+   - 绝不直接依赖非稳定的私有混淆字段；
+   - 在 Bukkit 侧严格使用公共 Bukkit API，在 NeoForge/Fabric 侧严格基于 Loader 提供的稳定公共事件总线（ServerStarting, ServerStopping, ServerTickEvent）；
+2. **轻量版本适配层 (Version Shims)**：
+   - 针对不同 MC 版本（如 1.12.2 vs 1.20.4 vs 1.21）获取世界维度列表或玩家 Ping 延迟的语法差异，封装在极小的 `VersionShim` 接口中，每个大版本对应独立实现，主逻辑保持 100% 复用；
+3. **安全沙箱与主线程保护 (Thread Safety)**：
+   - 所有采集与网络 IPC 通信均在独立的守护线程运行，仅在需要访问游戏世界状态时通过 Loader 的调度器（如 `ServerTickEvent` 尾部）进行毫秒级快照读取，**绝对禁止阻塞游戏主线程**，保障 0 TPS 损耗。
 
-#### 3. 模式 C：未来专属桥接端规划（`neoforge-bridge` 原生扩展）
-在工程根目录已有预留目录 `neoforge-bridge/`，作为中远期演进规划：
-- **目标场景**：当小团队需要“免指令交互”、“零日志刷屏”、“毫秒级读取游戏内实体实时坐标/玩家背包数据”时；
-- **技术实现**：
-  - 基于 NeoForge 事件总线（Event Bus）编写极轻量 Headless 探针；
-  - 探针在开服后在本地暴露一个受 Unix Domain Socket (UDS) 保护的只读遥测端口；
-  - MCS 后台通过 UDS 直接与游戏主线程交换结构化二进制数据，彻底告别基于控制台正则抓取的传统笨重交互。
+#### 3. 模组/插件的一键注入与交付逻辑 (Seamless Deployment)
+- **开箱即用（一键伴生）**：
+  - 当实例为 Paper / NeoForge / Forge / Fabric 且用户启用增强监控时，MCS 安装与启动器会自动从预构建的发行库中，将对应 Loader 版本的 `mc-bridge-{loader}.jar` 原子放置到实例的 `plugins/` 或 `mods/` 目录；
+  - 命名统一规范为 `.mcs_bridge_{loader}.jar`；
+- **状态自检与热握手**：
+  - 实例开机后，`mc-bridge` 会在 1 秒内通过 UDS 向 MCS 发送握手包（`HandshakeHello`）；
+  - MCS 收到握手后，自动将实例能力集标记为 `has_bridge: true`，前端瞬间点亮高保真监控大屏；若未安装，平滑降级为原版基础视图。
 ---
 
 ## 4. 实时管理与双向控制台架构 (Interactive Console & Control)
