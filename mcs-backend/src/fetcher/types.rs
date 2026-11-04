@@ -21,14 +21,40 @@ pub enum DeliveryStrategy {
     CopyOnly,
 }
 
+/// 原版官方服务端元数据
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VanillaServerMeta {
+    pub mc_version: String,
+    pub download_url: String,
+    pub sha1: String,
+    pub size_bytes: Option<u64>,
+}
+
+/// PaperMC 官方服务端元数据
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperServerMeta {
+    pub mc_version: String,
+    pub build_id: u32,
+    pub filename: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
 /// Fetcher 模块统一错误定义
 #[derive(Debug, thiserror::Error)]
 pub enum FetcherError {
+    #[error("Resource not found: {0}")]
+    NotFound(String),
+
     #[error("HTTP request failed for {url}: {message}")]
     HttpError {
         url: String,
         message: String,
     },
+
+    #[error("Network error: {0}")]
+    NetworkError(#[from] reqwest::Error),
 
     #[error("API returned status {status} from {url}: {body}")]
     HttpStatusError {
@@ -36,9 +62,6 @@ pub enum FetcherError {
         status: u16,
         body: String,
     },
-
-    #[error("Network error: {0}")]
-    NetworkError(#[from] reqwest::Error),
 
     #[error("Serialization / JSON parse error: {0}")]
     JsonError(#[from] serde_json::Error),

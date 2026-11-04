@@ -1,19 +1,45 @@
 use crate::config::traits::ConfigurableComponent;
 use crate::config::types::*;
 
-pub struct ModpackFetcherConfigDef;
+pub struct ArtifactFetcherConfigDef;
 
-impl ConfigurableComponent for ModpackFetcherConfigDef {
+impl ConfigurableComponent for ArtifactFetcherConfigDef {
     fn namespace(&self) -> &'static str {
         "fetcher"
     }
 
     fn display_name(&self) -> &'static str {
-        "整合包网络与下载组件 (ModpackFetcher)"
+        "外部资产与元数据拉取器 (ArtifactFetcher)"
     }
 
     fn config_schema(&self) -> Vec<ConfigFieldDef> {
         vec![
+            ConfigFieldDef {
+                key: "mojang_manifest_url".into(),
+                label: "Mojang Version Manifest 网址".into(),
+                description: "官方全版本 Minecraft 基础元数据 Manifest 地址，支持配置镜像代理".into(),
+                field_type: ConfigFieldType::String {
+                    min_len: Some(10),
+                    max_len: Some(255),
+                },
+                default_value: ConfigValue::String(
+                    "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json".into(),
+                ),
+                requires_restart: false,
+                group: "官方数据源".into(),
+            },
+            ConfigFieldDef {
+                key: "papermc_api_base_url".into(),
+                label: "PaperMC API 基础端点".into(),
+                description: "PaperMC 官方 API v3 基础端点，支持配置加速反代".into(),
+                field_type: ConfigFieldType::String {
+                    min_len: Some(10),
+                    max_len: Some(255),
+                },
+                default_value: ConfigValue::String("https://fill.papermc.io/v3".into()),
+                requires_restart: false,
+                group: "官方数据源".into(),
+            },
             ConfigFieldDef {
                 key: "curseforge_api_key".into(),
                 label: "CurseForge API 密钥".into(),
@@ -118,3 +144,6 @@ impl ConfigurableComponent for ModpackFetcherConfigDef {
         ]
     }
 }
+
+/// 兼容别名
+pub use ArtifactFetcherConfigDef as ModpackFetcherConfigDef;

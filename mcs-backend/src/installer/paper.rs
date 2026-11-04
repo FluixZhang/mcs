@@ -1,5 +1,5 @@
 use crate::config::traits::ConfigStore;
-use crate::fetcher::traits::ModpackFetcher;
+use crate::fetcher::traits::ArtifactFetcher;
 use crate::installer::staging::{finalize_unlink_and_commit, StagingGuard};
 use crate::installer::traits::JobLogStore;
 use crate::installer::types::*;
@@ -20,156 +20,7 @@ pub struct PaperBuildMeta {
 }
 
 impl PaperPipeline {
-    /// 从 PaperMC 官方 API v3 中查找指定 MC 版本的 builds (端点 URL 来自 ConfigStore)
-    pub async fn resolve_build_meta(
-        config_store: &dyn ConfigStore,
-        mc_version: &str,
-        requested_build: Option<u32>,
-    ) -> Result<PaperBuildMeta, InstallerError> {
-        let base_url = config_store
-            .get("installer", "papermc_api_base_url")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "https://fill.papermc.io/v3".to_string());
-
-        let timeout_secs = config_store
-            .get("installer", "api_timeout_secs")
-            .await
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(15);
-
-        let api_url = format!("{}/projects/paper/versions/{}/builds", base_url.trim_end_matches('/'), mc_version);
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
-            .unwrap_or_default();
-
-        let res = client
-            .get(&api_url)
-            .send()
-            .await
-            .map_err(|e| InstallerError::FetcherError(crate::fetcher::FetcherError::HttpError {
-                url: api_url.clone(),
-                message: e.to_string(),
-            }))?;
-
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(InstallerError::VersionNotFound(format!(
-                "PaperMC does not support Minecraft version '{}'",
-                mc_version
-            )));
-        }
-
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            return Err(InstallerError::FetcherError(crate::fetcher::FetcherError::HttpStatusError {
-                url: api_url,
-                status,
-                body,
-            }));
-        }
-
-        let builds_json: serde_json::Value = res.json().await.map_err(|e| {
-            InstallerError::FetcherError(crate::fetcher::FetcherError::NetworkError(e))
-        })?;
-
-        let builds_arr = builds_json.as_array().ok_or_else(|| {
-            InstallerError::VersionNotFound(format!("Invalid builds payload for Paper {}", mc_version))
-        })?;
-
-        if builds_arr.is_empty() {
-            return Err(InstallerError::VersionNotFound(format!(
-                "No builds found for Paper {}",
-                mc_version
-            )));
-        }
-
-        // 挑选目标构建
-        let target_build_json = if let Some(b_id) = requested_build {
-            builds_arr
-                .iter()
-                .find(|item| item.get("id").and_then(|v| v.as_u64()) == Some(b_id as u64))
-                .ok_or_else(|| {
-                    InstallerError::VersionNotFound(format!(
-                        "Paper {} build {} not found",
-                        mc_version, b_id
-                    ))
-                })?
-        } else {
-            // 默认选择最新构建（列表最后一个）
-            builds_arr.last().unwrap()
-        };
-
-        let build_id = target_build_json
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-
-        let downloads = target_build_json
-            .get("downloads")
-            .and_then(|d| d.as_object())
-            .ok_or_else(|| {
-                InstallerError::VersionNotFound(format!(
-                    "Missing downloads section in Paper {} build {}",
-                    mc_version, build_id
-                ))
-            })?;
-
-        // 优先寻找 "server:default"，若无则寻找任意含 "url" 的 server 条目
-        let server_download = downloads
-            .get("server:default")
-            .or_else(|| downloads.values().find(|v| v.get("url").is_some()))
-            .ok_or_else(|| {
-                InstallerError::VersionNotFound(format!(
-                    "No valid server download object in Paper {} build {}",
-                    mc_version, build_id
-                ))
-            })?;
-
-        let filename = server_download
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("paper.jar")
-            .to_string();
-
-        let download_url = server_download
-            .get("url")
-            .and_then(|u| u.as_str())
-            .ok_or_else(|| {
-                InstallerError::VersionNotFound(format!(
-                    "Missing download url in Paper {} build {}",
-                    mc_version, build_id
-                ))
-            })?
-            .to_string();
-
-        let sha256 = server_download
-            .get("checksums")
-            .and_then(|c| c.get("sha256"))
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| {
-                InstallerError::VersionNotFound(format!(
-                    "Missing sha256 checksum in Paper {} build {}",
-                    mc_version, build_id
-                ))
-            })?
-            .to_string();
-
-        let size_bytes = server_download.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-
-        Ok(PaperBuildMeta {
-            build_id,
-            filename,
-            download_url,
-            sha256,
-            size_bytes,
-        })
-    }
-
-    /// 执行 Paper 服务端全流程安装
+    /// 执行 Paper 服务端全流程安装 (全部网络与元数据拉取委托给 ArtifactFetcher)
     pub async fn execute(
         job_id: &str,
         req: &InstallRequest,
@@ -177,7 +28,7 @@ impl PaperPipeline {
         requested_build: Option<u32>,
         staging_root: &Path,
         jvm_manager: &JvmManager,
-        fetcher: &dyn ModpackFetcher,
+        fetcher: &dyn ArtifactFetcher,
         config_store: &dyn ConfigStore,
         log_store: Arc<dyn JobLogStore>,
         build_override: Option<PaperBuildMeta>,
@@ -214,12 +65,19 @@ impl PaperPipeline {
             &format!("Matched Java runtime: {} (Path: {:?})", jvm_res.matched_jvm.display_name, java_path),
         );
 
-        // 3. 解析 Paper 构建包元数据 (通过 ConfigStore 获取 URL)
-        log("resolving", LogLevel::INFO, &format!("Resolving PaperMC build metadata (Requested build: {:?})...", requested_build));
+        // 3. 解析 Paper 构建包元数据 (统一委托给 ArtifactFetcher)
+        log("resolving", LogLevel::INFO, &format!("Resolving PaperMC build metadata via ArtifactFetcher (Requested build: {:?})...", requested_build));
         let meta = if let Some(m) = build_override {
-            m
+            crate::fetcher::types::PaperServerMeta {
+                mc_version: mc_version.to_string(),
+                build_id: m.build_id,
+                filename: m.filename,
+                download_url: m.download_url,
+                sha256: m.sha256,
+                size_bytes: m.size_bytes,
+            }
         } else {
-            Self::resolve_build_meta(config_store, mc_version, requested_build).await?
+            fetcher.resolve_paper_build(mc_version, requested_build).await?
         };
 
         log(

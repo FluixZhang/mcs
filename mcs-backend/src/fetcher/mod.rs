@@ -1,16 +1,24 @@
 pub mod cache;
 pub mod client;
+pub mod curseforge;
 pub mod mock;
+pub mod modrinth;
+pub mod paper;
 pub mod schema;
 pub mod traits;
 pub mod types;
+pub mod vanilla;
 
 pub use cache::*;
 pub use client::*;
+pub use curseforge::*;
 pub use mock::*;
+pub use modrinth::*;
+pub use paper::*;
 pub use schema::*;
 pub use traits::*;
 pub use types::*;
+pub use vanilla::*;
 
 #[cfg(test)]
 mod tests {

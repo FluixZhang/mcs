@@ -1,5 +1,5 @@
 use crate::config::traits::ConfigStore;
-use crate::fetcher::traits::ModpackFetcher;
+use crate::fetcher::traits::ArtifactFetcher;
 use crate::installer::paper::PaperPipeline;
 use crate::installer::traits::{InstallStore, JobLogStore};
 use crate::installer::types::*;
@@ -15,7 +15,7 @@ pub struct InstallService {
     log_store: Arc<dyn JobLogStore>,
     config_store: Arc<dyn ConfigStore>,
     jvm_manager: Arc<JvmManager>,
-    fetcher: Arc<dyn ModpackFetcher>,
+    fetcher: Arc<dyn ArtifactFetcher>,
     staging_root: PathBuf,
     active_lock: Arc<Mutex<()>>,
 }
@@ -26,7 +26,7 @@ impl InstallService {
         log_store: Arc<dyn JobLogStore>,
         config_store: Arc<dyn ConfigStore>,
         jvm_manager: Arc<JvmManager>,
-        fetcher: Arc<dyn ModpackFetcher>,
+        fetcher: Arc<dyn ArtifactFetcher>,
         staging_root: PathBuf,
     ) -> Self {
         Self {

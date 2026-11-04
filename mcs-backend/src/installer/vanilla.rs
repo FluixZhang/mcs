@@ -1,5 +1,5 @@
 use crate::config::traits::ConfigStore;
-use crate::fetcher::traits::ModpackFetcher;
+use crate::fetcher::traits::ArtifactFetcher;
 use crate::installer::staging::{finalize_unlink_and_commit, StagingGuard};
 use crate::installer::traits::JobLogStore;
 use crate::installer::types::*;
@@ -11,101 +11,14 @@ use std::sync::Arc;
 pub struct VanillaPipeline;
 
 impl VanillaPipeline {
-    /// 从 Mojang 官方 version_manifest_v2 中查找指定版本的 server.jar URL 与 SHA1 (URL 来自 ConfigStore)
-    pub async fn resolve_version_meta(
-        config_store: &dyn ConfigStore,
-        mc_version: &str,
-    ) -> Result<(String, String), InstallerError> {
-        let manifest_url = config_store
-            .get("installer", "mojang_manifest_url")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| {
-                "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json".to_string()
-            });
-
-        let timeout_secs = config_store
-            .get("installer", "api_timeout_secs")
-            .await
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(15);
-
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
-            .unwrap_or_default();
-
-        let res = client
-            .get(&manifest_url)
-            .send()
-            .await
-            .map_err(|e| InstallerError::FetcherError(crate::fetcher::FetcherError::HttpError {
-                url: manifest_url.clone(),
-                message: e.to_string(),
-            }))?;
-
-        let manifest: serde_json::Value = res.json().await.map_err(|e| {
-            InstallerError::FetcherError(crate::fetcher::FetcherError::NetworkError(e))
-        })?;
-
-        let versions = manifest
-            .get("versions")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| InstallerError::VersionNotFound(mc_version.to_string()))?;
-
-        let version_entry = versions
-            .iter()
-            .find(|v| v.get("id").and_then(|id| id.as_str()) == Some(mc_version))
-            .ok_or_else(|| InstallerError::VersionNotFound(mc_version.to_string()))?;
-
-        let detail_url = version_entry
-            .get("url")
-            .and_then(|u| u.as_str())
-            .ok_or_else(|| InstallerError::VersionNotFound(mc_version.to_string()))?;
-
-        let detail_res = client
-            .get(detail_url)
-            .send()
-            .await
-            .map_err(|e| InstallerError::FetcherError(crate::fetcher::FetcherError::HttpError {
-                url: detail_url.to_string(),
-                message: e.to_string(),
-            }))?;
-
-        let detail_json: serde_json::Value = detail_res.json().await.map_err(|e| {
-            InstallerError::FetcherError(crate::fetcher::FetcherError::NetworkError(e))
-        })?;
-
-        let server_download = detail_json
-            .get("downloads")
-            .and_then(|d| d.get("server"))
-            .ok_or_else(|| InstallerError::VersionNotFound(format!("No server build for MC {}", mc_version)))?;
-
-        let download_url = server_download
-            .get("url")
-            .and_then(|u| u.as_str())
-            .ok_or_else(|| InstallerError::VersionNotFound("Missing server url".into()))?
-            .to_string();
-
-        let sha1 = server_download
-            .get("sha1")
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| InstallerError::VersionNotFound("Missing server sha1".into()))?
-            .to_string();
-
-        Ok((download_url, sha1))
-    }
-
-    /// 执行 Vanilla 原版全流程安装
+    /// 执行 Vanilla 原版全流程安装 (全部网络与元数据拉取委托给 ArtifactFetcher)
     pub async fn execute(
         job_id: &str,
         req: &InstallRequest,
         mc_version: &str,
         staging_root: &Path,
         jvm_manager: &JvmManager,
-        fetcher: &dyn ModpackFetcher,
+        fetcher: &dyn ArtifactFetcher,
         config_store: &dyn ConfigStore,
         log_store: Arc<dyn JobLogStore>,
         server_jar_override: Option<(String, String)>,
@@ -127,7 +40,7 @@ impl VanillaPipeline {
             });
         };
 
-        // 1. 初始化 Staging 沙箱
+        // 1. 初始化 Staging 隔离沙箱
         log("resolving", LogLevel::INFO, "Creating staging isolation sandbox...");
         let guard = StagingGuard::create(staging_root, job_id).await?;
         let staging_dir = guard.path();
@@ -142,21 +55,26 @@ impl VanillaPipeline {
             &format!("Matched Java runtime: {} (Path: {:?})", jvm_res.matched_jvm.display_name, java_path),
         );
 
-        // 3. 获取官方 server.jar 元数据 (通过 ConfigStore 获取 URL 配置)
-        log("download_server_jar", LogLevel::INFO, "Resolving official server.jar download URL & SHA-1...");
-        let (download_url, sha1) = if let Some(meta) = server_jar_override {
-            meta
+        // 3. 获取官方 server.jar 元数据 (统一委托给 ArtifactFetcher)
+        log("download_server_jar", LogLevel::INFO, "Resolving official server.jar metadata via ArtifactFetcher...");
+        let meta = if let Some((url, sha1)) = server_jar_override {
+            crate::fetcher::types::VanillaServerMeta {
+                mc_version: mc_version.to_string(),
+                download_url: url,
+                sha1,
+                size_bytes: None,
+            }
         } else {
-            Self::resolve_version_meta(config_store, mc_version).await?
+            fetcher.resolve_vanilla_server(mc_version).await?
         };
 
         // 4. 下载并校验 server.jar (通过 Fetcher，可享 CAS 缓存)
-        log("download_server_jar", LogLevel::INFO, &format!("Fetching server.jar (SHA1: {})...", sha1));
+        log("download_server_jar", LogLevel::INFO, &format!("Fetching server.jar (SHA1: {})...", meta.sha1));
         let staging_server_jar = staging_dir.join("server.jar");
         fetcher
             .fetch_artifact(
-                &download_url,
-                Some(("sha1", &sha1)),
+                &meta.download_url,
+                Some(("sha1", &meta.sha1)),
                 "server.jar",
                 &staging_server_jar,
             )

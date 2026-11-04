@@ -1,4 +1,4 @@
-use crate::fetcher::traits::ModpackFetcher;
+use crate::fetcher::traits::ArtifactFetcher;
 use crate::fetcher::types::*;
 use crate::modpack::*;
 use async_trait::async_trait;
@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// 测试用模拟 Fetcher (支持离线注入搜索结果与虚拟下载)
+/// 测试用模拟 Fetcher (支持离线注入搜索结果、Vanilla/Paper元数据与虚拟下载)
 #[derive(Debug, Default, Clone)]
 pub struct MockModpackFetcher {
     mock_search: Arc<RwLock<Option<ModpackSearchResult>>>,
     mock_details: Arc<RwLock<HashMap<String, ModpackDetail>>>,
+    mock_vanilla: Arc<RwLock<HashMap<String, VanillaServerMeta>>>,
+    mock_paper: Arc<RwLock<HashMap<String, PaperServerMeta>>>,
     simulate_checksum_mismatch: Arc<RwLock<bool>>,
 }
 
@@ -20,6 +22,8 @@ impl MockModpackFetcher {
         Self {
             mock_search: Arc::new(RwLock::new(None)),
             mock_details: Arc::new(RwLock::new(HashMap::new())),
+            mock_vanilla: Arc::new(RwLock::new(HashMap::new())),
+            mock_paper: Arc::new(RwLock::new(HashMap::new())),
             simulate_checksum_mismatch: Arc::new(RwLock::new(false)),
         }
     }
@@ -32,13 +36,46 @@ impl MockModpackFetcher {
         self.mock_details.write().await.insert(raw_id.to_string(), detail);
     }
 
+    pub async fn register_vanilla_meta(&self, mc_version: &str, meta: VanillaServerMeta) {
+        self.mock_vanilla.write().await.insert(mc_version.to_string(), meta);
+    }
+
+    pub async fn register_paper_meta(&self, mc_version: &str, meta: PaperServerMeta) {
+        self.mock_paper.write().await.insert(mc_version.to_string(), meta);
+    }
+
     pub async fn set_simulate_checksum_mismatch(&self, mismatch: bool) {
         *self.simulate_checksum_mismatch.write().await = mismatch;
     }
 }
 
 #[async_trait]
-impl ModpackFetcher for MockModpackFetcher {
+impl ArtifactFetcher for MockModpackFetcher {
+    async fn resolve_vanilla_server(
+        &self,
+        mc_version: &str,
+    ) -> Result<VanillaServerMeta, FetcherError> {
+        let lock = self.mock_vanilla.read().await;
+        if let Some(meta) = lock.get(mc_version) {
+            Ok(meta.clone())
+        } else {
+            Err(FetcherError::NotFound(format!("Mock Vanilla meta not found for MC {}", mc_version)))
+        }
+    }
+
+    async fn resolve_paper_build(
+        &self,
+        mc_version: &str,
+        _requested_build: Option<u32>,
+    ) -> Result<PaperServerMeta, FetcherError> {
+        let lock = self.mock_paper.read().await;
+        if let Some(meta) = lock.get(mc_version) {
+            Ok(meta.clone())
+        } else {
+            Err(FetcherError::NotFound(format!("Mock Paper meta not found for MC {}", mc_version)))
+        }
+    }
+
     async fn search_modpacks(
         &self,
         query: &ModpackSearchQuery,

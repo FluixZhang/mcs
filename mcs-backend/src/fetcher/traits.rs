@@ -3,9 +3,22 @@ use crate::modpack::{ModpackDetail, ModpackProvider, ModpackSearchQuery, Modpack
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
-/// 整合包元数据检索与资产拉取抽象
+/// 统一外部资产与元数据拉取器接口
 #[async_trait]
-pub trait ModpackFetcher: Send + Sync {
+pub trait ArtifactFetcher: Send + Sync {
+    /// 查询原版 Vanilla 官方 server.jar 元数据 (通过 Mojang Manifest)
+    async fn resolve_vanilla_server(
+        &self,
+        mc_version: &str,
+    ) -> Result<VanillaServerMeta, FetcherError>;
+
+    /// 查询 PaperMC 官方构建元数据 (通过 PaperMC API v3)
+    async fn resolve_paper_build(
+        &self,
+        mc_version: &str,
+        requested_build: Option<u32>,
+    ) -> Result<PaperServerMeta, FetcherError>;
+
     /// 统一搜索整合包 (支持 Modrinth 与 CurseForge)
     async fn search_modpacks(
         &self,
@@ -28,3 +41,6 @@ pub trait ModpackFetcher: Send + Sync {
         dest_path: &Path,
     ) -> Result<PathBuf, FetcherError>;
 }
+
+/// 兼容别名
+pub type ModpackFetcher = dyn ArtifactFetcher;

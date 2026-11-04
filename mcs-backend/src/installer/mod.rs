@@ -98,7 +98,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             install_store.clone(),
             config_store,
             jvm_mgr,
-            fetcher,
+            fetcher.clone(),
             staging_root,
         );
 
@@ -116,15 +116,22 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             },
         };
 
-        // 2. 模拟注入 server.jar 的 URL 与 SHA-1 (离线测试)
-        let override_meta = Some((
-            "https://mock.mojang/server.jar".to_string(),
-            "7849fc32ce8499aabbccddeeff00112233445566".to_string(),
-        ));
+        // 2. 模拟向 Fetcher 注入 Vanilla 元数据 (离线测试)
+        fetcher
+            .register_vanilla_meta(
+                "1.20.4",
+                crate::fetcher::types::VanillaServerMeta {
+                    mc_version: "1.20.4".into(),
+                    download_url: "https://mock.mojang/server.jar".into(),
+                    sha1: "7849fc32ce8499aabbccddeeff00112233445566".into(),
+                    size_bytes: Some(100),
+                },
+            )
+            .await;
 
         // 3. 执行安装
         let result = service
-            .install(req.clone(), override_meta)
+            .install(req.clone(), None)
             .await
             .expect("Installation must succeed");
 
@@ -252,14 +259,20 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             },
         };
 
-        // 注入离线 Paper 构建元数据
-        let mock_paper_meta = PaperBuildMeta {
-            build_id: 319,
-            filename: "paper-1.20.4-319.jar".into(),
-            download_url: "https://mock.papermc/paper-1.20.4-319.jar".into(),
-            sha256: "33c81def1de8d8b976a3707567074e0922e4381c7766486606aae6da9cf32eeb".into(),
-            size_bytes: 42289091,
-        };
+        // 注入离线 Paper 构建元数据至 Fetcher
+        fetcher
+            .register_paper_meta(
+                "1.20.4",
+                crate::fetcher::types::PaperServerMeta {
+                    mc_version: "1.20.4".into(),
+                    build_id: 319,
+                    filename: "paper-1.20.4-319.jar".into(),
+                    download_url: "https://mock.papermc/paper-1.20.4-319.jar".into(),
+                    sha256: "33c81def1de8d8b976a3707567074e0922e4381c7766486606aae6da9cf32eeb".into(),
+                    size_bytes: 42289091,
+                },
+            )
+            .await;
 
         let result = PaperPipeline::execute(
             "paper_job_1",
@@ -271,7 +284,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             fetcher.as_ref(),
             config_store.as_ref(),
             install_store.clone(),
-            Some(mock_paper_meta),
+            None,
         )
         .await
         .expect("Paper installation must succeed");
@@ -370,13 +383,19 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
         // 场景 1: 模拟 SHA-256 校验和不匹配 (损坏文件熔断)
         fetcher.set_simulate_checksum_mismatch(true).await;
 
-        let mock_paper_meta = PaperBuildMeta {
-            build_id: 999,
-            filename: "paper-corrupt.jar".into(),
-            download_url: "https://mock.papermc/corrupt.jar".into(),
-            sha256: "expected_good_hash_value".into(),
-            size_bytes: 1000,
-        };
+        fetcher
+            .register_paper_meta(
+                "1.20.4",
+                crate::fetcher::types::PaperServerMeta {
+                    mc_version: "1.20.4".into(),
+                    build_id: 999,
+                    filename: "paper-corrupt.jar".into(),
+                    download_url: "https://mock.papermc/corrupt.jar".into(),
+                    sha256: "expected_good_hash_value".into(),
+                    size_bytes: 1000,
+                },
+            )
+            .await;
 
         let err = PaperPipeline::execute(
             "paper_err_job",
@@ -388,7 +407,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             fetcher.as_ref(),
             config_store.as_ref(),
             install_store.clone(),
-            Some(mock_paper_meta),
+            None,
         )
         .await
         .expect_err("Must fail on checksum mismatch");

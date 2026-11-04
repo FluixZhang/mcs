@@ -1,6 +1,6 @@
 use mcs_backend::config::{ConfigStore, InMemoryConfigStore};
 use mcs_backend::fetcher::{
-    ArtifactCacheStore, DiskCasArtifactCache, ModpackFetcher, ModpackFetcherConfigDef,
+    ArtifactCacheStore, DiskCasArtifactCache, ArtifactFetcher, ModpackFetcherConfigDef,
     ReqwestModpackFetcher,
 };
 use mcs_backend::config::traits::ConfigurableComponent;
