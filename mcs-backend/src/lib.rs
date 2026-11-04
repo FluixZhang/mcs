@@ -1,3 +1,5 @@
+pub mod instance;
+pub mod installer;
 pub mod fetcher;
 pub mod config;
 pub mod jvm;

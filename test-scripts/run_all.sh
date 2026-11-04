@@ -14,6 +14,8 @@ echo
 "${CWD}/03_test_modpack_detail.sh"
 echo
 "${CWD}/04_test_cas_cache_hit.sh"
+echo
+"${CWD}/05_test_vanilla_installer.sh"
 
 echo
 echo "=========================================================="

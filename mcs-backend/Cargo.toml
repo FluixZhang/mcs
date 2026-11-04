@@ -19,6 +19,10 @@ path = "src/bin/verify_jvm.rs"
 name = "verify-fetcher"
 path = "src/bin/verify_fetcher.rs"
 
+[[bin]]
+name = "verify-installer"
+path = "src/bin/verify_installer.rs"
+
 [dependencies]
 axum = { version = "0.7", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }
