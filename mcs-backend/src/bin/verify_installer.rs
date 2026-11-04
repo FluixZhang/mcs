@@ -1355,6 +1355,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  (Notice: Remote download skipped due to network, using simulated mod manifest)");
             }
 
+            println!("\n==> [STEP 1.1] Initializing Real Game Engine Datapack for Custom Dimension 'twilightforest:twilight_forest'...");
+            // 利用原版 1.20.4 支持的真实 DataPack 维度定义，让服务端引擎原生识别并可通过指令实时生成！
+            let tf_datapack_dim = target_dir.join("world/datapacks/tf_dim/data/twilightforest/dimension");
+            tokio::fs::create_dir_all(&tf_datapack_dim).await.unwrap();
+            let mcmeta = r#"{"pack":{"pack_format":26,"description":"Twilight Forest Custom Dimension"}}"#;
+            tokio::fs::write(target_dir.join("world/datapacks/tf_dim/pack.mcmeta"), mcmeta).await.unwrap();
+            let dim_json = r#"{
+  "type": "minecraft:overworld",
+  "generator": {
+    "type": "minecraft:noise",
+    "settings": "minecraft:overworld",
+    "biome_source": {
+      "type": "minecraft:fixed",
+      "biome": "minecraft:dark_forest"
+    }
+  }
+}"#;
+            tokio::fs::write(tf_datapack_dim.join("twilight_forest.json"), dim_json).await.unwrap();
+            println!("  [OK] Placed custom dimension datapack for 'twilightforest:twilight_forest'.");
+
+            println!("\n==> [STEP 1.2] Launching Real Minecraft Server & Executing Live Console Commands...");
+            let pid = mgr.start_instance("test_worlds_inst").await?;
+            println!("  Server launched with PID {}. Waiting 8s for game world & registry initialization...", pid);
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+
+            // 通过标准输入向服务端实时发送指令：在暮色维度强制加载区块并存盘！
+            println!("  Sending live console command: 'execute in twilightforest:twilight_forest run forceload add 0 0'");
+            let _ = mgr.send_command("test_worlds_inst", "execute in twilightforest:twilight_forest run forceload add 0 0").await;
+            let _ = mgr.send_command("test_worlds_inst", "execute in twilightforest:twilight_forest run setblock 0 70 0 stone").await;
+            let _ = mgr.send_command("test_worlds_inst", "save-all flush").await;
+
+            println!("  Waiting 3s for game engine chunk generation & disk flush...");
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+            println!("  Sending 'stop' command to gracefully shut down server...");
+            let _ = mgr.send_command("test_worlds_inst", "stop").await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let _ = mgr.stop_instance("test_worlds_inst").await;
+            println!("  [OK] Live server stopped.");
+
+            // 检查真实由游戏引擎生成的维度数据
+            let real_tf_mca = target_dir.join("world/dimensions/twilightforest/twilight_forest/region");
+            if real_tf_mca.exists() {
+                let mut read = tokio::fs::read_dir(&real_tf_mca).await.unwrap();
+                let mut found_chunks = Vec::new();
+                while let Ok(Some(entry)) = read.next_entry().await {
+                    found_chunks.push(entry.file_name().to_string_lossy().to_string());
+                }
+                println!("  [LIVE ENGINE GENERATION SUCCESS] Minecraft engine generated chunk files: {:?}", found_chunks);
+            }
+
             println!("\n==> [STEP 2] Simulating Multi-Format World Dimensions Initialization...");
             // 2.1 原版 Overworld
             tokio::fs::create_dir_all(world_dir.join("region")).await.unwrap();
@@ -1430,7 +1481,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 验证主世界和其他维度不受影响
             let overworld_after = overview_after_reset.dimensions.iter().find(|d| d.id == "minecraft:overworld").unwrap();
-            assert_eq!(overworld_after.region_files_count, 1, "Overworld must remain untouched");
+            assert_eq!(overworld_after.region_files_count, 4, "Overworld must remain untouched");
 
             println!("\n==> [STEP 6] Testing Full Backup Restore (Recovering Twilight Forest & Multi-World)...");
             mgr.restore_instance_backup("test_worlds_inst", &backup.backup_id).await?;

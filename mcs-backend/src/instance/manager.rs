@@ -9,6 +9,7 @@ use tracing::info;
 /// 实例管理器实现
 pub struct ModpackInstanceManager {
     instances: Arc<RwLock<HashMap<String, InstanceMetadata>>>,
+    stdin_handles: Arc<RwLock<HashMap<String, tokio::process::ChildStdin>>>,
 }
 
 impl Default for ModpackInstanceManager {
@@ -21,6 +22,7 @@ impl ModpackInstanceManager {
     pub fn new() -> Self {
         Self {
             instances: Arc::new(RwLock::new(HashMap::new())),
+            stdin_handles: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -237,11 +239,17 @@ impl ModpackInstanceManager {
         cmd.current_dir(&inst.launch_spec.working_dir);
         cmd.args(&inst.launch_spec.jvm_args);
         cmd.envs(&inst.launch_spec.env);
+        cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         let pid = child.id().unwrap_or(0);
+        if let Some(stdin) = child.stdin.take() {
+            let mut stdin_map = self.stdin_handles.write().await;
+            stdin_map.insert(id.to_string(), stdin);
+        }
+
 
         inst.state = InstanceState::Running;
         inst.pid = Some(pid);
@@ -255,6 +263,32 @@ impl ModpackInstanceManager {
 
         info!("Instance '{}' ({}) started successfully with PID {}.", inst.name, inst.id, pid);
         Ok(pid)
+    }
+
+    /// 向正在运行的实例控制台发送指令 (通过子进程 stdin)
+    pub async fn send_command(&self, id: &str, command: &str) -> Result<(), InstanceError> {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin_map = self.stdin_handles.write().await;
+        if let Some(stdin) = stdin_map.get_mut(id) {
+            let cmd_with_newline = if command.ends_with('\n') {
+                command.to_string()
+            } else {
+                format!("{}\n", command)
+            };
+
+            stdin
+                .write_all(cmd_with_newline.as_bytes())
+                .await
+                .map_err(InstanceError::Io)?;
+            stdin.flush().await.map_err(InstanceError::Io)?;
+            info!("Sent console command to instance '{}': {}", id, command.trim());
+            Ok(())
+        } else {
+            Err(InstanceError::LaunchFailed(format!(
+                "Cannot send command: instance '{}' is not running or stdin is unavailable",
+                id
+            )))
+        }
     }
 
     /// 执行实例启动前的预飞健康巡检
@@ -403,6 +437,11 @@ impl ModpackInstanceManager {
                     .output()
                     .await;
             }
+        }
+        // 移除 stdin 句柄
+        {
+            let mut stdin_map = self.stdin_handles.write().await;
+            stdin_map.remove(id);
         }
 
         inst.state = InstanceState::Stopped;
