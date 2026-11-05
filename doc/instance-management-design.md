@@ -1,5 +1,7 @@
 # MCS 实例管理组件架构与功能设计规范 (Instance Management Component)
 
+> **现状与范围**：`mcs-backend/src/instance/` 已有内存实例注册、启动/停止与命令、JVM 参数、预飞检查、Scoped VFS、Mod 管理、世界扫描及 tar.gz 备份恢复核心方法，并已接入后端 Bridge 核心服务。当前没有对应完整 HTTP/WS 路由或真实 Web 操作闭环；无损可视化配置、秒级快照回滚、持久化实例注册和完整崩溃诊断仍是目标设计。以下多 Loader 与“小团队”场景是技术背景，不改变当前个人使用、NeoForge 优先、单一 admin 的产品范围，也不构成兼容矩阵。
+
 ## 1. 概述与定位
 
 实例管理组件（`Instance Management Component`）是 MCS (Minecraft Server Manager) 系统的核心业务中枢。它承上对接由安装流水线（`Installer Pipeline`）构建并原子交付的服务端目录，向下负责实例运行前的静态巡检、运行环境与参数定制、运行时的文件/配置/模组/存档受控管理，以及异常崩溃后的排障诊断。

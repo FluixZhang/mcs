@@ -1,6 +1,6 @@
 # JVM 管理组件设计与评估 (JVM Runtime Manager)
 
-状态：技术方案深入设计；作为 Install 组件与 Supervisor 的前置基础设施。包含**版本推断规则抽象引擎**与**托管 JVM 自动下载体系**。
+状态：设计与核心实现并存。`mcs-backend/src/jvm/` 已有 `JvmManager`、探测器、规则引擎、发布信息提供器、下载器与内存存储，`src/bin/verify_jvm.rs` 提供独立验证入口。尚未完整接入 Web/API 或持久运行时注册表；下文涉及 UI、全版本兼容与自动自愈的描述是设计目标，应按精确 MC/Loader/模组组合验证，不能由推荐规则推导为所有版本均已实测。
 
 ---
 

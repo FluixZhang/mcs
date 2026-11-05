@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod client;
 pub mod curseforge;
+mod defaults;
 pub mod mock;
 pub mod modrinth;
 pub mod paper;

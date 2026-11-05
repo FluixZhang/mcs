@@ -1,6 +1,6 @@
 # 部署约束与验收
 
-状态：部署规划，没有创建运行服务、Compose 或 Nginx 站点。
+状态：本文是部署约束与验收规划，不是生产部署状态证明。仓库已有 `Dockerfile`，将预构建且内嵌前端的 Rust release 二进制复制到 Ubuntu noble；仓库内没有 Compose 或 Nginx 站点文件，宿主机服务是否已部署需单独核查。Bridge 文档记录的是独立核心/真实服验证，不代表 HTTP 管理平台已上线。
 
 ## 1. 路径
 
@@ -11,9 +11,11 @@
 
 ## 2. Compose 与网络
 
-使用 Docker Compose V2；每个服务声明 container_name、restart: unless-stopped、TZ=Asia/Shanghai。需要反代及内部通信的容器加入外部 nginx_net；后端无宿主机 ports 映射，包括 127.0.0.1 映射。非 root、无 privileged、不挂 Docker socket。
+正式编排目标：使用 Docker Compose V2；每个服务声明 container_name、restart: unless-stopped、TZ=Asia/Shanghai。需要反代及内部通信的容器加入外部 nginx_net；后端无宿主机 ports 映射，包括 127.0.0.1 映射。非 root、无 privileged、不挂 Docker socket。
 
-前端产物可由后端静态托管，或独立 Web 容器，随构建方案确定；子项目边界不强制对应独立容器。对外同源，API 与 WS 统一反代。
+当前构建采用 `rust-embed` 将 `mcs-web/dist` 嵌入后端；先 `npm ci && npm run build`，再 `cargo build --release --bin mcs-backend`，最后从仓库根执行 `docker build`。独立 Web 容器是可选后续方案，子项目边界不强制对应独立容器。目标对外同源，API 与 WS 统一反代（当前尚无完整 WS 路由）。
+
+现有 Dockerfile 未设置非 root USER，也未安装 Java；不能把下述非 root/Java 生命周期约束视为镜像已满足。正式运行业务实例前须补齐用户权限、JVM、持久卷和认证验证；HTTP 演示接口不应直接对公网开放。
 
 Nginx 使用 Docker resolver、zone + resolve 上游跟踪 IP，不直接依赖启动时解析一次的容器名。站点使用 listen 443 ssl 与 http2 on，不使用已弃用写法。
 

@@ -1,6 +1,8 @@
 # 整合包与服务端安装引擎设计 (Graph-Based Installation Workflow)
 
-状态：技术方案深入设计；采用**动态图状状态机 (Statechart / DAG)**、**阻塞挂起唤醒协议**、**分阶段作用域日志模型**与**交付文件独立解耦规范**。本组件强依赖已实现的 **`JvmManager`** 与 **`CachedModpackFetcher`**。
+状态：设计与流水线核心实现并存。`mcs-backend/src/installer/service.rs` 已通过互斥锁执行单活跃任务，分派 Vanilla、Paper、CurseForge 与 Modrinth 流水线；有 staging、进度事件与 `InMemoryInstallStore`。实际依赖为 `JvmManager` 与 `ArtifactFetcher` trait（统一门面 `UnifiedArtifactFetcher`），不存在已交付的 `CachedModpackFetcher` 类型。独立目标未匹配的分支仍返回未实现错误；Loader 内部安装能力不等于所有独立安装目标可用。下文动态图状态机、持久化、跨重启恢复和阻塞唤醒完整协议为目标设计，不代表当前顺序流水线已经实现通用 DAG 引擎或完整 Web 任务中心。
+
+当前 `installer/loader.rs` 将官方分发 URL、Fabric installer 版本与无头安装超时集中为常量；实际无头安装超时为 **30 秒**，并设置 `kill_on_drop(true)`。它们不是已通过 ConfigStore 动态治理的设置；旧的 15 秒日志/60 秒注释不应作为现状依据，超时回退也不能视为安装成功的充分证据。
 
 ---
 

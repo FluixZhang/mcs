@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::info;
 
+// Official distribution roots; keep URL construction separate from install orchestration.
+const FABRIC_META_BASE_URL: &str = "https://meta.fabricmc.net/v2";
+const FABRIC_INSTALLER_VERSION: &str = "1.0.1";
+const NEOFORGE_MAVEN_BASE_URL: &str = "https://maven.neoforged.net/releases";
+const FORGE_MAVEN_BASE_URL: &str = "https://maven.minecraftforge.net";
+const LOADER_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_INSTALLER_ERROR_CHARS: usize = 200;
 pub struct LoaderLaunchConfig {
     pub jvm_args_suffix: Vec<String>,
     pub loader_type: Option<ModLoaderType>,
@@ -48,7 +55,7 @@ impl LoaderInstaller {
                 // Fabric 官方支持直接通过 Meta 获得自包含 server launcher jar (无需再跑卡住的外挂下载)
                 let fabric_loader_ver = l_ver;
                 let fabric_launcher_url = format!(
-                    "https://meta.fabricmc.net/v2/versions/loader/{}/{}/1.0.1/server/jar",
+                    "{FABRIC_META_BASE_URL}/versions/loader/{}/{}/{FABRIC_INSTALLER_VERSION}/server/jar",
                     mc_version, fabric_loader_ver
                 );
                 let launcher_name = "fabric-server-launch.jar";
@@ -91,7 +98,7 @@ impl LoaderInstaller {
             } else {
                 let installer_url_opt = match l_type {
                     ModLoaderType::NeoForge => Some(format!(
-                        "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                        "{NEOFORGE_MAVEN_BASE_URL}/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
                         l_ver, l_ver
                     )),
                     ModLoaderType::Forge => {
@@ -101,7 +108,7 @@ impl LoaderInstaller {
                             format!("{}-{}", mc_version, l_ver)
                         };
                         Some(format!(
-                            "https://maven.minecraftforge.net/net/minecraftforge/forge/{}/forge-{}-installer.jar",
+                            "{FORGE_MAVEN_BASE_URL}/net/minecraftforge/forge/{}/forge-{}-installer.jar",
                             forge_full_ver, forge_full_ver
                         ))
                     }
@@ -118,7 +125,7 @@ impl LoaderInstaller {
                     &format!("Fetching {} from Maven...", installer_filename),
                 );
 
-                let is_cached = fetcher.is_cached("sha1", "").await;
+                // No expected digest is available, so this download cannot use the CAS cache.
                 let start_t = std::time::Instant::now();
                 let dl_res = fetcher
                     .fetch_artifact(&installer_url, None, &installer_filename, &installer_path)
@@ -135,7 +142,7 @@ impl LoaderInstaller {
                                 current: 1,
                                 total: 1,
                                 size_bytes,
-                                is_cache_hit: is_cached,
+                                is_cache_hit: false,
                                 elapsed_secs: elapsed,
                                 is_done: true,
                                 message: None,
@@ -150,14 +157,12 @@ impl LoaderInstaller {
                         // 执行无头安装
                         let mut cmd = tokio::process::Command::new(java_path);
                         cmd.current_dir(staging_dir);
-                        if l_type == ModLoaderType::Fabric {
-                            cmd.args(&["-jar", &installer_filename, "server", "-mcversion", mc_version, "-downloadMinecraft"]);
-                        } else {
-                            cmd.args(&["-jar", &installer_filename, "--installServer"]);
-                        }
+                        cmd.args(["-jar", &installer_filename, "--installServer"]);
+                        // Dropping a timed-out output future must also terminate its child.
+                        cmd.kill_on_drop(true);
 
-                        // 设置最多 60s 超时防挂死
-                        let run_result = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await;
+                        // Bound headless execution; use the same duration in diagnostics.
+                        let run_result = tokio::time::timeout(LOADER_INSTALL_TIMEOUT, cmd.output()).await;
                         match run_result {
                             Ok(Ok(output)) if output.status.success() => {
                                 log("resolve_loader", LogLevel::INFO, "Headless loader installation completed successfully. Dependencies generated in libraries/.");
@@ -166,13 +171,13 @@ impl LoaderInstaller {
                             }
                             Ok(Ok(output)) => {
                                 let stderr = String::from_utf8_lossy(&output.stderr);
-                                log("resolve_loader", LogLevel::WARN, &format!("Headless loader install warning: exit status {}: {}", output.status, stderr.chars().take(200).collect::<String>()));
+                                log("resolve_loader", LogLevel::WARN, &format!("Headless loader install warning: exit status {}: {}", output.status, stderr.chars().take(MAX_INSTALLER_ERROR_CHARS).collect::<String>()));
                             }
                             Ok(Err(e)) => {
                                 log("resolve_loader", LogLevel::WARN, &format!("Failed to spawn headless loader installer: {}. Falling back to default jar launch.", e));
                             }
                             Err(_) => {
-                                log("resolve_loader", LogLevel::WARN, "Headless loader installer timed out after 15s. Skipping headless run and falling back to direct launch.");
+                                log("resolve_loader", LogLevel::WARN, &format!("Headless loader installer timed out after {}s. Skipping headless run and falling back to direct launch.", LOADER_INSTALL_TIMEOUT.as_secs()));
                                 let _ = tokio::fs::remove_file(&installer_path).await;
                             }
                         }

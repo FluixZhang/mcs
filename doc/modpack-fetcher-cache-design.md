@@ -1,6 +1,6 @@
 # ModpackFetcher 缓存层架构设计 (Artifact & Metadata Cache Layer)
 
-状态：技术方案与架构详细设计；作为 `ModpackFetcher` 的透明增强层，为整合包安装、版本升级与多实例共享提供极致的高速与带宽优化。
+状态：缓存目标设计与部分实现并存。当前门面为 `mcs-backend/src/fetcher/client.rs` 的 `UnifiedArtifactFetcher`（兼容别名 `ReqwestModpackFetcher`），`cache.rs` 已有内存缓存、磁盘 CAS 与硬链接/复制交付。本文的 `CachedModpackFetcher`、L1 TTL 元数据缓存、SingleFlight、配额淘汰及自动离线复现仍是设计，不应由存在 CAS 推断为全部落地。下文性能数字是方案预期/示例，不是本仓库基准测试结果。
 
 ---
 

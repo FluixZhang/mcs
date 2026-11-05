@@ -8,15 +8,15 @@
 
 ## 已确定的设计
 
-- 后端 Rust，前端 Tailwind CSS；建议使用 Axum/Tokio/SQLite 与 React/TypeScript/Vite。
+- 已采用 Rust/Axum/Tokio 与 React/TypeScript/Vite/Tailwind CSS；SQLite 是持久化设计目标，当前核心存储实现主要为内存/文件，不能视为已接入 SQLite。
 - 使用已有 auth 应用的 `auth_session`，只支持应用内 `admin` 角色；不维护本地用户表、密码或登录 session。
 - Minecraft 风格方角、像素边框、凹凸按钮与物品槽；正文、日志和编辑器以可读性为先。
 - 配置采用源码兜底、无损结构编辑与 NeoForge Schema 增强；游戏数据第一版只读。
 - 先接管真实已有实例，再扩展 Bridge 和自动安装；基础运维不依赖 Bridge。
 - 外部网络资源统一收敛：所有资源拉取与检索必须统一走 `ArtifactFetcher` 门面及子组件（Vanilla, Paper, Modrinth, CurseForge），严禁各业务模块私自发起裸 HTTP 请求。
-- 零硬编码原则：所有外部端点 URL、API 超时与默认参数统一由 `ConfigStore` 治理。
+- 配置治理目标：外部端点 URL、API 超时与默认参数统一收敛到 `ConfigStore`；当前已有组件 Schema 与内存配置实现，尚非全局配置迁移完成的保证。
 - 实例物理文件独立原则：缓存采用 CAS 内容寻址与阶段性硬链接加速，但交付到实例目录时彻底去硬链接，防止全局缓存池被污染。
-- 机密与凭据治理：引入专用 `secret` 模块，敏感凭据（如 `CURSE_FORGE_API_KEY`）严格从环境变量加载，缺失时即刻熔断报错，禁止在代码库或日志中明文存储；所有 Secret 类型在 Debug/Display 中均自动脱敏显示 `[REDACTED]`。
+- 机密与凭据治理：`secret` 模块提供环境变量加载（如 `CURSE_FORGE_API_KEY`，亦兼容 `CURSEFORGE_API_KEY`）和显式测试覆写；请求缺失机密时返回错误。现有 Fetcher 仍兼容优先读取 ConfigStore 中的 `curseforge_api_key`；生产应使用环境机密并避免将明文写入普通配置导出。`SecretValue` 的 Debug/Display 自动显示 `[REDACTED]`，但显式取值及普通配置值不具备同等保护，禁止向代码库或日志写入明文凭据。
 - 关注点分离（UI 渲染与 Installer 核心解耦）：下载进度条（终端进度条、Web 端像素进度条）由应用层（CMD 消费者、WebSocket 订阅者）接收细粒度事件 `InstallProgressEvent` 后独立渲染；Installer 核心只输出语义化阶段日志，避免终端控制符污染持久化数据库。
 
 ## 目录
@@ -46,9 +46,17 @@ mcs/
 
 原始参考：[t1.pdf](reference/t1.pdf)。原始讨论不等于实施承诺，有冲突时以当前确认范围及设计文档为准。
 
-## 开始实现前
+## 本地构建与当前边界
 
-需要确定首批 MC/NeoForge/Java 版本与整合包、已有存档样例、面板域名与 auth 中的 mcs 应用授权，以及游戏 TCP/UDP 入口。详见 Roadmap 的待决定项。
+```bash
+(cd mcs-web && npm ci && npm run build)
+(cd mcs-backend && cargo test --all-targets)
+(cd mcs-backend && cargo build --release --bin mcs-backend)
+```
+
+先生成前端 `dist/` 再编译后端；具体运行参数见 [后端 README](mcs-backend/README.md)。Web 目前是本地模拟交互原型，HTTP 实例列表也是演示数据，不能据页面上的成功提示判断真实启停、备份或认证已完成。
+
+Bridge 已验证的 MC/NeoForge/Java 组合见 [制品与协议契约](doc/bridge-artifacts-and-protocol.md)。正式整合包与存档样例、面板域名及 auth 应用授权、游戏 TCP/UDP 入口仍需确定与验收，详见 Roadmap。
 
 ## 凭据与数据
 

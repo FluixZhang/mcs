@@ -103,19 +103,20 @@ impl ConfigurableComponent for BridgeArtifactConfig {
 impl BridgeArtifactConfig {
     pub const NAMESPACE: &'static str = "bridge_artifacts";
     pub fn schema() -> Vec<ConfigFieldDef> {
+        let defaults = Self::default();
         vec![
             ConfigFieldDef {
                 key: "store_dir".into(), label: "Private bridge CAS root".into(),
                 description: "Private immutable artifact store outside instance roots. Administrator-only; restart manager after changes.".into(),
                 field_type: ConfigFieldType::Path,
-                default_value: ConfigValue::String("/data/srv/mcs/data/bridge-artifacts".into()),
+                default_value: ConfigValue::String(defaults.store_dir.to_string_lossy().into_owned()),
                 requires_restart: true, group: "Bridge artifacts".into(),
             },
             ConfigFieldDef {
                 key: "max_jar_bytes".into(), label: "Maximum bridge JAR bytes".into(),
                 description: "Bound for local imports and owned bridge reads; maximum 128 MiB.".into(),
                 field_type: ConfigFieldType::Integer { min: Some(1), max: Some(HARD_MAX_JAR as i64) },
-                default_value: ConfigValue::Integer(32 * 1024 * 1024),
+                default_value: ConfigValue::Integer(defaults.max_jar_bytes as i64),
                 requires_restart: true, group: "Bridge artifacts".into(),
             },
         ]

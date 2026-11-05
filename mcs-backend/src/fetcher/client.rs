@@ -1,3 +1,4 @@
+use super::defaults;
 use crate::config::traits::ConfigStore;
 use crate::fetcher::cache::{ArtifactCacheStore, DiskCasArtifactCache};
 use crate::fetcher::curseforge::CurseForgeArtifactFetcher;
@@ -43,7 +44,7 @@ impl UnifiedArtifactFetcher {
         secret_store: DynSecretStore,
     ) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(defaults::HTTP_CLIENT_TIMEOUT_SECS))
             .build()
             .unwrap_or_default();
 
@@ -81,7 +82,7 @@ impl UnifiedArtifactFetcher {
     }
 
     async fn get_delivery_strategy(&self) -> DeliveryStrategy {
-        let val = self.get_config_str("delivery_strategy", "hardlink_with_copy").await;
+        let val = self.get_config_str("delivery_strategy", defaults::DELIVERY_STRATEGY).await;
         if val == "copy_only" {
             DeliveryStrategy::CopyOnly
         } else {
@@ -99,7 +100,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         let manifest_url = self
             .get_config_str(
                 "mojang_manifest_url",
-                "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
+                defaults::MOJANG_MANIFEST_URL,
             )
             .await;
         VanillaArtifactFetcher::resolve_server_meta(&self.client, &manifest_url, mc_version).await
@@ -111,7 +112,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         requested_build: Option<u32>,
     ) -> Result<PaperServerMeta, FetcherError> {
         let base_url = self
-            .get_config_str("papermc_api_base_url", "https://fill.papermc.io/v3")
+            .get_config_str("papermc_api_base_url", defaults::PAPERMC_API_BASE_URL)
             .await;
         PaperArtifactFetcher::resolve_build_meta(&self.client, &base_url, mc_version, requested_build).await
     }
@@ -125,16 +126,16 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         match provider {
             ModpackProvider::Modrinth => {
                 let base_url = self
-                    .get_config_str("modrinth_base_url", "https://api.modrinth.com/v2")
+                    .get_config_str("modrinth_base_url", defaults::MODRINTH_BASE_URL)
                     .await;
                 let user_agent = self
-                    .get_config_str("user_agent", "mcs-platform/0.1.0")
+                    .get_config_str("user_agent", defaults::USER_AGENT)
                     .await;
                 ModrinthArtifactFetcher::search(&self.client, &base_url, &user_agent, query).await
             }
             ModpackProvider::CurseForge => {
                 let base_url = self
-                    .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+                    .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
                     .await;
                 let api_key = self.get_curseforge_api_key().await?;
                 CurseForgeArtifactFetcher::search(&self.client, &base_url, &api_key, query).await
@@ -156,16 +157,16 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         match provider {
             ModpackProvider::Modrinth => {
                 let base_url = self
-                    .get_config_str("modrinth_base_url", "https://api.modrinth.com/v2")
+                    .get_config_str("modrinth_base_url", defaults::MODRINTH_BASE_URL)
                     .await;
                 let user_agent = self
-                    .get_config_str("user_agent", "mcs-platform/0.1.0")
+                    .get_config_str("user_agent", defaults::USER_AGENT)
                     .await;
                 ModrinthArtifactFetcher::get_detail(&self.client, &base_url, &user_agent, raw_id).await
             }
             ModpackProvider::CurseForge => {
                 let base_url = self
-                    .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+                    .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
                     .await;
                 let api_key = self.get_curseforge_api_key().await?;
                 let clean_id = raw_id.trim_start_matches("curseforge:");
@@ -272,7 +273,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         file_ids: &[u64],
     ) -> Result<Vec<CurseForgeFileMeta>, FetcherError> {
         let base_url = self
-            .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+            .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
             .await;
         let api_key = self.get_curseforge_api_key().await?;
         CurseForgeArtifactFetcher::batch_get_files(&self.client, &base_url, &api_key, file_ids).await
@@ -283,7 +284,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         mod_id: u64,
     ) -> Result<Vec<CurseForgeFileMeta>, FetcherError> {
         let base_url = self
-            .get_config_str("curseforge_base_url", "https://api.curseforge.com/v1")
+            .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
             .await;
         let api_key = self.get_curseforge_api_key().await?;
         CurseForgeArtifactFetcher::get_mod_files(&self.client, &base_url, &api_key, mod_id).await
@@ -425,5 +426,168 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
 mod hex {
     pub fn encode<T: AsRef<[u8]>>(data: T) -> String {
         data.as_ref().iter().map(|b| format!("{:02x}", b)).collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigValue, ConfigurableComponent, InMemoryConfigStore};
+    use crate::fetcher::schema::ArtifactFetcherConfigDef;
+
+    const STRING_DEFAULTS: &[(&str, &str)] = &[
+        ("mojang_manifest_url", defaults::MOJANG_MANIFEST_URL),
+        ("papermc_api_base_url", defaults::PAPERMC_API_BASE_URL),
+        ("modrinth_base_url", defaults::MODRINTH_BASE_URL),
+        ("curseforge_base_url", defaults::CURSEFORGE_BASE_URL),
+        ("user_agent", defaults::USER_AGENT),
+        ("delivery_strategy", defaults::DELIVERY_STRATEGY),
+    ];
+
+    #[tokio::test]
+    async fn schema_defaults_match_runtime_fallbacks() {
+        let store = Arc::new(InMemoryConfigStore::new());
+        let fetcher = UnifiedArtifactFetcher::new(store.clone(), None);
+
+        // A missing namespace must still use the same defaults as the schema.
+        for &(key, default) in STRING_DEFAULTS {
+            assert_eq!(fetcher.get_config_str(key, default).await, default, "{key}");
+        }
+
+        store
+            .register_schema("fetcher", ArtifactFetcherConfigDef.config_schema())
+            .await
+            .unwrap();
+        for &(key, default) in STRING_DEFAULTS {
+            assert_eq!(
+                store.get("fetcher", key).await.unwrap(),
+                ConfigValue::String(default.into()),
+                "{key}"
+            );
+            assert_eq!(fetcher.get_config_str(key, default).await, default, "{key}");
+        }
+        for (key, expected) in [
+            (
+                "curseforge_api_key",
+                ConfigValue::String(defaults::CURSEFORGE_API_KEY.into()),
+            ),
+            (
+                "request_timeout_secs",
+                ConfigValue::Integer(defaults::REQUEST_TIMEOUT_SECS),
+            ),
+            (
+                "download_concurrency",
+                ConfigValue::Integer(defaults::DOWNLOAD_CONCURRENCY),
+            ),
+            (
+                "cache_enabled",
+                ConfigValue::Boolean(defaults::CACHE_ENABLED),
+            ),
+            (
+                "cache_max_size_gb",
+                ConfigValue::Integer(defaults::CACHE_MAX_SIZE_GB),
+            ),
+        ] {
+            assert_eq!(store.get("fetcher", key).await.unwrap(), expected, "{key}");
+        }
+        assert_eq!(
+            defaults::USER_AGENT,
+            format!("mcs-platform/{}", env!("CARGO_PKG_VERSION"))
+        );
+        // These distinct timeouts are intentionally preserved, not unified.
+        assert_eq!(defaults::REQUEST_TIMEOUT_SECS, 30);
+        assert_eq!(defaults::HTTP_CLIENT_TIMEOUT_SECS, 120);
+    }
+
+    #[tokio::test]
+    async fn config_store_overrides_and_reset_remain_live() {
+        let store = Arc::new(InMemoryConfigStore::new());
+        store
+            .register_schema("fetcher", ArtifactFetcherConfigDef.config_schema())
+            .await
+            .unwrap();
+        let fetcher = UnifiedArtifactFetcher::new(store.clone(), None);
+        for &(key, default) in STRING_DEFAULTS {
+            let value = if key == "delivery_strategy" {
+                "copy_only"
+            } else {
+                "https://mirror.example/custom"
+            };
+            store
+                .set("fetcher", key, ConfigValue::String(value.into()))
+                .await
+                .unwrap();
+            assert_eq!(fetcher.get_config_str(key, default).await, value, "{key}");
+            if key == "delivery_strategy" {
+                assert!(matches!(
+                    fetcher.get_delivery_strategy().await,
+                    DeliveryStrategy::CopyOnly
+                ));
+            }
+            store.reset("fetcher", key).await.unwrap();
+            assert_eq!(fetcher.get_config_str(key, default).await, default, "{key}");
+        }
+        assert!(matches!(
+            fetcher.get_delivery_strategy().await,
+            DeliveryStrategy::HardlinkWithCopyFallback
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_string_config_still_falls_back() {
+        let store = Arc::new(InMemoryConfigStore::new());
+        let mut schema = ArtifactFetcherConfigDef.config_schema();
+        // Simulate a store returning an unexpected value type.
+        for field in &mut schema {
+            field.default_value = ConfigValue::Integer(1);
+        }
+        store.register_schema("fetcher", schema).await.unwrap();
+        let fetcher = UnifiedArtifactFetcher::new(store, None);
+        for &(key, default) in STRING_DEFAULTS {
+            assert_eq!(fetcher.get_config_str(key, default).await, default, "{key}");
+        }
+        assert!(matches!(
+            fetcher.get_delivery_strategy().await,
+            DeliveryStrategy::HardlinkWithCopyFallback
+        ));
+    }
+
+    #[tokio::test]
+    async fn curseforge_key_keeps_config_store_priority_and_secret_fallback() {
+        let store = Arc::new(InMemoryConfigStore::new());
+        store
+            .register_schema("fetcher", ArtifactFetcherConfigDef.config_schema())
+            .await
+            .unwrap();
+        let secrets = EnvSecretStore::new().with_override("curseforge_api_key", "secret-key");
+        let fetcher =
+            UnifiedArtifactFetcher::with_secret_store(store.clone(), None, Arc::new(secrets));
+        assert_eq!(
+            fetcher.get_curseforge_api_key().await.unwrap(),
+            "secret-key"
+        );
+        store
+            .set(
+                "fetcher",
+                "curseforge_api_key",
+                ConfigValue::String("configured-key".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fetcher.get_curseforge_api_key().await.unwrap(),
+            "configured-key"
+        );
+        store
+            .set(
+                "fetcher",
+                "curseforge_api_key",
+                ConfigValue::String("  ".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fetcher.get_curseforge_api_key().await.unwrap(),
+            "secret-key"
+        );
     }
 }

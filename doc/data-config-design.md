@@ -1,5 +1,7 @@
 # 数据与配置浏览设计（个人使用、NeoForge 优先）
 
+> **实现边界**：当前 `instance/vfs.rs`、`world_manager.rs` 已有受限文本访问、世界/维度扫描、基础 level.dat 提取及备份恢复方法；`mcs-web/src/App.tsx` 的配置和玩家页仅使用模拟数据，源码模式是 `<pre>` 而非 Monaco。下文的无损配置编辑、Schema 表单、通用 NBT/玩家浏览及响应元数据契约是目标设计，尚未形成完整 HTTP/UI 闭环；组件配置中心 `src/config/` 也不等于游戏配置文件编辑器。
+
 ## 已确认范围
 
 用户确认面向个人使用，优先 NeoForge。只接受 auth 应用 session 中 mcs 应用的 admin 角色，不维护本地用户表或登录 session；不设计其他角色、多租户、计费和多节点。界面遵循 [MC 风格 UI 规范](ui-design.md)，认证遵循 [auth 接入契约](auth-integration.md)。个人使用仍保留路径隔离和关键操作审计。

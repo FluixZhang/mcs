@@ -1,6 +1,6 @@
 # MCS 实例启动、实时运行与监控架构设计规范 (Instance Runtime & Telemetry Architecture)
 
-> **MVP 范围（2026-07）**：当前交付是 Rust 后端 + Java 17 / Minecraft **1.20.4** / NeoForge **20.4.237** / bridge **0.1.1** / IPC **1**，没有前端实现。**bridge IPC 无需认证**，不签发或验证 secret/token；保留私有 UDS 权限，hello/ack 的 protocol、run_id 与精确版本校验仅用于正确性，不改动外部 MiniAuth。最终 no-auth 版本已通过完整 Gradle 重建（hash 一致）、**72 项 Rust all-targets 测试**、真实 Rust manager test 15、Java 真实服集成及 probes、最终 CLI import/select。JAR **20,230 bytes**，SHA-256 **`0b5a40f5872d72d345a6de76366a0b26e7b8ba995400f3803b5cab99b84de3ca`**；artifact ID 为 `mc-bridge-neoforge-1.20.4-20.4.237-0.1.1`。`BridgeCredentials` 已改名 `BridgeSession`，通过 `session()` 获取；重复 cached timestamp 不刷新采样 freshness，已修复并测试。在线 bot/player 字段、profiler 与真实负载性能未测试。没有新增 REST API、前端或持久 bridge registry，仅 core service methods 与 operator CLI；未部署或重启生产服务。完整验收和日志见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。保留的多 Loader、WebSocket/UI 与诊断背景不代表已实现。
+> **历史 Bridge MVP 验收快照（2026-07，非当前全仓库测试结果）**：当时交付是 Rust 后端 + Java 17 / Minecraft **1.20.4** / NeoForge **20.4.237** / bridge **0.1.1** / IPC **1**，没有接入该能力的前端实现（仓库现有 React 模拟交互原型不等于运行时集成）。**bridge IPC 无需认证**，不签发或验证 secret/token；保留私有 UDS 权限，hello/ack 的 protocol、run_id 与精确版本校验仅用于正确性，不改动外部 MiniAuth。最终 no-auth 版本已通过完整 Gradle 重建（hash 一致）、**72 项 Rust all-targets 测试**、真实 Rust manager test 15、Java 真实服集成及 probes、最终 CLI import/select。JAR **20,230 bytes**，SHA-256 **`0b5a40f5872d72d345a6de76366a0b26e7b8ba995400f3803b5cab99b84de3ca`**；artifact ID 为 `mc-bridge-neoforge-1.20.4-20.4.237-0.1.1`。`BridgeCredentials` 已改名 `BridgeSession`，通过 `session()` 获取；重复 cached timestamp 不刷新采样 freshness，已修复并测试。在线 bot/player 字段、profiler 与真实负载性能未测试。该轮没有新增 REST API、前端集成或持久 bridge registry，仅 core service methods 与 operator CLI；未部署或重启生产服务。完整验收和日志见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。保留的多 Loader、WebSocket/UI 与诊断背景不代表已实现。
 >
 > 代码工作区 `/data/srv/build/mcs`；运行数据根 `/data/srv/mcs`。路径、Java、资源与 bridge 限额由服务端配置治理，不允许用工作区作为实例根，亦不接受客户端任意指定制品仓库或 socket 路径。manager 使用绝对配置 `BridgeConfig.runtime_root`（默认 `/data/srv/mcs/data/bridge-runtime`）创建私有 per-run UDS 目录，不使用 `/tmp`。
 >
@@ -438,7 +438,7 @@ pub struct DiagnosticReport {
 
 ## 8. RESTful & WebSocket API 接口规范
 
-> 本节为后续接口草案，当前交付是后端 Rust API，无前端；路由注册与鉴权需另行实现和测试。
+> 本节为后续接口草案，现有能力是后端 Rust 核心方法，而非本节 REST 路由；Web 原型尚未接入运行时。路由注册与鉴权需另行实现和测试。
 
 所有运行时接口统一定义在 `/api/instances/{id}/runtime/`：
 

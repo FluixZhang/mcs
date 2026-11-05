@@ -567,22 +567,23 @@ pub const BRIDGE_CONFIG_NAMESPACE: &str = "bridge";
 impl BridgeConfig {
     pub fn schema() -> Vec<crate::config::ConfigFieldDef> {
         use crate::config::{ConfigFieldDef, ConfigFieldType, ConfigValue};
+        let defaults = Self::default();
         let mut fields: Vec<ConfigFieldDef> = [
-            ("handshake_timeout_ms", 5000, 1, 300000),
-            ("ready_timeout_ms", 60000, 1, 3600000),
-            ("request_timeout_ms", 10000, 1, 300000),
-            ("write_timeout_ms", 5000, 1, 300000),
-            ("telemetry_stale_after_ms", 15000, 1, 3600000),
-            ("frame_timeout_ms", 30000, 1, 3600000),
-            ("telemetry_interval_ms", 1000, 50, 300000),
+            ("handshake_timeout_ms", defaults.handshake_timeout.as_millis() as i64, 1, 300000),
+            ("ready_timeout_ms", defaults.ready_timeout.as_millis() as i64, 1, 3600000),
+            ("request_timeout_ms", defaults.request_timeout.as_millis() as i64, 1, 300000),
+            ("write_timeout_ms", defaults.write_timeout.as_millis() as i64, 1, 300000),
+            ("telemetry_stale_after_ms", defaults.telemetry_stale_after.as_millis() as i64, 1, 3600000),
+            ("frame_timeout_ms", defaults.frame_timeout.as_millis() as i64, 1, 3600000),
+            ("telemetry_interval_ms", defaults.telemetry_interval.as_millis() as i64, 50, 300000),
             (
                 "max_frame_bytes",
-                MAX_FRAME_BYTES as i64,
+                defaults.max_frame_bytes as i64,
                 1,
                 MAX_FRAME_BYTES as i64,
             ),
-            ("queue_capacity", 64, 1, 4096),
-            ("max_pending", 128, 1, 4096),
+            ("queue_capacity", defaults.queue_capacity as i64, 1, 4096),
+            ("max_pending", defaults.max_pending as i64, 1, 4096),
         ]
         .into_iter()
         .map(|(key, default, min, max)| ConfigFieldDef {
@@ -605,7 +606,7 @@ impl BridgeConfig {
                 "Private manager-owned directory for per-run Unix sockets; applied to new runs."
                     .into(),
             field_type: ConfigFieldType::Path,
-            default_value: ConfigValue::String("/data/srv/mcs/data/bridge-runtime".into()),
+            default_value: ConfigValue::String(defaults.runtime_root.to_string_lossy().into_owned()),
             requires_restart: false,
             group: "Bridge IPC".into(),
         });
@@ -879,6 +880,24 @@ mod tests {
         assert!(command.await.unwrap().unwrap().success);
         assert_eq!(runtime.latest_telemetry().unwrap().data["players"], 2);
         runtime.close().await;
+    }
+    #[tokio::test]
+    async fn schema_defaults_match_runtime_defaults() {
+        let store = crate::config::InMemoryConfigStore::new();
+        BridgeConfig::register_schema(&store).await.unwrap();
+        let defaults = BridgeConfig::default();
+        let configured = BridgeConfig::from_store(&store, defaults.identity.clone()).await.unwrap();
+        assert_eq!(configured.runtime_root, defaults.runtime_root);
+        assert_eq!(configured.handshake_timeout, defaults.handshake_timeout);
+        assert_eq!(configured.frame_timeout, defaults.frame_timeout);
+        assert_eq!(configured.ready_timeout, defaults.ready_timeout);
+        assert_eq!(configured.request_timeout, defaults.request_timeout);
+        assert_eq!(configured.write_timeout, defaults.write_timeout);
+        assert_eq!(configured.telemetry_stale_after, defaults.telemetry_stale_after);
+        assert_eq!(configured.telemetry_interval, defaults.telemetry_interval);
+        assert_eq!(configured.max_frame_bytes, defaults.max_frame_bytes);
+        assert_eq!(configured.queue_capacity, defaults.queue_capacity);
+        assert_eq!(configured.max_pending, defaults.max_pending);
     }
     #[tokio::test]
     async fn config_store_roundtrip_and_validation() {

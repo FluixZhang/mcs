@@ -462,6 +462,9 @@ async fn config_store_schema_round_trip() {
         .await
         .unwrap();
     let config = BridgeArtifactConfig::from_store(&store).await.unwrap();
+    let defaults = BridgeArtifactConfig::default();
+    assert_eq!(config.store_dir, defaults.store_dir);
+    assert_eq!(config.max_jar_bytes, defaults.max_jar_bytes);
     assert_eq!(
         config.store_dir,
         PathBuf::from("/data/srv/mcs/data/bridge-artifacts")

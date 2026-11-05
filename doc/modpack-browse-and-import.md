@@ -1,6 +1,6 @@
 # 整合包浏览与导入模块设计 (Modpack Browser & Ingestion)
 
-状态：技术方案与数据结构设计；已完成 Modrinth API 实测与 CurseForge (Eternal) API 规范对齐。
+状态：技术方案、数据结构与核心 Fetcher 实现并存。`mcs-backend/src/fetcher/{client,modrinth,curseforge}.rs` 与 `src/modpack/types.rs` 已提供统一拉取门面、平台适配及元数据类型；`verify-fetcher` 是验证入口。本文平台调研与历史实测不代表所有包/版本可安装；整合包检索/选择仍未接入当前 HTTP 路由和 Web 原型。接口字段与限制应以实际 API 响应及代码处理为准，下载授权与服务端兼容性必须逐包确认。
 
 ---
 

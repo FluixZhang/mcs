@@ -1,6 +1,6 @@
 # auth session 接入契约
 
-状态：接入设计，尚未实现或在线验收。已核查当前主机 `/data/srv/build/mini-auth/README.md` 的 Session 模式及 `controllers/oidc.go` 的 HandleSessionVerify 实现；接口后续变化需重新核对。
+状态：目标接入契约，完整 session/admin 授权与在线撤销验收尚未完成。当前 `mcs-backend/src/web.rs` 的 `/api/me` 要求非空 `x-auth-username`/`x-auth-user-id`，缺失或空值返回 401，不再默认 admin/2；但有效身份固定返回 admin，其他路由也未独立验证 session。当前是信任网关的身份头契约，不是完整后端 session/admin 授权：网关须先验证 session 和应用角色，剥离/覆盖客户端身份头，并阻止绕过网关直连后端。后续实现变更须据代码和拒绝路径测试重新核对。本文历史调研核查过主机 `/data/srv/build/mini-auth/README.md` 的 Session 模式及 `controllers/oidc.go` 的 HandleSessionVerify；不是本次重新验收外部 auth 服务，接口变化需重新核对。
 
 ## 1. 范围
 

@@ -1,6 +1,6 @@
 # 组件配置中心设计 (Component ConfigStore & Fetcher Schema)
 
-状态：技术方案与架构详细设计；用于统一治理系统中所有核心组件（Fetcher、JVM、Installer、Supervisor、Bridge 等）的配置生命周期。
+状态：技术方案与部分实现并存。现有 `src/config/{store,validator,types}.rs` 提供 `InMemoryConfigStore`、Schema 注册、类型/范围/长度/枚举校验及显式 `export_all(true)` 脱敏。当前读取优先级是“内存写入值 > Schema 默认值”，不是本文目标中的全局环境覆盖；正则校验、SQLite 持久化、热更新通知和管理 HTTP/UI 尚未完整落地。SecretStore 的环境机密加载是独立机制，普通 `get/get_all` 不自动脱敏；Fetcher 仍兼容 ConfigStore 中的 CurseForge key。Fetcher 默认值已集中在 `src/fetcher/defaults.rs`，但 Schema 的 `request_timeout_secs` 默认 30 秒与实际统一 HTTP client 的 120 秒仍是两个不同现状，不能声称 Schema 超时已动态作用于 client；Bridge Schema 默认值从 `BridgeConfig::default()` 派生。下文保留统一治理所有核心组件的目标设计，不代表全部实现。
 
 ---
 

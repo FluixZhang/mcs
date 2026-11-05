@@ -1,6 +1,6 @@
 # Minecraft 风格 UI 规范
 
-状态：已确认风格，以下为实现规范建议，尚未生成页面或组件。
+状态：已确认风格；`mcs-web/src/App.tsx` 与 `src/index.css` 已有 React/Tailwind 页面和 MC 风格样式原型。以下仍为产品实现规范，不是完成清单：当前指标、身份、配置、背包、备份和任务为模拟数据，未建立 API/WS 连接；Monaco、ANSI 终端和真实文件操作尚未由原型实现。
 
 ## 1. 方向
 
