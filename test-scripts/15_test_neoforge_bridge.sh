@@ -11,7 +11,7 @@ JAVA17="${MCS_BRIDGE_JAVA:-/usr/lib/jvm/java-17-openjdk-amd64/bin/java}"
 GRADLE="${MCS_BRIDGE_GRADLE:-$ROOT/.tools/gradle-8.8/bin/gradle}"
 export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
 "$GRADLE" -p "$ROOT/mc-bridge" --max-workers=2 build releaseManifest
-MANIFEST="$ROOT/mc-bridge/build/libs/manifest.json"
+MANIFEST="$ROOT/mc-bridge/bridge-neoforge/build/libs/manifest.json"
 JAR="$(python3 - "$MANIFEST" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); m = json.loads(p.read_text()); print(p.parent / m['file'])

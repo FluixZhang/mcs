@@ -19,9 +19,8 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct BridgeIdentity {
     pub run_id: String,
-    /// Exact NeoForge version expected from this run.
+    pub loader: String,
     pub loader_version: String,
-    /// Exact Minecraft and bridge versions from the selected artifact manifest/receipt.
     pub mc_version: String,
     pub bridge_version: String,
 }
@@ -48,6 +47,7 @@ impl Default for BridgeConfig {
         Self {
             identity: BridgeIdentity {
                 run_id: String::new(),
+                loader: "neoforge".into(),
                 loader_version: String::new(),
                 mc_version: String::new(),
                 bridge_version: String::new(),
@@ -461,7 +461,7 @@ fn validate_hello(value: Value, runtime: &ConnectionContext) -> Result<(), Bridg
     if hello.kind != "hello"
         || hello.protocol != 1
         || hello.mc_version != runtime.config.identity.mc_version
-        || hello.loader != "neoforge"
+        || hello.loader != runtime.config.identity.loader
         || hello.loader_version != runtime.config.identity.loader_version
         || hello.bridge_version != runtime.config.identity.bridge_version
     {
@@ -675,6 +675,7 @@ mod tests {
         let config = BridgeConfig {
             identity: BridgeIdentity {
                 run_id: "run-7".into(),
+                loader: "neoforge".into(),
                 loader_version: "20.4.237".into(),
                 mc_version: "1.20.4".into(),
                 bridge_version: "0.1.0".into(),
@@ -892,6 +893,7 @@ mod tests {
             &store,
             BridgeIdentity {
                 run_id: "r".into(),
+                loader: "neoforge".into(),
                 loader_version: "v".into(),
                 mc_version: "1.20.4".into(),
                 bridge_version: "0.1.0".into(),
@@ -1052,6 +1054,7 @@ mod tests {
             let mut config = BridgeConfig::default();
             config.identity = BridgeIdentity {
                 run_id: "r".into(),
+                loader: "neoforge".into(),
                 loader_version: "20.4.237".into(),
                 mc_version: "1.20.4".into(),
                 bridge_version: "0.1.1".into(),

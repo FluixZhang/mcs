@@ -112,10 +112,12 @@ impl ModpackInstanceManager {
     }
 
     async fn validate_bridge_target(&self, inst: &InstanceMetadata, target: &BridgeCompatibility) -> Result<(), InstanceError> {
-        if inst.loader != Some(crate::modpack::ModLoaderType::NeoForge)
-            || target.loader != crate::modpack::ModLoaderType::NeoForge
-            || inst.mc_version != target.mc_version || target.protocol != 1
-        { return Err(bridge_failure("incompatible instance")); }
+        if inst.loader != Some(target.loader)
+            || inst.mc_version != target.mc_version
+            || target.protocol != 1
+        {
+            return Err(bridge_failure("incompatible instance"));
+        }
         let receipt_version = self.installed_loader_versions.read().await.get(&inst.id).cloned();
         let args_version = loader_version_from_args(inst)?;
         if receipt_version.as_ref().zip(args_version.as_ref()).is_some_and(|(a,b)| a != b) {
@@ -124,7 +126,7 @@ impl ModpackInstanceManager {
         let actual_loader = args_version.or(receipt_version).ok_or_else(|| bridge_failure("loader version unavailable"))?;
         if actual_loader != target.loader_version { return Err(bridge_failure("loader mismatch")); }
         let actual_java = probe_bridge_java(&inst.launch_spec.java_path).await?;
-        if actual_java != target.java_major || actual_java != 17 { return Err(bridge_failure("Java mismatch")); }
+        if actual_java != target.java_major { return Err(bridge_failure("Java mismatch")); }
         Ok(())
     }
 
@@ -149,6 +151,12 @@ impl ModpackInstanceManager {
         std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let mut config = self.bridge_config.clone();
         config.identity.run_id = run_id;
+        config.identity.loader = match bridge.target.loader {
+            crate::modpack::ModLoaderType::NeoForge => "neoforge".into(),
+            crate::modpack::ModLoaderType::Forge => "forge".into(),
+            crate::modpack::ModLoaderType::Fabric => "fabric".into(),
+            _ => "unknown".into(),
+        };
         config.identity.loader_version = bridge.target.loader_version.clone();
         config.identity.mc_version = inst.mc_version.clone();
         config.identity.bridge_version = receipt.bridge_version;
@@ -742,7 +750,11 @@ async fn await_bridge_readiness(
 fn reject_managed_bridge_filename(file_name: &str) -> Result<(), InstanceError> {
     let basename = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let name = basename.to_ascii_lowercase();
-    if name == crate::bridge::artifact::MANAGED_JAR || name.starts_with("mcs-bridge-neoforge.jar.") {
+    if name == crate::bridge::artifact::MANAGED_JAR
+        || name.starts_with("mcs-bridge-companion.jar.")
+        || name.starts_with("mcs-bridge-neoforge.jar.")
+        || name == "mcs-bridge-neoforge.jar"
+    {
         return Err(InstanceError::LaunchFailed("Use managed bridge lifecycle APIs for this artifact".into()));
     }
     Ok(())
@@ -985,7 +997,12 @@ mod managed_lifecycle_tests {
     #[tokio::test]
     async fn generic_mod_mutations_reject_managed_bridge_filename() {
         let (manager, _root) = instance("exit 0").await;
-        for name in ["mcs-bridge-neoforge.jar", "mcs-bridge-neoforge.jar.disabled"] {
+        for name in [
+            "mcs-bridge-companion.jar",
+            "mcs-bridge-companion.jar.disabled",
+            "mcs-bridge-neoforge.jar",
+            "mcs-bridge-neoforge.jar.disabled"
+        ] {
             assert!(manager.toggle_instance_mod("test", name, false).await.unwrap_err().to_string().contains("managed bridge"));
             assert!(manager.delete_instance_mod("test", name).await.unwrap_err().to_string().contains("managed bridge"));
             assert!(manager.install_instance_mod("test", name, b"invalid", true).await.unwrap_err().to_string().contains("managed bridge"));

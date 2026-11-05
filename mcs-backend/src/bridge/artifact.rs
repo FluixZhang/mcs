@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const BRIDGE_MOD_ID: &str = "mcs_bridge";
-pub const MANAGED_JAR: &str = "mcs-bridge-neoforge.jar";
+pub const MANAGED_JAR: &str = "mcs-bridge-companion.jar";
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_METADATA: u64 = 64 * 1024;
 const HARD_MAX_JAR: u64 = 128 * 1024 * 1024;
@@ -172,21 +172,25 @@ pub struct BridgeArtifactManager {
 }
 impl BridgeArtifactManifest {
     pub fn is_compatible(&self, target: &BridgeCompatibility) -> bool {
+        let target_loader_str = match target.loader {
+            ModLoaderType::NeoForge => "neoforge",
+            ModLoaderType::Forge => "forge",
+            ModLoaderType::Fabric => "fabric",
+            _ => return false,
+        };
         self.schema == 1
-            && self.loader == "neoforge"
-            && target.loader == ModLoaderType::NeoForge
+            && self.loader == target_loader_str
             && self.protocol == 1
             && target.protocol == self.protocol
-            && self.java_major == 17
-            && target.java_major == self.java_major
+            && self.java_major == target.java_major
             && self.mc_versions.contains(&target.mc_version)
             && self.loader_versions.contains(&target.loader_version)
     }
     fn validate(&self, max: u64) -> Result<()> {
         if self.schema != 1
             || self.protocol != 1
-            || self.loader != "neoforge"
-            || self.java_major != 17
+            || !matches!(self.loader.as_str(), "neoforge" | "forge" | "fabric")
+            || !matches!(self.java_major, 8 | 17 | 21)
             || !safe_token(&self.artifact_id)
             || !safe_token(&self.bridge_version)
             || !basename(&self.file)
@@ -525,9 +529,7 @@ fn jar_identity(bytes: &[u8]) -> Result<Option<String>> {
         return Err(invalid("too many jar entries"));
     }
     reject_duplicate_metadata_entries(bytes, archive.central_directory_start())?;
-    // NeoForge 20.4 uses mods.toml; newer NeoForge uses neoforge.mods.toml.
-    // Examine entries by index rather than name lookup to reject duplicates.
-    let mut identities: [Option<Option<String>>; 2] = [None, None];
+    let mut identities: [Option<Option<String>>; 4] = [None, None, None, None];
     for index in 0..archive.len() {
         let metadata = archive
             .by_index(index)
@@ -535,6 +537,8 @@ fn jar_identity(bytes: &[u8]) -> Result<Option<String>> {
         let slot = match metadata.name() {
             "META-INF/mods.toml" => 0,
             "META-INF/neoforge.mods.toml" => 1,
+            "fabric.mod.json" => 2,
+            "mcmod.info" => 3,
             _ => continue,
         };
         if identities[slot].is_some() {
@@ -548,21 +552,54 @@ fn jar_identity(bytes: &[u8]) -> Result<Option<String>> {
         if text.len() as u64 > MAX_METADATA {
             return Err(invalid("mod metadata too large"));
         }
-        identities[slot] = Some(toml_identity(&text)?);
+        let parsed_id = match slot {
+            0 | 1 => toml_identity(&text)?,
+            2 => fabric_identity(&text)?,
+            3 => mcmod_info_identity(&text)?,
+            _ => None,
+        };
+        identities[slot] = Some(parsed_id);
     }
-    match identities {
-        [Some(left), Some(right)] if left != right => {
-            Err(invalid("conflicting bridge metadata identities"))
+    let mut active = Vec::new();
+    for id_opt in identities.into_iter().flatten() {
+        active.push(id_opt);
+    }
+    if active.is_empty() {
+        Ok(None)
+    } else if active.windows(2).all(|w| w[0] == w[1]) {
+        Ok(active[0].clone())
+    } else {
+        Err(invalid("conflicting bridge metadata identities"))
+    }
+}
+
+fn fabric_identity(text: &str) -> Result<Option<String>> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| invalid(e.to_string()))?;
+    if value.get("id").and_then(|v| v.as_str()) == Some(BRIDGE_MOD_ID) {
+        let version = value.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        Ok(Some(version))
+    } else {
+        Ok(None)
+    }
+}
+
+fn mcmod_info_identity(text: &str) -> Result<Option<String>> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| invalid(e.to_string()))?;
+    if let Some(array) = value.as_array() {
+        for item in array {
+            if item.get("modid").and_then(|v| v.as_str()) == Some(BRIDGE_MOD_ID) {
+                let version = item.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                return Ok(Some(version));
+            }
         }
-        [Some(identity), _] | [_, Some(identity)] => Ok(identity),
-        [None, None] => Ok(None),
     }
+    Ok(None)
 }
 // zip 2.x internally deduplicates names, even for by_index. Scan the bounded
 // central directory before relying on its name map so hidden duplicates fail.
 fn reject_duplicate_metadata_entries(bytes: &[u8], start: u64) -> Result<()> {
     let mut offset = usize::try_from(start).map_err(|_| invalid("invalid ZIP directory offset"))?;
-    let mut counts = [0usize; 2];
+    let mut counts = [0usize; 4];
     let mut entries = 0;
     while bytes.get(offset..offset.saturating_add(4)) == Some(b"PK\x01\x02") {
         entries += 1;
@@ -587,6 +624,8 @@ fn reject_duplicate_metadata_entries(bytes: &[u8], start: u64) -> Result<()> {
         let slot = match name {
             b"META-INF/mods.toml" => Some(0),
             b"META-INF/neoforge.mods.toml" => Some(1),
+            b"fabric.mod.json" => Some(2),
+            b"mcmod.info" => Some(3),
             _ => None,
         };
         if let Some(slot) = slot {

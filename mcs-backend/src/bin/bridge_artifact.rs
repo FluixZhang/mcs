@@ -22,9 +22,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("import") if args.len() == 3 => manager.import(&args[1], &args[2])?,
         Some("select") if args.len() == 4 => manager.select(&BridgeCompatibility {
             mc_version: args[1].clone(), loader: ModLoaderType::NeoForge,
-            loader_version: args[2].clone(), java_major: args[3].parse()?, protocol: 1,
+            loader_version: args[3].clone(), java_major: args[4].parse()?, protocol: 1,
         })?,
-        _ => return Err("usage: bridge-artifact [--store ABSOLUTE_DIR] import MANIFEST JAR | select MC_VERSION NEOFORGE_VERSION JAVA_MAJOR".into()),
+        Some("select-loader") if args.len() == 5 => {
+            let loader_type = match args[1].to_lowercase().as_str() {
+                "neoforge" => ModLoaderType::NeoForge,
+                "fabric" => ModLoaderType::Fabric,
+                "forge" => ModLoaderType::Forge,
+                other => return Err(format!("unsupported loader: {other}").into()),
+            };
+            manager.select(&BridgeCompatibility {
+                mc_version: args[2].clone(), loader: loader_type,
+                loader_version: args[3].clone(), java_major: args[4].parse()?, protocol: 1,
+            })?
+        },
+        _ => return Err("usage: bridge-artifact [--store ABSOLUTE_DIR] import MANIFEST JAR | select-loader LOADER MC_VERSION LOADER_VERSION JAVA_MAJOR".into()),
     };
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())
