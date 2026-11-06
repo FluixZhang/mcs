@@ -7,7 +7,7 @@ use crate::installer::types::*;
 use crate::jvm::manager::JvmManager;
 use crate::modpack::ModLoaderType;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -155,6 +155,10 @@ impl CurseForgePipeline {
         let use_manifest = !archive.force_server && manifest_path.exists();
 
         let mut warnings = Vec::new();
+        // Per-file provenance is collected only for files the installer actually
+        // fetched from a known platform; server-pack contents and overrides are
+        // never attributed to the pack.
+        let mut provider_hints = crate::installer::staging::ProviderHintCollector::new();
         let (mc_version, loader_info, launch_spec) = if use_manifest {
             log("inspect", LogLevel::INFO, "Branch B detected: Client Manifest Modpack (manifest.json). Processing dependencies...");
             Self::process_manifest_branch(
@@ -168,6 +172,7 @@ impl CurseForgePipeline {
                 log.clone(),
                 progress_tx.clone(),
                 &mut warnings,
+                &mut provider_hints,
             )
             .await?
         } else {
@@ -235,6 +240,27 @@ impl CurseForgePipeline {
             Ok(true) => log("configure", LogLevel::INFO, "Set pause-when-empty-seconds=0 (server keeps running with no players)."),
             Ok(false) => log("configure", LogLevel::INFO, "pause-when-empty-seconds already disabled."),
             Err(error) => return Err(error),
+        }
+
+        // Persist the per-file platform provenance hints at install completion.
+        // This is local, non-blocking and best-effort: a valid installation must
+        // never fail because hint metadata was unavailable. Written into the
+        // staging content before the atomic commit so it is carried into the
+        // final instance directory by the staging->final move.
+        let hints = provider_hints.into_hints();
+        if !hints.is_empty() {
+            match crate::installer::staging::write_mod_provider_hints(work_dir, &hints).await {
+                Ok(_) => log(
+                    "finalize_commit",
+                    LogLevel::INFO,
+                    &format!("Recorded {} per-file platform provenance hint(s) for downloaded mods.", hints.hints.len()),
+                ),
+                Err(error) => log(
+                    "finalize_commit",
+                    LogLevel::WARN,
+                    &format!("Could not persist mod provider hints (non-fatal): {error}"),
+                ),
+            }
         }
 
         // 解除硬链接并原子提交至最终实例目录
@@ -649,6 +675,7 @@ impl CurseForgePipeline {
         log: Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>,
         progress_tx: Option<ProgressSender>,
         warnings: &mut Vec<String>,
+        provider_hints: &mut crate::installer::staging::ProviderHintCollector,
     ) -> Result<(String, Option<ModLoaderType>, LaunchSpec), InstallerError> {
         // 1. 读取并解析 manifest.json
         let manifest_bytes = tokio::fs::read(manifest_path).await?;
@@ -745,6 +772,10 @@ impl CurseForgePipeline {
                     if uploaded { crate::installer::staging::validate_download_url(&dl_url)?; }
                     let dest = mods_path.join(&file_name);
                     let sha1 = meta.sha1;
+                    // Platform-resolved identity for the hint (API-sourced, not the
+                    // pack manifest's untrusted text).
+                    let meta_file_id = meta.id;
+                    let meta_project_id = meta.mod_id;
 
                     let tx_opt = progress_tx.clone();
                     download_tasks.push(async move {
@@ -805,7 +836,7 @@ impl CurseForgePipeline {
                             }
                         }
 
-                        (meta.id, file_name, res)
+                        (meta_file_id, meta_project_id, file_name, sha1, res)
                     });
                 } else {
                     let w = format!(
@@ -839,13 +870,30 @@ impl CurseForgePipeline {
 
         let mut completed = 0;
         let results = futures_util::future::join_all(download_tasks).await;
-        for (fid, fname, res) in results {
+        for (file_id, project_id, fname, sha1, res) in results {
             match res {
                 Ok(_) => {
                     completed += 1;
+                    // Only a download that was verified against the platform hash
+                    // earns a hint; an unverified or restricted file stays unknown.
+                    if let Some(hash) = sha1.as_deref() {
+                        let mut declared = BTreeMap::new();
+                        declared.insert("sha1".to_string(), hash.to_string());
+                        let rel_path = format!("mods/{}", fname);
+                        provider_hints.record_download(
+                            crate::installer::staging::PROVIDER_CURSEFORGE,
+                            &project_id.to_string(),
+                            &file_id.to_string(),
+                            None,
+                            &rel_path,
+                            "sha1",
+                            hash,
+                            &declared,
+                        );
+                    }
                 }
                 Err(e) => {
-                    let w = format!("Failed to download mod file {} ({}): {}", fname, fid, e);
+                    let w = format!("Failed to download mod file {} ({}): {}", fname, file_id, e);
                     warnings.push(w);
                 }
             }
@@ -1763,6 +1811,117 @@ mod tests {
         // Origin is the verified provider, not Local.
         assert_eq!(local.receipt.modpack_origin, remote.receipt.modpack_origin);
         assert_eq!(local.receipt.modpack_origin.unwrap().provider, ModpackProvider::CurseForge);
+    }
+
+    /// Manifest pack that downloads one mod, ships an override mod and declares an
+    /// opt-out mod: only the downloaded+verified file may earn provenance.
+    fn build_hint_manifest_pack(path: &Path) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", o).unwrap();
+        let manifest = r#"{
+            "minecraft": {"version": "1.20.1", "modLoaders": [{"id": "forge-47.2.0", "primary": true}]},
+            "manifestType": "minecraftModpack",
+            "manifestVersion": 1,
+            "name": "Hint Pack",
+            "version": "1.0.0",
+            "author": "tester",
+            "files": [
+                {"projectID": 100, "fileID": 2001, "required": true},
+                {"projectID": 101, "fileID": 2002, "required": true}
+            ],
+            "overrides": "overrides"
+        }"#;
+        zip.write_all(manifest.as_bytes()).unwrap();
+        zip.start_file("overrides/mods/override-mod.jar", o).unwrap();
+        zip.write_all(b"override, never downloaded").unwrap();
+        zip.start_file("libraries/.keep", o).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifest_install_records_hints_only_for_verified_downloads() {
+        const CF_SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+        let tmp = tempfile::tempdir().unwrap();
+        let staging_root = tmp.path().join("staging");
+        let archive = tmp.path().join("hint-pack.zip");
+        build_hint_manifest_pack(&archive);
+
+        let jvm = mock_jvm(&tmp.path().join("runtimes")).await;
+        let fetcher = Arc::new(MockModpackFetcher::new());
+        let store = Arc::new(InMemoryInstallStore::new());
+        let config = Arc::new(crate::config::InMemoryConfigStore::new());
+        let target = tmp.path().join("target");
+
+        // The modpack file itself (provider-linked), the downloadable mod and an opt-out.
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 9999, mod_id: 8888, display_name: "Hint Pack".into(), file_name: "hint-pack.zip".into(),
+                download_url: None, is_server_pack: false, server_pack_file_id: None, sha1: None,
+                size_bytes: 2048, game_versions: vec!["1.20.1".into()], published_at: String::new(),
+                download_count: 0, release_type: 1,
+            })
+            .await;
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 2001, mod_id: 100, display_name: "Verified Mod".into(), file_name: "verified-mod.jar".into(),
+                download_url: Some("https://mock.cf.test/verified-mod.jar".into()), is_server_pack: false,
+                server_pack_file_id: None, sha1: Some(CF_SHA1.into()), size_bytes: 10,
+                game_versions: vec!["1.20.1".into()], published_at: String::new(), download_count: 0, release_type: 1,
+            })
+            .await;
+        fetcher
+            .register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                id: 2002, mod_id: 101, display_name: "Opt Out".into(), file_name: "optout.jar".into(),
+                download_url: None, is_server_pack: false, server_pack_file_id: None, sha1: None,
+                size_bytes: 10, game_versions: vec!["1.20.1".into()], published_at: String::new(),
+                download_count: 0, release_type: 1,
+            })
+            .await;
+        fetcher
+            .register_vanilla_meta(
+                "1.20.1",
+                crate::fetcher::types::VanillaServerMeta {
+                    mc_version: "1.20.1".into(), download_url: "https://mock.mojang/server.jar".into(),
+                    sha1: "sha1_vanilla".into(), size_bytes: Some(100),
+                },
+            )
+            .await;
+
+        let req = InstallRequest {
+            instance_id: "cf_hints".into(),
+            instance_name: "CF Hints".into(),
+            target_dir: target.clone(),
+            target: InstallTarget::LocalArchive {
+                archive_path: archive.clone(),
+                format: "curseforge".into(),
+                origin: None,
+            },
+            options: InstallOptions { agree_eula: true, max_memory_mb: Some(2048), force_overwrite: false },
+        };
+        CurseForgePipeline::execute(
+            "cf_hints_job", &req, 0, None, None, &staging_root, &jvm,
+            fetcher.as_ref(), config.as_ref(), store.clone(), None,
+        )
+        .await
+        .expect("manifest install must succeed");
+
+        assert!(target.join("mods/verified-mod.jar").exists());
+        assert!(target.join("mods/override-mod.jar").exists());
+        assert!(!target.join("mods/optout.jar").exists());
+
+        let hints = crate::installer::staging::read_mod_provider_hints(&target).expect("hint file");
+        assert_eq!(hints.hints.len(), 1, "only the downloaded verified mod earns a hint: {hints:?}");
+        let hint = hints.lookup(CF_SHA1, "").expect("verified hint");
+        assert_eq!(hint.provider, "curseforge");
+        assert_eq!(hint.project_id, "100");
+        assert_eq!(hint.file_id, "2001");
+        assert_eq!(hint.path.as_deref(), Some("mods/verified-mod.jar"));
+        // Overrides and opt-out files are never attributed (no uploader/pack taxonomy).
+        assert!(hints.lookup_path("mods/override-mod.jar").is_none());
+        assert!(hints.lookup_path("mods/optout.jar").is_none());
+        // Persisted across the staging->final move; the staging sandbox is gone.
+        assert!(!staging_root.join("staging_cf_hints_job").exists());
     }
 
     fn fabric_jar(environment: &str) -> Vec<u8> {

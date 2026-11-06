@@ -46,6 +46,12 @@ struct EventView {
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at_ms: Option<i64>,
     log_id: Option<String>,
+    /// Which endpoint serves `log_id`: `"scan"` for a mod scan/refresh log
+    /// (`GET /api/instances/:id/mod-scans/:scan_id/log`). Omitted for a normal
+    /// supervised run log, which the existing `logs/:log_id` endpoint serves, so
+    /// the existing wire shape is unchanged for run events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_kind: Option<String>,
     message: String,
     details: serde_json::Value,
 }
@@ -58,16 +64,32 @@ impl EventView {
     fn parse_created_at_ms(created_at: &str) -> Option<i64> {
         created_at.trim().parse::<i64>().ok()
     }
+
+    /// Resolve which log endpoint a `log_id` belongs to, never guessing: an
+    /// explicit `details.log_kind` wins; a mod scan/refresh kind implies the
+    /// scan log; everything else stays the historical run-log link.
+    fn log_kind_for(kind: &str, details: &serde_json::Value) -> Option<String> {
+        use crate::application::model::{event_kind, log_kind};
+        match details.get("log_kind").and_then(serde_json::Value::as_str) {
+            Some(value) if !value.is_empty() => Some(value.to_owned()),
+            _ if kind == event_kind::MOD_SCAN || kind == event_kind::MOD_REFRESH => {
+                Some(log_kind::SCAN.to_owned())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<InstanceEvent> for EventView {
     fn from(event: InstanceEvent) -> Self {
+        let log_kind = EventView::log_kind_for(&event.kind, &event.details);
         Self {
             id: event.id,
             kind: event.kind,
             created_at_ms: EventView::parse_created_at_ms(&event.created_at),
             created_at: event.created_at,
             log_id: event.log_id,
+            log_kind,
             message: event.message,
             details: event.details,
         }
@@ -400,5 +422,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mod_scan_event_advertises_the_scan_log_endpoint() {
+        let (app, store, _temp) = application_with_instance().await;
+        store
+            .append_event(InstanceEvent {
+                id: 0,
+                instance_id: "srv".into(),
+                kind: "mod_scan".into(),
+                created_at: "00000001793922824003".into(),
+                log_id: Some("scan-1793922824003-0".into()),
+                message: "scan done".into(),
+                details: serde_json::json!({"mode":"incremental","scan_id":"scan-1793922824003-0"}),
+            })
+            .await
+            .unwrap();
+        let Json(view) = get_events(
+            State(state(app)),
+            Path("srv".into()),
+            Query(EventsQuery { limit: Some(1) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.events[0].log_kind.as_deref(), Some("scan"));
+        let value = serde_json::to_value(&view.events[0]).unwrap();
+        assert_eq!(value["log_kind"], "scan");
+        // The scan id is carried verbatim as `log_id`, never rewritten.
+        assert_eq!(value["log_id"], "scan-1793922824003-0");
+    }
+
+    #[tokio::test]
+    async fn run_events_keep_the_historical_wire_shape() {
+        let (app, _store, _temp) = application_with_instance().await;
+        let Json(view) = get_events(
+            State(state(app)),
+            Path("srv".into()),
+            Query(EventsQuery { limit: None }),
+        )
+        .await
+        .unwrap();
+        // No run event gains a `log_kind`, so old clients are unaffected.
+        assert!(view.events.iter().all(|event| event.log_kind.is_none()));
+        let crash = view.events.iter().find(|event| event.kind == "crash").unwrap();
+        assert!(!serde_json::to_string(crash).unwrap().contains("log_kind"));
     }
 }

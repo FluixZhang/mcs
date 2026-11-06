@@ -1,5 +1,7 @@
 use crate::config::traits::ConfigStore;
 use crate::installer::types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// A fresh directory is mandatory: stale files must never participate in detection.
@@ -206,6 +208,394 @@ pub(crate) fn validate_version(value: &str) -> Result<(), InstallerError> {
         return Err(invalid("Unsafe Minecraft/loader version identifier"));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-file provider hints (installer -> scanner hand-off)
+// ---------------------------------------------------------------------------
+//
+// When the installer downloads a mod file from a provider it *knows*, from the
+// platform's own metadata, the exact project/file identity and a verified
+// content hash. The mods scanner later only sees a jar on disk; without this
+// hand-off it would have to guess provenance from a fuzzy hash search and could
+// pick the wrong platform (or, for a pack override / user upload, invent a
+// provider it never downloaded).
+//
+// This file records ONLY files the installer actually fetched and verified. It
+// never lists overrides, server-pack contents, or any other file the platform
+// did not hand us directly, so the scanner can prefer the original platform for
+// icons + metadata without any uploader/pack provenance taxonomy.
+//
+// On-disk schema (`<instance>/.mcs/mod-provider-hints.json`, schema `v: 1`):
+//
+// {
+//   "v": 1,
+//   "generated_at_ms": 1730000000000,
+//   "hints": {
+//     "<hash_kind>:<lowerhex>": {
+//       "provider":   "curseforge" | "modrinth",
+//       "project_id": "100",
+//       "version_id": "FLkaba1E",            // optional (Modrinth)
+//       "file_id":    "2001",
+//       "filename":   "create-1.20.1.jar",      // optional
+//       "path":       "mods/create-1.20.1.jar",  // logical path, no disable suffix
+//       "expected":   { "sha1": "<hex>", "sha512": "<hex>" } // optional
+//     }
+//   },
+//   "by_path": {
+//     "mods/create-1.20.1.jar": "<hash_kind>:<lowerhex>"
+//   }
+// }
+//
+// Contract for consumers (/scanner-core, /scanner-enrichment):
+// * A map key is `<hash_kind>:<lowerhex>` with `hash_kind` in {sha1, sha512};
+//   `sha1` is 40 hex chars, `sha512` is 128. Only hashes the download was
+//   actually verified against are used as keys.
+// * `expected` carries every platform-declared hash for the same file so a
+//   consumer can cross-check an exact match; it is never used to invent one.
+// * `by_path` maps the *logical* installed path (the enabled `.jar` name) to a
+//   hint key. This is the "disabled filename mapping, independent of content
+//   hash": a file the installer renamed to `*.jar.client-only-disabled` can be
+//   resolved by stripping the known disable suffix and looking up the logical
+//   path, without hashing the file again.
+// * Lookup precedence is exact hash first (`ModProviderHints::lookup` refuses to
+//   guess when two exact hashes disagree).
+
+/// Internal per-instance metadata directory (kept in sync with `api_mods`).
+/// The installer shares it but only ever writes [`MOD_PROVIDER_HINTS_FILE`].
+pub const MCS_META_DIR: &str = ".mcs";
+/// File name of the installer-authored provider hint map.
+pub const MOD_PROVIDER_HINTS_FILE: &str = "mod-provider-hints.json";
+/// On-disk schema version of the hint file.
+pub const MOD_PROVIDER_HINTS_VERSION: u32 = 1;
+/// Hard upper bound for the hint file we serialise or read back.
+pub const MAX_MOD_PROVIDER_HINTS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PROVIDER_HINT_ENTRIES: usize = 20_000;
+
+/// Provider tag for Modrinth (never a free-form uploader/pack label).
+pub const PROVIDER_MODRINTH: &str = "modrinth";
+/// Provider tag for CurseForge (never a free-form uploader/pack label).
+pub const PROVIDER_CURSEFORGE: &str = "curseforge";
+
+/// One verified download's provenance, keyed by a platform-verified hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHint {
+    pub provider: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// Logical installed path inside the instance (`mods/<name>.jar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Every platform-declared hash known for this file (lowercased).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected: BTreeMap<String, String>,
+}
+
+/// The full hint document. `hints` is keyed by `<hash_kind>:<lowerhex>` and
+/// `by_path` maps a logical path to one of those keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModProviderHints {
+    pub v: u32,
+    #[serde(default)]
+    pub generated_at_ms: u64,
+    #[serde(default)]
+    pub hints: BTreeMap<String, ProviderHint>,
+    #[serde(default)]
+    pub by_path: BTreeMap<String, String>,
+}
+
+impl Default for ModProviderHints {
+    fn default() -> Self {
+        Self { v: MOD_PROVIDER_HINTS_VERSION, generated_at_ms: 0, hints: BTreeMap::new(), by_path: BTreeMap::new() }
+    }
+}
+
+impl ModProviderHints {
+    pub fn is_empty(&self) -> bool {
+        self.hints.is_empty()
+    }
+
+    /// Exact-hash lookup. Prefers the strongest hash available; when both a
+    /// `sha512` and a `sha1` hint exist they must agree, otherwise this returns
+    /// `None` rather than guessing (never falsely attribute).
+    pub fn lookup(&self, sha1: &str, sha512: &str) -> Option<&ProviderHint> {
+        let sha1 = sha1.trim().to_ascii_lowercase();
+        let sha512 = sha512.trim().to_ascii_lowercase();
+        let by_sha512 = valid_provider_hash("sha512", &sha512)
+            .then(|| self.hints.get(&provider_hint_key("sha512", &sha512)))
+            .flatten();
+        let by_sha1 = valid_provider_hash("sha1", &sha1)
+            .then(|| self.hints.get(&provider_hint_key("sha1", &sha1)))
+            .flatten();
+        match (by_sha512, by_sha1) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            // Two exact hashes disagree, or nothing matched: resolve nothing.
+            _ => None,
+        }
+    }
+
+    /// Filename-based fallback for a disabled file: accepts either the logical
+    /// path or the on-disk name with a known disable suffix, and resolves it
+    /// without needing the content hash.
+    pub fn lookup_path(&self, path: &str) -> Option<&ProviderHint> {
+        let logical = strip_disable_suffix(path);
+        self.by_path.get(logical).and_then(|key| self.hints.get(key))
+    }
+}
+
+/// Builds a hint document from per-download records, never inventing entries.
+#[derive(Debug, Default, Clone)]
+pub struct ProviderHintCollector {
+    hints: BTreeMap<String, ProviderHint>,
+    by_path: BTreeMap<String, String>,
+}
+
+impl ProviderHintCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hints.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.hints.len()
+    }
+
+    /// Record one file that was downloaded from a known platform and verified.
+    ///
+    /// * `provider` must be [`PROVIDER_CURSEFORGE`] or [`PROVIDER_MODRINTH`];
+    ///   anything else is rejected (no uploader/pack taxonomy, no guessing).
+    /// * `verified_kind`/`verified_hash` is the hash the download was actually
+    ///   checked against; an entry is only created for a valid one.
+    /// * `declared` is every platform-declared hash for the file (used for the
+    ///   `expected` object only).
+    /// * `rel_path` must be a top-level `mods/<name>.jar`; nested, non-jar or
+    ///   unsafe paths are rejected.
+    ///
+    /// Returns the inserted hint key, or `None` when the platform did not give
+    /// enough trustworthy data (never fakes a receipt).
+    pub fn record_download(
+        &mut self,
+        provider: &str,
+        project_id: &str,
+        file_id: &str,
+        version_id: Option<&str>,
+        rel_path: &str,
+        verified_kind: &str,
+        verified_hash: &str,
+        declared: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        if provider != PROVIDER_CURSEFORGE && provider != PROVIDER_MODRINTH {
+            return None;
+        }
+        if project_id.trim().is_empty() || file_id.trim().is_empty() || !is_top_level_mod_jar(rel_path) {
+            return None;
+        }
+        let kind = verified_kind.trim().to_ascii_lowercase();
+        let hash = verified_hash.trim().to_ascii_lowercase();
+        if !valid_provider_hash(&kind, &hash) {
+            return None;
+        }
+        if self.hints.len() >= MAX_PROVIDER_HINT_ENTRIES {
+            return None;
+        }
+        let key = provider_hint_key(&kind, &hash);
+        let expected = sanitized_expected_hashes(declared, &kind, &hash);
+        let filename = rel_path.rsplit('/').next().map(str::to_string);
+        let hint = ProviderHint {
+            provider: provider.to_string(),
+            project_id: project_id.trim().to_string(),
+            version_id: version_id.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+            file_id: file_id.trim().to_string(),
+            filename,
+            path: Some(rel_path.to_string()),
+            expected,
+        };
+        // First writer wins for a given hash: a later record can never overwrite
+        // provenance that was already verified for that exact content hash.
+        self.hints.entry(key.clone()).or_insert(hint);
+        self.by_path.insert(rel_path.to_string(), key.clone());
+        Some(key)
+    }
+
+    /// Freeze the collected records into a serialisable document.
+    pub fn into_hints(self) -> ModProviderHints {
+        ModProviderHints {
+            v: MOD_PROVIDER_HINTS_VERSION,
+            generated_at_ms: now_ms(),
+            hints: self.hints,
+            by_path: self.by_path,
+        }
+    }
+}
+
+/// Compose the canonical map key for a provider hash.
+pub fn provider_hint_key(kind: &str, hash: &str) -> String {
+    format!("{}:{}", kind.trim().to_ascii_lowercase(), hash.trim().to_ascii_lowercase())
+}
+
+/// Validate a hex digest for a supported provider hash kind.
+pub fn valid_provider_hash(kind: &str, value: &str) -> bool {
+    let expected_len = match kind {
+        "sha1" => 40,
+        "sha512" => 128,
+        _ => return false,
+    };
+    value.len() == expected_len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Is this a top-level `mods/<name>.jar` path (the only thing the scanner scans)?
+fn is_top_level_mod_jar(rel_path: &str) -> bool {
+    if validate_relative_path(rel_path).is_err() {
+        return false;
+    }
+    let Some(rest) = rel_path.strip_prefix("mods/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".jar")
+}
+
+/// Strip a recognised disable suffix from a mod file name (if present).
+fn strip_disable_suffix(path: &str) -> &str {
+    path.strip_suffix(CLIENT_ONLY_SIDECAR_SUFFIX)
+        .or_else(|| path.strip_suffix(".disabled"))
+        .unwrap_or(path)
+}
+
+fn sanitized_expected_hashes(
+    declared: &BTreeMap<String, String>,
+    verified_kind: &str,
+    verified_hash: &str,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (kind, value) in declared {
+        let kind = kind.trim().to_ascii_lowercase();
+        let value = value.trim().to_ascii_lowercase();
+        if valid_provider_hash(&kind, &value) {
+            out.insert(kind, value);
+        }
+    }
+    out.insert(verified_kind.to_string(), verified_hash.to_string());
+    out
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Best-effort safety check: refuse to traverse or replace a symlink when
+/// creating the shared `.mcs` directory.
+fn ensure_safe_meta_dir(mcs: &Path) -> Result<(), InstallerError> {
+    match std::fs::symlink_metadata(mcs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(invalid("Refusing to use a symlinked .mcs directory"));
+            }
+            if !meta.is_dir() {
+                return Err(invalid(".mcs exists but is not a directory"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(mcs)?;
+            let meta = std::fs::symlink_metadata(mcs)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid("Refusing to use an unsafe .mcs directory"));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(mcs, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+/// Persist the hint map into `<instance_dir>/.mcs/mod-provider-hints.json`.
+///
+/// * Only writes when there is at least one hint (an empty install leaves no
+///   file behind, so a later scanner reads nothing rather than an empty map).
+/// * Bounded: rejects an over-large document instead of writing it.
+/// * Atomic: same-directory temp file + rename, `0644` on Unix (uid 1000 safe).
+/// * Symlink guarded: a symlinked `.mcs` directory or hint file is refused, so
+///   the write can never escape the instance through a planted link.
+///
+/// Returns `true` when a file was written, `false` when there was nothing to
+/// write. Errors are surfaced to the caller, which treats hint persistence as
+/// best-effort: a valid installation must never fail because metadata is absent.
+pub async fn write_mod_provider_hints(
+    instance_dir: &Path,
+    hints: &ModProviderHints,
+) -> Result<bool, InstallerError> {
+    if hints.is_empty() {
+        return Ok(false);
+    }
+    if hints.hints.len() > MAX_PROVIDER_HINT_ENTRIES {
+        return Err(invalid("Provider hint entry count exceeds the limit"));
+    }
+    let bytes = serde_json::to_vec_pretty(hints)
+        .map_err(|error| invalid(&format!("Failed to serialise provider hints: {error}")))?;
+    if bytes.len() as u64 > MAX_MOD_PROVIDER_HINTS_BYTES {
+        return Err(invalid("Provider hints exceed the size limit"));
+    }
+
+    let mcs = instance_dir.join(MCS_META_DIR);
+    ensure_safe_meta_dir(&mcs)?;
+    let dest = mcs.join(MOD_PROVIDER_HINTS_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(invalid("Refusing to write provider hints through a symlink"));
+        }
+        if !meta.is_file() {
+            return Err(invalid("Provider hints path is not a regular file"));
+        }
+    }
+
+    let dir = mcs.clone();
+    let write = tokio::task::spawn_blocking(move || -> Result<(), InstallerError> {
+        use std::io::Write;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".mcs-provider-hints-")
+            .tempfile_in(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = temp.as_file().set_permissions(std::fs::Permissions::from_mode(0o644));
+        }
+        temp.write_all(&bytes)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&dest).map_err(|error| InstallerError::Io(error.error))?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| invalid(&format!("Provider hints writer failed: {error}")))?;
+    write?;
+    Ok(true)
+}
+
+/// Read the hint map back (bounded). Malformed/oversized files are treated as
+/// absent so a corrupted hint file can never fail a scan.
+pub fn read_mod_provider_hints(instance_dir: &Path) -> Option<ModProviderHints> {
+    let path = instance_dir.join(MCS_META_DIR).join(MOD_PROVIDER_HINTS_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MOD_PROVIDER_HINTS_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 const MAX_ENTRIES: usize = 20_000;
@@ -1939,5 +2329,163 @@ server-port=25566\n";
         let content = std::fs::read_to_string(tmp.path().join("server.properties")).unwrap();
         // The unterminated final line is terminated before the key is appended.
         assert_eq!(content, "server-port=25566\nonline-mode=false\npause-when-empty-seconds=0\n");
+    }
+
+    // ---- Installer provider-hint hand-off ----
+
+    const SHA1_A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SHA1_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const SHA512_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn provider_hint_collector_records_only_verified_platform_downloads() {
+        let mut collector = ProviderHintCollector::new();
+        let mut declared = std::collections::BTreeMap::new();
+        declared.insert("sha1".to_string(), SHA1_A.to_string());
+        declared.insert("sha512".to_string(), SHA512_A.to_string());
+
+        let key = collector.record_download(PROVIDER_CURSEFORGE, "100", "2001", None, "mods/create.jar", "sha1", SHA1_A, &declared)
+            .expect("a verified platform download must be recorded");
+        assert_eq!(key, provider_hint_key("sha1", SHA1_A));
+        assert_eq!(collector.len(), 1);
+
+        // Not enough data: no verified hash -> never faked.
+        assert!(collector
+            .record_download(PROVIDER_CURSEFORGE, "101", "2002", None, "mods/b.jar", "sha1", "", &declared)
+            .is_none());
+        assert!(collector
+            .record_download(PROVIDER_CURSEFORGE, "101", "2002", None, "mods/b.jar", "sha1", "not-hex", &declared)
+            .is_none());
+        // No uploader/pack taxonomy: only known providers are accepted.
+        assert!(collector
+            .record_download("github", "x", "y", None, "mods/c.jar", "sha1", SHA1_B, &declared)
+            .is_none());
+        // Non-mod paths, nested paths and traversal are refused.
+        assert!(collector
+            .record_download(PROVIDER_MODRINTH, "p", "f", None, "config/a.jar", "sha1", SHA1_B, &declared)
+            .is_none());
+        assert!(collector
+            .record_download(PROVIDER_MODRINTH, "p", "f", None, "mods/sub/nested.jar", "sha1", SHA1_B, &declared)
+            .is_none());
+        assert!(collector
+            .record_download(PROVIDER_MODRINTH, "p", "f", None, "../escape.jar", "sha1", SHA1_B, &declared)
+            .is_none());
+        assert_eq!(collector.len(), 1);
+    }
+
+    #[test]
+    fn provider_hints_lookup_prefers_exact_hash_and_refuses_conflicts() {
+        let hint = ProviderHint {
+            provider: PROVIDER_MODRINTH.into(),
+            project_id: "p1".into(),
+            version_id: None,
+            file_id: "f1".into(),
+            filename: Some("a.jar".into()),
+            path: Some("mods/a.jar".into()),
+            expected: std::collections::BTreeMap::new(),
+        };
+        let mut hints = ModProviderHints::default();
+        hints.hints.insert(provider_hint_key("sha1", SHA1_A), hint.clone());
+        hints.hints.insert(provider_hint_key("sha512", SHA512_A), hint.clone());
+        hints.by_path.insert("mods/a.jar".into(), provider_hint_key("sha1", SHA1_A));
+
+        // Both exact hashes present and agreeing -> resolved.
+        assert_eq!(hints.lookup(SHA1_A, SHA512_A).unwrap().project_id, "p1");
+        // A sha512-only hit still resolves.
+        assert_eq!(hints.lookup(SHA1_B, SHA512_A).unwrap().project_id, "p1");
+        assert!(hints.lookup(SHA1_B, "").is_none());
+
+        // Two exact hashes that disagree must refuse to guess (never falsely attribute).
+        hints.hints.insert(
+            provider_hint_key("sha1", SHA1_A),
+            ProviderHint { project_id: "p2".into(), ..hint },
+        );
+        assert!(hints.lookup(SHA1_A, SHA512_A).is_none());
+    }
+
+    #[test]
+    fn provider_hints_filename_mapping_is_independent_of_content_hash() {
+        let mut collector = ProviderHintCollector::new();
+        let mut declared = std::collections::BTreeMap::new();
+        declared.insert("sha1".to_string(), SHA1_A.to_string());
+        collector.record_download(PROVIDER_MODRINTH, "proj", "ver", None, "mods/mod.jar", "sha1", SHA1_A, &declared);
+        let hints = collector.into_hints();
+
+        // Resolved by the logical name and by a disabled on-disk name, with no hash input.
+        assert_eq!(hints.lookup_path("mods/mod.jar").unwrap().file_id, "ver");
+        assert_eq!(hints.lookup_path("mods/mod.jar.client-only-disabled").unwrap().file_id, "ver");
+        assert_eq!(hints.lookup_path("mods/mod.jar.disabled").unwrap().file_id, "ver");
+        assert!(hints.lookup_path("mods/other.jar").is_none());
+        // The expected object carries the platform-declared hashes for cross-checking.
+        assert_eq!(hints.hints.get(&provider_hint_key("sha1", SHA1_A)).unwrap().expected.get("sha1"), Some(&SHA1_A.to_string()));
+    }
+
+    #[tokio::test]
+    async fn provider_hints_write_is_atomic_bounded_uid_safe_and_never_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("inst");
+        std::fs::create_dir_all(&instance).unwrap();
+
+        // Empty hints -> nothing written at all.
+        let empty = ModProviderHints::default();
+        assert!(!write_mod_provider_hints(&instance, &empty).await.unwrap());
+        assert!(!instance.join(MCS_META_DIR).exists());
+
+        let mut collector = ProviderHintCollector::new();
+        let mut declared = std::collections::BTreeMap::new();
+        declared.insert("sha1".to_string(), SHA1_A.to_string());
+        collector.record_download(PROVIDER_CURSEFORGE, "100", "2001", None, "mods/create.jar", "sha1", SHA1_A, &declared);
+        let hints = collector.into_hints();
+        assert!(write_mod_provider_hints(&instance, &hints).await.unwrap());
+
+        let path = instance.join(MCS_META_DIR).join(MOD_PROVIDER_HINTS_FILE);
+        assert!(path.is_file());
+        let read = read_mod_provider_hints(&instance).expect("round-trip");
+        assert_eq!(read, hints);
+        assert_eq!(read.lookup(SHA1_A, "").unwrap().file_id, "2001");
+        // Rewriting atomically replaces the existing file.
+        assert!(write_mod_provider_hints(&instance, &hints).await.unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "hint file must be uid1000 readable: {mode:o}");
+            let dir_mode = std::fs::metadata(instance.join(MCS_META_DIR)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755, ".mcs must be traversable by uid1000: {dir_mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_hints_refuse_symlinked_meta_dir_and_file() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("inst");
+        std::fs::create_dir_all(&instance).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, instance.join(MCS_META_DIR)).unwrap();
+
+        let mut collector = ProviderHintCollector::new();
+        let mut declared = std::collections::BTreeMap::new();
+        declared.insert("sha1".to_string(), SHA1_A.to_string());
+        collector.record_download(PROVIDER_CURSEFORGE, "100", "2001", None, "mods/create.jar", "sha1", SHA1_A, &declared);
+        let hints = collector.into_hints();
+
+        let err = write_mod_provider_hints(&instance, &hints).await.unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.join(MOD_PROVIDER_HINTS_FILE).exists(), "must not write through the link");
+        std::fs::remove_file(instance.join(MCS_META_DIR)).unwrap();
+
+        // A symlinked hint file inside a real .mcs dir must be refused too.
+        std::fs::create_dir_all(instance.join(MCS_META_DIR)).unwrap();
+        symlink(
+            outside.join("victim.json"),
+            instance.join(MCS_META_DIR).join(MOD_PROVIDER_HINTS_FILE),
+        )
+        .unwrap();
+        let err = write_mod_provider_hints(&instance, &hints).await.unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 }

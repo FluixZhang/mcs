@@ -1,0 +1,3748 @@
+//! Cross-platform mod enrichment (P5) and content-addressed icon resources (P6).
+//!
+//! The scanner core owns module registration, storage-root resolution, durable
+//! row wiring and the `/api/mod-assets/:key` route; this module owns provider
+//! lookups, their persistent cache and validated local icon resources:
+//!
+//! * exact content-hash matching against Modrinth (`sha512`/`sha1`, batched via
+//!   `POST /v2/version_files`) and CurseForge (`murmur2`, batched via
+//!   `POST /v1/fingerprints/432`);
+//! * a persistent, content-addressed JSON cache with positive TTL, short
+//!   negative TTL and an error backoff that never overwrites good metadata;
+//! * bounded, SSRF-safe icon downloads into a `sha256` content-addressed store.
+//!
+//! # Matching rules (non-negotiable)
+//! * Only exact content hashes are used. **No filename/name fuzzy matching.**
+//! * A recorded installer platform hint (when supplied) selects the *preferred*
+//!   provider but never suppresses a verified match from the other platform.
+//! * A CurseForge `murmur2` fingerprint is a hash of a *whitespace-stripped*
+//!   file, so collisions are possible. When the returned CurseForge file
+//!   carries a `sha1` and we have a local `sha1`, the two must agree; a
+//!   mismatch is discarded (never surfaced as a match).
+//!
+//! # Storage layout (all under the configured service data root)
+//! * `<data_root>/mod-metadata/enrichment-cache.json` — the metadata cache.
+//! * `<data_root>/mod-assets/<first-two>/<sha256>.<ext>` — icon bytes (CR only
+//!   in the sense that the scanner core serves them; this module never serves
+//!   arbitrary files).
+//!
+//! Both directories are created `0755` and files written `0644` so the
+//! container's `uid 1000` account can read and rewrite them. Writes are atomic
+//! (temp file in the same directory + `rename`).
+//!
+//! # Safe defaults
+//! | Setting | Default | Meaning |
+//! |---|---|---|
+//! | `ttl_days` | 30 | positive metadata TTL |
+//! | `notfound_ttl_hours` | 6 | negative (genuine 404/empty) TTL |
+//! | `error_backoff_secs` | 120 | avoid hammering after a transport error |
+//! | `asset_ttl_days` | 180 | icon revalidation TTL |
+//! | `asset_max_bytes` | 512 KiB | hard cap for a single icon |
+//! | `request_timeout` | 30 s | per request |
+//! | `max_retries` | 2 | retries on 429/503/timeout |
+//! | `concurrency` | 4 | bounded detail/icon fan-out |
+//! | `max_redirects` | 3 | manual, re-validated redirects only |
+//!
+//! # Security
+//! * API keys are read from the environment through [`ApiKeyProvider`] (core may
+//!   adapt `crate::secret::EnvSecretStore`); a key is only ever placed in the
+//!   `x-api-key` request header and is never logged or serialized.
+//! * Asset URLs must be HTTPS, on the configured CDN allowlist, carry no
+//!   userinfo/fragment and use the default port. Every redirect hop is
+//!   re-validated and every host is DNS-resolved and rejected when it maps to a
+//!   private/loopback/link-local/ULA address (DNS-rebinding guard).
+//! * Only PNG/JPEG/WebP/GIF bytes (validated by magic bytes) are ever stored or
+//!   served; SVG/HTML is rejected.
+//!
+//! # Integration with the scanner core (exact API)
+//! The core registers the module (`pub mod mod_enrichment;`) and wires it in:
+//! ```ignore
+//! // `data_root` = grandparent of the application database file.
+//! let enrichment = std::sync::Arc::new(
+//!     mcs_backend::mod_enrichment::EnrichmentService::from_env(data_root)?,
+//! );
+//! let scanner = scanner.with_enrichment(enrichment); // Arc<dyn mod_scanner::ModEnrichment>
+//! ```
+//!
+//! [`EnrichmentService`] implements [`crate::mod_scanner::ModEnrichment`]: the core
+//! calls `enrich_file(EnrichmentInput)`, this module returns
+//! `EnrichmentOutput { enrichment, icon: Option<AssetInput> }`, and the core
+//! persists `icon.bytes` through its own content-addressed `store_asset` and sets
+//! `enrichment.icon_asset_key`. This module also keeps a mirror copy under
+//! `mod-assets` (same sha256 path) so icon ETag/Last-Modified survive for
+//! conditional revalidation; both writers are idempotent for identical bytes.
+//!
+//! The richer entry points (`enrich_one`, `enrich_batch`, `enrich_one_with_icon`)
+//! accept [`EnrichInput`] with an optional [`PlatformHint`] (the recorded installer
+//! provenance, read from `.mcs/mod-provider-hints.json` via
+//! `installer::staging::ModProviderHints::lookup`). The trait adapter reads
+//! `EnrichmentInput::platform_hint` (of type `Option<PlatformHint>`) and forwards
+//! it, so provider *preference* follows provenance while matching stays
+//! hash-authoritative and both platforms are still queried. [`PlatformHint::from_record`]
+//! builds one from the installer's raw fields (unknown provider tags return `None`).
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha1::Digest as _;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+// ---------------------------------------------------------------------------
+// Constants and public defaults
+// ---------------------------------------------------------------------------
+
+/// Modrinth v2 API base.
+pub const DEFAULT_MODRINTH_BASE_URL: &str = "https://api.modrinth.com/v2";
+/// CurseForge v1 API base.
+pub const DEFAULT_CURSEFORGE_BASE_URL: &str = "https://api.curseforge.com/v1";
+/// Positive metadata TTL (days).
+pub const DEFAULT_TTL_DAYS: u64 = 30;
+/// Negative ("definitively not found") TTL (hours).
+pub const DEFAULT_NOTFOUND_TTL_HOURS: u64 = 6;
+/// Cooldown after a transport/HTTP error (seconds) to respect rate limits.
+pub const DEFAULT_ERROR_BACKOFF_SECS: u64 = 120;
+/// Icon revalidation TTL (days).
+pub const DEFAULT_ASSET_TTL_DAYS: u64 = 180;
+/// Hard size cap for one icon (bytes): 512 KiB.
+pub const DEFAULT_ASSET_MAX_BYTES: u64 = 512 * 1024;
+/// Per-request timeout.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// Retries for 429/503/timeout.
+pub const DEFAULT_MAX_RETRIES: u32 = 2;
+/// Bounded fan-out for detail/icon fetches.
+pub const DEFAULT_CONCURRENCY: usize = 4;
+/// Maximum manual redirect hops for an asset.
+pub const DEFAULT_MAX_REDIRECTS: usize = 3;
+/// Maximum hashes per batch request (Modrinth tolerates more, CurseForge caps
+/// the fingerprint payload; this keeps both well inside their limits).
+pub const DEFAULT_MAX_BATCH: usize = 100;
+/// Hard size cap for a fetched full description (bytes): 2 MiB.
+pub const DEFAULT_DESCRIPTION_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Cache subdirectory under the service data root.
+pub const MOD_METADATA_DIR: &str = "mod-metadata";
+/// Content-addressed asset subdirectory under the service data root.
+pub const MOD_ASSETS_DIR: &str = "mod-assets";
+
+const CACHE_FILE: &str = "enrichment-cache.json";
+const CACHE_SCHEMA: u32 = 1;
+
+/// Accepted image extensions and their MIME types, in a fixed order so asset
+/// path lookup is deterministic.
+const ASSET_EXTS: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+];
+
+/// Default icon CDN allowlist. Modrinth icons live on `cdn.modrinth.com` (and
+/// occasionally `cdn-raw.modrinth.com`); CurseForge logos on
+/// `media.forgecdn.net`/`edge.forgecdn.net`.
+pub const DEFAULT_ASSET_HOSTS: &[&str] = &[
+    "cdn.modrinth.com",
+    "cdn-raw.modrinth.com",
+    "media.forgecdn.net",
+    "edge.forgecdn.net",
+];
+
+fn hours_ms(h: u64) -> u64 {
+    h.saturating_mul(3_600_000)
+}
+fn days_ms(d: u64) -> u64 {
+    d.saturating_mul(86_400_000)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Core data types
+// ---------------------------------------------------------------------------
+
+/// A metadata provider. Order is significant for deterministic defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Modrinth,
+    CurseForge,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Modrinth => "modrinth",
+            Provider::CurseForge => "curseforge",
+        }
+    }
+}
+
+/// The subset of file hashes providers index. All values are lower-case hex
+/// except `murmur2` (the CurseForge 32-bit fingerprint); `murmur2` is stored as
+/// its unsigned decimal value so it round-trips through JSON exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHashes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub murmur2: Option<u32>,
+}
+
+impl FileHashes {
+    /// Compute `sha1`, `sha512` and the CurseForge `murmur2` fingerprint from
+    /// raw bytes. The scanner core already computes these from the jar; this is
+    /// exposed for completeness and for tests.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            sha1: Some(lower_hex(&sha1::Sha1::digest(bytes))),
+            sha512: Some(lower_hex(&sha2::Sha512::digest(bytes))),
+            murmur2: Some(curseforge_fingerprint(bytes)),
+        }
+    }
+
+    /// The physical cache identity: `sha512` > `sha1` > `murmur2`, lower-cased.
+    pub fn cache_key(&self) -> Option<String> {
+        if let Some(sha512) = self.sha512.as_ref().filter(|v| !v.is_empty()) {
+            return Some(format!("sha512:{}", sha512.to_ascii_lowercase()));
+        }
+        if let Some(sha1) = self.sha1.as_ref().filter(|v| !v.is_empty()) {
+            return Some(format!("sha1:{}", sha1.to_ascii_lowercase()));
+        }
+        self.murmur2.map(|m| format!("murmur2:{m}"))
+    }
+}
+
+/// A platform hint recorded by the installer: the exact provider project/file
+/// the file was installed from. It only affects *preference*; hash matching is
+/// still authoritative.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformHint {
+    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl PlatformHint {
+    /// Build a hint from the installer's recorded provider tag and ids, without
+    /// depending on the installer module's types. The tag is matched
+    /// case-insensitively against `"modrinth"` / `"curseforge"`; anything else
+    /// returns `None` (a hint is never guessed). Empty id strings are dropped.
+    pub fn from_record(
+        provider: &str,
+        project_id: Option<&str>,
+        version_id: Option<&str>,
+        file_id: Option<&str>,
+        url: Option<&str>,
+    ) -> Option<Self> {
+        let provider = match provider.trim().to_ascii_lowercase().as_str() {
+            "modrinth" => Provider::Modrinth,
+            "curseforge" => Provider::CurseForge,
+            _ => return None,
+        };
+        let id = |value: Option<&str>| {
+            value.map(str::to_string).filter(|value| !value.trim().is_empty())
+        };
+        Some(Self {
+            provider,
+            project_id: id(project_id),
+            version_id: id(version_id),
+            file_id: id(file_id),
+            url: id(url),
+        })
+    }
+}
+
+/// One file to enrich.
+#[derive(Debug, Clone, Default)]
+pub struct EnrichInput {
+    pub hashes: FileHashes,
+    pub platform_hint: Option<PlatformHint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrichStatus {
+    /// At least one provider matched.
+    Resolved,
+    /// Both providers authoritatively reported no match.
+    NotFound,
+    /// A provider could not be reached / returned an error.
+    Error,
+    /// Enrichment disabled or the input had no usable hash.
+    Skipped,
+}
+
+impl Default for EnrichStatus {
+    fn default() -> Self {
+        EnrichStatus::Skipped
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconStatus {
+    /// Present and within TTL; reused without a request.
+    Stored,
+    /// Revalidated `304 Not Modified`.
+    Revalidated,
+    /// Newly downloaded.
+    Downloaded,
+    /// Download/revalidation failed.
+    Failed,
+    /// No icon URL was available.
+    Missing,
+}
+
+impl Default for IconStatus {
+    fn default() -> Self {
+        IconStatus::Missing
+    }
+}
+
+/// A locally stored icon (content-addressed by `sha256`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconState {
+    /// `sha256` hex of the stored bytes, or `None` when not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub checked_ms: u64,
+    #[serde(default)]
+    pub ttl_ms: u64,
+    #[serde(default)]
+    pub status: IconStatus,
+}
+
+impl IconState {
+    fn is_fresh(&self, now: u64) -> bool {
+        self.asset_key.is_some() && now < self.checked_ms.saturating_add(self.ttl_ms)
+    }
+
+    fn stored(asset_key: String, mime: &str, bytes: u64, source_url: &str, now: u64, ttl_ms: u64) -> Self {
+        Self {
+            asset_key: Some(asset_key),
+            mime: Some(mime.to_string()),
+            bytes: Some(bytes),
+            source_url: Some(source_url.to_string()),
+            etag: None,
+            last_modified: None,
+            checked_ms: now,
+            ttl_ms,
+            status: IconStatus::Downloaded,
+        }
+    }
+}
+
+/// A verified provider match for one physical file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderMatch {
+    pub provider: Provider,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<u64>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconState>,
+    /// For CurseForge `murmur2` matches only: whether the provider-reported
+    /// `sha1` agreed with the local `sha1` (collision guard). `None` when either
+    /// side lacked a `sha1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_sha1: Option<bool>,
+}
+
+/// The enrichment outcome for one file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Enrichment {
+    /// Content-addressed cache key (`sha512:…` / `sha1:…` / `murmur2:…`).
+    pub key: String,
+    pub file: FileHashes,
+    /// Preferred provider: the recorded platform hint, else Modrinth when both
+    /// matched, else whichever matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modrinth: Option<ProviderMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curseforge: Option<ProviderMatch>,
+    pub status: EnrichStatus,
+    pub checked_ms: u64,
+    /// Served entirely from cache without a network request.
+    pub from_cache: bool,
+    /// True when the last attempt failed but previous good data is still shown.
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_error: Option<String>,
+}
+
+impl Enrichment {
+    pub fn match_for(&self, provider: Provider) -> Option<&ProviderMatch> {
+        match provider {
+            Provider::Modrinth => self.modrinth.as_ref(),
+            Provider::CurseForge => self.curseforge.as_ref(),
+        }
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.modrinth.is_some() || self.curseforge.is_some()
+    }
+}
+
+/// Per-call options.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EnrichOptions {
+    /// Bypass all TTLs and conditional icon requests (full re-download).
+    pub force: bool,
+}
+
+/// Asset bytes plus the sniffed MIME type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetBytes {
+    pub key: String,
+    pub bytes: Vec<u8>,
+    pub mime: String,
+}
+
+/// A validated provider icon plus its origin, handed to the scanner core so it
+/// can persist the bytes in its own content-addressed store and serve them from
+/// `GET /api/mod-assets/:key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIcon {
+    /// `sha256` of the bytes (the content address).
+    pub asset_key: String,
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub source_url: Option<String>,
+}
+
+/// Icon source resolution, in priority order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconSource {
+    /// A stored icon from the named provider.
+    Provider(Provider),
+    /// A caller-supplied icon embedded in the local jar.
+    Embedded,
+    /// No icon available; the caller should render a placeholder.
+    Placeholder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconResolution {
+    pub source: IconSource,
+    pub provider: Option<Provider>,
+    pub asset_key: Option<String>,
+    pub mime: Option<String>,
+}
+
+/// Resolve which icon to display. Priority: preferred provider -> other
+/// provider -> caller-supplied embedded jar icon -> placeholder.
+pub fn resolve_icon(enrichment: &Enrichment, embedded: Option<&IconState>) -> IconResolution {
+    let order: Vec<Provider> = match enrichment.preferred {
+        Some(p) => vec![p, if p == Provider::Modrinth { Provider::CurseForge } else { Provider::Modrinth }],
+        None => vec![Provider::Modrinth, Provider::CurseForge],
+    };
+    for provider in order {
+        if let Some(icon) = enrichment.match_for(provider).and_then(|m| m.icon.as_ref()) {
+            if let Some(key) = icon.asset_key.as_ref() {
+                return IconResolution {
+                    source: IconSource::Provider(provider),
+                    provider: Some(provider),
+                    asset_key: Some(key.clone()),
+                    mime: icon.mime.clone(),
+                };
+            }
+        }
+    }
+    if let Some(icon) = embedded {
+        if let Some(key) = icon.asset_key.as_ref() {
+            return IconResolution {
+                source: IconSource::Embedded,
+                provider: None,
+                asset_key: Some(key.clone()),
+                mime: icon.mime.clone(),
+            };
+        }
+    }
+    IconResolution { source: IconSource::Placeholder, provider: None, asset_key: None, mime: None }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted platform associations + on-demand full description
+// ---------------------------------------------------------------------------
+
+/// The provider link ids persisted for one physical file. This is the
+/// read-only view the scanner core uses to expose `?provider=...` requests
+/// without re-deriving anything: both providers are kept independently, plus
+/// the preferred one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLink {
+    pub provider: Provider,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+}
+
+/// The persisted associations for one hash: both providers plus preference.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLinks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modrinth: Option<ProviderLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curseforge: Option<ProviderLink>,
+}
+
+impl CachedLinks {
+    pub fn link_for(&self, provider: Provider) -> Option<&ProviderLink> {
+        match provider {
+            Provider::Modrinth => self.modrinth.as_ref(),
+            Provider::CurseForge => self.curseforge.as_ref(),
+        }
+    }
+}
+
+/// Wire format of a fetched description body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DescriptionFormat {
+    /// Modrinth `project.body` (Markdown).
+    Markdown,
+    /// CurseForge `mods/{id}/description` `data` (HTML).
+    Html,
+}
+
+impl DescriptionFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DescriptionFormat::Markdown => "markdown",
+            DescriptionFormat::Html => "html",
+        }
+    }
+}
+
+/// A full description fetched live from a verified provider association.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModDescription {
+    pub provider: Provider,
+    pub project_id: String,
+    pub format: DescriptionFormat,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub fetched_at: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum EnrichmentError {
+    #[error("enrichment cache error: {0}")]
+    Cache(String),
+    #[error("invalid asset key")]
+    InvalidAssetKey,
+    #[error("asset validation failed: {0}")]
+    Asset(String),
+    #[error("image content is not a supported format (PNG/JPEG/WebP/GIF)")]
+    UnsupportedImage,
+    #[error("{provider} description HTTP {status}: {message}")]
+    DescriptionHttp { provider: &'static str, status: u16, message: String },
+    #[error("invalid {provider} description response: {message}")]
+    DescriptionSchema { provider: &'static str, message: &'static str },
+    #[error("http transport error: {0}")]
+    Transport(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The file has no hash-verified association for the requested provider.
+    #[error("no verified {provider} association for this file")]
+    NoVerifiedAssociation { provider: &'static str },
+    /// A provider project id failed the strict shape check; never used to build
+    /// a path from untrusted input.
+    #[error("invalid {provider} project id")]
+    InvalidProviderId { provider: &'static str },
+    /// CurseForge needs an API key; without one the request is not attempted.
+    #[error("curseforge api key missing")]
+    MissingApiKey,
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct EnrichmentConfig {
+    /// Master switch. When false, [`EnrichmentService::enrich_batch`] returns
+    /// `Skipped` results without any IO.
+    pub enabled: bool,
+    /// Metadata cache directory (default `<data_root>/mod-metadata`).
+    pub cache_dir: PathBuf,
+    /// Content-addressed asset directory (default `<data_root>/mod-assets`).
+    pub assets_dir: PathBuf,
+    pub modrinth_base_url: String,
+    pub curseforge_base_url: String,
+    pub user_agent: String,
+    pub ttl_days: u64,
+    pub notfound_ttl_hours: u64,
+    pub error_backoff_secs: u64,
+    pub asset_ttl_days: u64,
+    pub asset_max_bytes: u64,
+    pub request_timeout: Duration,
+    pub max_retries: u32,
+    pub concurrency: usize,
+    pub max_redirects: usize,
+    pub max_batch: usize,
+    /// Hard size cap for a fetched full description (bytes).
+    pub description_max_bytes: u64,
+    pub allowed_asset_hosts: Vec<String>,
+}
+
+impl EnrichmentConfig {
+    /// Build the default configuration for a service data root. The data root
+    /// is the grandparent of the application database file (see
+    /// `application::service::application_data_root`).
+    pub fn new(data_root: impl Into<PathBuf>) -> Self {
+        let data_root = data_root.into();
+        Self {
+            enabled: true,
+            cache_dir: data_root.join(MOD_METADATA_DIR),
+            assets_dir: data_root.join(MOD_ASSETS_DIR),
+            modrinth_base_url: DEFAULT_MODRINTH_BASE_URL.to_string(),
+            curseforge_base_url: DEFAULT_CURSEFORGE_BASE_URL.to_string(),
+            user_agent: concat!("mcs-platform/", env!("CARGO_PKG_VERSION")).to_string(),
+            ttl_days: DEFAULT_TTL_DAYS,
+            notfound_ttl_hours: DEFAULT_NOTFOUND_TTL_HOURS,
+            error_backoff_secs: DEFAULT_ERROR_BACKOFF_SECS,
+            asset_ttl_days: DEFAULT_ASSET_TTL_DAYS,
+            asset_max_bytes: DEFAULT_ASSET_MAX_BYTES,
+            request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            max_retries: DEFAULT_MAX_RETRIES,
+            concurrency: DEFAULT_CONCURRENCY,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_batch: DEFAULT_MAX_BATCH,
+            description_max_bytes: DEFAULT_DESCRIPTION_MAX_BYTES,
+            allowed_asset_hosts: DEFAULT_ASSET_HOSTS.iter().map(|h| (*h).to_string()).collect(),
+        }
+    }
+
+    /// Apply the environment overrides documented in the scanner design:
+    /// `MCS_MODS_ENRICH`, `MCS_MODS_ENRICH_TTL_DAYS`, `MCS_MODS_ASSET_MAX_KB`
+    /// and `MCS_MODS_ASSET_CACHE_DAYS`. Invalid values are ignored (defaults
+    /// stand) rather than failing startup.
+    pub fn from_env(data_root: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new(data_root);
+        if let Some(value) = env_bool("MCS_MODS_ENRICH") {
+            config.enabled = value;
+        }
+        if let Some(value) = env_u64("MCS_MODS_ENRICH_TTL_DAYS") {
+            config.ttl_days = value;
+        }
+        if let Some(value) = env_u64("MCS_MODS_ASSET_MAX_KB") {
+            config.asset_max_bytes = value.saturating_mul(1024);
+        }
+        if let Some(value) = env_u64("MCS_MODS_ASSET_CACHE_DAYS") {
+            config.asset_ttl_days = value;
+        }
+        if let Some(value) = env_u64("MCS_MODS_DESCRIPTION_MAX_KB") {
+            config.description_max_bytes = value.saturating_mul(1024);
+        }
+        // Share the scanner core's asset root so both writers use one
+        // content-addressed directory (idempotent for identical sha256).
+        if let Some(root) = absolute_env("MCS_MODS_ASSET_ROOT") {
+            config.assets_dir = root;
+        }
+        config
+    }
+
+    fn cache_ttl_ms(&self) -> u64 {
+        days_ms(self.ttl_days)
+    }
+    fn notfound_ttl_ms(&self) -> u64 {
+        hours_ms(self.notfound_ttl_hours)
+    }
+    fn error_backoff_ms(&self) -> u64 {
+        self.error_backoff_secs.saturating_mul(1000)
+    }
+    fn asset_ttl_ms(&self) -> u64 {
+        days_ms(self.asset_ttl_days)
+    }
+}
+
+fn env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
+fn absolute_env(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os(name)?);
+    path.is_absolute().then_some(path)
+}
+
+// ---------------------------------------------------------------------------
+// Transport abstraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+        }
+    }
+}
+
+/// A normalized HTTP response. Header names are lower-cased.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("timeout")]
+    Timeout,
+    #[error("response exceeded the size cap")]
+    TooLarge,
+    #[error("network error: {0}")]
+    Network(String),
+}
+
+/// Replaceable HTTP transport. Implementations MUST NOT follow redirects
+/// automatically: asset redirects are validated hop-by-hop by this module.
+#[async_trait]
+pub trait HttpTransport: Send + Sync {
+    async fn post_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<HttpResponse, TransportError>;
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        max_bytes: u64,
+    ) -> Result<HttpResponse, TransportError>;
+}
+
+/// Production transport backed by `reqwest` (rustls, no auto-redirect).
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+}
+
+impl ReqwestTransport {
+    pub fn new(timeout: Duration) -> Result<Self, EnrichmentError> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| EnrichmentError::Transport(error.to_string()))?;
+        Ok(Self { client })
+    }
+
+    fn collect_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_ascii_lowercase(),
+                    value.to_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn map_reqwest_error(error: reqwest::Error) -> TransportError {
+    if error.is_timeout() {
+        TransportError::Timeout
+    } else {
+        TransportError::Network(error.to_string())
+    }
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn post_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut request = self.client.post(url);
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request.json(body).send().await.map_err(map_reqwest_error)?;
+        let status = response.status().as_u16();
+        let headers = Self::collect_headers(response.headers());
+        let body = response.bytes().await.map_err(map_reqwest_error)?.to_vec();
+        Ok(HttpResponse { status, headers, body })
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        max_bytes: u64,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut request = self.client.get(url);
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request.send().await.map_err(map_reqwest_error)?;
+        let status = response.status().as_u16();
+        let headers = Self::collect_headers(response.headers());
+        if let Some(length) = response.content_length() {
+            if length > max_bytes {
+                return Err(TransportError::TooLarge);
+            }
+        }
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(map_reqwest_error)?;
+            if buffer.len() as u64 + chunk.len() as u64 > max_bytes {
+                return Err(TransportError::TooLarge);
+            }
+            buffer.extend_from_slice(&chunk);
+        }
+        Ok(HttpResponse { status, headers, body: buffer })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API keys
+// ---------------------------------------------------------------------------
+
+/// Provides the CurseForge API key. Core may adapt
+/// `crate::secret::EnvSecretStore`; the built-in implementation mirrors the
+/// candidate env-var names used by the existing fetchers. A key is never logged
+/// or serialized by this module.
+pub trait ApiKeyProvider: Send + Sync {
+    fn curseforge_api_key(&self) -> Option<String>;
+}
+
+/// Reads the CurseForge key from the environment (same candidates as
+/// `crate::secret::EnvSecretStore`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EnvApiKeyProvider;
+
+impl ApiKeyProvider for EnvApiKeyProvider {
+    fn curseforge_api_key(&self) -> Option<String> {
+        for name in ["CURSE_FORGE_API_KEY", "CURSEFORGE_API_KEY"] {
+            if let Ok(value) = std::env::var(name) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNS guard
+// ---------------------------------------------------------------------------
+
+/// Resolves a host to socket addresses so the SSRF guard can reject internal
+/// targets and DNS-rebinding tricks. Tests inject a deterministic resolver.
+#[async_trait]
+pub trait DnsResolver: Send + Sync {
+    async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, String>;
+}
+
+/// Production resolver using the system resolver via `tokio`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDnsResolver;
+
+#[async_trait]
+impl DnsResolver for SystemDnsResolver {
+    async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        let addrs = tokio::net::lookup_host((host, 443u16))
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|addr| addr.ip())
+            .collect::<Vec<_>>();
+        if addrs.is_empty() {
+            return Err("no addresses".to_string());
+        }
+        Ok(addrs)
+    }
+}
+
+/// True for addresses that an outbound asset fetch must never reach.
+pub fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+                // Benchmarking 198.18.0.0/15
+                || (v4.octets()[0] == 198 && (18..20).contains(&v4.octets()[1]))
+                // 240.0.0.0/4 reserved
+                || v4.octets()[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Asset URL policy
+// ---------------------------------------------------------------------------
+
+/// Host allowlist + transport limits for outbound asset requests.
+#[derive(Debug, Clone)]
+pub struct AssetPolicy {
+    pub allowed_hosts: Vec<String>,
+    pub max_redirects: usize,
+    pub max_bytes: u64,
+}
+
+impl AssetPolicy {
+    fn host_allowed(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+    }
+}
+
+/// A validated absolute URL plus its lower-cased host.
+#[derive(Debug, Clone)]
+pub struct ValidatedUrl {
+    pub url: reqwest::Url,
+    pub host: String,
+}
+
+impl ValidatedUrl {
+    pub fn as_str(&self) -> &str {
+        self.url.as_str()
+    }
+}
+
+/// Validate an asset URL against the policy. Rejects: non-HTTPS, userinfo,
+/// non-default ports, fragments and hosts outside the allowlist.
+pub fn validate_asset_url(raw: &str, policy: &AssetPolicy) -> Result<ValidatedUrl, EnrichmentError> {
+    // Parse with a base so relative-ish inputs fail cleanly rather than panic.
+    let url = reqwest::Url::parse(raw).map_err(|_| EnrichmentError::Asset("unparseable URL".into()))?;
+    if url.scheme() != "https" {
+        return Err(EnrichmentError::Asset("asset URL must use HTTPS".into()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(EnrichmentError::Asset("asset URL must not carry credentials".into()));
+    }
+    if url.fragment().is_some() {
+        return Err(EnrichmentError::Asset("asset URL must not carry a fragment".into()));
+    }
+    let port_ok = matches!(url.port(), None | Some(443));
+    if !port_ok {
+        return Err(EnrichmentError::Asset("asset URL must use the default HTTPS port".into()));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| EnrichmentError::Asset("asset URL has no host".into()))?
+        .to_ascii_lowercase();
+    if !policy.host_allowed(&host) {
+        return Err(EnrichmentError::Asset(format!("host '{host}' is not on the asset CDN allowlist")));
+    }
+    Ok(ValidatedUrl { url, host })
+}
+
+// ---------------------------------------------------------------------------
+// Image validation
+// ---------------------------------------------------------------------------
+
+/// Sniff an image MIME type from magic bytes. Returns `None` for anything that
+/// is not PNG/JPEG/WebP/GIF (SVG, HTML, JSON, …).
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    ASSET_EXTS.iter().find(|(_, m)| *m == mime).map(|(ext, _)| *ext)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent cache
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CacheEntry {
+    #[serde(default)]
+    file: FileHashes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modrinth: Option<ProviderMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curseforge: Option<ProviderMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred: Option<Provider>,
+    /// When `modrinth`/`curseforge` were last confirmed.
+    #[serde(default)]
+    data_checked_ms: u64,
+    /// Absolute expiry of the confirmed data.
+    #[serde(default)]
+    data_expires_ms: u64,
+    #[serde(default)]
+    last_status: EnrichStatus,
+    #[serde(default)]
+    last_attempt_ms: u64,
+    /// While `now < notfound_until_ms`, a genuine "no match" is cached.
+    #[serde(default)]
+    notfound_until_ms: u64,
+    /// While `now < error_until_ms`, transport errors are not retried.
+    #[serde(default)]
+    error_until_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+impl CacheEntry {
+    fn has_data(&self) -> bool {
+        self.modrinth.is_some() || self.curseforge.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CacheFile {
+    #[serde(default = "cache_schema")]
+    schema: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, CacheEntry>,
+}
+
+fn cache_schema() -> u32 {
+    CACHE_SCHEMA
+}
+
+impl Default for CacheFile {
+    fn default() -> Self {
+        Self { schema: CACHE_SCHEMA, entries: BTreeMap::new() }
+    }
+}
+
+/// Atomic, content-addressed JSON cache. The whole map lives in memory behind a
+/// tokio mutex and is flushed with a same-directory temp file + `rename`.
+struct CacheStore {
+    path: PathBuf,
+    state: Mutex<CacheFile>,
+}
+
+impl CacheStore {
+    fn open(path: PathBuf) -> Result<Self, EnrichmentError> {
+        let file = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<CacheFile>(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(%error, path = %path.display(), "Ignoring unreadable enrichment cache");
+                CacheFile::default()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => CacheFile::default(),
+            Err(error) => return Err(EnrichmentError::Cache(error.to_string())),
+        };
+        Ok(Self { path, state: Mutex::new(file) })
+    }
+
+    async fn get(&self, key: &str) -> Option<CacheEntry> {
+        self.state.lock().await.entries.get(key).cloned()
+    }
+
+    /// Insert `entry` unless a newer attempt is already recorded.
+    async fn put_if_newer(&self, key: String, entry: CacheEntry) {
+        let mut state = self.state.lock().await;
+        match state.entries.get(&key) {
+            Some(existing) if existing.last_attempt_ms > entry.last_attempt_ms => {}
+            _ => {
+                state.entries.insert(key, entry);
+            }
+        }
+    }
+
+    async fn save(&self) -> Result<(), EnrichmentError> {
+        // Keep the lock through publication so saves cannot publish an older
+        // snapshot after a newer one or race on a shared temporary filename.
+        let state = self.state.lock().await;
+        let encoded = serde_json::to_vec_pretty(&*state)?;
+        atomic_write(&self.path, &encoded)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn set_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+}
+
+#[cfg(not(unix))]
+fn set_dir_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+}
+
+#[cfg(not(unix))]
+fn set_file_permissions(_path: &Path) {}
+
+/// Publish a complete file atomically and durably with a unique same-directory
+/// temporary file. The old file survives a failed write or rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), EnrichmentError> {
+    use std::io::Write as _;
+    let parent = path.parent().ok_or_else(|| EnrichmentError::Cache("missing parent".into()))?;
+    std::fs::create_dir_all(parent)?;
+    set_dir_permissions(parent);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    set_file_permissions(tmp.path());
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| EnrichmentError::Io(error.error))?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Internal lookup result types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+struct LookupResult {
+    matched: Option<ProviderMatch>,
+    /// The provider was reachable but authoritatively had no match.
+    not_found: bool,
+    /// The provider could not be reached or returned a non-2xx/parse error.
+    failed: bool,
+    error: Option<String>,
+}
+
+impl LookupResult {
+    fn failed(error: impl Into<String>) -> Self {
+        Self { matched: None, not_found: false, failed: true, error: Some(error.into()) }
+    }
+    fn missing() -> Self {
+        Self { matched: None, not_found: true, failed: false, error: None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The service
+// ---------------------------------------------------------------------------
+
+/// Cross-platform enrichment service. Cheap to clone the `Arc` around it; all
+/// state is inside `Arc`/`Mutex`.
+pub struct EnrichmentService {
+    config: EnrichmentConfig,
+    cache: CacheStore,
+    transport: Arc<dyn HttpTransport>,
+    dns: Arc<dyn DnsResolver>,
+    keys: Arc<dyn ApiKeyProvider>,
+    // Different instances share this cache. Serialize read/modify/write cycles,
+    // including attempts that happen in the same millisecond.
+    enrichment_lock: Mutex<()>,
+}
+
+impl EnrichmentService {
+    /// Build a service with the production transport, system DNS and
+    /// environment API-key provider.
+    pub fn new(config: EnrichmentConfig) -> Result<Self, EnrichmentError> {
+        let cache = CacheStore::open(config.cache_dir.join(CACHE_FILE))?;
+        let transport = Arc::new(ReqwestTransport::new(config.request_timeout)?);
+        Ok(Self {
+            config,
+            cache,
+            transport,
+            dns: Arc::new(SystemDnsResolver),
+            keys: Arc::new(EnvApiKeyProvider),
+            enrichment_lock: Mutex::new(()),
+        })
+    }
+
+    /// Replace the transport (tests, or a caller-supplied client).
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Replace the DNS resolver (tests).
+    pub fn with_dns(mut self, dns: Arc<dyn DnsResolver>) -> Self {
+        self.dns = dns;
+        self
+    }
+
+    /// Replace the API-key provider (core may adapt the fetcher's secret store).
+    pub fn with_api_keys(mut self, keys: Arc<dyn ApiKeyProvider>) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    pub fn config(&self) -> &EnrichmentConfig {
+        &self.config
+    }
+
+    // -- cache key helpers ---------------------------------------------------
+
+    fn key_for(hashes: &FileHashes) -> Option<String> {
+        hashes.cache_key()
+    }
+
+    // -- public enrichment API ----------------------------------------------
+
+    pub async fn enrich_one(
+        &self,
+        input: EnrichInput,
+        options: EnrichOptions,
+    ) -> Result<Enrichment, EnrichmentError> {
+        let mut results = self.enrich_batch(std::slice::from_ref(&input), options).await?;
+        results
+            .pop()
+            .ok_or_else(|| EnrichmentError::Cache("empty batch result".into()))
+    }
+
+    /// Enrich one file and additionally return the resolved provider icon's
+    /// bytes. The scanner core uses this so *it* owns the asset store and the
+    /// `/api/mod-assets/:key` route; this module only guarantees the bytes are
+    /// a validated PNG/JPEG/WebP/GIF image.
+    pub async fn enrich_one_with_icon(
+        &self,
+        input: EnrichInput,
+        options: EnrichOptions,
+    ) -> Result<(Enrichment, Option<ResolvedIcon>), EnrichmentError> {
+        let enrichment = self.enrich_one(input, options).await?;
+        let icon = self.resolve_icon_bytes(&enrichment).await?;
+        Ok((enrichment, icon))
+    }
+
+    async fn resolve_icon_bytes(
+        &self,
+        enrichment: &Enrichment,
+    ) -> Result<Option<ResolvedIcon>, EnrichmentError> {
+        let resolution = resolve_icon(enrichment, None);
+        let asset_key = match resolution.asset_key {
+            Some(key) => key,
+            None => return Ok(None),
+        };
+        let Some(asset) = self.read_asset(&asset_key).await? else {
+            return Ok(None);
+        };
+        let source_url = match resolution.source {
+            IconSource::Provider(provider) => enrichment
+                .match_for(provider)
+                .and_then(|matched| matched.icon.as_ref())
+                .and_then(|icon| icon.source_url.clone()),
+            _ => None,
+        };
+        Ok(Some(ResolvedIcon {
+            asset_key,
+            bytes: asset.bytes,
+            mime: asset.mime,
+            source_url,
+        }))
+    }
+
+    /// Enrich a batch of files. The returned vector is index-aligned with
+    /// `inputs`. Network failures are captured per input; the only `Err` values
+    /// are storage failures.
+    pub async fn enrich_batch(
+        &self,
+        inputs: &[EnrichInput],
+        options: EnrichOptions,
+    ) -> Result<Vec<Enrichment>, EnrichmentError> {
+        let _guard = self.enrichment_lock.lock().await;
+        let now = now_ms();
+        let mut cache_changed = false;
+        let mut results: Vec<Enrichment> = vec![Enrichment::default(); inputs.len()];
+        let mut pending: Vec<usize> = Vec::new();
+
+        for (idx, input) in inputs.iter().enumerate() {
+            let Some(key) = Self::key_for(&input.hashes) else {
+                results[idx] = Enrichment {
+                    key: String::new(),
+                    file: input.hashes.clone(),
+                    status: EnrichStatus::Skipped,
+                    checked_ms: now,
+                    ..Default::default()
+                };
+                continue;
+            };
+            if !self.config.enabled {
+                results[idx] = Enrichment {
+                    key,
+                    file: input.hashes.clone(),
+                    status: EnrichStatus::Skipped,
+                    checked_ms: now,
+                    ..Default::default()
+                };
+                continue;
+            }
+            let entry = self.cache.get(&key).await;
+            match self.decide(entry.as_ref(), options.force, now) {
+                Decision::Serve => {
+                    let mut entry = entry.expect("served entry exists");
+                    // Preference follows instance provenance even on a cache hit.
+                    if input.platform_hint.is_some() {
+                        entry.preferred = choose_preferred(input.platform_hint.as_ref(), entry.modrinth.as_ref(), entry.curseforge.as_ref());
+                    }
+                    let mut enrichment = build_enrichment(key.clone(), input.hashes.clone(), &entry, true);
+                    // Icon TTL and missing/corrupt local files are independent of
+                    // metadata TTL; no provider metadata refresh is necessary.
+                    self.ensure_icons(&mut enrichment, false, Some(&entry)).await;
+                    entry.modrinth = enrichment.modrinth.clone();
+                    entry.curseforge = enrichment.curseforge.clone();
+                    self.cache.put_if_newer(key, entry).await;
+                    cache_changed = true;
+                    results[idx] = enrichment;
+                }
+                Decision::Fetch => pending.push(idx),
+            }
+        }
+
+        if pending.is_empty() {
+            if cache_changed { self.cache.save().await?; }
+            return Ok(results);
+        }
+
+        // Group pending hashes for batch lookups.
+        let mut sha512_group: Vec<(usize, String)> = Vec::new();
+        let mut sha1_group: Vec<(usize, String)> = Vec::new();
+        let mut murmur_group: Vec<(usize, u32)> = Vec::new();
+        for &idx in &pending {
+            let hashes = &inputs[idx].hashes;
+            match hashes.sha512.as_deref().filter(|v| !v.is_empty()) {
+                Some(value) => sha512_group.push((idx, value.to_ascii_lowercase())),
+                None => {
+                    if let Some(value) = hashes.sha1.as_deref().filter(|v| !v.is_empty()) {
+                        sha1_group.push((idx, value.to_ascii_lowercase()));
+                    }
+                }
+            }
+            if let Some(fp) = hashes.murmur2 {
+                murmur_group.push((idx, fp));
+            }
+        }
+
+        let modrinth = self.modrinth_lookup(&sha512_group, &sha1_group, &inputs).await;
+        let curseforge = self.curseforge_lookup(&murmur_group, &inputs).await;
+
+        let mut icon_jobs = Vec::with_capacity(pending.len());
+        for &idx in &pending {
+            let input = &inputs[idx];
+            let key = Self::key_for(&input.hashes).expect("pending inputs have a key");
+            let previous = self.cache.get(&key).await;
+            let mr = modrinth.get(&idx).cloned().unwrap_or_default();
+            let cf = curseforge.get(&idx).cloned().unwrap_or_default();
+
+            let any_match = mr.matched.is_some() || cf.matched.is_some();
+            let any_failed = mr.failed || cf.failed;
+            let any_not_found = mr.not_found || cf.not_found;
+
+            let mut entry = previous.clone().unwrap_or_default();
+            entry.file = input.hashes.clone();
+            entry.last_attempt_ms = now;
+
+            let status;
+            if any_match {
+                // One provider's success must not erase the other's durable
+                // association during an outage or when it was not queried.
+                if mr.matched.is_some() || mr.not_found { entry.modrinth = mr.matched.clone(); }
+                if cf.matched.is_some() || cf.not_found { entry.curseforge = cf.matched.clone(); }
+                entry.preferred = choose_preferred(
+                    input.platform_hint.as_ref(),
+                    entry.modrinth.as_ref(),
+                    entry.curseforge.as_ref(),
+                );
+                entry.data_checked_ms = now;
+                entry.data_expires_ms = now.saturating_add(self.config.cache_ttl_ms());
+                entry.notfound_until_ms = 0;
+                entry.error_until_ms = 0;
+                entry.last_error = None;
+                status = EnrichStatus::Resolved;
+            } else if any_not_found && !any_failed {
+                // Authoritative "no match": reset to a short negative cache.
+                entry.modrinth = None;
+                entry.curseforge = None;
+                entry.preferred = None;
+                entry.data_checked_ms = now;
+                entry.data_expires_ms = 0;
+                entry.notfound_until_ms = now.saturating_add(self.config.notfound_ttl_ms());
+                entry.error_until_ms = 0;
+                entry.last_error = None;
+                status = EnrichStatus::NotFound;
+            } else {
+                // Timeout/error is NOT "not found": never overwrite good data.
+                entry.error_until_ms = now.saturating_add(self.config.error_backoff_ms());
+                let error = mr.error.or(cf.error).unwrap_or_else(|| "upstream error".to_string());
+                entry.last_error = Some(error.clone());
+                status = EnrichStatus::Error;
+            }
+            entry.last_status = status;
+
+            let enrichment = build_enrichment(key.clone(), input.hashes.clone(), &entry, false);
+            icon_jobs.push((idx, key, entry, enrichment, previous));
+        }
+
+        let force = options.force;
+        let resolved_icons = futures_util::stream::iter(icon_jobs.into_iter().map(
+            |(idx, key, mut entry, mut enrichment, previous)| async move {
+                self.ensure_icons(&mut enrichment, force, previous.as_ref()).await;
+                entry.modrinth = enrichment.modrinth.clone();
+                entry.curseforge = enrichment.curseforge.clone();
+                entry.preferred = enrichment.preferred;
+                (idx, key, entry, enrichment)
+            },
+        ))
+        .buffer_unordered(self.config.concurrency.max(16))
+        .collect::<Vec<_>>()
+        .await;
+
+        for (idx, key, entry, enrichment) in resolved_icons {
+            self.cache.put_if_newer(key, entry).await;
+            results[idx] = enrichment;
+        }
+
+        self.cache.save().await?;
+        Ok(results)
+    }
+
+    // -- cache decision ------------------------------------------------------
+
+    fn decide(&self, entry: Option<&CacheEntry>, force: bool, now: u64) -> Decision {
+        if force {
+            return Decision::Fetch;
+        }
+        let Some(entry) = entry else {
+            return Decision::Fetch;
+        };
+        if entry.has_data() && now < entry.data_expires_ms {
+            return Decision::Serve;
+        }
+        if !entry.has_data() && entry.last_status == EnrichStatus::NotFound && now < entry.notfound_until_ms {
+            return Decision::Serve;
+        }
+        if !entry.has_data() && now < entry.error_until_ms {
+            return Decision::Serve;
+        }
+        if entry.has_data() && now < entry.error_until_ms {
+            // Serve the good data while backing off; a re-check is allowed only
+            // after the backoff window.
+            return Decision::Serve;
+        }
+        Decision::Fetch
+    }
+
+    // -- Modrinth ------------------------------------------------------------
+
+    async fn modrinth_lookup(
+        &self,
+        sha512_group: &[(usize, String)],
+        sha1_group: &[(usize, String)],
+        inputs: &[EnrichInput],
+    ) -> HashMap<usize, LookupResult> {
+        let mut out: HashMap<usize, LookupResult> = HashMap::new();
+        if !sha512_group.is_empty() {
+            self.modrinth_batch(sha512_group, "sha512", inputs, &mut out).await;
+        }
+        if !sha1_group.is_empty() {
+            self.modrinth_batch(sha1_group, "sha1", inputs, &mut out).await;
+        }
+        out
+    }
+
+    async fn modrinth_batch(
+        &self,
+        group: &[(usize, String)],
+        algorithm: &str,
+        inputs: &[EnrichInput],
+        out: &mut HashMap<usize, LookupResult>,
+    ) {
+        for chunk in group.chunks(self.config.max_batch.max(1)) {
+            let hashes: Vec<String> = chunk.iter().map(|(_, hash)| hash.clone()).collect();
+            let url = format!("{}/version_files", self.config.modrinth_base_url.trim_end_matches('/'));
+            let body = json!({ "hashes": hashes, "algorithm": algorithm });
+            let response = match self.api_post(&url, &[], &body).await {
+                Ok(response) => response,
+                Err(error) => {
+                    let message = error.to_string();
+                    for (idx, _) in chunk {
+                        out.insert(*idx, LookupResult::failed(message.clone()));
+                    }
+                    continue;
+                }
+            };
+            if response.status == 404 {
+                for (idx, _) in chunk {
+                    out.insert(*idx, LookupResult::missing());
+                }
+                continue;
+            }
+            if !(200..300).contains(&response.status) {
+                let message = format!("modrinth HTTP {}", response.status);
+                for (idx, _) in chunk {
+                    out.insert(*idx, LookupResult::failed(message.clone()));
+                }
+                continue;
+            }
+            let parsed: Value = match serde_json::from_slice(&response.body) {
+                Ok(value) => value,
+                Err(error) => {
+                    let message = format!("modrinth parse: {error}");
+                    for (idx, _) in chunk {
+                        out.insert(*idx, LookupResult::failed(message.clone()));
+                    }
+                    continue;
+                }
+            };
+            let Some(map) = parsed.as_object() else {
+                for (idx, _) in chunk {
+                    out.insert(*idx, LookupResult::missing());
+                }
+                continue;
+            };
+
+            // Collect the project ids we still need details for.
+            let mut wanted_projects: Vec<(usize, String, String, Value)> = Vec::new(); // idx, hash, project_id, version
+            for (idx, hash) in chunk {
+                let Some(version) = map.get(hash) else {
+                    out.insert(*idx, LookupResult::missing());
+                    continue;
+                };
+                let project_id = version
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if project_id.is_empty() {
+                    out.insert(*idx, LookupResult::missing());
+                    continue;
+                }
+                wanted_projects.push((*idx, hash.clone(), project_id, version.clone()));
+            }
+
+            let projects = self.modrinth_projects(&wanted_projects).await;
+            for (idx, _hash, project_id, version) in wanted_projects {
+                let detail = projects.get(&project_id).cloned();
+                let matched = build_modrinth_match(&project_id, &version, detail.as_ref(), inputs[idx].platform_hint.as_ref());
+                out.insert(idx, LookupResult { matched: Some(matched), not_found: false, failed: false, error: None });
+            }
+        }
+    }
+
+    /// Fetch (and de-duplicate) Modrinth project + team details with bounded
+    /// concurrency. Missing details are not fatal: the hash match still stands.
+    async fn modrinth_projects(
+        &self,
+        wanted: &[(usize, String, String, Value)],
+    ) -> HashMap<String, Value> {
+        let unique: Vec<String> = {
+            let mut set: HashSet<String> = HashSet::new();
+            let mut ordered = Vec::new();
+            for (_, _, project_id, _) in wanted {
+                if set.insert(project_id.clone()) {
+                    ordered.push(project_id.clone());
+                }
+            }
+            ordered
+        };
+        let base = self.config.modrinth_base_url.trim_end_matches('/').to_string();
+        let mut map = HashMap::new();
+        if unique.len() > 1 {
+            let pct = |raw: &str| -> String {
+                let mut out = String::with_capacity(raw.len() * 2);
+                for b in raw.bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                out
+            };
+            let mut teams = Vec::new();
+            let mut team_seen = HashSet::new();
+            for chunk in unique.chunks(self.config.max_batch.max(1)) {
+                let ids_json = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".into());
+                let batch_url = format!("{base}/projects?ids={}", pct(&ids_json));
+                if let Ok(resp) = self.api_get(&batch_url, &[], 4 * 1024 * 1024).await {
+                    if (200..300).contains(&resp.status) {
+                        if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&resp.body) {
+                            for item in items {
+                                if let Some(pid) = item.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                                    if let Some(t) = item.get("team").and_then(|v| v.as_str()).map(str::to_string) {
+                                        if team_seen.insert(t.clone()) {
+                                            teams.push(t);
+                                        }
+                                    }
+                                    map.insert(pid, item);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !teams.is_empty() {
+                let mut team_authors: HashMap<String, String> = HashMap::new();
+                for chunk in teams.chunks(self.config.max_batch.max(1)) {
+                    let t_json = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".into());
+                    let t_url = format!("{base}/teams?ids={}", pct(&t_json));
+                    if let Ok(t_resp) = self.api_get(&t_url, &[], 4 * 1024 * 1024).await {
+                        if (200..300).contains(&t_resp.status) {
+                            if let Ok(Value::Array(groups)) = serde_json::from_slice::<Value>(&t_resp.body) {
+                                for group in groups {
+                                    let Some(members) = group.as_array() else { continue };
+                                    let Some(tid) = members.first().and_then(|m| m.get("team_id")).and_then(|v| v.as_str()) else { continue };
+                                    let pick = members
+                                        .iter()
+                                        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("Owner"))
+                                        .or_else(|| members.first());
+                                    if let Some(author) = pick
+                                        .and_then(|m| m.get("user"))
+                                        .and_then(|u| u.get("name").or_else(|| u.get("username")))
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        team_authors.insert(tid.to_string(), author.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for val in map.values_mut() {
+                    if let Some(tid) = val.get("team").and_then(|v| v.as_str()).map(str::to_string) {
+                        if let Some(author) = team_authors.get(&tid) {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("mcs_author".to_string(), Value::String(author.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if !map.is_empty() {
+                return map;
+            }
+        }
+
+        let results = futures_util::stream::iter(unique.into_iter().map(|project_id| {
+            let url = format!("{base}/project/{project_id}");
+            async move {
+                let response = self.api_get(&url, &[], 1024 * 1024).await?;
+                if !(200..300).contains(&response.status) {
+                    return Err::<(String, Value), EnrichmentError>(EnrichmentError::Transport(format!("modrinth project HTTP {}", response.status)));
+                }
+                let value: Value = serde_json::from_slice(&response.body)?;
+                Ok::<(String, Value), EnrichmentError>((project_id, value))
+            }
+        }))
+        .buffer_unordered(self.config.concurrency.max(1))
+        .collect::<Vec<_>>()
+        .await;
+
+        for result in results {
+            match result {
+                Ok((project_id, mut value)) => {
+                    // Best-effort team lookup for an author name.
+                    if let Some(team) = value.get("team").and_then(|v| v.as_str()).map(str::to_string) {
+                        if let Ok(author) = self.modrinth_team_author(&team).await {
+                            if let Some(object) = value.as_object_mut() {
+                                object.insert("mcs_author".to_string(), Value::String(author));
+                            }
+                        }
+                    }
+                    map.insert(project_id, value);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "Modrinth project detail fetch failed");
+                }
+            }
+        }
+        map
+    }
+
+    async fn modrinth_team_author(&self, team_id: &str) -> Result<String, EnrichmentError> {
+        let url = format!(
+            "{}/team/{}/members",
+            self.config.modrinth_base_url.trim_end_matches('/'),
+            team_id
+        );
+        let response = self.api_get(&url, &[], 512 * 1024).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(EnrichmentError::Transport(format!("modrinth team HTTP {}", response.status)));
+        }
+        let value: Value = serde_json::from_slice(&response.body)?;
+        let members = value.as_array().cloned().unwrap_or_default();
+        let pick = members
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("Owner"))
+            .or_else(|| members.first());
+        Ok(pick
+            .and_then(|m| m.get("user"))
+            .and_then(|u| u.get("name").or_else(|| u.get("username")))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    // -- CurseForge ----------------------------------------------------------
+
+    async fn curseforge_lookup(
+        &self,
+        murmur_group: &[(usize, u32)],
+        inputs: &[EnrichInput],
+    ) -> HashMap<usize, LookupResult> {
+        let mut out: HashMap<usize, LookupResult> = HashMap::new();
+        if murmur_group.is_empty() {
+            return out;
+        }
+        let Some(api_key) = self.keys.curseforge_api_key() else {
+            for (idx, _) in murmur_group {
+                out.insert(*idx, LookupResult::failed("curseforge api key missing"));
+            }
+            return out;
+        };
+
+        for chunk in murmur_group.chunks(self.config.max_batch.max(1)) {
+            let fingerprints: Vec<u32> = chunk.iter().map(|(_, fp)| *fp).collect();
+            let url = format!("{}/fingerprints/432", self.config.curseforge_base_url.trim_end_matches('/'));
+            let body = json!({ "fingerprints": fingerprints });
+            let auth = [("x-api-key".to_string(), api_key.clone())];
+            let response = match self.api_post(&url, &auth, &body).await {
+                Ok(response) => response,
+                Err(error) => {
+                    let message = error.to_string();
+                    for (idx, _) in chunk {
+                        out.insert(*idx, LookupResult::failed(message.clone()));
+                    }
+                    continue;
+                }
+            };
+            if !(200..300).contains(&response.status) {
+                let message = format!("curseforge HTTP {}", response.status);
+                for (idx, _) in chunk {
+                    out.insert(*idx, LookupResult::failed(message.clone()));
+                }
+                continue;
+            }
+            let parsed: Value = match serde_json::from_slice(&response.body) {
+                Ok(value) => value,
+                Err(error) => {
+                    let message = format!("curseforge parse: {error}");
+                    for (idx, _) in chunk {
+                        out.insert(*idx, LookupResult::failed(message.clone()));
+                    }
+                    continue;
+                }
+            };
+            let exact = parsed
+                .get("data")
+                .and_then(|d| d.get("exactMatches"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            // Map fingerprint -> file object.
+            let mut by_fp: HashMap<u32, Value> = HashMap::new();
+            for match_entry in exact {
+                let Some(file) = match_entry.get("file") else { continue };
+                let Some(fp) = file
+                    .get("fileFingerprint")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| match_entry.get("id").and_then(|v| v.as_u64()))
+                else {
+                    continue;
+                };
+                by_fp.insert(fp as u32, file.clone());
+            }
+
+            // Collect mod detail requests for entries that pass the collision guard.
+            let mut wanted_mods: Vec<(usize, u64, Value)> = Vec::new();
+            for (idx, fp) in chunk {
+                let Some(file) = by_fp.get(fp) else {
+                    out.insert(*idx, LookupResult::missing());
+                    continue;
+                };
+                // Murmur collision guard: verify the returned file sha1.
+                let local_sha1 = inputs[*idx].hashes.sha1.as_deref().map(str::to_ascii_lowercase);
+                let returned_sha1 = curseforge_file_sha1(file);
+                if let (Some(local), Some(returned)) = (local_sha1.as_deref(), returned_sha1.as_deref()) {
+                    if local != returned {
+                        tracing::warn!(fingerprint = *fp, "CurseForge murmur2 collision; sha1 mismatch discarded");
+                        out.insert(*idx, LookupResult::missing());
+                        continue;
+                    }
+                }
+                let Some(mod_id) = file.get("modId").and_then(|v| v.as_u64()) else {
+                    out.insert(*idx, LookupResult::missing());
+                    continue;
+                };
+                wanted_mods.push((*idx, mod_id, file.clone()));
+            }
+
+            let mod_details = self.curseforge_mods(&wanted_mods, &api_key).await;
+            for (idx, mod_id, file) in wanted_mods {
+                let detail = mod_details.get(&mod_id).cloned();
+                let matched = build_curseforge_match(mod_id, &file, detail.as_ref(), inputs[idx].platform_hint.as_ref());
+                let verified = match (
+                    inputs[idx].hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                    curseforge_file_sha1(&file),
+                ) {
+                    (Some(local), Some(returned)) => Some(local == returned),
+                    _ => None,
+                };
+                let mut matched = matched;
+                matched.verified_sha1 = verified;
+                out.insert(idx, LookupResult { matched: Some(matched), not_found: false, failed: false, error: None });
+            }
+        }
+        out
+    }
+
+    async fn curseforge_mods(
+        &self,
+        wanted: &[(usize, u64, Value)],
+        api_key: &str,
+    ) -> HashMap<u64, Value> {
+        let unique: Vec<u64> = {
+            let mut set: HashSet<u64> = HashSet::new();
+            let mut ordered = Vec::new();
+            for (_, mod_id, _) in wanted {
+                if set.insert(*mod_id) {
+                    ordered.push(*mod_id);
+                }
+            }
+            ordered
+        };
+        let base = self.config.curseforge_base_url.trim_end_matches('/').to_string();
+        let auth = [("x-api-key".to_string(), api_key.to_string())];
+        let mut map = HashMap::new();
+        if unique.len() > 1 {
+            let batch_url = format!("{base}/mods");
+            let body = json!({ "modIds": unique });
+            if let Ok(resp) = self.api_post(&batch_url, &auth, &body).await {
+                if (200..300).contains(&resp.status) {
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
+                        if let Some(items) = parsed.get("data").and_then(|v| v.as_array()) {
+                            for item in items {
+                                if let Some(mid) = item.get("id").and_then(|v| v.as_u64()) {
+                                    map.insert(mid, item.clone());
+                                }
+                            }
+                            if !map.is_empty() {
+                                return map;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let results = futures_util::stream::iter(unique.into_iter().map(|mod_id| {
+            let url = format!("{base}/mods/{mod_id}");
+            let auth = auth.clone();
+            async move {
+                let response = self.api_get(&url, &auth, 1024 * 1024).await?;
+                if !(200..300).contains(&response.status) {
+                    return Err::<(u64, Value), EnrichmentError>(EnrichmentError::Transport(format!("curseforge mod HTTP {}", response.status)));
+                }
+                let value: Value = serde_json::from_slice(&response.body)?;
+                Ok::<(u64, Value), EnrichmentError>((mod_id, value.get("data").cloned().unwrap_or(Value::Null)))
+            }
+        }))
+        .buffer_unordered(self.config.concurrency.max(1))
+        .collect::<Vec<_>>()
+        .await;
+
+        for result in results {
+            match result {
+                Ok((mod_id, data)) => {
+                    map.insert(mod_id, data);
+                }
+                Err(error) => tracing::debug!(%error, "CurseForge mod detail fetch failed"),
+            }
+        }
+        map
+    }
+
+    // -- API request helpers -------------------------------------------------
+
+    async fn api_post(
+        &self,
+        url: &str,
+        extra_headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<HttpResponse, EnrichmentError> {
+        let headers = self.api_headers(extra_headers);
+        self.request_with_retry(|| {
+            let headers = headers.clone();
+            let body = body.clone();
+            async move { self.transport.post_json(url, &headers, &body).await }
+        })
+        .await
+    }
+
+    async fn api_get(
+        &self,
+        url: &str,
+        extra_headers: &[(String, String)],
+        max_bytes: u64,
+    ) -> Result<HttpResponse, EnrichmentError> {
+        let headers = self.api_headers(extra_headers);
+        self.request_with_retry(|| {
+            let headers = headers.clone();
+            async move { self.transport.get(url, &headers, max_bytes).await }
+        })
+        .await
+    }
+
+    fn api_headers(&self, extra: &[(String, String)]) -> Vec<(String, String)> {
+        let mut headers = vec![("user-agent".to_string(), self.config.user_agent.clone())];
+        headers.extend(extra.iter().cloned());
+        headers
+    }
+
+    /// Execute a request, retrying 429/503/timeout with `Retry-After` support.
+    async fn request_with_retry<F, Fut>(&self, mut call: F) -> Result<HttpResponse, EnrichmentError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<HttpResponse, TransportError>>,
+    {
+        let mut attempt = 0u32;
+        loop {
+            let response = tokio::time::timeout(self.config.request_timeout, call())
+                .await.unwrap_or(Err(TransportError::Timeout));
+            match response {
+                Ok(response) if response.status == 429 || response.status == 503 => {
+                    if attempt >= self.config.max_retries {
+                        return Ok(response);
+                    }
+                    let wait = retry_after_ms(&response).unwrap_or_else(|| backoff_ms(attempt));
+                    tokio::time::sleep(Duration::from_millis(wait.min(60_000))).await;
+                    attempt += 1;
+                }
+                Ok(response) => return Ok(response),
+                Err(TransportError::Timeout) if attempt < self.config.max_retries => {
+                    tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
+                    attempt += 1;
+                }
+                // Custom transports may include credentials in error messages.
+                // Public/persisted errors expose only a safe category.
+                Err(error) => return Err(EnrichmentError::Transport(match error {
+                    TransportError::Timeout => "timeout",
+                    TransportError::TooLarge => "response exceeded the size cap",
+                    TransportError::Network(_) => "network request failed",
+                }.into())),
+            }
+        }
+    }
+
+    // -- Icons ---------------------------------------------------------------
+
+    /// Ensure the preferred (then fallback) provider icon is stored locally.
+    ///
+    /// `previous` is the prior cache entry: on a metadata refresh the freshly
+    /// built match carries no icon state, so the previous icon (with its ETag /
+    /// Last-Modified) is carried over when the icon URL is unchanged. That keeps
+    /// expiry revalidation *conditional* instead of re-downloading blindly.
+    async fn ensure_icons(
+        &self,
+        enrichment: &mut Enrichment,
+        force: bool,
+        previous: Option<&CacheEntry>,
+    ) {
+        let now = now_ms();
+        let order: Vec<Provider> = match enrichment.preferred {
+            Some(p) => vec![p, if p == Provider::Modrinth { Provider::CurseForge } else { Provider::Modrinth }],
+            None => vec![Provider::Modrinth, Provider::CurseForge],
+        };
+
+        // Try to (re)fetch an icon for each candidate; stop at the first that
+        // yields a stored asset.
+        for provider in order {
+            let Some(icon_url) = enrichment
+                .match_for(provider)
+                .and_then(|m| m.icon_url.clone())
+            else {
+                continue;
+            };
+            let mut existing = enrichment
+                .match_for(provider)
+                .and_then(|m| m.icon.clone())
+                .or_else(|| previous_icon(previous, provider, &icon_url));
+
+            // Conditional requests require actual valid bytes, not just JSON.
+            if let Some(icon) = existing.as_ref() {
+                let valid = match icon.asset_key.as_deref() {
+                    Some(key) => matches!(self.read_asset(key).await, Ok(Some(_))),
+                    None => false,
+                };
+                if !valid { existing = None; }
+            }
+            if !force {
+                if let Some(icon) = existing.as_ref() {
+                    if icon.is_fresh(now) {
+                        // Still fresh: keep the reference instead of dropping it.
+                        set_match_icon(enrichment, provider, icon.clone());
+                        break;
+                    }
+                }
+            }
+            match self
+                .fetch_icon(&icon_url, existing.as_ref(), force, now)
+                .await
+            {
+                Ok(icon) => {
+                    set_match_icon(enrichment, provider, icon);
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, provider = provider.as_str(), "icon fetch failed");
+                    // Force bypasses freshness, not failure retention.
+                    if let Some(icon) = existing.as_ref() {
+                        set_match_icon(enrichment, provider, icon.clone());
+                        continue;
+                    }
+                    let mut icon = enrichment
+                        .match_for(provider)
+                        .and_then(|m| m.icon.clone())
+                        .unwrap_or_default();
+                    icon.status = IconStatus::Failed;
+                    if icon.source_url.is_none() {
+                        icon.source_url = Some(icon_url);
+                    }
+                    set_match_icon(enrichment, provider, icon);
+                    // Fall through to the other provider / placeholder.
+                }
+            }
+        }
+    }
+
+    /// Download (or revalidate) one icon and store it content-addressed.
+    async fn fetch_icon(
+        &self,
+        icon_url: &str,
+        existing: Option<&IconState>,
+        force: bool,
+        now: u64,
+    ) -> Result<IconState, EnrichmentError> {
+        let policy = AssetPolicy {
+            allowed_hosts: self.config.allowed_asset_hosts.clone(),
+            max_redirects: self.config.max_redirects,
+            max_bytes: self.config.asset_max_bytes,
+        };
+        let mut headers: Vec<(String, String)> =
+            vec![("user-agent".to_string(), self.config.user_agent.clone())];
+        if !force {
+            if let Some(existing) = existing {
+                if existing.asset_key.is_some() {
+                    if let Some(etag) = existing.etag.as_ref() {
+                        headers.push(("if-none-match".to_string(), etag.clone()));
+                    }
+                    if let Some(last_modified) = existing.last_modified.as_ref() {
+                        headers.push(("if-modified-since".to_string(), last_modified.clone()));
+                    }
+                }
+            }
+        }
+
+        let response = self.fetch_bounded(icon_url, &headers, &policy).await?;
+        if response.status == 304 {
+            let mut icon = existing.cloned().ok_or_else(|| EnrichmentError::Asset("304 without a valid local icon".into()))?;
+            icon.status = IconStatus::Revalidated;
+            icon.checked_ms = now;
+            icon.ttl_ms = self.config.asset_ttl_ms();
+            if icon.source_url.is_none() {
+                icon.source_url = Some(icon_url.to_string());
+            }
+            return Ok(icon);
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(EnrichmentError::Asset(format!("icon HTTP {}", response.status)));
+        }
+        let mime = sniff_image_mime(&response.body).ok_or(EnrichmentError::UnsupportedImage)?;
+        let extension = extension_for_mime(mime).ok_or(EnrichmentError::UnsupportedImage)?;
+        let key = {
+            let digest = sha2::Sha256::digest(&response.body);
+            lower_hex(&digest)
+        };
+        self.store_asset(&key, extension, &response.body).await?;
+        let mut icon = IconState::stored(
+            key,
+            mime,
+            response.body.len() as u64,
+            icon_url,
+            now,
+            self.config.asset_ttl_ms(),
+        );
+        icon.etag = response.header("etag").map(str::to_string);
+        icon.last_modified = response.header("last-modified").map(str::to_string);
+        Ok(icon)
+    }
+
+    /// Store caller-supplied embedded jar icon bytes (the "local jar" fallback).
+    pub async fn store_embedded_icon(&self, bytes: &[u8]) -> Result<IconState, EnrichmentError> {
+        if bytes.len() as u64 > self.config.asset_max_bytes {
+            return Err(EnrichmentError::Asset("embedded icon exceeds size cap".into()));
+        }
+        let mime = sniff_image_mime(bytes).ok_or(EnrichmentError::UnsupportedImage)?;
+        let extension = extension_for_mime(mime).ok_or(EnrichmentError::UnsupportedImage)?;
+        let key = lower_hex(&sha2::Sha256::digest(bytes));
+        self.store_asset(&key, extension, bytes).await?;
+        Ok(IconState {
+            asset_key: Some(key),
+            mime: Some(mime.to_string()),
+            bytes: Some(bytes.len() as u64),
+            source_url: None,
+            etag: None,
+            last_modified: None,
+            checked_ms: now_ms(),
+            ttl_ms: self.config.asset_ttl_ms(),
+            status: IconStatus::Downloaded,
+        })
+    }
+
+    /// Fetch a URL with hop-by-hop redirect validation and a DNS SSRF guard.
+    async fn fetch_bounded(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        policy: &AssetPolicy,
+    ) -> Result<HttpResponse, EnrichmentError> {
+        let mut current = validate_asset_url(url, policy)?;
+        for hop in 0..=policy.max_redirects {
+            // Reject hosts that resolve to internal addresses (DNS rebinding).
+            let addresses = self
+                .dns
+                .resolve(&current.host)
+                .await
+                .map_err(|error| EnrichmentError::Asset(format!("dns resolution failed: {error}")))?;
+            if addresses.iter().any(|ip| is_disallowed_ip(*ip)) {
+                return Err(EnrichmentError::Asset(format!(
+                    "host '{}' resolves to a disallowed address",
+                    current.host
+                )));
+            }
+
+            let response = self
+                .transport
+                .get(current.as_str(), headers, policy.max_bytes)
+                .await
+                .map_err(|error| EnrichmentError::Transport(error.to_string()))?;
+
+            // Only real redirects are followed; `304 Not Modified` must reach
+            // the caller so conditional revalidation works.
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                if hop == policy.max_redirects {
+                    return Err(EnrichmentError::Asset("too many redirects".into()));
+                }
+                let location = response
+                    .header("location")
+                    .ok_or_else(|| EnrichmentError::Asset("redirect without Location".into()))?;
+                let next = current
+                    .url
+                    .join(location)
+                    .map_err(|_| EnrichmentError::Asset("invalid redirect target".into()))?;
+                current = validate_asset_url(next.as_str(), policy)?;
+                continue;
+            }
+            return Ok(response);
+        }
+        Err(EnrichmentError::Asset("too many redirects".into()))
+    }
+
+    // -- Asset storage -------------------------------------------------------
+
+    /// Write icon bytes to the content-addressed store (atomic, idempotent).
+    async fn store_asset(&self, key: &str, extension: &str, bytes: &[u8]) -> Result<(), EnrichmentError> {
+        if !is_valid_asset_key(key) {
+            return Err(EnrichmentError::InvalidAssetKey);
+        }
+        let path = self.asset_path_for(key, extension);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            set_dir_permissions(parent);
+        }
+        // Repair poisoned existing paths instead of assuming existence is valid.
+        if std::fs::read(&path).ok().as_deref() == Some(bytes) { return Ok(()); }
+        atomic_write(&path, bytes)?;
+        Ok(())
+    }
+
+    fn asset_path_for(&self, key: &str, extension: &str) -> PathBuf {
+        self.config
+            .assets_dir
+            .join(&key[0..2])
+            .join(format!("{key}.{extension}"))
+    }
+
+    /// Resolve an asset key to an existing on-disk path, trying each supported
+    /// extension. Returns `None` for invalid keys or missing files.
+    pub fn asset_path(&self, key: &str) -> Option<PathBuf> {
+        if !is_valid_asset_key(key) {
+            return None;
+        }
+        let bucket = self.config.assets_dir.join(&key[0..2]);
+        for (extension, _) in ASSET_EXTS {
+            let candidate = bucket.join(format!("{key}.{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Read an asset by key for the `/api/mod-assets/:key` route. The key must
+    /// be exactly 64 lowercase hex characters; any other value is rejected so a
+    /// path can never traverse outside the asset directory.
+    pub async fn read_asset(&self, key: &str) -> Result<Option<AssetBytes>, EnrichmentError> {
+        if !is_valid_asset_key(key) {
+            return Err(EnrichmentError::InvalidAssetKey);
+        }
+        let Some(path) = self.asset_path(key) else {
+            return Ok(None);
+        };
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() || metadata.len() > self.config.asset_max_bytes {
+            return Ok(None);
+        }
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)?.take(self.config.asset_max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > self.config.asset_max_bytes || lower_hex(&sha2::Sha256::digest(&bytes)) != key {
+            return Ok(None);
+        }
+        let mime = sniff_image_mime(&bytes)
+            .ok_or(EnrichmentError::UnsupportedImage)?
+            .to_string();
+        Ok(Some(AssetBytes { key: key.to_string(), bytes, mime }))
+    }
+
+    // -- platform associations + full description ----------------------------
+
+    /// Read the persisted associations for a content hash **without any network
+    /// access**. Returns `None` when the hash was never enriched. This is the
+    /// read-only accessor the scanner core uses to answer `?provider=...`
+    /// requests from durable state.
+    pub async fn cached_links(&self, hashes: &FileHashes) -> Option<CachedLinks> {
+        let key = Self::key_for(hashes)?;
+        let entry = self.cache.get(&key).await?;
+        Some(CachedLinks {
+            preferred: entry.preferred.or_else(|| {
+                choose_preferred(None, entry.modrinth.as_ref(), entry.curseforge.as_ref())
+            }),
+            modrinth: entry.modrinth.as_ref().map(provider_link),
+            curseforge: entry.curseforge.as_ref().map(provider_link),
+        })
+    }
+
+    /// Fetch the full description for `provider`, but only when this exact
+    /// content hash already has a **verified** association with that provider in
+    /// the cache. No URL is accepted; the request always targets the configured
+    /// official API base with the verified project id.
+    pub async fn describe(
+        &self,
+        hashes: &FileHashes,
+        provider: Provider,
+    ) -> Result<ModDescription, EnrichmentError> {
+        let key = Self::key_for(hashes).ok_or(EnrichmentError::NoVerifiedAssociation {
+            provider: provider.as_str(),
+        })?;
+        let entry = self
+            .cache
+            .get(&key)
+            .await
+            .ok_or(EnrichmentError::NoVerifiedAssociation { provider: provider.as_str() })?;
+        let matched = match provider {
+            Provider::Modrinth => entry.modrinth.as_ref(),
+            Provider::CurseForge => entry.curseforge.as_ref(),
+        }
+        .ok_or(EnrichmentError::NoVerifiedAssociation { provider: provider.as_str() })?;
+        let cached_title = matched.title.clone();
+        let project_id = matched.project_id.clone();
+        let mut description = self.fetch_description(provider, &project_id).await?;
+        if description.title.is_none() {
+            description.title = cached_title;
+        }
+        Ok(description)
+    }
+
+    /// Fetch a description from an association the caller already verified by an
+    /// exact-hash match (e.g. the scanner core's own durable row). The id is
+    /// still shape-checked, so it can never escape the fixed official path.
+    pub async fn describe_verified(
+        &self,
+        provider: Provider,
+        project_id: &str,
+    ) -> Result<ModDescription, EnrichmentError> {
+        if !is_safe_provider_id(provider, project_id) {
+            return Err(EnrichmentError::InvalidProviderId { provider: provider.as_str() });
+        }
+        self.fetch_description(provider, project_id).await
+    }
+
+    /// Fetch a full introduction live for a provider/project association already
+    /// verified by the caller. HTTP handlers must select the id from durable
+    /// hash associations, never accept an arbitrary URL/id from the request.
+    /// Not used by enrichment/scans. Rich text is untrusted: the UI must sanitize
+    /// HTML (including Markdown-rendered HTML) before rendering.
+    pub async fn fetch_description(
+        &self,
+        provider: Provider,
+        project_id: &str,
+    ) -> Result<ModDescription, EnrichmentError> {
+        if !is_safe_provider_id(provider, project_id) {
+            return Err(EnrichmentError::InvalidProviderId { provider: provider.as_str() });
+        }
+        let fetched_at = now_ms();
+        match provider {
+            Provider::Modrinth => {
+                // `GET /v2/project/{id}` returns `body` (Markdown) and `title`.
+                let url = format!(
+                    "{}/project/{}",
+                    self.config.modrinth_base_url.trim_end_matches('/'),
+                    project_id
+                );
+                let response = self
+                    .api_get(&url, &[], self.config.description_max_bytes)
+                    .await?;
+                if !(200..300).contains(&response.status) {
+                    return Err(EnrichmentError::Transport(format!(
+                        "modrinth project HTTP {}",
+                        response.status
+                    )));
+                }
+                let value: Value = serde_json::from_slice(&response.body)?;
+                Ok(ModDescription {
+                    provider,
+                    project_id: project_id.to_string(),
+                    format: DescriptionFormat::Markdown,
+                    body: json_str(&value, "body"),
+                    title: json_opt_str(&value, "title"),
+                    fetched_at,
+                })
+            }
+            Provider::CurseForge => {
+                // `GET /v1/mods/{modId}/description` returns `{ "data": "<html>" }`.
+                let mod_id = project_id.parse::<u64>().map_err(|_| {
+                    EnrichmentError::InvalidProviderId { provider: provider.as_str() }
+                })?;
+                let api_key = self
+                    .keys
+                    .curseforge_api_key()
+                    .ok_or(EnrichmentError::MissingApiKey)?;
+                let url = format!(
+                    "{}/mods/{}/description",
+                    self.config.curseforge_base_url.trim_end_matches('/'),
+                    mod_id
+                );
+                let auth = [("x-api-key".to_string(), api_key)];
+                let response = self
+                    .api_get(&url, &auth, self.config.description_max_bytes)
+                    .await?;
+                if !(200..300).contains(&response.status) {
+                    return Err(EnrichmentError::Transport(format!(
+                        "curseforge description HTTP {}",
+                        response.status
+                    )));
+                }
+                let value: Value = serde_json::from_slice(&response.body)?;
+                Ok(ModDescription {
+                    provider,
+                    project_id: project_id.to_string(),
+                    format: DescriptionFormat::Html,
+                    body: json_str(&value, "data"),
+                    title: None,
+                    fetched_at,
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner-core integration
+// ---------------------------------------------------------------------------
+
+/// Map this module's richer result onto the scanner core's single-provider row.
+/// Both matches stay available inside [`Enrichment`]; the core row carries the
+/// preferred one (recorded platform hint, else Modrinth, else CurseForge).
+fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichment {
+    let matched = enrichment
+        .preferred
+        .and_then(|provider| enrichment.match_for(provider))
+        .or(enrichment.modrinth.as_ref())
+        .or(enrichment.curseforge.as_ref());
+    let mut platforms = Vec::new();
+    for m in [enrichment.modrinth.as_ref(), enrichment.curseforge.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        platforms.push(crate::mod_scanner::PlatformAssociation {
+            provider: m.provider.as_str().to_string(),
+            project_id: m.project_id.clone(),
+            file_id: m.file_id.clone(),
+            version_id: m.version_id.clone(),
+            url: m.project_url.clone(),
+        });
+    }
+    let preferred_provider = enrichment
+        .preferred
+        .map(|p| p.as_str().to_string())
+        .or_else(|| matched.map(|m| m.provider.as_str().to_string()));
+    crate::mod_scanner::Enrichment {
+        platforms,
+        preferred_provider,
+        provider: matched.map(|m| m.provider.as_str().to_string()),
+        provider_mod_id: matched.map(|m| m.project_id.clone()),
+        provider_file_id: matched.and_then(|m| m.file_id.clone()),
+        provider_url: matched.and_then(|m| m.project_url.clone()),
+        title: matched.and_then(|m| m.title.clone()),
+        author: matched.and_then(|m| m.author.clone()),
+        summary: matched.and_then(|m| m.summary.clone()),
+        downloads: matched.and_then(|m| m.downloads),
+        categories: matched.map(|m| m.categories.clone()).unwrap_or_default(),
+        updated_ms: matched.and_then(|m| m.updated_ms),
+        checked_ms: Some(enrichment.checked_ms),
+        // The core fills this after it persists the returned icon bytes.
+        icon_asset_key: None,
+        fetch_error: enrichment.fetch_error.clone(),
+    }
+}
+
+#[async_trait]
+impl crate::mod_scanner::ModEnrichment for EnrichmentService {
+    async fn enrich_file(
+        &self,
+        input: crate::mod_scanner::EnrichmentInput,
+    ) -> Result<crate::mod_scanner::EnrichmentOutput, String> {
+        let hashes = FileHashes {
+            sha1: non_empty(input.sha1),
+            sha512: non_empty(input.sha512),
+            murmur2: (input.murmur2 != 0).then_some(input.murmur2),
+        };
+        // Preference follows the installer's recorded provenance hint (exact
+        // hash only); matching itself remains hash-authoritative and both
+        // platforms are still queried.
+        let request = EnrichInput { hashes, platform_hint: input.platform_hint };
+        let (enrichment, icon) = self
+            .enrich_one_with_icon(request, EnrichOptions { force: input.force })
+            .await
+            .map_err(|error| error.to_string())?;
+        let icon = icon.map(|icon| crate::mod_scanner::AssetInput {
+            bytes: icon.bytes,
+            mime: icon.mime,
+            source_url: icon.source_url,
+        });
+        Ok(crate::mod_scanner::EnrichmentOutput {
+            enrichment: to_scanner_enrichment(&enrichment),
+            icon,
+        })
+    }
+
+    async fn enrich_files(
+        &self,
+        inputs: Vec<crate::mod_scanner::EnrichmentInput>,
+    ) -> Vec<Result<crate::mod_scanner::EnrichmentOutput, String>> {
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        let count = inputs.len();
+        let force = inputs.iter().any(|i| i.force);
+        let requests: Vec<EnrichInput> = inputs
+            .into_iter()
+            .map(|input| EnrichInput {
+                hashes: FileHashes {
+                    sha1: non_empty(input.sha1),
+                    sha512: non_empty(input.sha512),
+                    murmur2: (input.murmur2 != 0).then_some(input.murmur2),
+                },
+                platform_hint: input.platform_hint,
+            })
+            .collect();
+        match self.enrich_batch(&requests, EnrichOptions { force }).await {
+            Ok(batch) => {
+                let mut out = Vec::with_capacity(batch.len());
+                for enrichment in batch {
+                    let icon = self
+                        .resolve_icon_bytes(&enrichment)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|icon| crate::mod_scanner::AssetInput {
+                            bytes: icon.bytes,
+                            mime: icon.mime,
+                            source_url: icon.source_url,
+                        });
+                    out.push(Ok(crate::mod_scanner::EnrichmentOutput {
+                        enrichment: to_scanner_enrichment(&enrichment),
+                        icon,
+                    }));
+                }
+                out
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                vec![Err(msg); count]
+            }
+        }
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(value)
+}
+
+/// The previous icon for `provider`, but only when it came from the same icon
+/// URL (an ETag is meaningless against a different resource).
+fn previous_icon(
+    previous: Option<&CacheEntry>,
+    provider: Provider,
+    icon_url: &str,
+) -> Option<IconState> {
+    previous
+        .and_then(|entry| match provider {
+            Provider::Modrinth => entry.modrinth.as_ref(),
+            Provider::CurseForge => entry.curseforge.as_ref(),
+        })
+        .and_then(|matched| matched.icon.clone())
+        .filter(|icon| icon.source_url.as_deref() == Some(icon_url))
+}
+
+fn set_match_icon(enrichment: &mut Enrichment, provider: Provider, icon: IconState) {
+    if let Some(matched) = match provider {
+        Provider::Modrinth => enrichment.modrinth.as_mut(),
+        Provider::CurseForge => enrichment.curseforge.as_mut(),
+    } {
+        matched.icon = Some(icon);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Serve,
+    Fetch,
+}
+
+/// Exactly 64 lowercase hex characters.
+fn is_valid_asset_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Strict shape check for a provider project id before it is interpolated into
+/// a fixed official API path. Rejects empty strings, path separators, `..`,
+/// queries, fragments and whitespace, so an untrusted id can never widen the
+/// request URL.
+fn is_safe_provider_id(provider: Provider, project_id: &str) -> bool {
+    if project_id.is_empty() || project_id.len() > 64 {
+        return false;
+    }
+    match provider {
+        // Modrinth ids/slugs are base62-ish plus `-`/`_`.
+        Provider::Modrinth => project_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        // CurseForge mod ids are plain unsigned integers.
+        Provider::CurseForge => project_id.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+fn provider_link(matched: &ProviderMatch) -> ProviderLink {
+    ProviderLink {
+        provider: matched.provider,
+        project_id: matched.project_id.clone(),
+        version_id: matched.version_id.clone(),
+        file_id: matched.file_id.clone(),
+        project_url: matched.project_url.clone(),
+        title: matched.title.clone(),
+        icon_url: matched.icon_url.clone(),
+    }
+}
+
+fn json_str(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn json_opt_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn build_enrichment(
+    key: String,
+    file: FileHashes,
+    entry: &CacheEntry,
+    from_cache: bool,
+) -> Enrichment {
+    let has_data = entry.has_data();
+    // A transport/HTTP error must never masquerade as fresh data: when the last
+    // attempt failed we keep serving the previous good metadata but mark the
+    // row stale and surface the error, so callers do not present it as current.
+    let stale = has_data && entry.last_status == EnrichStatus::Error;
+    let status = if stale {
+        EnrichStatus::Error
+    } else if has_data {
+        EnrichStatus::Resolved
+    } else {
+        entry.last_status
+    };
+    let fetch_error = if entry.last_status == EnrichStatus::Error {
+        entry.last_error.clone()
+    } else {
+        None
+    };
+    Enrichment {
+        key,
+        file,
+        preferred: entry.preferred.or_else(|| {
+            choose_preferred(None, entry.modrinth.as_ref(), entry.curseforge.as_ref())
+        }),
+        modrinth: entry.modrinth.clone(),
+        curseforge: entry.curseforge.clone(),
+        status,
+        checked_ms: entry.data_checked_ms.max(entry.last_attempt_ms),
+        from_cache,
+        stale,
+        fetch_error,
+    }
+}
+
+/// Choose the preferred provider: a recorded platform hint wins (when that
+/// provider matched), otherwise default to whichever matched (Modrinth first).
+fn choose_preferred(
+    hint: Option<&PlatformHint>,
+    modrinth: Option<&ProviderMatch>,
+    curseforge: Option<&ProviderMatch>,
+) -> Option<Provider> {
+    if let Some(hint) = hint {
+        match hint.provider {
+            Provider::Modrinth if modrinth.is_some() => return Some(Provider::Modrinth),
+            Provider::CurseForge if curseforge.is_some() => return Some(Provider::CurseForge),
+            _ => {}
+        }
+    }
+    if modrinth.is_some() {
+        Some(Provider::Modrinth)
+    } else if curseforge.is_some() {
+        Some(Provider::CurseForge)
+    } else {
+        None
+    }
+}
+
+fn build_modrinth_match(
+    project_id: &str,
+    version: &Value,
+    detail: Option<&Value>,
+    hint: Option<&PlatformHint>,
+) -> ProviderMatch {
+    let version_id = version.get("id").and_then(|v| v.as_str()).map(str::to_string);
+    let version_name = version.get("version_number").and_then(|v| v.as_str()).map(str::to_string);
+    let files = version.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let primary = files
+        .iter()
+        .find(|f| f.get("primary").and_then(|p| p.as_bool()).unwrap_or(false))
+        .or_else(|| files.first());
+    let file_url = primary.and_then(|f| f.get("url")).and_then(|v| v.as_str()).map(str::to_string);
+    let slug = detail
+        .and_then(|d| d.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let project_url = slug
+        .as_ref()
+        .map(|slug| format!("https://modrinth.com/mod/{slug}"))
+        .or_else(|| hint.and_then(|h| h.url.clone()));
+    let updated_ms = detail
+        .and_then(|d| d.get("updated"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339_ms);
+    ProviderMatch {
+        provider: Provider::Modrinth,
+        project_id: project_id.to_string(),
+        project_url,
+        version_id,
+        version_name,
+        file_id: None,
+        file_url,
+        title: detail.and_then(|d| d.get("title")).and_then(|v| v.as_str()).map(str::to_string),
+        author: detail.and_then(|d| d.get("mcs_author")).and_then(|v| v.as_str()).map(str::to_string),
+        summary: detail.and_then(|d| d.get("description")).and_then(|v| v.as_str()).map(str::to_string),
+        downloads: detail.and_then(|d| d.get("downloads")).and_then(|v| v.as_u64()),
+        categories: detail
+            .and_then(|d| d.get("categories"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        updated_ms,
+        icon_url: detail.and_then(|d| d.get("icon_url")).and_then(|v| v.as_str()).map(str::to_string),
+        icon: None,
+        verified_sha1: None,
+    }
+}
+
+fn build_curseforge_match(
+    mod_id: u64,
+    file: &Value,
+    detail: Option<&Value>,
+    hint: Option<&PlatformHint>,
+) -> ProviderMatch {
+    let file_id = file.get("id").and_then(|v| v.as_u64()).map(|v| v.to_string());
+    let file_url = file.get("downloadUrl").and_then(|v| v.as_str()).map(str::to_string);
+    let slug = detail
+        .and_then(|d| d.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let project_url = slug
+        .as_ref()
+        .map(|slug| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}"))
+        .or_else(|| hint.and_then(|h| h.url.clone()));
+    let categories = detail
+        .and_then(|d| d.get("categories"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let author = detail
+        .and_then(|d| d.get("authors"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let updated_ms = detail
+        .and_then(|d| d.get("dateModified"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339_ms);
+    ProviderMatch {
+        provider: Provider::CurseForge,
+        project_id: mod_id.to_string(),
+        project_url,
+        version_id: None,
+        version_name: file.get("displayName").and_then(|v| v.as_str()).map(str::to_string),
+        file_id,
+        file_url,
+        title: detail.and_then(|d| d.get("name")).and_then(|v| v.as_str()).map(str::to_string),
+        author,
+        summary: detail.and_then(|d| d.get("summary")).and_then(|v| v.as_str()).map(str::to_string),
+        downloads: detail.and_then(|d| d.get("downloadCount")).and_then(|v| v.as_u64()),
+        categories,
+        updated_ms,
+        icon_url: detail
+            .and_then(|d| d.get("logo"))
+            .and_then(|l| l.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        icon: None,
+        verified_sha1: None,
+    }
+}
+
+/// Extract the `sha1` (algo 1) value from a CurseForge file object.
+fn curseforge_file_sha1(file: &Value) -> Option<String> {
+    file.get("hashes")?
+        .as_array()?
+        .iter()
+        .find(|h| h.get("algo").and_then(|a| a.as_u64()) == Some(1))
+        .and_then(|h| h.get("value"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    // Minimal RFC3339 (UTC) parser: `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`.
+    // Providers only ever emit this shape; anything else yields `None`.
+    let bytes = raw.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<i64> {
+        std::str::from_utf8(bytes.get(range)?).ok()?.parse::<i64>().ok()
+    };
+    let year = number(0..4)?;
+    let month = number(5..7)?;
+    let day = number(8..10)?;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    (secs >= 0).then_some(secs as u64 * 1000)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn backoff_ms(attempt: u32) -> u64 {
+    500u64.saturating_mul(1u64 << attempt.min(6))
+}
+
+/// Parse `Retry-After` (delta-seconds; HTTP-date is treated as absent).
+fn retry_after_ms(response: &HttpResponse) -> Option<u64> {
+    let value = response.header("retry-after")?.trim();
+    value.parse::<u64>().ok().map(|secs| secs.saturating_mul(1000))
+}
+
+// ---------------------------------------------------------------------------
+// CurseForge fingerprint (MurmurHash2, 32-bit, seed 1) — mirrors api_mods.
+// ---------------------------------------------------------------------------
+
+fn curseforge_fingerprint(bytes: &[u8]) -> u32 {
+    let start = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    let filtered: Vec<u8> = bytes[start..]
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, 0x09 | 0x0A | 0x0D | 0x20))
+        .collect();
+    murmur2_32(&filtered)
+}
+
+fn murmur2_32(data: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    const R: u32 = 24;
+    const SEED: u32 = 1;
+    let len = data.len();
+    let mut hash: u32 = SEED ^ (len as u32);
+    let mut index = 0;
+    while index + 4 <= len {
+        let mut k = u32::from_le_bytes([
+            data[index],
+            data[index + 1],
+            data[index + 2],
+            data[index + 3],
+        ]);
+        k = k.wrapping_mul(M);
+        k ^= k >> R;
+        k = k.wrapping_mul(M);
+        hash = hash.wrapping_mul(M);
+        hash ^= k;
+        index += 4;
+    }
+    let remainder = len - index;
+    if remainder == 3 {
+        hash ^= (data[index + 2] as u32) << 16;
+    }
+    if remainder >= 2 {
+        hash ^= (data[index + 1] as u32) << 8;
+    }
+    if remainder >= 1 {
+        hash ^= data[index] as u32;
+        hash = hash.wrapping_mul(M);
+    }
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(M);
+    hash ^= hash >> 15;
+    hash
+}
+
+// ---------------------------------------------------------------------------
+// Tests (all HTTP is mocked; no production network is touched)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex as StdMutex;
+
+    // -- mock transport ------------------------------------------------------
+
+    #[derive(Clone)]
+    struct MockRule {
+        method: HttpMethod,
+        url_contains: String,
+        response: HttpResponse,
+    }
+
+    #[derive(Default)]
+    struct MockTransport {
+        rules: StdMutex<Vec<MockRule>>,
+        calls: StdMutex<Vec<MockCall>>,
+        queue: StdMutex<VecDeque<HttpResponse>>,
+    }
+
+    struct MockCall {
+        url: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl MockTransport {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn rule(&self, method: HttpMethod, url_contains: &str, response: HttpResponse) {
+            self.rules.lock().unwrap().push(MockRule {
+                method,
+                url_contains: url_contains.to_string(),
+                response,
+            });
+        }
+
+        fn clear(&self) {
+            self.rules.lock().unwrap().clear();
+            self.calls.lock().unwrap().clear();
+            self.queue.lock().unwrap().clear();
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+
+        fn last_url(&self) -> Option<String> {
+            self.calls.lock().unwrap().last().map(|call| call.url.clone())
+        }
+
+        fn last_headers(&self) -> Vec<(String, String)> {
+            self.calls
+                .lock()
+                .unwrap()
+                .last()
+                .map(|call| call.headers.clone())
+                .unwrap_or_default()
+        }
+
+        fn sent_header(&self, name: &str) -> bool {
+            self.last_headers()
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(name))
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for MockTransport {
+        async fn post_json(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            _body: &Value,
+        ) -> Result<HttpResponse, TransportError> {
+            self.calls.lock().unwrap().push(MockCall {
+                url: url.to_string(),
+                headers: headers.to_vec(),
+            });
+            if let Some(queued) = self.queue.lock().unwrap().pop_front() {
+                return Ok(queued);
+            }
+            let rules = self.rules.lock().unwrap();
+            for rule in rules.iter() {
+                if rule.method == HttpMethod::Post && url.contains(&rule.url_contains) {
+                    return Ok(rule.response.clone());
+                }
+            }
+            Ok(status_response(404))
+        }
+
+        async fn get(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            _max_bytes: u64,
+        ) -> Result<HttpResponse, TransportError> {
+            self.calls.lock().unwrap().push(MockCall {
+                url: url.to_string(),
+                headers: headers.to_vec(),
+            });
+            if let Some(queued) = self.queue.lock().unwrap().pop_front() {
+                return Ok(queued);
+            }
+            let rules = self.rules.lock().unwrap();
+            for rule in rules.iter() {
+                if rule.method == HttpMethod::Get && url.contains(&rule.url_contains) {
+                    return Ok(rule.response.clone());
+                }
+            }
+            Ok(status_response(404))
+        }
+    }
+
+    fn status_response(status: u16) -> HttpResponse {
+        HttpResponse { status, headers: Vec::new(), body: Vec::new() }
+    }
+
+    fn json_response(status: u16, value: Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: serde_json::to_vec(&value).unwrap(),
+        }
+    }
+
+    fn image_response(mime: &str, bytes: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".to_string(), mime.to_string()),
+                ("etag".to_string(), "\"abc\"".to_string()),
+                ("last-modified".to_string(), "Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            ],
+            body: bytes.to_vec(),
+        }
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(b"fake-png-body");
+        bytes
+    }
+
+    #[derive(Clone)]
+    struct StaticApiKey(Option<String>);
+    impl ApiKeyProvider for StaticApiKey {
+        fn curseforge_api_key(&self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+
+    struct StaticDns(Vec<IpAddr>);
+    #[async_trait]
+    impl DnsResolver for StaticDns {
+        async fn resolve(&self, _host: &str) -> Result<Vec<IpAddr>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn public_dns() -> Arc<dyn DnsResolver> {
+        Arc::new(StaticDns(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]))
+    }
+
+    // -- fixtures ------------------------------------------------------------
+
+    fn input(bytes: &[u8]) -> EnrichInput {
+        let hashes = FileHashes::from_bytes(bytes);
+        EnrichInput { hashes, platform_hint: None }
+    }
+
+    fn modrinth_hash_response(hash: &str, project: &str, file_sha1: &str) -> HttpResponse {
+        json_response(200, json!({
+            hash: {
+                "id": "ver-1",
+                "project_id": project,
+                "version_number": "1.2.3",
+                "date_published": "2024-01-02T03:04:05Z",
+                "files": [{
+                    "hashes": { "sha1": file_sha1, "sha512": hash },
+                    "url": "https://cdn.modrinth.com/data/x/ver-1/file.jar",
+                    "filename": "file.jar",
+                    "primary": true
+                }]
+            }
+        }))
+    }
+
+    fn modrinth_project_response(project: &str, icon: &str) -> HttpResponse {
+        json_response(200, json!({
+            "id": project,
+            "slug": "my-mod",
+            "title": "My Mod",
+            "description": "A test mod",
+            "downloads": 1234,
+            "categories": ["technology"],
+            "updated": "2024-05-06T07:08:09Z",
+            "icon_url": icon,
+            "team": "team-1"
+        }))
+    }
+
+    fn curseforge_fp_response(fp: u32, mod_id: u64, file_id: u64, file_sha1: &str) -> HttpResponse {
+        json_response(200, json!({
+            "data": {
+                "exactMatches": [{
+                    "id": fp,
+                    "file": {
+                        "id": file_id,
+                        "modId": mod_id,
+                        "displayName": "CF Mod 1.0",
+                        "fileName": "cf.jar",
+                        "downloadUrl": "https://media.forgecdn.net/files/1/cf.jar",
+                        "fileLength": 100,
+                        "hashes": [{ "value": file_sha1, "algo": 1 }]
+                    }
+                }]
+            }
+        }))
+    }
+
+    fn curseforge_mod_response(mod_id: u64, icon: &str) -> HttpResponse {
+        json_response(200, json!({
+            "data": {
+                "id": mod_id,
+                "name": "CF Mod",
+                "slug": "cf-mod",
+                "summary": "curseforge test mod",
+                "downloadCount": 42,
+                "categories": [{ "id": 1, "name": "Technology" }],
+                "logo": { "url": icon },
+                "authors": [{ "name": "CF Author" }],
+                "dateModified": "2024-06-07T08:09:10Z"
+            }
+        }))
+    }
+
+    fn config(tmp: &Path) -> EnrichmentConfig {
+        let mut config = EnrichmentConfig::new(tmp);
+        // Keep tests fast and deterministic.
+        config.error_backoff_secs = 0;
+        config.max_retries = 0;
+        config
+    }
+
+    fn service(config: EnrichmentConfig, transport: Arc<MockTransport>) -> EnrichmentService {
+        EnrichmentService::new(config)
+            .unwrap()
+            .with_transport(transport)
+            .with_dns(public_dns())
+            .with_api_keys(Arc::new(StaticApiKey(Some("test-key".to_string()))))
+    }
+
+    // -- tests ---------------------------------------------------------------
+
+    #[test]
+    fn image_magic_validation_accepts_only_supported_formats() {
+        assert_eq!(sniff_image_mime(&png()), Some("image/png"));
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(b"WEBP");
+        assert_eq!(sniff_image_mime(&webp), Some("image/webp"));
+        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
+
+        assert_eq!(sniff_image_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"), None);
+        assert_eq!(sniff_image_mime(b"<!doctype html><html></html>"), None);
+        assert_eq!(sniff_image_mime(b"{\"json\":true}"), None);
+        assert_eq!(sniff_image_mime(b""), None);
+    }
+
+    #[test]
+    fn asset_key_must_be_exact_sha256() {
+        assert!(is_valid_asset_key(&"a".repeat(64)));
+        assert!(!is_valid_asset_key(""));
+        assert!(!is_valid_asset_key(&"A".repeat(64)));
+        assert!(!is_valid_asset_key(&"a".repeat(63)));
+        assert!(!is_valid_asset_key(&"a".repeat(65)));
+        assert!(!is_valid_asset_key("../etc/passwd"));
+        assert!(!is_valid_asset_key("deadbeef/../../etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn path_traversal_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service(config(tmp.path()), Arc::new(MockTransport::new()));
+        for key in ["../etc/passwd", "..%2f..", "a/b", "", &"a".repeat(64).to_uppercase()] {
+            assert!(svc.read_asset(key).await.is_err(), "key {key:?} must be rejected");
+            assert!(svc.asset_path(key).is_none(), "key {key:?} must not resolve");
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_icon_is_validated_and_content_addressed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service(config(tmp.path()), Arc::new(MockTransport::new()));
+        let icon = svc.store_embedded_icon(&png()).await.unwrap();
+        let key = icon.asset_key.clone().unwrap();
+        assert_eq!(key, lower_hex(&sha2::Sha256::digest(&png())));
+        // Idempotent: storing the same bytes twice is fine.
+        let again = svc.store_embedded_icon(&png()).await.unwrap();
+        assert_eq!(again.asset_key, Some(key.clone()));
+
+        let read = svc.read_asset(&key).await.unwrap().unwrap();
+        assert_eq!(read.mime, "image/png");
+        assert_eq!(read.bytes, png());
+
+        // SVG is rejected outright.
+        assert!(svc.store_embedded_icon(b"<svg/>").await.is_err());
+    }
+
+    #[test]
+    fn asset_url_policy_blocks_ssrf_shapes() {
+        let policy = AssetPolicy {
+            allowed_hosts: DEFAULT_ASSET_HOSTS.iter().map(|h| h.to_string()).collect(),
+            max_redirects: 3,
+            max_bytes: 1024,
+        };
+        assert!(validate_asset_url("https://cdn.modrinth.com/data/x/icon.png", &policy).is_ok());
+        assert!(validate_asset_url("http://cdn.modrinth.com/x.png", &policy).is_err());
+        assert!(validate_asset_url("https://evil.example.com/x.png", &policy).is_err());
+        assert!(validate_asset_url("https://user:pass@cdn.modrinth.com/x.png", &policy).is_err());
+        assert!(validate_asset_url("https://cdn.modrinth.com:8443/x.png", &policy).is_err());
+        assert!(validate_asset_url("https://cdn.modrinth.com/x.png#frag", &policy).is_err());
+        assert!(validate_asset_url("https://127.0.0.1/x.png", &policy).is_err());
+    }
+
+    #[test]
+    fn disallowed_ip_ranges() {
+        for ip in ["127.0.0.1", "10.0.0.1", "172.16.5.5", "192.168.1.1", "169.254.1.1", "0.0.0.0", "100.64.0.1", "::1", "fc00::1", "fe80::1"] {
+            assert!(is_disallowed_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+        for ip in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+            assert!(!is_disallowed_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_host_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(
+            HttpMethod::Get,
+            "cdn.modrinth.com",
+            HttpResponse {
+                status: 302,
+                headers: vec![("location".to_string(), "https://media.forgecdn.net/grab.png".to_string())],
+                body: Vec::new(),
+            },
+        );
+        let dns = Arc::new(StaticDns(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+        let svc = EnrichmentService::new(config(tmp.path()))
+            .unwrap()
+            .with_transport(transport)
+            .with_dns(dns);
+        let policy = AssetPolicy { allowed_hosts: DEFAULT_ASSET_HOSTS.iter().map(|h| h.to_string()).collect(), max_redirects: 3, max_bytes: 1024 };
+        let error = svc
+            .fetch_bounded("https://cdn.modrinth.com/x.png", &[], &policy)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("disallowed"));
+    }
+
+    #[tokio::test]
+    async fn exact_hash_enrichment_resolves_and_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"a-jar";
+        let input = input(bytes);
+        let sha512 = input.hashes.sha512.clone().unwrap();
+        let sha1 = input.hashes.sha1.clone().unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(
+            HttpMethod::Post,
+            "/version_files",
+            modrinth_hash_response(&sha512, "proj-1", &sha1),
+        );
+        transport.rule(
+            HttpMethod::Get,
+            "/project/proj-1",
+            modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"),
+        );
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(
+            HttpMethod::Post,
+            "/fingerprints/432",
+            curseforge_fp_response(input.hashes.murmur2.unwrap(), 42, 99, &sha1),
+        );
+        transport.rule(HttpMethod::Get, "/mods/42", curseforge_mod_response(42, "https://media.forgecdn.net/avatars/42.png"));
+        transport.rule(HttpMethod::Get, "/icon.png", image_response("image/png", &png()));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let first = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert_eq!(first.status, EnrichStatus::Resolved);
+        assert!(!first.from_cache);
+        assert_eq!(first.modrinth.as_ref().unwrap().title.as_deref(), Some("My Mod"));
+        assert_eq!(first.curseforge.as_ref().unwrap().title.as_deref(), Some("CF Mod"));
+        assert_eq!(first.preferred, Some(Provider::Modrinth));
+        assert!(first.modrinth.as_ref().unwrap().icon.as_ref().unwrap().asset_key.is_some());
+
+        let calls_after_first = transport.call_count();
+
+        // Same file, no force: served entirely from cache, no new requests.
+        let second = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.status, EnrichStatus::Resolved);
+        assert_eq!(transport.call_count(), calls_after_first, "cached enrich must not fetch");
+    }
+
+    #[tokio::test]
+    async fn force_bypasses_ttl_and_conditional_icon_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"force-jar";
+        let input = input(bytes);
+        let sha512 = input.hashes.sha512.clone().unwrap();
+        let sha1 = input.hashes.sha1.clone().unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", status_response(200)); // empty match
+        transport.rule(HttpMethod::Get, "/icon.png", image_response("image/png", &png()));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let _ = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        let calls_after_first = transport.call_count();
+
+        let forced = svc.enrich_one(input.clone(), EnrichOptions { force: true }).await.unwrap();
+        assert!(!forced.from_cache);
+        assert!(transport.call_count() > calls_after_first, "force must re-query upstream");
+    }
+
+    #[tokio::test]
+    async fn negative_notfound_uses_short_ttl_without_refetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"unknown-jar";
+        let input = input(bytes);
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", json_response(200, json!({ "data": { "exactMatches": [] } })));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let first = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert_eq!(first.status, EnrichStatus::NotFound);
+        let calls = transport.call_count();
+
+        let second = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert_eq!(second.status, EnrichStatus::NotFound);
+        assert!(second.from_cache);
+        assert_eq!(transport.call_count(), calls, "negative cache must not refetch within TTL");
+    }
+
+    #[tokio::test]
+    async fn failed_refetch_preserves_previous_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"preserve-jar";
+        let input = input(bytes);
+        let sha512 = input.hashes.sha512.clone().unwrap();
+        let sha1 = input.hashes.sha1.clone().unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", status_response(200));
+        transport.rule(HttpMethod::Get, "/icon.png", image_response("image/png", &png()));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let first = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert!(first.modrinth.is_some());
+
+        // Now every upstream call fails.
+        transport.clear();
+        transport.rule(HttpMethod::Post, "/version_files", status_response(500));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", status_response(500));
+        transport.rule(HttpMethod::Get, "/icon.png", status_response(500));
+
+        let forced = svc.enrich_one(input.clone(), EnrichOptions { force: true }).await.unwrap();
+        assert_eq!(forced.status, EnrichStatus::Error);
+        assert!(forced.stale);
+        assert_eq!(forced.modrinth.as_ref().unwrap().title.as_deref(), Some("My Mod"), "old metadata preserved");
+        assert!(forced.fetch_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn curseforge_murmur_collision_is_discarded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"collision-jar";
+        let input = input(bytes);
+        let local_sha1 = input.hashes.sha1.clone().unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        // CF returns a fingerprint match whose sha1 does NOT match the local file.
+        transport.rule(
+            HttpMethod::Post,
+            "/fingerprints/432",
+            curseforge_fp_response(input.hashes.murmur2.unwrap(), 42, 99, &"f".repeat(40)),
+        );
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let result = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert!(result.curseforge.is_none(), "collision must not surface as a match");
+        assert_eq!(result.status, EnrichStatus::NotFound);
+        assert_ne!(local_sha1, "f".repeat(40));
+    }
+
+    #[tokio::test]
+    async fn platform_hint_selects_preferred_provider_and_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"hinted-jar";
+        let mut input = input(bytes);
+        let sha512 = input.hashes.sha512.clone().unwrap();
+        let sha1 = input.hashes.sha1.clone().unwrap();
+        let fp = input.hashes.murmur2.unwrap();
+        input.platform_hint = Some(PlatformHint {
+            provider: Provider::CurseForge,
+            project_id: Some("42".to_string()),
+            version_id: None,
+            file_id: Some("99".to_string()),
+            url: None,
+        });
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", curseforge_fp_response(fp, 42, 99, &sha1));
+        transport.rule(HttpMethod::Get, "/mods/42", curseforge_mod_response(42, "https://media.forgecdn.net/avatars/42.png"));
+        transport.rule(HttpMethod::Get, "media.forgecdn.net", image_response("image/png", &png()));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let result = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert_eq!(result.preferred, Some(Provider::CurseForge));
+        // Both matches are preserved.
+        assert!(result.modrinth.is_some());
+        assert!(result.curseforge.is_some());
+
+        let resolution = resolve_icon(&result, None);
+        assert_eq!(resolution.source, IconSource::Provider(Provider::CurseForge));
+    }
+
+    #[tokio::test]
+    async fn embedded_icon_used_when_no_provider_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut enrichment = Enrichment::default();
+        enrichment.modrinth = Some(ProviderMatch { provider: Provider::Modrinth, project_id: "p".into(), ..Default::default() });
+        enrichment.preferred = Some(Provider::Modrinth);
+        let placeholder = resolve_icon(&enrichment, None);
+        assert_eq!(placeholder.source, IconSource::Placeholder);
+
+        let svc = service(config(tmp.path()), Arc::new(MockTransport::new()));
+        let embedded = svc.store_embedded_icon(&png()).await.unwrap();
+        let resolution = resolve_icon(&enrichment, Some(&embedded));
+        assert_eq!(resolution.source, IconSource::Embedded);
+        assert!(resolution.asset_key.is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_icon_is_revalidated_with_304() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"revalidate-jar";
+        let input = input(bytes);
+        let sha512 = input.hashes.sha512.clone().unwrap();
+        let sha1 = input.hashes.sha1.clone().unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", status_response(200));
+        transport.rule(HttpMethod::Get, "/icon.png", image_response("image/png", &png()));
+
+        let mut cfg = config(tmp.path());
+        // Both metadata and icon TTLs are zero, so the second pass refetches the
+        // metadata and issues a *conditional* icon request (not a blind 304 for
+        // a request that was never made).
+        cfg.ttl_days = 0;
+        cfg.asset_ttl_days = 0;
+        let svc = service(cfg, transport.clone());
+        let first = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert_eq!(first.modrinth.as_ref().unwrap().icon.as_ref().unwrap().status, IconStatus::Downloaded);
+
+        transport.clear();
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", status_response(200));
+        transport.rule(HttpMethod::Get, "/icon.png", status_response(304));
+
+        let second = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
+        assert!(transport.sent_header("if-none-match"), "expired icon revalidation must be conditional");
+        assert!(transport.last_url().unwrap().contains("/icon.png"));
+        let icon = second.modrinth.as_ref().unwrap().icon.as_ref().unwrap();
+        assert_eq!(icon.status, IconStatus::Revalidated);
+        assert_eq!(second.status, EnrichStatus::Resolved);
+        assert!(icon.asset_key.is_some());
+        assert!(svc.read_asset(icon.asset_key.as_deref().unwrap()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn disabled_service_skips_without_io() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        let mut cfg = config(tmp.path());
+        cfg.enabled = false;
+        let svc = service(cfg, transport.clone());
+        let result = svc.enrich_one(input(b"x"), EnrichOptions::default()).await.unwrap();
+        assert_eq!(result.status, EnrichStatus::Skipped);
+        assert_eq!(transport.call_count(), 0);
+    }
+
+    // -- scanner-core adapter ------------------------------------------------
+
+    #[tokio::test]
+    async fn scanner_adapter_maps_provider_and_returns_validated_icon_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"adapter-jar";
+        let hashes = FileHashes::from_bytes(bytes);
+        let sha512 = hashes.sha512.clone().unwrap();
+        let sha1 = hashes.sha1.clone().unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", status_response(200));
+        transport.rule(HttpMethod::Get, "/icon.png", image_response("image/png", &png()));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let input = crate::mod_scanner::EnrichmentInput {
+            file: "adapter.jar".into(),
+            sha1,
+            sha512,
+            murmur2: hashes.murmur2.unwrap(),
+            preferred_name: Some("Adapter Mod".into()),
+            mod_id_hint: Some("adapter".into()),
+            version_hint: Some("1.0".into()),
+            force: false,
+            platform_hint: None,
+        };
+        let output =
+            crate::mod_scanner::ModEnrichment::enrich_file(&svc, input).await.unwrap();
+        assert_eq!(output.enrichment.provider.as_deref(), Some("modrinth"));
+        assert_eq!(output.enrichment.provider_mod_id.as_deref(), Some("proj-1"));
+        assert_eq!(output.enrichment.title.as_deref(), Some("My Mod"));
+        assert_eq!(output.enrichment.downloads, Some(1234));
+        assert!(output.enrichment.icon_asset_key.is_none(), "core owns the asset key");
+
+        let icon = output.icon.expect("validated icon bytes are returned to the core");
+        assert_eq!(icon.mime, "image/png");
+        assert_eq!(icon.bytes, png());
+        assert_eq!(sniff_image_mime(&icon.bytes), Some("image/png"));
+        assert!(icon.source_url.is_some());
+    }
+
+    #[tokio::test]
+    async fn scanner_adapter_reports_notfound_without_an_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hashes = FileHashes::from_bytes(b"unknown-adapter-jar");
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        transport.rule(
+            HttpMethod::Post,
+            "/fingerprints/432",
+            json_response(200, json!({ "data": { "exactMatches": [] } })),
+        );
+        let svc = service(config(tmp.path()), transport.clone());
+        let input = crate::mod_scanner::EnrichmentInput {
+            file: "unknown.jar".into(),
+            sha1: hashes.sha1.clone().unwrap(),
+            sha512: hashes.sha512.clone().unwrap(),
+            murmur2: hashes.murmur2.unwrap(),
+            preferred_name: None,
+            mod_id_hint: None,
+            version_hint: None,
+            force: false,
+            platform_hint: None,
+        };
+        let output =
+            crate::mod_scanner::ModEnrichment::enrich_file(&svc, input).await.unwrap();
+        assert!(output.enrichment.provider.is_none());
+        assert!(output.icon.is_none());
+        assert!(output.enrichment.fetch_error.is_none(), "honest miss is not an error");
+    }
+
+    #[tokio::test]
+    async fn scanner_adapter_honours_platform_hint_preference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"hinted-adapter-jar";
+        let hashes = FileHashes::from_bytes(bytes);
+        let sha512 = hashes.sha512.clone().unwrap();
+        let sha1 = hashes.sha1.clone().unwrap();
+        let fp = hashes.murmur2.unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(&sha512, "proj-1", &sha1));
+        transport.rule(HttpMethod::Get, "/project/proj-1", modrinth_project_response("proj-1", "https://cdn.modrinth.com/data/proj-1/icon.png"));
+        transport.rule(HttpMethod::Get, "/team/team-1/members", status_response(404));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", curseforge_fp_response(fp, 42, 99, &sha1));
+        transport.rule(HttpMethod::Get, "/mods/42", curseforge_mod_response(42, "https://media.forgecdn.net/avatars/42.png"));
+        transport.rule(HttpMethod::Get, "media.forgecdn.net", image_response("image/png", &png()));
+
+        let svc = service(config(tmp.path()), transport.clone());
+        let input = crate::mod_scanner::EnrichmentInput {
+            file: "hinted.jar".into(),
+            sha1,
+            sha512,
+            murmur2: fp,
+            preferred_name: None,
+            mod_id_hint: None,
+            version_hint: None,
+            force: false,
+            platform_hint: Some(PlatformHint {
+                provider: Provider::CurseForge,
+                project_id: Some("42".into()),
+                version_id: None,
+                file_id: Some("99".into()),
+                url: None,
+            }),
+        };
+        let output =
+            crate::mod_scanner::ModEnrichment::enrich_file(&svc, input).await.unwrap();
+        assert_eq!(output.enrichment.provider.as_deref(), Some("curseforge"), "hint wins preference while matching stays hash-based");
+        assert_eq!(output.enrichment.provider_mod_id.as_deref(), Some("42"));
+        let icon = output.icon.expect("curseforge icon returned");
+        assert_eq!(icon.mime, "image/png");
+        assert!(icon.source_url.as_deref().unwrap_or_default().contains("forgecdn"));
+    }
+
+    #[test]
+    fn platform_hint_from_record_maps_only_known_providers() {
+        let hint = PlatformHint::from_record("CurseForge", Some("42"), None, Some("99"), None).unwrap();
+        assert_eq!(hint.provider, Provider::CurseForge);
+        assert_eq!(hint.project_id.as_deref(), Some("42"));
+        assert_eq!(hint.file_id.as_deref(), Some("99"));
+        assert_eq!(hint.version_id, None);
+        assert!(PlatformHint::from_record("github", Some("1"), None, None, None).is_none());
+        assert!(PlatformHint::from_record("", None, None, None, None).is_none());
+        // Empty ids are dropped rather than stored as empty strings.
+        let hint = PlatformHint::from_record("modrinth", Some("  "), None, None, None).unwrap();
+        assert_eq!(hint.project_id, None);
+    }
+
+    #[test]
+    fn cache_key_prefers_sha512_then_sha1_then_murmur() {
+        let h = FileHashes { sha1: Some("aa".into()), sha512: Some("BB".into()), murmur2: Some(7) };
+        assert_eq!(h.cache_key().unwrap(), "sha512:bb");
+        let h = FileHashes { sha1: Some("AA".into()), sha512: None, murmur2: Some(7) };
+        assert_eq!(h.cache_key().unwrap(), "sha1:aa");
+        let h = FileHashes { sha1: None, sha512: None, murmur2: Some(7) };
+        assert_eq!(h.cache_key().unwrap(), "murmur2:7");
+    }
+
+    #[test]
+    fn hashes_from_bytes_matches_known_values() {
+        // sha1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+        let h = FileHashes::from_bytes(b"abc");
+        assert_eq!(h.sha1.as_deref(), Some("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    }
+}

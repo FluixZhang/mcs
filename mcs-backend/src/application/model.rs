@@ -16,6 +16,55 @@ pub mod event_kind {
     pub const ROLLBACK: &str = "rollback";
     pub const BRIDGE_INSTALL: &str = "bridge_install";
     pub const BRIDGE_UNINSTALL: &str = "bridge_uninstall";
+    /// A full/incremental/single-file mod scan finished (or failed). Its
+    /// `log_id` is a scan id read back through the mod-scan log endpoint.
+    pub const MOD_SCAN: &str = "mod_scan";
+    /// A single-mod refresh finished (or failed). Same log linkage as
+    /// [`MOD_SCAN`], but the kind distinguishes the trigger for the UI.
+    pub const MOD_REFRESH: &str = "mod_refresh";
+}
+
+/// Namespaces a durable [`InstanceEvent::log_id`] can point at, so a client
+/// never has to guess which endpoint serves the linked log.
+///
+/// Run logs and scan logs are stored in different trees and validated by
+/// different rules; without this an event's `log_id` would be ambiguous.
+pub mod log_kind {
+    /// `<instance>/logs/runs/<log_id>.log` — a supervised MC process run log,
+    /// served by `GET /api/instances/:id/logs/:log_id`.
+    pub const RUN: &str = "run";
+    /// `<instance>/.mcs/scan-logs/<scan_id>.log` — a mod scan/refresh log,
+    /// served by `GET /api/instances/:id/mod-scans/:scan_id/log`.
+    pub const SCAN: &str = "scan";
+}
+
+/// Internal per-instance metadata directory (shared convention with the mods
+/// API) that scopes durable scanner logs away from the MC process log tree.
+pub const SCAN_LOG_DIR: &str = ".mcs";
+/// Subdirectory of [`SCAN_LOG_DIR`] holding one file per scan/refresh run.
+pub const SCAN_LOG_SUBDIR: &str = "scan-logs";
+/// Hard byte ceiling for one scan log; appends stop at the cap, never grow an
+/// unbounded file even if a caller keeps appending.
+pub const SCAN_LOG_LIMIT: u64 = 4 * 1024 * 1024;
+/// Maximum number of scan logs retained per instance (newest by scan id win).
+pub const SCAN_LOG_RETENTION: usize = 50;
+
+/// Whether `id` is a scanner-assigned `<prefix>-<digits>-<digits>` log id
+/// (`scan-…` / `refresh-…`). No path byte is accepted, so an id can never
+/// escape `.mcs/scan-logs/`.
+pub fn valid_scan_log_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    let Some(prefix) = parts.next() else { return false; };
+    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return false;
+    }
+    let (Some(started), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !started.is_empty()
+        && started.bytes().all(|byte| byte.is_ascii_digit())
+        && !counter.is_empty()
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

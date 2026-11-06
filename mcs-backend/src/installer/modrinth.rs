@@ -8,7 +8,7 @@ use crate::installer::types::*;
 use crate::jvm::manager::JvmManager;
 use crate::modpack::{ModLoaderType, ModpackProvider};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -210,6 +210,10 @@ impl ModrinthPipeline {
         let completed_counter = Arc::new(AtomicUsize::new(0));
         let mut download_tasks = Vec::new();
         let mut warnings = Vec::new();
+        // Per-file provenance is collected only for files the installer actually
+        // fetched; overrides land in `mods/` without a download and are never
+        // attributed to the pack.
+        let mut provider_hints = crate::installer::staging::ProviderHintCollector::new();
 
         for file_entry in server_files {
             let sem = semaphore.clone();
@@ -221,6 +225,14 @@ impl ModrinthPipeline {
             let sha1 = file_entry.hashes.get("sha1").cloned();
             let dl_url = file_entry.downloads.first().cloned();
             let file_name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| file_entry.path.clone());
+            // Provenance + declared hashes for the hint; only used for a verified download.
+            let rel_path = file_entry.path.clone();
+            let provider_ref = modrinth_file_ref_from_downloads(&file_entry.downloads);
+            let declared: BTreeMap<String, String> = file_entry
+                .hashes
+                .iter()
+                .map(|(kind, value)| (kind.to_ascii_lowercase(), value.trim().to_ascii_lowercase()))
+                .collect();
 
             if let Some(url) = dl_url {
                 // Archive-supplied download URLs are untrusted: gate before the shared fetcher.
@@ -276,7 +288,7 @@ impl ModrinthPipeline {
                         }
                     }
 
-                    (file_name, res)
+                    (rel_path, provider_ref, sha1, declared, res)
                 });
             } else {
                 let w = format!("Mod file '{}' has no accessible download URL.", file_name);
@@ -293,13 +305,27 @@ impl ModrinthPipeline {
 
         let mut completed = 0;
         let results = futures_util::future::join_all(download_tasks).await;
-        for (fname, res) in results {
+        for (rel_path, provider_ref, sha1, declared, res) in results {
             match res {
                 Ok(_) => {
                     completed += 1;
+                    // Only a download verified against the platform sha1 earns a hint;
+                    // an override or an unverifiable file stays unknown.
+                    if let (Some(provider_ref), Some(hash)) = (provider_ref, sha1.as_deref()) {
+                        provider_hints.record_download(
+                            crate::installer::staging::PROVIDER_MODRINTH,
+                            &provider_ref.project_id,
+                            &provider_ref.version_id,
+                            Some(&provider_ref.version_id),
+                            &rel_path,
+                            "sha1",
+                            hash,
+                            &declared,
+                        );
+                    }
                 }
                 Err(e) => {
-                    let w = format!("Failed to download mod file {}: {}", fname, e);
+                    let w = format!("Failed to download mod file {}: {}", rel_path, e);
                     warnings.push(w);
                 }
             }
@@ -429,6 +455,26 @@ impl ModrinthPipeline {
             Ok(true) => log("configure", LogLevel::INFO, "Set pause-when-empty-seconds=0 (server keeps running with no players)."),
             Ok(false) => log("configure", LogLevel::INFO, "pause-when-empty-seconds already disabled."),
             Err(error) => return Err(error),
+        }
+
+        // Persist per-file platform provenance hints at completion. Local,
+        // non-blocking and best-effort: a valid install never fails because hint
+        // metadata was unavailable. Written before the atomic commit so the
+        // staging->final move carries it into the instance directory.
+        let hints = provider_hints.into_hints();
+        if !hints.is_empty() {
+            match crate::installer::staging::write_mod_provider_hints(staging_dir, &hints).await {
+                Ok(_) => log(
+                    "finalize_commit",
+                    LogLevel::INFO,
+                    &format!("Recorded {} per-file platform provenance hint(s) for downloaded mods.", hints.hints.len()),
+                ),
+                Err(error) => log(
+                    "finalize_commit",
+                    LogLevel::WARN,
+                    &format!("Could not persist mod provider hints (non-fatal): {error}"),
+                ),
+            }
         }
 
         // 12. 解除硬链接并原子提交至最终实例目录
@@ -612,6 +658,42 @@ async fn apply_overrides_recursive(src: &Path, dst: &Path) -> Result<(), Install
         }
     }
     Ok(())
+}
+
+/// The platform identity parsed from a Modrinth CDN download URL, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModrinthFileRef {
+    project_id: String,
+    /// Modrinth version id (the provider file id for the primary version file).
+    version_id: String,
+}
+
+/// Parse `https://cdn.modrinth.com/data/<project>/versions/<version>/<file>`.
+///
+/// Only the official CDN is trusted as a provenance source; any other host is
+/// treated as unknown (never guessed).
+fn modrinth_file_ref(url: &str) -> Option<ModrinthFileRef> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if !url.host_str()?.eq_ignore_ascii_case("cdn.modrinth.com") {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    if segments.len() == 5 && segments[0] == "data" && segments[2] == "versions" {
+        let project_id = segments[1].trim();
+        let version_id = segments[3].trim();
+        if !project_id.is_empty() && !version_id.is_empty() {
+            return Some(ModrinthFileRef {
+                project_id: project_id.to_string(),
+                version_id: version_id.to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// First download URL that resolves to a Modrinth CDN file identity.
+fn modrinth_file_ref_from_downloads(downloads: &[String]) -> Option<ModrinthFileRef> {
+    downloads.iter().find_map(|url| modrinth_file_ref(url))
 }
 
 fn validate_index(index: &ModrinthIndex, uploaded: bool, max_file_bytes: u64) -> Result<(), InstallerError> {
@@ -1016,5 +1098,90 @@ mod tests {
             result.warnings.iter().any(|w| w.contains("clientonly.jar") && w.contains("client-only")),
             "{result:?}"
         );
+    }
+
+    const MR_SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+    const MR_SHA512: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A .mrpack whose indexed mod points at the official Modrinth CDN, plus an
+    /// override mod that is not in the index.
+    fn build_hint_mrpack(path: &Path) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", o).unwrap();
+        let index = format!(
+            r#"{{
+                "formatVersion": 1, "game": "minecraft", "versionId": "v1.0.0",
+                "name": "Hint MR Pack", "summary": "hints",
+                "files": [{{
+                    "path": "mods/server-mod.jar",
+                    "hashes": {{"sha1": "{MR_SHA1}", "sha512": "{MR_SHA512}"}},
+                    "env": {{"client": "optional", "server": "required"}},
+                    "downloads": ["https://cdn.modrinth.com/data/1KVo5zza/versions/FLkaba1E/server-mod.jar"]
+                }}],
+                "dependencies": {{"minecraft": "1.20.1", "fabric-loader": "0.14.22"}}
+            }}"#
+        );
+        zip.write_all(index.as_bytes()).unwrap();
+        zip.start_file("overrides/mods/override-mod.jar", o).unwrap();
+        zip.write_all(b"override, never downloaded").unwrap();
+        zip.start_file("libraries/.keep", o).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mrpack_install_records_modrinth_hints_only_for_indexed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging_root = tmp.path().join("staging");
+        let archive = tmp.path().join("hint.mrpack");
+        build_hint_mrpack(&archive);
+
+        let jvm = mock_jvm(&tmp.path().join("runtimes")).await;
+        let fetcher = Arc::new(MockModpackFetcher::new());
+        fetcher
+            .register_vanilla_meta(
+                "1.20.1",
+                crate::fetcher::types::VanillaServerMeta {
+                    mc_version: "1.20.1".into(), download_url: "https://mock.mojang/server.jar".into(),
+                    sha1: "sha1_vanilla".into(), size_bytes: Some(100),
+                },
+            )
+            .await;
+        let store = Arc::new(InMemoryInstallStore::new());
+        let config = Arc::new(crate::config::InMemoryConfigStore::new());
+        let target = tmp.path().join("target");
+        let req = InstallRequest {
+            instance_id: "mr_hints".into(),
+            instance_name: "MR Hints".into(),
+            target_dir: target.clone(),
+            target: InstallTarget::LocalArchive {
+                archive_path: archive.clone(),
+                format: "modrinth".into(),
+                origin: None,
+            },
+            options: InstallOptions { agree_eula: true, max_memory_mb: Some(2048), force_overwrite: false },
+        };
+        ModrinthPipeline::execute(
+            "mr_hints_job", &req, "", None, None, &staging_root, &jvm,
+            fetcher.as_ref(), config.as_ref(), store.clone(), None,
+        )
+        .await
+        .expect("mrpack install must succeed");
+
+        assert!(target.join("mods/server-mod.jar").exists());
+        assert!(target.join("mods/override-mod.jar").exists());
+
+        let hints = crate::installer::staging::read_mod_provider_hints(&target).expect("hint file");
+        assert_eq!(hints.hints.len(), 1, "only the indexed download earns a hint: {hints:?}");
+        let hint = hints.lookup(MR_SHA1, MR_SHA512).expect("modrinth hint");
+        assert_eq!(hint.provider, "modrinth");
+        assert_eq!(hint.project_id, "1KVo5zza");
+        assert_eq!(hint.file_id, "FLkaba1E");
+        assert_eq!(hint.path.as_deref(), Some("mods/server-mod.jar"));
+        // The platform-declared sha512 is carried for exact cross-checking.
+        assert_eq!(hint.expected.get("sha512"), Some(&MR_SHA512.to_string()));
+        // The override is never attributed to the pack.
+        assert!(hints.lookup_path("mods/override-mod.jar").is_none());
+        assert!(!staging_root.join("staging_mr_hints_job").exists());
     }
 }

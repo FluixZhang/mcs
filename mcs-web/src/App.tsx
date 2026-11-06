@@ -26,6 +26,8 @@ import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { ConsolePanel } from './components/workspace/ConsolePanel';
 import { EventsPanel } from './components/workspace/EventsPanel';
 import { LogsPanel } from './components/workspace/LogsPanel';
+import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
+import { ModsPanel } from './components/workspace/ModsPanel';
 import { PlaceholderPanel } from './components/workspace/PlaceholderPanel';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
@@ -39,6 +41,7 @@ type WorkspaceTab =
   | 'backup'
   | 'service-config'
   | 'modpack'
+  | 'mods'
   | 'files'
   | 'monitor'
   | 'events'
@@ -56,8 +59,9 @@ const WORKSPACE_TABS: WorkspaceTabDef[] = [
   { id: 'console', label: '控制台', icon: Terminal, implemented: true },
   { id: 'world', label: '世界与数据', icon: Database, implemented: false },
   { id: 'backup', label: '快照备份', icon: Archive, implemented: false },
-  { id: 'service-config', label: '服务配置', icon: Settings, implemented: false },
+  { id: 'service-config', label: '服务配置', icon: Settings, implemented: true },
   { id: 'modpack', label: '整合包管理', icon: Package, implemented: false },
+  { id: 'mods', label: '模组管理', icon: Package, implemented: true },
   { id: 'files', label: '文件管理', icon: FolderTree, implemented: false },
   { id: 'monitor', label: '监控', icon: Activity, implemented: false },
   { id: 'events', label: '事件', icon: History, implemented: true },
@@ -67,15 +71,12 @@ const WORKSPACE_TABS: WorkspaceTabDef[] = [
 const PLACEHOLDER_REGIONS: Record<string, string[]> = {
   world: ['世界存档', '玩家数据', '维度数据', '数据包'],
   backup: ['备份列表', '自动备份策略', '恢复点'],
-  'service-config': ['server.properties', '白名单', '管理员列表', '游戏规则'],
   modpack: ['已安装整合包', '模组列表', '更新检查', '依赖树'],
   files: ['目录浏览', '文件编辑器', '上传 / 下载'],
   monitor: ['TPS 与性能', '玩家在线', 'JVM 指标', '网络流量'],
 };
 
-const PLACEHOLDER_SUBTITLE: Record<string, string> = {
-  'service-config': '实例级服务端配置（非系统配置；系统/全局配置请见右上角「系统管理 → 系统配置」）。',
-};
+const PLACEHOLDER_SUBTITLE: Record<string, string> = {};
 
 /**
  * The installer modal is owned by another agent and is being extended with
@@ -517,6 +518,14 @@ export default function App() {
                       focusedLogId={focusedLogId}
                       onLogFocusHandled={handleLogFocusHandled}
                     />
+                  )}
+
+                  {activeTab === 'service-config' && (
+                    <ServiceConfigPanel instanceId={currentInstance.id} serverState={serverState} />
+                  )}
+
+                  {activeTab === 'mods' && (
+                    <ModsPanel instanceId={currentInstance.id} serverState={serverState} />
                   )}
 
                   {activeTab === 'console' && (
