@@ -204,3 +204,51 @@
   background: linear-gradient(180deg, #b05fe6 0%, #7b2cba 50%, #4f157d 100%);
   height: 100%;
 }
+
+/* MC 风格滚动条：深色轨道 + 主体绿色方块滑块 */
+.mc-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #55ff55 #121411;
+}
+.mc-scrollbar::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+.mc-scrollbar::-webkit-scrollbar-track {
+  background: #121411;
+  border-left: 2px solid #000;
+}
+.mc-scrollbar::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #6eb553 0%, #447a32 50%, #2f5623 100%);
+  border: 2px solid #000;
+  box-shadow: inset 1px 1px 0 #8fdf76, inset -1px -1px 0 #1f3a16;
+}
+.mc-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, #8fdf76 0%, #55ff55 50%, #3f7a2c 100%);
+}
+.mc-scrollbar::-webkit-scrollbar-corner {
+  background: #121411;
+}
+
+/* 全局默认：任何滚动条都使用 MC 绿色风格，避免出现浏览器默认外观 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #55ff55 #121411;
+}
+*::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+*::-webkit-scrollbar-track {
+  background: #121411;
+}
+*::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #6eb553 0%, #447a32 50%, #2f5623 100%);
+  border: 2px solid #000;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #55ff55;
+}
+*::-webkit-scrollbar-corner {
+  background: #121411;
+}

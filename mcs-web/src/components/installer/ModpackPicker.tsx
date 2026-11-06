@@ -1,0 +1,389 @@
+import React, { useState } from 'react';
+import { ModpackItem, ModpackSourceProvider } from '../../types/installer';
+import { fetchOfficialMcVersions, RemoteGameVersion } from '../../data/remote-versions';
+import { formatVersionRange, formatLoaderRange } from '../../utils/version-range';
+import { Search, Download, Globe, Box, Check, RefreshCw, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
+import { ModpackDetailModal } from './ModpackDetailModal';
+// 格式化下载量：>= 1000万展示千万，>= 1万展示万，其余展示千或原始数字
+function formatDownloadCount(count: number): string {
+  if (!count || isNaN(count)) return '0';
+  if (count >= 10000000) {
+    return `${(count / 10000000).toFixed(1)}千万`;
+  } else if (count >= 10000) {
+    return `${(count / 10000).toFixed(1)}万`;
+  } else if (count >= 1000) {
+    return `${(count / 1000).toFixed(1)}k`;
+  }
+  return count.toString();
+}
+
+interface ModpackPickerProps {
+  selectedModpack?: ModpackItem;
+  onSelect: (modpack: ModpackItem, version?: any) => void;
+}
+
+export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, onSelect }) => {
+  const [provider, setProvider] = useState<ModpackSourceProvider>('curseforge');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [mcVersionFilter, setMcVersionFilter] = useState('all');
+  const [loaderFilter, setLoaderFilter] = useState('all');
+  const [sortBy, setSortBy] = useState<'relevance' | 'downloads' | 'updated' | 'newest'>('relevance');
+  
+  // 分页状态
+  const [page, setPage] = useState(0);
+  const pageSize = 16;
+  const [totalCount, setTotalCount] = useState(0);
+
+  const [isLoading, setIsLoading] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<ModpackItem[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [availableMcVersions, setAvailableMcVersions] = useState<RemoteGameVersion[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [detailModpack, setDetailModpack] = useState<ModpackItem | null>(null);
+  const [isDetailOpen, setIsDetailOpen] = useState(false);
+
+  // 打开对话框时实时从后端接口拉取官方发布的正式 MC 版本
+  React.useEffect(() => {
+    let active = true;
+    setLoadingVersions(true);
+    fetchOfficialMcVersions()
+      .then((releases) => {
+        if (!active) return;
+        setAvailableMcVersions(releases);
+      })
+      .catch((e) => {
+        console.error('Failed to load MC versions for modpack picker:', e);
+      })
+      .finally(() => {
+        if (active) setLoadingVersions(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+  // 打开整合包选择页面时，自动执行一次首屏实时拉取（按综合热度）
+  React.useEffect(() => {
+    handlePerformSearch(searchQuery, 0);
+  }, [provider]);
+
+  // 触发实时搜索或热门拉取 (支持 CurseForge / Modrinth 真实接口与分页)
+  // 触发实时搜索或热门拉取 (支持参数即时覆盖，避免 React 异步状态闭包陈旧值问题)
+  const handlePerformSearch = async (
+    queryText: string,
+    targetPage = 0,
+    overrides?: {
+      provider?: ModpackSourceProvider;
+      mcVersion?: string;
+      loader?: string;
+      sortBy?: 'relevance' | 'downloads' | 'updated' | 'newest';
+    }
+  ) => {
+    setIsLoading(true);
+    setApiError(null);
+    setHasSearched(true);
+    setPage(targetPage);
+
+    const activeProvider = overrides?.provider ?? provider;
+    const activeMcVersion = overrides?.mcVersion ?? mcVersionFilter;
+    const activeLoader = overrides?.loader ?? loaderFilter;
+    const activeSortBy = overrides?.sortBy ?? sortBy;
+
+    try {
+      const params = new URLSearchParams({
+        provider: activeProvider,
+        query: queryText,
+        limit: pageSize.toString(),
+        offset: (targetPage * pageSize).toString(),
+        sort_by: activeSortBy,
+      });
+      if (activeMcVersion !== 'all') params.append('game_version', activeMcVersion);
+      if (activeLoader !== 'all') params.append('loader', activeLoader);
+
+      const resp = await fetch(`/api/modpacks/search?${params.toString()}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const hits: ModpackItem[] = (data.hits || []).map((h: any) => {
+          const rawDownloads = h.download_count ?? h.downloadCount ?? h.downloads ?? 0;
+          return {
+            id: h.id,
+            provider: h.provider || provider,
+            slug: h.slug,
+            name: h.name,
+            summary: h.summary || '',
+            iconUrl: h.icon_url || h.iconUrl,
+            downloadCount: Number(rawDownloads) || 0,
+            gameVersions: h.game_versions || h.gameVersions || [],
+            loaders: h.loaders || [],
+            authors: h.authors || [],
+            serverPackKind: 'standalone',
+          };
+        });
+        setSearchResults(hits);
+        setTotalCount(data.total || hits.length);
+      } else {
+        setApiError('CurseForge API 接口暂未返回，请检查服务端 API 连接或直接使用本地文件导入。');
+        setSearchResults([]);
+      }
+    } catch (e: any) {
+      setApiError(`网络请求失败: ${e.message || '无法连接到后端'}`);
+      setSearchResults([]);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const totalPages = Math.ceil(totalCount / pageSize);
+
+  return (
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-4">
+      {/* 平台 Tab 切换与搜索栏 */}
+      <div className="flex shrink-0 flex-col gap-3 xl:flex-row xl:items-center">
+        <div className="flex flex-wrap items-center gap-1 self-start bg-[#151813] border-2 border-black p-1">
+          <button
+            type="button"
+            onClick={() => { setProvider('curseforge'); setSearchResults([]); setHasSearched(false); setPage(0); }}
+            className={`px-3 py-2 text-xs font-mono-code flex items-center gap-2 transition-colors ${
+              provider === 'curseforge'
+                ? 'bg-[#31482a] text-[#b5f59d] font-bold'
+                : 'text-[#9ea898] hover:text-white hover:bg-[#22271f]'
+            }`}
+          >
+            <Globe size={13} />
+            <span>CurseForge</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => { setProvider('modrinth'); setSearchResults([]); setHasSearched(false); setPage(0); }}
+            className={`px-3 py-2 text-xs font-mono-code flex items-center gap-2 transition-colors ${
+              provider === 'modrinth'
+                ? 'bg-[#31482a] text-[#b5f59d] font-bold'
+                : 'text-[#9ea898] hover:text-white hover:bg-[#22271f]'
+            }`}
+          >
+            <Globe size={13} />
+            <span>Modrinth</span>
+          </button>
+        </div>
+
+        {/* 关键字搜索输入框与搜索按钮 */}
+        {(
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="relative flex-1">
+              <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#717c6b]" />
+              <input
+                type="text"
+                aria-label="搜索整合包"
+                placeholder={`搜索 ${provider === 'curseforge' ? 'CurseForge' : 'Modrinth'} 整合包…`}
+                value={searchQuery}
+                onKeyDown={(e) => { if (e.key === 'Enter') handlePerformSearch(searchQuery, 0); }}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-8 pr-3 py-2.5 text-sm bg-[#151813] border-2 border-black text-[#e8ece1] placeholder-[#5f6958] font-mono-code focus:outline-none focus:border-[#55ff55]"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => handlePerformSearch(searchQuery, 0)}
+              className="mc-btn mc-btn-green shrink-0 text-xs py-2.5 px-4 flex items-center gap-2"
+            >
+              {isLoading ? <RefreshCw size={12} className="animate-spin" /> : <Search size={12} />}
+              <span>检索</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 快捷版本、Loader 与排序筛选器 */}
+      {(
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 text-xs font-mono-code text-[#97a391] bg-[#1a1e18] px-3 py-3 border border-[#10120f]">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1.5">
+              <span>MC 版本:</span>
+              <select
+                value={mcVersionFilter}
+                disabled={loadingVersions}
+                onChange={(e) => { 
+                  const nextVal = e.target.value;
+                  setMcVersionFilter(nextVal); 
+                  handlePerformSearch(searchQuery, 0, { mcVersion: nextVal }); 
+                }}
+                className="bg-[#121411] border border-black text-xs px-2 py-1.5 text-white font-mono-code disabled:opacity-50"
+              >
+                <option value="all">
+                  {loadingVersions ? '正在获取版本…' : '全部版本'}
+                </option>
+                {availableMcVersions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.id}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span>模组加载器:</span>
+              <select
+                value={loaderFilter}
+                onChange={(e) => { 
+                  const nextLoader = e.target.value;
+                  setLoaderFilter(nextLoader); 
+                  handlePerformSearch(searchQuery, 0, { loader: nextLoader }); 
+                }}
+                className="bg-[#121411] border border-black text-xs px-2 py-1.5 text-white font-mono-code"
+              >
+                <option value="all">全部 Loader</option>
+                <option value="neoforge">NeoForge</option>
+                <option value="forge">Forge</option>
+                <option value="fabric">Fabric</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span>排序规则:</span>
+              <select
+                value={sortBy}
+                onChange={(e) => { 
+                  const nextSort = e.target.value as any;
+                  setSortBy(nextSort); 
+                  handlePerformSearch(searchQuery, 0, { sortBy: nextSort }); 
+                }}
+                className="bg-[#121411] border border-black text-xs px-2 py-1.5 text-white font-mono-code"
+              >
+                <option value="relevance">综合相关度</option>
+                <option value="downloads">总下载量</option>
+                <option value="updated">最新更新</option>
+                <option value="newest">最新创建</option>
+              </select>
+            </div>
+          </div>
+
+          {/* 分页按钮 */}
+          {searchResults.length > 0 && totalPages > 1 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-[#97a391]">
+                {page + 1} / {totalPages} 页
+              </span>
+              <button
+                type="button"
+                disabled={page <= 0 || isLoading}
+                onClick={() => handlePerformSearch(searchQuery, page - 1)}
+                aria-label="上一页"
+                className="p-2 bg-[#121411] border border-black hover:bg-[#22271f] disabled:opacity-40"
+              >
+                <ChevronLeft size={13} />
+              </button>
+              <button
+                type="button"
+                disabled={page >= totalPages - 1 || isLoading}
+                onClick={() => handlePerformSearch(searchQuery, page + 1)}
+                aria-label="下一页"
+                className="p-2 bg-[#121411] border border-black hover:bg-[#22271f] disabled:opacity-40"
+              >
+                <ChevronRight size={13} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 结果渲染区域 */}
+      {isLoading ? (
+        <div role="status" className="flex-1 content-center bg-[#171a15] border-2 border-black p-12 text-center text-xs text-[#a4ad9f] font-mono-code space-y-2">
+          <RefreshCw size={24} className="mx-auto animate-spin text-[#55ff55]" />
+          <div>正在从 {provider === 'curseforge' ? 'CurseForge' : 'Modrinth'} 实时检索远程元数据...</div>
+        </div>
+      ) : searchResults.length > 0 ? (
+        <div className="grid min-h-0 flex-1 grid-cols-1 content-start gap-4 overflow-y-auto pr-1 pb-1 mc-scrollbar lg:grid-cols-2 2xl:grid-cols-3">
+          {searchResults.map((pack) => {
+            const isSelected = selectedModpack?.id === pack.id;
+            return (
+              <article
+                key={pack.id}
+                className={`relative flex min-h-[190px] gap-4 border-2 p-4 transition-colors ${
+                  isSelected
+                    ? 'border-[#70c957] bg-[#273521]'
+                    : 'border-black bg-[#1b1f19] hover:bg-[#232c1e] hover:border-[#526747]'
+                }`}
+              >
+                <button
+                  type="button"
+                  aria-label={`查看 ${pack.name} 详情`}
+                  onClick={() => {
+                    onSelect(pack);
+                    setDetailModpack(pack);
+                    setIsDetailOpen(true);
+                  }}
+                  className="absolute inset-0 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#8cdb70]"
+                />
+                <div className="pointer-events-none h-16 w-16 shrink-0 overflow-hidden border-2 border-black bg-[#121411] flex items-center justify-center sm:h-20 sm:w-20">
+                  {pack.iconUrl ? (
+                    <img src={pack.iconUrl} alt="" loading="lazy" className="h-full w-full object-cover" />
+                  ) : (
+                    <Box size={32} className="text-[#64755a]" />
+                  )}
+                </div>
+                <div className="pointer-events-none flex min-w-0 flex-1 flex-col">
+                  <div className="flex items-start justify-between gap-2">
+                    <h4 className="line-clamp-2 break-words text-base font-bold leading-snug text-[#f0f4ea]">{pack.name}</h4>
+                    {isSelected && <Check size={17} aria-label="已选择" className="mt-0.5 shrink-0 text-[#8cdb70]" />}
+                  </div>
+                  <p className="mt-2 line-clamp-3 break-words text-sm leading-relaxed text-[#a5b09d]">{pack.summary || '暂无简介'}</p>
+                  <div className="mt-auto pt-4 text-xs leading-relaxed text-[#b7c4ad] font-mono-code">
+                    <div className="flex flex-wrap gap-x-3 gap-y-1">
+                      <span>{formatVersionRange(pack.gameVersions)}</span>
+                      <span className="text-[#9bc788]">{formatLoaderRange(pack.loaders)}</span>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[#85947a]">
+                        {pack.downloadCount > 0 && <><Download size={13} />{formatDownloadCount(pack.downloadCount)}</>}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDetailModpack(pack);
+                          setIsDetailOpen(true);
+                        }}
+                        className="pointer-events-auto relative px-3 py-1.5 text-xs text-[#badca9] border border-[#45553a] bg-[#20291b] hover:bg-[#314329] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#8cdb70]"
+                      >
+                        详情
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="flex-1 content-center bg-[#171a15] border-2 border-black p-8 text-center text-xs text-[#8e9b88] font-mono-code space-y-2">
+          {apiError ? (
+            <div className="text-[#e88787] flex items-center justify-center gap-2">
+              <AlertCircle size={15} />
+              <span>{apiError}</span>
+            </div>
+          ) : hasSearched ? (
+            <div>未在 {provider === 'curseforge' ? 'CurseForge' : 'Modrinth'} 检索到对应整合包，请尝试缩短或修改搜索关键词。</div>
+          ) : (
+            <div className="space-y-1">
+              <div>输入关键字（如 <code>All the Mods</code>、<code>Create</code>、<code>RLCraft</code>）并点击检索。</div>
+              <div className="text-[11px] text-[#636e5f]">支持多关键词模糊搜索、版本/模组加载器聚合与下载量精准排序。</div>
+            </div>
+          )}
+        </div>
+      )}
+      {/* 整合包详情与依赖模组弹窗 */}
+      <ModpackDetailModal
+        modpack={detailModpack}
+        isOpen={isDetailOpen}
+        onClose={() => setIsDetailOpen(false)}
+        onSelectAndInstall={(pack, ver) => {
+          onSelect(pack, ver);
+          setIsDetailOpen(false);
+        }}
+      />
+    </div>
+  );
+};

@@ -1,0 +1,499 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { InstallTargetType, ModpackItem } from '../../types/installer';
+import { BaseLoaderPicker } from './BaseLoaderPicker';
+import { ModpackPicker } from './ModpackPicker';
+import { ModpackDetailModal } from './ModpackDetailModal';
+import { InstallConfirmation } from './InstallConfigForm';
+import {
+  ImportJobPanel,
+  ImportSnapshot,
+  InstallationSnapshot,
+  UploadProgress,
+  BaseInstallKind,
+  cancelImport,
+  fetchImport,
+  fetchInstallation,
+  normalizeJobPhase,
+  startBaseInstallation,
+  startInstallation,
+  startRemoteImport,
+  uploadImport,
+} from './ImportWorkflow';
+import { ArrowLeft, ArrowRight, Box, Check, ChevronDown, FolderUp, Layers, Minus, Package, RefreshCw, X } from 'lucide-react';
+
+interface ModpackInstallerModalProps {
+  /** Controls overlay visibility only; the wizard stays mounted while hidden. */
+  isOpen: boolean;
+  /** Cancel + full reset (user pressed 取消). */
+  onClose: () => void;
+  /** Hide the overlay but keep the running session alive. */
+  onMinimize: () => void;
+  onInstanceCreated: (instance: { id: string; name: string; loader: string; mc_version: string }) => void;
+  /** Reports the live session summary (or null) so the host can show a task chip. */
+  onSessionChange: (session: { active: boolean; label: string; step: string } | null) => void;
+}
+
+type Step = 'TYPE' | 'SELECT' | 'ANALYZE' | 'CONFIRM' | 'INSTALL';
+type Mode = 'remote' | 'local' | 'base';
+
+const sourceLabel = (provider?: string) => provider?.replace('_', '').toLowerCase() === 'curseforge' ? 'CurseForge' : 'Modrinth';
+// Base-server display name for the instance suggestion (family label + MC version).
+const baseFamilyLabel = (target: InstallTargetType) => target === 'vanilla' ? 'Minecraft' : target === 'neoforge' ? 'NeoForge' : target === 'forge' ? 'Forge' : 'Fabric';
+// Backend instance IDs are limited to [A-Za-z0-9_-]{1,64}; derive a sane default the user can edit.
+const slugifyInstanceId = (value: string): string => {
+  const slug = value.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  return slug || 'server';
+};
+const versionId = (version: any) => version?.version_id || version?.versionId || '';
+const versionName = (version: any) => version?.version_name || version?.versionName || version?.version_number || version?.versionNumber || '请选择版本';
+const mcVersions = (version: any) => version?.game_versions || version?.gameVersions || [];
+const loaderTypes = (version: any): string[] => (version?.loaders || []).map((loader: string) => (({ neoforge: 'NeoForge', forge: 'Forge', fabric: 'Fabric', quilt: 'Quilt' } as Record<string, string>)[loader.toLowerCase()] || loader));
+
+export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ isOpen, onClose, onMinimize, onInstanceCreated, onSessionChange }) => {
+  const [step, setStep] = useState<Step>('TYPE');
+  const [mode, setMode] = useState<Mode>('remote');
+  const [target, setTarget] = useState<InstallTargetType>('modpack');
+  const [pack, setPack] = useState<ModpackItem | null>(null);
+  const [version, setVersion] = useState<any>(null);
+  const [versions, setVersions] = useState<any[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [versionsError, setVersionsError] = useState('');
+  const [detailOpen, setDetailOpen] = useState(false);
+  // Base-server artifact selection only. Runtime settings belong to the backend, not this wizard.
+  const [baseArtifact, setBaseArtifact] = useState({ mcVersion: '', loaderVersion: '' });
+
+  // Backend analysis job (upload / remote preview): durable snapshot + logs.
+  const [importId, setImportId] = useState<string | null>(null);
+  const [importSnapshot, setImportSnapshot] = useState<ImportSnapshot | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+  const [analysisError, setAnalysisError] = useState('');
+  const [starting, setStarting] = useState(false);
+
+  // Backend installation job: durable progress + logs, real instance only on success.
+  const [installId, setInstallId] = useState<string | null>(null);
+  const [installSnapshot, setInstallSnapshot] = useState<InstallationSnapshot | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [installError, setInstallError] = useState('');
+  const [completedInstance, setCompletedInstance] = useState<{ id: string; name: string; loader: string; mc_version: string } | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const analysisAbortRef = useRef<AbortController | null>(null);
+  const installAbortRef = useRef<AbortController | null>(null);
+  const importIdRef = useRef<string | null>(null);
+  const installedRef = useRef(false);
+  // True once the analysis import has been handed to an installation; never delete it afterwards.
+  const consumedRef = useRef(false);
+  // Monotonic session token: any async result from a previous wizard session is discarded.
+  const sessionRef = useRef(0);
+  const onInstanceCreatedRef = useRef(onInstanceCreated);
+  const onSessionChangeRef = useRef(onSessionChange);
+
+  useEffect(() => { onInstanceCreatedRef.current = onInstanceCreated; }, [onInstanceCreated]);
+  useEffect(() => { onSessionChangeRef.current = onSessionChange; }, [onSessionChange]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = previous; };
+  }, [isOpen]);
+
+  // Full state reset. Aborts any in-flight request so no stale snapshot can land.
+  const resetWizard = () => {
+    sessionRef.current += 1;
+    analysisAbortRef.current?.abort(); analysisAbortRef.current = null;
+    installAbortRef.current?.abort(); installAbortRef.current = null;
+    importIdRef.current = null;
+    installedRef.current = false;
+    consumedRef.current = false;
+    setStep('TYPE');
+    setMode('remote');
+    setTarget('modpack');
+    setPack(null);
+    setVersion(null);
+    setVersions([]);
+    setLoadingVersions(false);
+    setVersionsError('');
+    setDetailOpen(false);
+    setBaseArtifact({ mcVersion: '', loaderVersion: '' });
+    setImportId(null);
+    setImportSnapshot(null);
+    setUploadProgress(null);
+    setAnalysisError('');
+    setStarting(false);
+    setInstallId(null);
+    setInstallSnapshot(null);
+    setSubmitting(false);
+    setSubmitError(null);
+    setInstallError('');
+    setCompletedInstance(null);
+  };
+
+  // Cancel / close discards the wizard and deletes an abandoned analysis job.
+  // Never cancels a job already consumed by an installation.
+  const handleClose = () => {
+    const id = importIdRef.current;
+    if (id && !consumedRef.current) void cancelImport(id);
+    resetWizard();
+    onClose();
+  };
+
+  // Minimize hides the overlay without touching state: the session (and any
+  // running analysis/installation) keeps going in the background.
+  const handleMinimize = () => { onMinimize(); };
+
+  // Publish the live session to the host (used for the minimized task chip).
+  // Active once a pack/kind is chosen (step !== 'TYPE'); cleared on reset or success.
+  const sessionLabel = mode === 'base'
+    ? `${target === 'vanilla' ? '原版' : baseFamilyLabel(target)} ${baseArtifact.mcVersion}`.trim()
+    : (pack?.name || importSnapshot?.result?.name || completedInstance?.name || '整合包');
+  const sessionActive = step !== 'TYPE' && !completedInstance;
+
+  useEffect(() => {
+    onSessionChangeRef.current(sessionActive ? { active: true, label: sessionLabel, step } : null);
+  }, [sessionActive, sessionLabel, step]);
+
+  // Remote version list for the selected community modpack.
+  useEffect(() => {
+    if (!pack) return;
+    const controller = new AbortController();
+    const provider = pack.provider.toLowerCase().replace('_', '');
+    const id = (pack as any).raw_id || pack.id.split(':').pop();
+    setLoadingVersions(true);
+    setVersionsError('');
+    setVersions([]);
+    fetch(`/api/modpacks/${provider}/${id}/versions`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('版本列表暂时不可用，请重新选择或稍后重试。');
+        const data = await response.json();
+        if (!Array.isArray(data)) throw new Error('版本列表格式无效');
+        return data;
+      })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setVersions(data);
+        setVersion((current: any) => data.find((item: any) => versionId(item) === versionId(current)) || data[0] || null);
+      })
+      .catch((error) => { if (!controller.signal.aborted) setVersionsError(error.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoadingVersions(false); });
+    return () => controller.abort();
+  }, [pack?.id, pack?.provider]);
+
+  // Poll the backend analysis snapshot until terminal. Aborted on reset/close.
+  useEffect(() => {
+    if (!importId) return;
+    const controller = new AbortController();
+    const session = sessionRef.current;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const snapshot = await fetchImport(importId, controller.signal);
+        if (controller.signal.aborted || sessionRef.current !== session) return;
+        setImportSnapshot(snapshot);
+        setAnalysisError('');
+        const phase = normalizeJobPhase(snapshot.status);
+        if (phase === 'ready') { setUploadProgress(null); setStep('CONFIRM'); return; }
+        if (phase === 'failed') { setUploadProgress(null); setAnalysisError(snapshot.error || '整合包分析失败'); return; }
+        if (phase === 'cancelled') { return; }
+        timer = window.setTimeout(tick, 1000);
+      } catch (error: any) {
+        if (controller.signal.aborted || sessionRef.current !== session) return;
+        setAnalysisError(error?.message || '无法获取整合包分析进度');
+        timer = window.setTimeout(tick, 1500);
+      }
+    };
+    tick();
+    return () => { controller.abort(); if (timer) window.clearTimeout(timer); };
+  }, [importId]);
+
+  // Poll the installation snapshot. Only a genuine backend result.instance is reported.
+  useEffect(() => {
+    if (!installId) return;
+    const controller = new AbortController();
+    const session = sessionRef.current;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const snapshot = await fetchInstallation(installId, controller.signal);
+        if (controller.signal.aborted || sessionRef.current !== session) return;
+        setInstallSnapshot(snapshot);
+        setInstallError('');
+        const phase = normalizeJobPhase(snapshot.status);
+        if (phase === 'ready') {
+          const delivered = snapshot.result?.instance;
+          const instance = delivered?.metadata || delivered;
+          if (instance?.id) {
+            installedRef.current = true;
+            const normalized = { id: String(instance.id), name: String(instance.name ?? instance.id), loader: String(instance.loader ?? ''), mc_version: String(instance.mc_version ?? '') };
+            setCompletedInstance(normalized);
+            onInstanceCreatedRef.current(normalized);
+          } else {
+            setInstallError('安装任务未返回已注册的实例信息，不能确认交付成功。');
+          }
+          return;
+        }
+        if (phase === 'failed' || phase === 'cancelled') return;
+        timer = window.setTimeout(tick, 1000);
+      } catch (error: any) {
+        if (controller.signal.aborted || sessionRef.current !== session) return;
+        setInstallError(error?.message || '无法获取安装进度');
+        timer = window.setTimeout(tick, 1500);
+      }
+    };
+    tick();
+    return () => { controller.abort(); if (timer) window.clearTimeout(timer); };
+  }, [installId]);
+
+  const selectPack = (nextPack: ModpackItem, nextVersion?: any) => {
+    const samePack = pack?.id === nextPack.id;
+    setPack(nextPack);
+    if (nextVersion) setVersion(nextVersion);
+    else if (!samePack) setVersion(null);
+  };
+
+  const clearImportJob = () => {
+    const id = importIdRef.current;
+    if (id) { void cancelImport(id); importIdRef.current = null; setImportId(null); }
+    setImportSnapshot(null);
+    setUploadProgress(null);
+    setAnalysisError('');
+    setStarting(false);
+  };
+
+  // Remote pack/version: backend preview + analysis, then info confirmation.
+  const startRemoteAnalysis = async () => {
+    if (!pack || !version) return;
+    clearImportJob();
+    analysisAbortRef.current?.abort();
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
+    const session = sessionRef.current;
+    setStarting(true);
+    setStep('ANALYZE');
+    try {
+      const projectId = (pack as any).raw_id || pack.id.split(':').pop() || '';
+      const id = await startRemoteImport({ provider: pack.provider.toLowerCase().replace('_', ''), project_id: projectId, version_id: versionId(version), name: pack.name }, controller.signal);
+      if (controller.signal.aborted || sessionRef.current !== session) { void cancelImport(id); return; }
+      importIdRef.current = id;
+      setImportId(id);
+    } catch (error: any) {
+      if (error?.name === 'AbortError' || controller.signal.aborted || sessionRef.current !== session) return;
+      setAnalysisError(error?.message || '无法启动整合包分析');
+    } finally {
+      if (analysisAbortRef.current === controller) setStarting(false);
+    }
+  };
+
+  // Local ZIP/MRPACK: raw binary upload, then backend extraction + identification.
+  const handleFileSelected = async (file: File) => {
+    clearImportJob();
+    analysisAbortRef.current?.abort();
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
+    const session = sessionRef.current;
+    setMode('local');
+    setStep('ANALYZE');
+    setStarting(true);
+    setUploadProgress({ fileName: file.name, loaded: 0, total: file.size });
+    try {
+      const id = await uploadImport(file, {
+        signal: controller.signal,
+        onProgress: (loaded, total) => { if (sessionRef.current === session) setUploadProgress({ fileName: file.name, loaded, total }); },
+      });
+      if (controller.signal.aborted || sessionRef.current !== session) { void cancelImport(id); return; }
+      importIdRef.current = id;
+      setUploadProgress(null);
+      setImportId(id);
+    } catch (error: any) {
+      if (error?.name === 'AbortError' || controller.signal.aborted || sessionRef.current !== session) return;
+      setUploadProgress(null);
+      setAnalysisError(error?.message || '整合包上传失败');
+    } finally {
+      if (analysisAbortRef.current === controller) setStarting(false);
+    }
+  };
+
+  const cancelAnalysis = () => {
+    analysisAbortRef.current?.abort(); analysisAbortRef.current = null;
+    clearImportJob();
+    if (mode === 'remote') { setStep('SELECT'); }
+    else { setMode('remote'); setStep('TYPE'); }
+  };
+
+  const retryAnalysis = () => {
+    const wasRemote = mode === 'remote';
+    analysisAbortRef.current?.abort(); analysisAbortRef.current = null;
+    clearImportJob();
+    if (wasRemote) void startRemoteAnalysis();
+    else { setMode('remote'); setStep('TYPE'); }
+  };
+
+  const goBack = () => {
+    if (step === 'CONFIRM') {
+      setSubmitError(null);
+      if (mode === 'base' || mode === 'remote') setStep('SELECT');
+      else setStep('TYPE');
+      return;
+    }
+    setStep('TYPE');
+  };
+
+  const submitInstall = async ({ name, instanceId, agreeEula }: { name: string; instanceId: string; agreeEula: boolean }) => {
+    // Client-side guard mirrors the backend contract: a precise loader build is
+    // required for every non-vanilla family. Server 400/409 errors are surfaced
+    // through startBaseInstallation's error message below.
+    if (mode === 'base') {
+      if (!baseArtifact.mcVersion) { setSubmitError('请先选择 Minecraft 版本'); return; }
+      if (target !== 'vanilla' && !baseArtifact.loaderVersion) { setSubmitError('请先选择加载器构建版本'); return; }
+    } else if (!importId) {
+      return;
+    }
+    installAbortRef.current?.abort();
+    const controller = new AbortController();
+    installAbortRef.current = controller;
+    const session = sessionRef.current;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const id = mode === 'base'
+        ? await startBaseInstallation({
+            kind: target as BaseInstallKind,
+            mc_version: baseArtifact.mcVersion,
+            loader_version: target === 'vanilla' ? null : baseArtifact.loaderVersion,
+            name,
+            instance_id: instanceId,
+            agree_eula: agreeEula,
+          }, controller.signal)
+        : await startInstallation({ import_id: importId!, name, instance_id: instanceId, agree_eula: agreeEula }, controller.signal);
+      if (controller.signal.aborted || sessionRef.current !== session) return;
+      if (mode !== 'base') consumedRef.current = true;
+      setInstallId(id);
+      setStep('INSTALL');
+    } catch (error: any) {
+      if (error?.name === 'AbortError' || controller.signal.aborted || sessionRef.current !== session) return;
+      setSubmitError(error?.message || '无法启动安装');
+    } finally {
+      if (installAbortRef.current === controller) setSubmitting(false);
+    }
+  };
+
+  if (!isOpen) return null;
+  const isPack = mode === 'remote';
+  const chosenMc = isPack ? mcVersions(version).join(', ') : baseArtifact.mcVersion;
+  const chosenLoader = isPack ? loaderTypes(version).join(' / ') : target === 'vanilla' ? 'Vanilla' : target;
+  const selectedName = isPack ? pack?.name : `${baseFamilyLabel(target)} ${baseArtifact.mcVersion}`;
+  const baseSuggestedId = slugifyInstanceId(selectedName || '');
+  const ready = isPack ? !!pack && !!version && !loadingVersions && !versionsError : !!baseArtifact.mcVersion && (target === 'vanilla' || !!baseArtifact.loaderVersion);
+  const stepItems: { id: Step; label: string }[] = mode === 'base'
+    ? [{ id: 'TYPE', label: '选择类型' }, { id: 'SELECT', label: '选择服务端版本' }, { id: 'CONFIRM', label: '信息确认' }, { id: 'INSTALL', label: '安装部署' }]
+    : mode === 'local'
+    ? [{ id: 'TYPE', label: '选择类型' }, { id: 'ANALYZE', label: '分析整合包' }, { id: 'CONFIRM', label: '信息确认' }, { id: 'INSTALL', label: '安装部署' }]
+    : [{ id: 'TYPE', label: '选择类型' }, { id: 'SELECT', label: '选择整合包与版本' }, { id: 'ANALYZE', label: '分析整合包' }, { id: 'CONFIRM', label: '信息确认' }, { id: 'INSTALL', label: '安装部署' }];
+  const stepIndex = stepItems.findIndex((item) => item.id === step);
+  const packIcon = (size: string) => pack?.iconUrl
+    ? <img src={pack.iconUrl} alt="" className={`${size} object-cover border-2 border-black shrink-0`} />
+    : <div className={`${size} bg-[#26351f] border-2 border-black grid place-items-center shrink-0`}><Package className="text-[#80bf62]" size={28} /></div>;
+  const installPhase = normalizeJobPhase(installSnapshot?.status);
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label="新建服务端" className="fixed inset-0 z-50 bg-[#1b2019] text-[#e8ece1] flex flex-col w-full h-[100dvh] overflow-hidden" data-testid="installer-wizard">
+      <header className="shrink-0 bg-[#151913] border-b-2 border-black">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-4 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><div><h2 className="font-pixel text-sm text-[#e5c158]">新建服务端</h2><p className="text-xs text-[#8e9988] mt-1">挑选整合包，确认版本信息</p></div></div>
+          <div className="flex items-center gap-1">
+            <button type="button" aria-label="最小化安装向导" title="最小化" onClick={handleMinimize} className="p-2 flex items-center gap-1.5 text-xs hover:bg-[#2e352b] border border-transparent hover:border-black"><Minus size={18} /><span className="hidden sm:inline">最小化</span></button>
+            <button type="button" aria-label="取消并关闭安装向导" onClick={handleClose} className="p-2 hover:bg-[#2e352b] border border-transparent hover:border-black"><X size={20} /></button>
+          </div>
+        </div>
+        <nav aria-label="安装步骤" className="border-t border-[#293125]">
+          <ol className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 flex items-center gap-3 sm:gap-6 text-xs sm:text-sm">
+            {stepItems.map((item, index) => <li key={item.id} aria-current={step === item.id ? 'step' : undefined} className={`flex items-center gap-2 ${step === item.id ? 'text-[#a4dd87]' : 'text-[#7e8977]'}`}><span className={`w-6 h-6 border grid place-items-center text-xs ${step === item.id ? 'border-[#598044] bg-[#2b4020]' : 'border-[#3a4434]'}`}>{stepIndex > index ? <Check size={13} /> : index + 1}</span><span className={step === item.id ? '' : 'hidden sm:inline'}>{item.label}</span></li>)}
+          </ol>
+        </nav>
+      </header>
+
+      <main className="flex-1 min-h-0 overflow-y-auto mc-scrollbar">
+        <div className={`max-w-[1600px] mx-auto px-4 sm:px-8 py-5 sm:py-7 ${step === 'SELECT' && isPack ? 'h-full min-h-0 flex flex-col' : ''}`}>
+          {step === 'TYPE' && <section className="max-w-5xl mx-auto py-4 sm:py-10 space-y-6">
+            <div><h3 className="text-xl font-bold">从哪里开始？</h3><p className="text-sm text-[#8e9988] mt-2">浏览社区整合包、导入本地文件，或选择原版与模组服务端。</p></div>
+            <button type="button" onClick={() => { setMode('remote'); setStep('SELECT'); }} className="w-full text-left bg-[#242f1f] border-2 border-[#455c36] hover:border-[#80bf62] p-6 sm:p-8 flex items-center gap-5 group">
+              <div className="p-4 bg-[#182114] border-2 border-black"><Package size={34} className="text-[#a4dd87]" /></div><div className="flex-1"><h4 className="text-lg font-bold text-[#e5c158]">社区整合包</h4><p className="text-sm text-[#a3af9b] mt-2">从 CurseForge、Modrinth 浏览并选择整合包与版本</p></div><ArrowRight size={22} className="text-[#80bf62]" />
+            </button>
+            <button type="button" onClick={() => fileInputRef.current?.click()} className="w-full text-left bg-[#1f2620] border-2 border-[#3d4a38] hover:border-[#80bf62] p-6 sm:p-8 flex items-center gap-5 group">
+              <div className="p-4 bg-[#161b14] border-2 border-black"><FolderUp size={34} className="text-[#a4dd87]" /></div><div className="flex-1"><h4 className="text-lg font-bold text-[#e5c158]">本地文件导入</h4><p className="text-sm text-[#a3af9b] mt-2">上传 CurseForge <code>.zip</code> 或 Modrinth <code>.mrpack</code>，由后端解包识别</p></div><ArrowRight size={22} className="text-[#80bf62]" />
+            </button>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">{(['vanilla', 'neoforge', 'forge', 'fabric'] as InstallTargetType[]).map(type => <button key={type} type="button" onClick={() => { setMode('base'); setTarget(type); setBaseArtifact({ mcVersion: '', loaderVersion: '' }); setStep('SELECT'); }} className="text-left p-5 bg-[#20261c] border-2 border-black hover:border-[#597346]"><Layers size={23} className="text-[#8eab7b] mb-3" /><h4 className="font-bold">{type === 'vanilla' ? '官方原版' : type === 'neoforge' ? 'NeoForge' : type === 'forge' ? 'Forge' : 'Fabric'}</h4><p className="text-xs text-[#8e9988] mt-2">{type === 'vanilla' ? '纯净 Minecraft 服务端' : '自行选择游戏与加载器版本'}</p></button>)}</div>
+            <input ref={fileInputRef} type="file" accept=".zip,.mrpack" className="hidden" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void handleFileSelected(file); }} />
+          </section>}
+
+          {step === 'SELECT' && (isPack ? <ModpackPicker selectedModpack={pack || undefined} onSelect={selectPack} /> : <BaseLoaderPicker targetType={target} mcVersion={baseArtifact.mcVersion} loaderVersion={baseArtifact.loaderVersion} onChange={({ mcVersion, loaderVersion }) => setBaseArtifact({ mcVersion, loaderVersion: loaderVersion || '' })} />)}
+
+          {step === 'ANALYZE' && <ImportJobPanel
+            title="整合包分析"
+            snapshot={importSnapshot}
+            uploadProgress={uploadProgress}
+            error={analysisError || null}
+            busyLabel={uploadProgress ? '正在上传整合包…' : starting && !importId ? '正在启动后端分析…' : '正在解包并识别整合包…'}
+            onCancel={cancelAnalysis}
+            cancelLabel={mode === 'remote' ? '取消分析' : '取消导入'}
+            onRetry={retryAnalysis}
+            retryLabel={mode === 'remote' ? '重新分析' : '重新选择文件'}
+          />}
+
+          {step === 'CONFIRM' && <InstallConfirmation
+            key={importId ?? 'base'}
+            importId={importId}
+            result={mode === 'base' ? null : importSnapshot?.result ?? null}
+            pack={isPack ? pack : null}
+            onOpenDetail={() => setDetailOpen(true)}
+            baseInfo={mode === 'base' ? { name: selectedName || '', mcVersion: chosenMc, loader: chosenLoader, suggestedId: baseSuggestedId } : null}
+            submitting={submitting}
+            submitError={submitError}
+            onSubmit={submitInstall}
+          />}
+
+          {step === 'INSTALL' && <div className="space-y-5">
+            <ImportJobPanel
+              title="实例安装"
+              snapshot={installSnapshot}
+              error={installError || null}
+              busyLabel="正在下载依赖并部署实例…"
+              onCancel={installPhase === 'ready' ? undefined : handleMinimize}
+              cancelLabel="后台运行"
+            />
+            {completedInstance && (
+              <div className="max-w-4xl mx-auto border-2 border-[#3f632d] bg-[#1d2918] p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4" data-testid="install-success">
+                <div><h4 className="font-bold text-[#c8edb6]">实例创建成功</h4><p className="text-xs text-[#9bb78d] mt-1">后端已返回真实实例：{completedInstance.name}（{completedInstance.id}）</p></div>
+                <button type="button" onClick={handleClose} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2"><Check size={14} />完成</button>
+              </div>
+            )}
+          </div>}
+        </div>
+      </main>
+
+      <footer className="shrink-0 bg-[#141912] border-t-2 border-black">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 sm:py-4 flex flex-wrap items-center gap-3 sm:gap-5">
+          {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} className="text-xs text-[#a4ad9f] hover:text-white flex items-center gap-1.5 py-2"><ArrowLeft size={15} /><span>上一步</span></button>}
+          {isPack && pack && step === 'SELECT' ? <div className="flex items-center gap-3 flex-1 min-w-0 basis-full sm:basis-auto order-first sm:order-none">
+            <button type="button" title="查看已选整合包详情" aria-label={`查看 ${pack.name} 详情`} onClick={() => setDetailOpen(true)} className="flex items-center gap-3 text-left min-w-0 group">
+              {packIcon('w-11 h-11')}<span className="min-w-0"><span className="block text-[10px] text-[#8e9988]">已选整合包 · {sourceLabel(pack.provider)}</span><strong className="block text-xs sm:text-sm text-[#dce8d2] group-hover:text-[#a4dd87] truncate max-w-[180px] lg:max-w-[320px]">{pack.name}</strong></span>
+            </button>
+            <div className="min-w-0 flex-1 sm:flex-none sm:w-64">
+              <label htmlFor="selected-pack-version" className="block text-[10px] text-[#8e9988] mb-1">整合包版本</label>
+              {loadingVersions ? <span className="text-xs flex items-center gap-1 text-[#a4dd87]"><RefreshCw size={12} className="animate-spin" />正在获取版本…</span> : <div className="relative"><select id="selected-pack-version" aria-label="已选整合包版本" value={versionId(version)} onChange={e => setVersion(versions.find(item => versionId(item) === e.target.value) || null)} className="appearance-none w-full bg-[#222c1c] border border-[#485c3a] text-[#dce8d2] text-xs py-2 pl-3 pr-8 truncate focus:outline-none focus:border-[#a4dd87]">{!version && <option value="">请选择版本</option>}{versions.map(item => <option key={versionId(item)} value={versionId(item)}>{versionName(item)}</option>)}</select><ChevronDown size={12} className="absolute right-2.5 top-3 pointer-events-none text-[#a4dd87]" /></div>}
+            </div>
+          </div> : <div className="flex-1 text-xs text-[#8e9988]">{step === 'SELECT' && !isPack ? '请选择服务端版本' : step === 'ANALYZE' ? '正在处理后端任务，请稍候' : step === 'INSTALL' ? '安装任务由后端持久化执行' : ''}</div>}
+          {versionsError && isPack && step === 'SELECT' && <span role="alert" className="text-xs text-[#ff9e88]">{versionsError}</span>}
+          <div className="ml-auto flex items-center gap-3 shrink-0">
+            <button type="button" onClick={handleMinimize} className="mc-btn mc-btn-gray py-2 px-4 text-xs flex items-center gap-2"><Minus size={14} /><span>最小化</span></button>
+            <button type="button" onClick={handleClose} className="mc-btn mc-btn-gray py-2 px-4 text-xs">取消</button>
+            {step === 'SELECT' && isPack && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2 disabled:opacity-40"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
+            {step === 'SELECT' && mode === 'base' && <button type="button" disabled={!ready} onClick={() => setStep('CONFIRM')} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2 disabled:opacity-40"><span>下一步：信息确认</span><ArrowRight size={14} /></button>}
+          </div>
+        </div>
+      </footer>
+      <ModpackDetailModal modpack={pack} selectedVersion={version} isOpen={detailOpen} onClose={() => setDetailOpen(false)} onSelectAndInstall={(nextPack, nextVersion) => { selectPack(nextPack, nextVersion); setDetailOpen(false); }} />
+    </div>
+  );
+};
