@@ -4,11 +4,11 @@
 
 目标是连接 **实例导入 → 启停与控制台 → 配置和数据浏览 → 备份恢复 → 自动安装**，而不只是提供 Web 启动器。
 
-> 当前阶段：后端核心组件与验证 CLI 已实现；mc-bridge 已验证 Minecraft 1.20.4 / NeoForge 20.4.237 / Java 17。前端及生产 HTTP 路由的完整串联仍分阶段推进，具体边界以设计文档和测试证据为准。
+> 当前阶段：第一阶段应用层已接入真实实例注册/查询/启停/预飞/运行记录/恢复 API、应用实例与运行记录 SQLite、在线 Mini-Auth session/admin 鉴权与 CSRF。前端仍为模拟原型；隔离 Compose 五组合真实服 API 验收通过，自动测试 115 项通过，见 [结果](test-scripts/stage1/results.json) 与 [验收说明](test-scripts/stage1/README.md)。NeoForge 使用有哈希清单的既有 runtime，不宣称 fresh install；认证上游为隔离 mock，未验收生产 Mini-Auth SSO，未部署生产。完整接口与边界见 [第一阶段 API](doc/stage1-api.md)。Bridge 历史验证组合不能替代本轮应用层验收。
 
 ## 已确定的设计
 
-- 已采用 Rust/Axum/Tokio 与 React/TypeScript/Vite/Tailwind CSS；SQLite 是持久化设计目标，当前核心存储实现主要为内存/文件，不能视为已接入 SQLite。
+- 已采用 Rust/Axum/Tokio 与 React/TypeScript/Vite/Tailwind CSS；SQLite 已接入应用层实例与运行记录，可通过 `ApplicationStore` 替换。其他核心组件存储未因此全部迁移到 SQLite。
 - 使用已有 auth 应用的 `auth_session`，只支持应用内 `admin` 角色；不维护本地用户表、密码或登录 session。
 - Minecraft 风格方角、像素边框、凹凸按钮与物品槽；正文、日志和编辑器以可读性为先。
 - 配置采用源码兜底、无损结构编辑与 NeoForge Schema 增强；游戏数据第一版只读。
@@ -42,7 +42,8 @@ mcs/
 4. [MC 风格 UI 规范](doc/ui-design.md)
 5. [数据与配置浏览设计](doc/data-config-design.md)
 6. [部署约束与验收](doc/deployment.md)
-7. [文档维护约定](doc/README.md)
+7. [第一阶段 API、配置与恢复语义](doc/stage1-api.md)
+8. [文档维护约定](doc/README.md)
 
 原始参考：[t1.pdf](reference/t1.pdf)。原始讨论不等于实施承诺，有冲突时以当前确认范围及设计文档为准。
 
@@ -54,9 +55,9 @@ mcs/
 (cd mcs-backend && cargo build --release --bin mcs-backend)
 ```
 
-先生成前端 `dist/` 再编译后端；具体运行参数见 [后端 README](mcs-backend/README.md)。Web 目前是本地模拟交互原型，HTTP 实例列表也是演示数据，不能据页面上的成功提示判断真实启停、备份或认证已完成。
+先生成前端 `dist/` 再编译后端；启动必须配置 auth 三项，并明确核对数据库、实例根与 Java 根，完整环境示例见 [后端 README](mcs-backend/README.md) 和 [第一阶段 API](doc/stage1-api.md)。HTTP 实例列表已来自真实应用存储，不再是演示数据；Web 仍为本地模拟原型，不能据页面成功提示判断服务器操作完成。`running` 仅表示受管进程 spawn，非游戏 ready；异常恢复不收养或 kill 存储 PID，需要管理员确认停止后提交 `confirm_stopped=true`。生产 Compose 未更新，本轮不部署。
 
-Bridge 已验证的 MC/NeoForge/Java 组合见 [制品与协议契约](doc/bridge-artifacts-and-protocol.md)。正式整合包与存档样例、面板域名及 auth 应用授权、游戏 TCP/UDP 入口仍需确定与验收，详见 Roadmap。
+本轮固定验收矩阵为 Vanilla 1.7.10 / 1.12.2 / 1.20.4、NeoForge 1.20.4 / 20.4.237、Forge 1.12.2 / 14.23.5.2860，隔离环境五组合通过（NeoForge 为既有 runtime 启动/API，非新装通过）；不存在 NeoForge 1.12。Bridge 历史组合见 [制品与协议契约](doc/bridge-artifacts-and-protocol.md)。正式整合包与存档、面板/auth 和游戏 TCP/UDP 入口仍需独立上线验收。
 
 ## 凭据与数据
 

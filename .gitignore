@@ -16,6 +16,9 @@ t1.extracted.txt
 /conf/
 /logs/
 /backups/
+
+# Local test fixtures and evidence (not source, not committed)
+/test-data/
 *.db
 *.db-*
 *.sqlite
@@ -31,6 +34,8 @@ t1.extracted.txt
 **/coverage/
 **/.gradle/
 **/build/
+**/__pycache__/
+*.py[cod]
 
 # Editors / OS
 .idea/

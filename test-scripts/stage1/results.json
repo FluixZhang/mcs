@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "recorded_at_utc": "2026-11-05T03:02:42Z",
+  "passed": true,
+  "scope": "Isolated real Minecraft stage1 API integration; no production rebuild/restart or production auth dependency",
+  "backend_sha256": "0ccc8388507e05dea4ffdfe4f83d25215fe8ca52e850758855bfb4c016764d76",
+  "runtime_image_id": "sha256:dc419d308cb61b4dc36bf87f2a3fad08da7688df5325e81d33233005b79659d8",
+  "runtime_image_size_bytes": 30777215,
+  "fixtures_lock_sha256": "b748e39eac4a2227915175168ade8acb65a5470d7daab4d8cdaeb2e0c27c92a6",
+  "reused_neoforge_inventory_sha256": "97ea356ad84873c31cafaf4c238d650edabc1c98a9a969cdeb564fbfc52fad8c",
+  "matrix": [
+    {
+      "id": "vanilla-1.7.10",
+      "mc": "1.7.10",
+      "java": 8,
+      "loader": "vanilla",
+      "api_instance_id": "vanilla-1_7_10",
+      "passed": true,
+      "java_version": "8.0.504+1"
+    },
+    {
+      "id": "vanilla-1.12.2",
+      "mc": "1.12.2",
+      "java": 8,
+      "loader": "vanilla",
+      "api_instance_id": "vanilla-1_12_2",
+      "passed": true,
+      "java_version": "8.0.504+1"
+    },
+    {
+      "id": "vanilla-1.20.4",
+      "mc": "1.20.4",
+      "java": 17,
+      "loader": "vanilla",
+      "api_instance_id": "vanilla-1_20_4",
+      "passed": true,
+      "java_version": "17.0.21+9"
+    },
+    {
+      "id": "neoforge-1.20.4",
+      "mc": "1.20.4",
+      "java": 17,
+      "loader": "neoforge",
+      "loader_version": "20.4.237",
+      "api_instance_id": "neoforge-1_20_4",
+      "passed": true,
+      "java_version": "17.0.21+9"
+    },
+    {
+      "id": "forge-1.12.2",
+      "mc": "1.12.2",
+      "java": 8,
+      "loader": "forge",
+      "loader_version": "14.23.5.2860",
+      "api_instance_id": "forge-1_12_2",
+      "passed": true,
+      "java_version": "8.0.504+1"
+    }
+  ],
+  "checks": {
+    "authenticated_api": true,
+    "unauthenticated_and_bad_session_401": true,
+    "write_origin_and_marker_403": true,
+    "per_instance_preflight": true,
+    "concurrent_start_statuses": [
+      200,
+      409
+    ],
+    "game_readiness": "New Done log + TCP 25565 through backend container service name, not merely running state",
+    "sequential_jvm_xms_mib": 256,
+    "sequential_jvm_xmx_mib": 1024,
+    "stop_clears_pid_and_ends_run": true,
+    "container_delete_recreate_preserves_registrations_and_runs": true,
+    "running_server_sigkill_container_delete_recreate": true,
+    "quarantine_blocks_start_409": true,
+    "false_recovery_confirmation_400": true,
+    "explicit_recovery_new_game_ready_then_stop": true
+  },
+  "teardown": {
+    "compose_project": "mcs-stage1",
+    "dedicated_compose": "/data/srv/mcs/docker-compose.integration-stage1.yml",
+    "down_completed": true,
+    "remaining_project_containers": [],
+    "host_published_ports": false
+  },
+  "limitations": [
+    "Container outbound HTTPS times out; official Forge dependencies prefetched on host with upstream checksums before real Compose installation.",
+    "NeoForge 20.4.237 runtime reused from existing libraries with 115-file SHA256 inventory; official fresh installer stopped at forced DOWNLOAD_MOJMAPS networking. Fresh installation is NOT claimed.",
+    "No online player gameplay or public network exposure tested; offline-mode only in isolated fixtures.",
+    "Ubuntu base is digest-pinned; apt package repository is not snapshot-pinned; actual image ID recorded."
+  ],
+  "evidence_root": "/data/srv/mcs/data/integration-stage1/evidence",
+  "evidence_files": [
+    "api-matrix.json",
+    "api-retention.json",
+    "api-crash-start.json",
+    "api-recovery.json"
+  ],
+  "eula": "User explicitly authorized this test session; prepare requires MCS_ACCEPT_EULA=true on every future invocation."
+}

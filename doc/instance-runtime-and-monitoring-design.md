@@ -6,6 +6,8 @@
 >
 > 容器部署尚未执行；现有 Compose 将 host `/data/srv/mcs/data` 映射到容器 `/data`。未来接入时须配置 `bridge_artifacts.store_dir=/data/bridge-artifacts` 与 **`bridge.runtime_root=/data/bridge-runtime`**（实际 IPC namespace 为 `bridge`，不是 `bridge_ipc`），或挂载同一绝对路径；不能落入容器临时可写层。当前 host-run 测试根路径不需因此更改。
 
+> **当前应用层补充**：本轮已有实例注册/list/detail/start/stop/preflight/runs/recover HTTP API、在线 auth/admin 与应用实例/run SQLite，见 [第一阶段 API](stage1-api.md)。普通 running=spawn 非游戏 ready；重启隔离未知所有权，不收养/kill 存储 PID，recover 须管理员 confirm_stopped。本轮隔离五组合真实服 API 验收已通过，结果与限制见 [第一阶段验收](stage1-api.md#7-固定验收矩阵与证据状态)；NeoForge 使用既有 runtime 非 fresh install、生产 SSO 未验收，以下 Bridge 历史验收不替代本轮矩阵；完整 WS、Bridge REST 与持久 Bridge registry 仍未交付。
+
 ## 1. 概述与核心目标
 
 在 Minecraft 服务器运维中，**实例启动、实时交互与性能监控**是生命周期管理中最为动态和复杂的环节。本组件（`Instance Runtime & Telemetry Component`）负责实例从冷状态（`Stopped`）到完全就绪（`Running`）的进程调度，接管运行期的双向交互控制台、性能遥测与异常看门狗，并协调安全关停。
@@ -208,7 +210,7 @@
 
 ### 3.7 MVP 后端集成边界
 
-`BridgeRuntime` 管理每次启动独立的私有 UDS（无需 bridge IPC 认证，保留文件系统权限和 hello/ack 正确性校验）、请求关联、超时、断连及 stale 快照；`InstanceManager` 管理实例状态、运行表、启动环境注入与退出清理。制品层 `BridgeArtifactManager` 仅接受本地发布包导入和精确版本选择，由调用者持有实例生命周期/VFS 锁并提供可信 loader/Java 事实。命令回执保留 output_truncated；补全 success:false 返回 RemoteRejected，不伪装为空候选成功。`acknowledge_crash` 仅允许已回收的死亡实例从 Crashed 转为 Stopped，不能替代停止/回收。当前未接入新 REST API 或持久 bridge registry。
+`BridgeRuntime` 管理每次启动独立的私有 UDS（无需 bridge IPC 认证，保留文件系统权限和 hello/ack 正确性校验）、请求关联、超时、断连及 stale 快照；`InstanceManager` 管理实例状态、运行表、启动环境注入与退出清理。制品层 `BridgeArtifactManager` 仅接受本地发布包导入和精确版本选择，由调用者持有实例生命周期/VFS 锁并提供可信 loader/Java 事实。命令回执保留 output_truncated；补全 success:false 返回 RemoteRejected，不伪装为空候选成功。`acknowledge_crash` 仅允许已回收的死亡实例从 Crashed 转为 Stopped，不能替代停止/回收。当前未接入 Bridge 专用 REST API 或持久 bridge registry；新增普通实例应用 API 不改变这一边界。
 
 能力协商是后端状态，不通过“收到 hello 就全部支持”推断。hello/ack 协议校验就绪（不是认证）、MC 世界启动就绪、SLP 本地服务可用是三个不同信号。启动失败、超时或断连不得使旧运行快照看似新鲜。
 
@@ -438,7 +440,7 @@ pub struct DiagnosticReport {
 
 ## 8. RESTful & WebSocket API 接口规范
 
-> 本节为后续接口草案，现有能力是后端 Rust 核心方法，而非本节 REST 路由；Web 原型尚未接入运行时。路由注册与鉴权需另行实现和测试。
+> 本节为历史完整运行时接口草案，不是当前全部路由清单。普通实例 start/stop 等本轮已在 [第一阶段 API](stage1-api.md) 实现，但命令、补全、监控、WS 等未因此接入；Web 原型仍未联通。以第一阶段契约区分已实现端点，保留本节作为后续设计。
 
 所有运行时接口统一定义在 `/api/instances/{id}/runtime/`：
 

@@ -1,6 +1,6 @@
 # 部署约束与验收
 
-状态：本文是部署约束与验收规划，不是生产部署状态证明。仓库已有 `Dockerfile`，将预构建且内嵌前端的 Rust release 二进制复制到 Ubuntu noble；仓库内没有 Compose 或 Nginx 站点文件，宿主机服务是否已部署需单独核查。Bridge 文档记录的是独立核心/真实服验证，不代表 HTTP 管理平台已上线。
+状态：本文是部署约束与验收规划，不是生产部署证明。第一阶段应用 API/SQLite/在线鉴权已接入代码，但生产 `/data/srv/mcs/docker-compose.yml` 尚未适配，本轮不部署。仓库根 `Dockerfile` 仍复制预构建二进制；`test-scripts/stage1/compose.yml` 仅用于隔离验收，不是生产编排。本轮隔离五组合真实服验收通过（NeoForge 为既有 runtime 非 fresh install），专用测试项目已 down 清零，见 [结果](../test-scripts/stage1/results.json) 与 [验收说明](../test-scripts/stage1/README.md)。认证使用隔离 mock，未验收生产 Mini-Auth 真实 SSO；这些证据及 Bridge 历史验证均不代表生产上线，生产未改动。
 
 ## 1. 路径
 
@@ -15,7 +15,13 @@
 
 当前构建采用 `rust-embed` 将 `mcs-web/dist` 嵌入后端；先 `npm ci && npm run build`，再 `cargo build --release --bin mcs-backend`，最后从仓库根执行 `docker build`。独立 Web 容器是可选后续方案，子项目边界不强制对应独立容器。目标对外同源，API 与 WS 统一反代（当前尚无完整 WS 路由）。
 
-现有 Dockerfile 未设置非 root USER，也未安装 Java；不能把下述非 root/Java 生命周期约束视为镜像已满足。正式运行业务实例前须补齐用户权限、JVM、持久卷和认证验证；HTTP 演示接口不应直接对公网开放。
+现有 Dockerfile 未设置非 root USER，也未安装 Java；不能把下述非 root/Java 生命周期约束视为镜像已满足。正式运行业务实例前须补齐用户权限、JVM、持久卷和认证验证；不得将未完成部署验收的 API 直接对公网开放。
+
+本轮 main 启动需 auth 三项配置 `MCS_AUTH_VERIFY_URL`、`MCS_AUTH_CLIENT_ID`、`MCS_ALLOWED_ORIGIN`，还须按挂载明确核对 `MCS_DATABASE_PATH`、`MCS_INSTANCES_ROOT`、`MCS_JAVA_ROOTS`。完整变量/默认值见 [第一阶段 API](stage1-api.md)；容器内路径不可照抄宿主路径。SQLite 只保存应用实例与运行记录，数据库须在实例树外。supervisor 同时锁定 canonical 数据库旁的 `.supervisor.lock` 与 canonical 实例根下的 `.mcs-supervisor.lock`，禁止路径别名或不同数据库绕过同根互斥。新 API 不信任网关身份头，每次由后端验证 session/admin；写请求需精确 Origin 与 X-MCS-Request。
+
+进程检查默认使用 `LinuxProcessInspector`，对同 UID 无权读取的 `/proc/<pid>/cwd` fail closed。部署必须使用独立 PID namespace（Compose 默认，不使用 `pid: host`）和专用 UID，不与共享宿主/CI 的无关同 UID 进程混用。测试的 ProcessInspector 是代码依赖注入，不是可以通过环境关闭生产检查的后门。恢复只有管理员确认与可见进程证据，不保证识别换 cwd 的未知孤儿或控制全部后代；独占管理实例树，不宣传完整进程树隔离。
+
+核心日志使用固定 dirfd/nofollow、链接数必须为 1 的普通文件校验及 4MiB 轮转；EULA/properties 最大 64KiB、单次文件读取等待 1 秒，预飞整体等待 10 秒。限额和保护不替代生产权限/挂载验证，详见第一阶段契约。
 
 Nginx 使用 Docker resolver、zone + resolve 上游跟踪 IP，不直接依赖启动时解析一次的容器名。站点使用 listen 443 ssl 与 http2 on，不使用已弃用写法。
 
@@ -33,7 +39,7 @@ Minecraft Java 游戏协议是 TCP，不是 HTTP；UDP Query、语音等也需�
 
 - 确认源码和持久文件位置、Compose 配置、容器名称、时区和网络。
 - auth admin、非 admin、失效 session、auth 故障与 WS 撤销验收。
-- Java 优雅停止、崩溃重试熔断、后端/容器重启无重复进程。
+- Java 优雅停止、后端/容器重启无重复进程；本阶段不自动崩溃重试、不收养或 kill 存储 PID，恢复需管理员确认停止。崩溃退避/熔断仍是后续目标。
 - 日志轮转、文件操作限额、磁盘满处理；备份必须真实恢复并验证世界可加载。
 - 配置和 NBT 浏览以实际版本和 Mod 存档验收，不以 mock 页面代替。
 - 若采宿主机监控，宿主挂载必须只读，同时覆盖系统盘 `/` 与数据盘 `/data`；容器指标不冒充宿主指标。

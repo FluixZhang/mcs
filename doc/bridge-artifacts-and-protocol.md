@@ -2,7 +2,7 @@
 
 ## Scope and evidence
 
-This document coordinates `mc-bridge` (Java), `mcs-backend/src/bridge/{ipc,artifact}.rs` (Rust), and `instance/manager.rs`. It describes the backend MVP, not an implemented frontend or public REST API.
+This document coordinates `mc-bridge` (Java), `mcs-backend/src/bridge/{ipc,artifact}.rs` (Rust), and `instance/manager.rs`. It describes the historical Bridge backend MVP, not an implemented Bridge frontend or Bridge REST API. The newer [stage-one application API](stage1-api.md) provides ordinary instance lifecycle routes and application instance/run SQLite, but does not add durable Bridge registration or Bridge routes; its isolated five-tuple real-server acceptance passed, with [results](../test-scripts/stage1/results.json) and [harness documentation](../test-scripts/stage1/README.md). NeoForge used an inventoried existing runtime, not a successful fresh install; production Mini-Auth SSO was not tested (the upstream was an isolated mock), and production services were not changed.
 
 The test counts and release digest below are a **historical Bridge MVP acceptance snapshot**, not a claim that this documentation review reran Gradle, the current Rust suite or real-server probes.
 
@@ -89,7 +89,7 @@ An existing destination without a matching receipt, edited managed bytes, mismat
 
 Installation stages same-directory temporary files, verifies content and publishes by atomic file replacement. JAR and receipt are separate files: **each rename is atomic, not the whole pair**. Ordinary errors attempt rollback; rollback failure is surfaced. This is not a power-loss journal. After a crash between publications, revalidate both files and fail closed on inconsistent ownership; do not silently adopt or delete mismatched files. Upgrade replaces only verified owned content and updates its receipt; uninstall removes only verified owned content/receipt and preserves unrelated mods. Disabling a managed bridge removes its owned JAR, rather than leaving a loaded mod with an absent manager endpoint.
 
-Launch revalidates managed artifacts and receipt before spawning. This MVP wires core service methods only: **no new REST API or persistent bridge registry is wired**. Managed bridge registration/enablement is in-memory; do not claim automatic durable registration or reconciliation across backend restarts.
+Launch revalidates managed artifacts and receipt before spawning. This MVP wires core service methods only: **no Bridge REST API or persistent bridge registry is wired**. Managed bridge registration/enablement is in-memory; do not claim automatic durable registration or reconciliation across backend restarts.
 
 ## 4. Per-run UDS and wire protocol 1
 
@@ -174,7 +174,7 @@ Run from the repository root, with an explicitly prepared NeoForge libraries tem
 MCS_BRIDGE_SERVER_SEED=prepared237 MCS_ACCEPT_EULA=true bash test-scripts/15_test_neoforge_bridge.sh
 ```
 
-**“Seed” here is not a Minecraft world-generation seed.** `prepared237` names the prepared NeoForge installation/test template: approximately **170 MB of installed loader/server libraries**, not production data. The retained libraries are at **`/data/srv/mcs/data/bridge-integration/libraries`**; use their parent `/data/srv/mcs/data/bridge-integration` as `MCS_BRIDGE_SERVER_SEED` when rerunning from that retained template. No production worlds, players or credentials were used. The harness copies only the installed libraries into an isolated test server, creates its own disposable world and exercises the real Rust manager via `verify-bridge`. Test worlds and build/runtime intermediates have been cleaned; the reusable installed libraries remain. Logs are saved under `/data/srv/mcs/logs`. New runs use `/data/srv/mcs/data/bridge-tests`; `MCS_BRIDGE_KEEP_TEST=true` can retain their disposable test directory.
+**“Seed” here is not a Minecraft world-generation seed.** `prepared237` names the prepared NeoForge installation/test template: approximately **170 MB of installed loader/server libraries**, not production data. The retained libraries are at **`/data/srv/build/mcs/test-data/bridge-integration/libraries`**; use their parent `/data/srv/build/mcs/test-data/bridge-integration` as `MCS_BRIDGE_SERVER_SEED` when rerunning from that retained template. No production worlds, players or credentials were used. The harness copies only the installed libraries into an isolated test server, creates its own disposable world and exercises the real Rust manager via `verify-bridge`. Test worlds and build/runtime intermediates have been cleaned; the reusable installed libraries remain. Logs are saved under `/data/srv/mcs/logs`. New runs use `/data/srv/build/mcs/test-data/bridge-tests`; `MCS_BRIDGE_KEEP_TEST=true` can retain their disposable test directory.
 
 | Gate | Final no-auth revision status |
 | --- | --- |

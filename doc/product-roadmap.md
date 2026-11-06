@@ -1,6 +1,6 @@
 # MCS 产品范围与 Roadmap
 
-状态：核心组件与验证 CLI 已有实现，前端为模拟数据交互原型，完整 HTTP/认证/运维闭环仍在推进。以下是产品目标与分阶段验收要求，不是已完成功能清单。原始参考为 `reference/t1.pdf`，本文与其他设计文档以用户后续确认的范围为准。
+状态：核心组件与验证 CLI 已有实现，本轮接入第一阶段真实实例 API、应用实例/run SQLite、在线 session/admin 与 CSRF，见 [第一阶段 API](stage1-api.md)。前端仍为模拟原型，隔离五组合真实服 API 与 115 项自动测试通过，见 [结果](../test-scripts/stage1/results.json) 和 [验收说明](../test-scripts/stage1/README.md)；NeoForge 为既有 runtime 非 fresh install、生产 Mini-Auth SSO 未验收，生产 Compose 未更新、本轮不部署；R0/R1 的完整运维闭环仍未据此全项完成。以下是产品目标与分阶段验收要求，不是已完成功能清单。原始参考为 `reference/t1.pdf`，本文与其他设计文档以用户后续确认的范围为准。
 
 ## 1. 已确认与建议范围
 
@@ -95,7 +95,7 @@
 
 ## 5. 尚待决定
 
-1. 首批完整管理闭环的真实整合包与验收矩阵（不混同于已验证的 Bridge 单一版本组合）。
+1. 首批真实整合包与完整闭环验收。当前第一阶段固定矩阵为 Vanilla 1.7.10/1.12.2/1.20.4、NeoForge 1.20.4/20.4.237、Forge 1.12.2/14.23.5.2860，隔离环境验收已通过，NeoForge 为既有 runtime 启动/API 非新装；真实整合包与生产 SSO/入口仍需独立验收。不存在 NeoForge 1.12，也不混同于 Bridge 历史单一组合验收。
 2. 首次导入已有服务端的路径及样例存档。
 3. 面板正式域名，以及 auth 中 mcs 应用的注册、域名绑定与 admin 授权。
 4. 公网游戏连接方案与 TCP/UDP 网关端口授权。

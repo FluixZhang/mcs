@@ -1,0 +1,86 @@
+name: mcs-stage1
+services:
+  auth:
+    image: python@sha256:b658b05ce9c4eb97ec6fc19424818a1f31993659c2b505a532f470e83807815d
+    container_name: mcs-stage1-auth
+    user: "1000:1000"
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - /data/srv/mcs/data/integration-stage1:/stage1:ro
+    networks: [nginx_net]
+    mem_limit: 64m
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: ["python", "/stage1/scripts/auth_mock.py"]
+  backend:
+    image: mcs-stage1-runtime:local
+    container_name: mcs-stage1-backend
+    user: "1000:1000"
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "8080"
+      MCS_AUTH_VERIFY_URL: http://mcs-stage1-auth:8090/api/session/verify
+      MCS_AUTH_CLIENT_ID: mcs-stage1
+      MCS_ALLOWED_ORIGIN: http://mcs-stage1.test
+      MCS_DATABASE_PATH: /stage1/state/mcs.sqlite3
+      MCS_INSTANCES_ROOT: /stage1/servers
+      MCS_JAVA_ROOTS: /stage1/java/8:/stage1/java/17
+      TMPDIR: /stage1/tmp
+      RUST_LOG: info,mcs_backend=debug
+    volumes:
+      - /data/srv/mcs/data/integration-stage1:/stage1
+    networks: [nginx_net]
+    mem_limit: 1536m
+    cpus: 2
+    pids_limit: 256
+    init: true
+    stop_grace_period: 75s
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: ["/stage1/bin/mcs-backend"]
+  client:
+    profiles: [tools]
+    image: python@sha256:b658b05ce9c4eb97ec6fc19424818a1f31993659c2b505a532f470e83807815d
+    container_name: mcs-stage1-client
+    user: "1000:1000"
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - /data/srv/mcs/data/integration-stage1:/stage1
+    networks: [nginx_net]
+    mem_limit: 128m
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: ["python", "/stage1/scripts/api_acceptance.py", "matrix"]
+  runner:
+    profiles: [tools]
+    image: mcs-stage1-runtime:local
+    container_name: mcs-stage1-runner
+    user: "1000:1000"
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      TMPDIR: /stage1/tmp
+    working_dir: /stage1
+    volumes:
+      - /data/srv/mcs/data/integration-stage1:/stage1
+    networks:
+      - nginx_net
+    mem_limit: 1536m
+    cpus: 2
+    pids_limit: 256
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["/bin/true"]
+networks:
+  nginx_net:
+    external: true

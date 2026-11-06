@@ -17,9 +17,9 @@ import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); m = json.loads(p.read_text()); print(p.parent / m['file'])
 PY
 )"
-# Runtime stays in the service directory, never under the source build tree.
-mkdir -p /data/srv/mcs/data/bridge-tests
-TEST_DIR="$(mktemp -d /data/srv/mcs/data/bridge-tests/run-XXXXXXXX)"
+# Test fixtures/evidence live under the project test-data directory.
+mkdir -p /data/srv/build/mcs/test-data/bridge-tests
+TEST_DIR="$(mktemp -d /data/srv/build/mcs/test-data/bridge-tests/run-XXXXXXXX)"
 cleanup() {
     if [[ "${MCS_BRIDGE_KEEP_TEST:-false}" == true ]]; then
         echo "Retained test evidence: $TEST_DIR"

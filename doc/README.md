@@ -4,6 +4,7 @@
 | --- | --- |
 | [product-roadmap.md](product-roadmap.md) | 确认范围、排除项、阶段与验收 |
 | [architecture.md](architecture.md) | 子项目边界、状态、数据与协议建议 |
+| [stage1-api.md](stage1-api.md) | 第一阶段真实实例 API、在线鉴权、应用 SQLite、启动配置、JSON、错误码与恢复语义 |
 | [auth-integration.md](auth-integration.md) | 现有 auth session、唯一 admin、无本地用户表 |
 | [ui-design.md](ui-design.md) | MC 风格组件、页面、可访问性 |
 | [data-config-design.md](data-config-design.md) | 配置发现与编辑、世界/玩家/NBT 浏览 |
@@ -21,7 +22,8 @@
 
 - 已确认：个人使用、NeoForge 优先、auth session、仅 admin、无本地用户体系、MC 风格控件、三子项目与 doc 目录。
 - 已有实现：Axum/Tokio HTTP 与静态资源骨架，React/TypeScript/Vite/Tailwind 交互原型，以及 ConfigStore、Secret、JVM、Fetcher、Installer、Instance、Bridge 核心库与验证 CLI。代码入口见 `mcs-backend/src/lib.rs`、`src/main.rs`、`src/web.rs`、`src/listen_config.rs`、`src/bin/` 与 `mcs-web/src/App.tsx`。
-- 当前边界：前端使用本地模拟数据；核心库能力不等于已接入 HTTP API。SQLite 持久化、完整认证闭环、生产 Supervisor/WS/备份等仍须按专题和真实验收核对，不以页面或设计图作为交付证据。
+- 本轮新增：`application/`、`api.rs`、`auth.rs` 接入真实注册/查询/启停/预飞/runs/recover、可替换 ApplicationStore 与应用实例/运行记录 SQLite、在线 session/admin 鉴权和 CSRF；main 装配与恢复。具体边界以 [第一阶段 API](stage1-api.md) 为准。
+- 当前边界：前端仍使用本地模拟数据；本阶段 running=spawn 非游戏 ready，未知进程不自动收养/kill，恢复需要管理员 confirm_stopped。其他核心存储未全部迁移 SQLite，完整 WS/备份等仍须按专题推进；隔离 Compose 固定五组合真实服验收及 115 项自动测试通过，见 [结果](../test-scripts/stage1/results.json) 和 [验收说明](../test-scripts/stage1/README.md)。NeoForge 为既有 runtime 验收，不是 fresh install；生产 Mini-Auth SSO 未验收（上游为隔离 mock），生产 Compose 未更新、本轮未部署。
 - 设计建议：单机多实例模型、阶段顺序、未落地内部接口与部署细节。各专题保留历史设计，标题下的现状说明优先用于判断实现边界。
 - 待定：真实整合包、auth 应用注册与站点验收、游戏端口授权。Bridge 已验证的版本组合见 Bridge 契约，不能外推其他版本。
 

@@ -1,6 +1,6 @@
 # 架构与子项目边界
 
-状态：目标架构与部分核心实现并存。`mcs-backend/src/lib.rs` 已包含 JVM、Fetcher、Installer、Instance、Bridge 等模块；`src/main.rs`/`src/web.rs`/`src/listen_config.rs` 仍是启动、HTTP/静态资源骨架，`mcs-web/src/App.tsx` 为模拟数据原型。下图描述目标联通关系，不代表认证、SQLite、备份、WS 等已全链路交付。
+状态：目标架构与阶段实现并存。本轮 `application/`、`api.rs`、`auth.rs` 已将真实实例生命周期、应用 SQLite 与在线 session/admin 鉴权接入 HTTP；main 装配与恢复，前端仍为模拟原型。具体接口/状态机以 [第一阶段 API](stage1-api.md) 为准，隔离五组合真实服证据见 [results](../test-scripts/stage1/results.json) 与 [验收说明](../test-scripts/stage1/README.md)，NeoForge 为既有 runtime 非 fresh install，生产 SSO 未验收。下图包含未来 WS/任务/备份等目标关系，不代表全部交付或生产部署。
 
 ## 1. 单仓库、模块化单体
 
@@ -27,7 +27,7 @@ mcs-backend ---- auth /api/session/verify（mcs admin）
 
 Rust API 与 WS；auth 验证与 admin 授权；实例状态机、Java 进程生命周期；日志与命令；受限文件访问；配置无损编辑；只读世界/玩家/NBT；持久化任务；备份恢复；安装器；Bridge 连接与指标聚合。
 
-建议模块：auth、instances、supervisor、console、files、config、data、jobs、backup、installer、bridge、metrics、audit。具体 crate 切分随代码规模决定，不先创建空 crate 树。
+当前应用分层：`api.rs` 处理 HTTP，`auth.rs` 负责在线认证与 CSRF，`application/` 串行化业务生命周期并通过 `ApplicationStore` 持久化，`instance/` 核心保有 child。未来 console、files、data、jobs、backup、metrics、audit 等 HTTP 接入按阶段建设，不先创建空 crate 树。
 
 ### mcs-web
 
@@ -52,9 +52,9 @@ Java/Gradle NeoForge 服务端模组，针对明确的 MC/NeoForge 版本构建�
 
 LaunchSpec：executable、argv、cwd、受控 env。启动参数不拼接 shell。分别管理 desired_state、process_state、game_readiness、bridge_state，避免把 Java 活着、游戏就绪和 Bridge 在线混成同一状态。
 
-目标是由 SQLite 保存事务性元数据、任务和审计；当前尚未接入 SQLite（`Cargo.toml` 无对应依赖，Config/Instance/Install 等有内存实现）。游戏文件留在实例目录，日志轮转，备份另存。文件索引可重建，不能让元数据库成为世界存档的唯一副本。
+SQLite 已通过 `application/sqlite.rs` 持久化应用实例和运行记录（包括 start actor_sub）；事务更新状态，WAL、schema v1，存储接口可替换。这不是所有 Config/JVM/Fetcher/Installer/Job/Backup 存储迁移，也不是完整审计系统。任务和审计的全面持久化仍是后续目标。游戏文件留在实例目录，日志轮转，备份另存。文件索引可重建，不能让元数据库成为世界存档的唯一副本。
 
-进程恢复策略必须在 MVP 实测：PID 复用、孤儿进程、父进程退出与重建、容器重建、Java 退出码和优雅关闭；不能仅凭数据库中的 Running 重复拉起或声称可自动接管 stdin。
+当前普通 running 只表示 spawn，非游戏 ready。初始化发现 PID/活跃状态/未结束 run 会隔离为 crashed+recovery_required，历史 run 标记 interrupted；不根据数据库 PID 自动收养、kill 或重复拉起，不声称可接管 stdin。管理员在外部核查停止后提交 confirm_stopped=true，且进程身份/cwd 检查通过才恢复 stopped；本轮正常容器重建保留注册/run、真实 Vanilla SIGKILL 后隔离及显式恢复再启动/停止已有通过证据；不扩展为完整故障矩阵、生产 SSO 或生产部署验收。当前 canonical DB 与 canonical 实例根双锁互斥；spawn_failed/recover 终态写库失败保留 pending 并在进程内重试，SQLite 状态更新不依赖实例目录仍存在且不得改变注册目录。默认 LinuxProcessInspector 对同 UID 不透明 cwd fail closed，部署需专用 UID 与独立 PID namespace。恢复仅依据管理员确认及可见进程证据，不能保证识别换 cwd 的未知孤儿或管理后代，独占管理实例树而非完整进程树隔离；详见第一阶段契约。
 
 ## 5. 初期运行边界
 
