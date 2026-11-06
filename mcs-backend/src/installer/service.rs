@@ -169,6 +169,36 @@ impl InstallService {
                 )
                 .await
             }
+            // Uploaded archives reuse the exact same pipelines: the pipeline reads
+            // `archive_path`/`origin` straight from `req.target`, so the remote-only
+            // acquisition arguments below are intentionally ignored.
+            InstallTarget::LocalArchive { format, .. } => {
+                match format.as_str() {
+                    "curseforge" => CurseForgePipeline::execute(
+                        &job_id, &req, 0, None, None, &self.staging_root,
+                        &self.jvm_manager, self.fetcher.as_ref(), self.config_store.as_ref(),
+                        self.log_store.clone(), progress_tx.clone(),
+                    ).await,
+                    "modrinth" => crate::installer::modrinth::ModrinthPipeline::execute(
+                        &job_id, &req, "", None, None, &self.staging_root,
+                        &self.jvm_manager, self.fetcher.as_ref(), self.config_store.as_ref(),
+                        self.log_store.clone(), progress_tx.clone(),
+                    ).await,
+                    _ => Err(InstallerError::ExecutionFailed(format!(
+                        "Unsupported local archive format: {} (expected curseforge or modrinth)", format
+                    ))),
+                }
+            }
+            // A provider-linked server archive (CF serverPackFileId/isServerPack): the
+            // trusted Minecraft/loader metadata comes from the paired client manifest and
+            // is validated against archive evidence inside the pipeline.
+            InstallTarget::ServerArchive { archive_path, mc_version, loader, loader_version, .. } => {
+                CurseForgePipeline::execute_server_archive(
+                    &job_id, &req, archive_path, mc_version, *loader, loader_version.clone(),
+                    &self.staging_root, &self.jvm_manager, self.fetcher.as_ref(),
+                    self.config_store.as_ref(), self.log_store.clone(), progress_tx.clone(),
+                ).await
+            }
             other => {
                 Err(InstallerError::VersionNotFound(format!("Target {:?} not yet implemented in MVP", other)))
             }

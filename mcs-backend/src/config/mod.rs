@@ -1,8 +1,10 @@
+pub mod file_store;
 pub mod store;
 pub mod traits;
 pub mod types;
 pub mod validator;
 
+pub use file_store::*;
 pub use store::*;
 pub use traits::*;
 pub use types::*;

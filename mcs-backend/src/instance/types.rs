@@ -38,6 +38,10 @@ pub struct ModpackOriginInfo {
     pub website_url: Option<String>,
     /// 安装时记录的文件哈希 (算法 -> 值)
     pub file_hashes: HashMap<String, String>,
+    /// 合成的“基础服务端”(原版/裸加载器)来源占位，并非真实整合包。
+    /// 前端据此隐藏“整合包版本”等字段；旧记录缺失该字段时默认 `false`。
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// 整合包新版本更新提醒
@@ -58,6 +62,11 @@ pub struct InstanceMetadata {
     pub name: String,
     pub mc_version: String,
     pub loader: Option<ModLoaderType>,
+    /// Exact loader build the instance was installed with (from the installer
+    /// receipt). `None` for vanilla or legacy records; persisted so the bridge
+    /// target stays derivable for loaders without an `@unix_args.txt`.
+    #[serde(default)]
+    pub loader_version: Option<String>,
     pub instance_dir: PathBuf,
     pub launch_spec: LaunchSpec,
     /// 结构化的 JVM 启动配置与参数
@@ -96,4 +105,40 @@ pub enum InstanceError {
 
     #[error("JVM options error: {0}")]
     JvmOptions(#[from] crate::instance::launch_args::JvmOptionsError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(disabled: bool) -> ModpackOriginInfo {
+        ModpackOriginInfo {
+            provider: ModpackProvider::Local,
+            project_id: "vanilla".into(),
+            project_name: "Minecraft Vanilla".into(),
+            project_slug: Some("minecraft-vanilla".into()),
+            version_id: "1.20.1".into(),
+            version_name: "1.20.1".into(),
+            icon_url: None,
+            summary: None,
+            website_url: None,
+            file_hashes: HashMap::new(),
+            disabled,
+        }
+    }
+
+    #[test]
+    fn modpack_disabled_flag_round_trips_and_defaults_false() {
+        let json = serde_json::to_string(&origin(true)).unwrap();
+        assert!(json.contains("\"disabled\":true"));
+        let decoded: ModpackOriginInfo = serde_json::from_str(&json).unwrap();
+        assert!(decoded.disabled);
+
+        // Legacy records predate the field: an absent `disabled` must default to
+        // `false` (a real modpack) rather than fail deserialization.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("disabled");
+        let decoded: ModpackOriginInfo = serde_json::from_value(value).unwrap();
+        assert!(!decoded.disabled);
+    }
 }

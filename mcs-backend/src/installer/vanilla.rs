@@ -157,6 +157,14 @@ impl VanillaPipeline {
             env: HashMap::new(),
         };
 
+        // Ensure the dedicated server never pauses when empty: the platform
+        // needs the console and tick telemetry to keep working with zero players.
+        match crate::installer::staging::ensure_pause_when_empty_disabled(staging_dir).await {
+            Ok(true) => log("configure", LogLevel::INFO, "Set pause-when-empty-seconds=0 (server keeps running with no players)."),
+            Ok(false) => log("configure", LogLevel::INFO, "pause-when-empty-seconds already disabled."),
+            Err(error) => return Err(error),
+        }
+
         // 6. 彻底解除硬链接并原子提交至目标实例目录
         log("finalize_commit", LogLevel::INFO, "Unlinking cache hardlinks & committing atomically to instance directory...");
         finalize_unlink_and_commit(staging_dir, &req.target_dir, req.options.force_overwrite).await?;
@@ -175,6 +183,8 @@ impl VanillaPipeline {
             summary: Some("Official Minecraft Vanilla Server".into()),
             website_url: Some("https://www.minecraft.net/".into()),
             file_hashes: HashMap::new(),
+            // 基础服务端(原版)的合成来源，会在安装编排层标记为 disabled。
+            disabled: false,
         });
 
         let receipt = InstallReceipt {

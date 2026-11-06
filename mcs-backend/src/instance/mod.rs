@@ -104,6 +104,7 @@ mod tests {
             summary: Some("Big modpack".into()),
             website_url: Some("https://curseforge.com/atm9".into()),
             file_hashes: HashMap::new(),
+            disabled: false,
         };
 
         let install_res = InstallResult {
@@ -185,6 +186,7 @@ mod tests {
                             has_loader_installer: false,
                         },
                     },
+                    resources: Vec::new(),
                 }
             ],
         };

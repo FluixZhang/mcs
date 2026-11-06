@@ -193,6 +193,7 @@ impl PaperPipeline {
             summary: Some("High performance Minecraft server software".into()),
             website_url: Some("https://papermc.io/".into()),
             file_hashes: HashMap::new(),
+            disabled: false,
         });
 
         let receipt = InstallReceipt {

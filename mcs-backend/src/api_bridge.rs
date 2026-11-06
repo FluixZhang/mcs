@@ -1,0 +1,391 @@
+//! Protected managed-bridge lifecycle API for a single instance, plus the
+//! protected bridge-artifact store browser.
+//!
+//! All routes are mounted behind [`crate::auth::protected_router`]:
+//!
+//! * `GET    /api/instances/:id/bridge` — read-only lifecycle status.
+//! * `POST   /api/instances/:id/bridge` — install/update the managed bridge.
+//! * `DELETE /api/instances/:id/bridge` — remove the managed bridge.
+//! * `GET    /api/bridge/artifacts` — list the private artifact store.
+//! * `DELETE /api/bridge/artifacts/:artifact_id` — remove one stored artifact.
+//!
+//! POST and DELETE are writes, so the shared middleware also requires the exact
+//! `Origin` and `X-MCS-Request: 1` CSRF pair. An incompatible instance is
+//! reported as `422` carrying the status view's reason so the client learns why,
+//! never a fabricated success. `404` is reserved for an unknown instance and
+//! `409` for an instance that is not stopped. The artifact-store routes use the
+//! distinct `/api/bridge/artifacts` prefix and can never be confused with
+//! `DELETE /api/instances/:id/bridge`.
+use crate::application::{AppError, Application, BridgeStatusView};
+use crate::auth::{self, Authenticator};
+use crate::bridge::artifact::{safe_artifact_id, BridgeArtifactManifest, BridgeInstallReceipt};
+use axum::{
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{delete, get},
+    Json, Router,
+};
+use serde::Serialize;
+use serde_json::json;
+use std::sync::Arc;
+
+/// Bridge lifecycle bodies are tiny; keep the default small.
+const JSON_BODY_LIMIT: usize = 64 * 1024;
+
+struct BridgeState {
+    app: Arc<Application>,
+}
+
+/// A structured API error: a stable machine code plus a human-readable message.
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({"error": self.code, "message": self.message})),
+        )
+            .into_response()
+    }
+}
+
+fn from_app_error(error: AppError) -> ApiError {
+    match error {
+        AppError::NotFound => ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "not_found",
+            message: "Instance not found".into(),
+        },
+        AppError::Conflict(message) => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "state_conflict",
+            message,
+        },
+        AppError::Invalid(message) => ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "incompatible_bridge",
+            message,
+        },
+        AppError::Preflight(_) => ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "preflight_failed",
+            message: "Preflight checks failed".into(),
+        },
+        AppError::Unavailable => ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "application_unavailable",
+            message: "Application storage or supervision unavailable".into(),
+        },
+    }
+}
+
+async fn get_bridge(
+    State(state): State<Arc<BridgeState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BridgeStatusView>, ApiError> {
+    Ok(Json(state.app.bridge_status(&id).await.map_err(from_app_error)?))
+}
+
+async fn post_bridge(
+    State(state): State<Arc<BridgeState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BridgeInstallReceipt>, ApiError> {
+    match state.app.install_bridge(&id).await {
+        Ok(receipt) => Ok(Json(receipt)),
+        // An incompatible instance is reported with the status view's reason
+        // rather than the opaque install error. Other failures keep their own
+        // status (409/404/503) and are never rewritten as a 422.
+        Err(error @ AppError::Invalid(_)) => {
+            if let Ok(view) = state.app.bridge_status(&id).await {
+                if !view.compatible {
+                    return Err(ApiError {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        code: "incompatible_bridge",
+                        message: view.reason.unwrap_or_else(|| error.to_string()),
+                    });
+                }
+            }
+            Err(from_app_error(error))
+        }
+        Err(error) => Err(from_app_error(error)),
+    }
+}
+
+async fn delete_bridge(
+    State(state): State<Arc<BridgeState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let removed = state.app.uninstall_bridge(&id).await.map_err(from_app_error)?;
+    Ok(Json(json!({"removed": removed})))
+}
+
+/// Stable JSON projection of a stored manifest for the artifact browser. Mirrors
+/// [`BridgeArtifactManifest`] without the internal `schema` field.
+#[derive(Serialize)]
+struct BridgeArtifactView {
+    artifact_id: String,
+    bridge_version: String,
+    protocol: u32,
+    loader: String,
+    mc_versions: Vec<String>,
+    loader_versions: Vec<String>,
+    java_major: u32,
+    sha256: String,
+    size: u64,
+    file: String,
+}
+
+impl From<BridgeArtifactManifest> for BridgeArtifactView {
+    fn from(manifest: BridgeArtifactManifest) -> Self {
+        Self {
+            artifact_id: manifest.artifact_id,
+            bridge_version: manifest.bridge_version,
+            protocol: manifest.protocol,
+            loader: manifest.loader,
+            mc_versions: manifest.mc_versions,
+            loader_versions: manifest.loader_versions,
+            java_major: manifest.java_major,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            file: manifest.file,
+        }
+    }
+}
+
+/// `GET /api/bridge/artifacts` — read-only store listing, newest/loader-sorted.
+async fn list_artifacts(
+    State(state): State<Arc<BridgeState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let artifacts: Vec<BridgeArtifactView> = state
+        .app
+        .list_bridge_artifacts()
+        .await
+        .map_err(from_app_error)?
+        .into_iter()
+        .map(BridgeArtifactView::from)
+        .collect();
+    Ok(Json(json!({"artifacts": artifacts})))
+}
+
+/// `DELETE /api/bridge/artifacts/:artifact_id` — remove one stored artifact.
+/// An unsafe id is a `400`; a well-formed but absent id is an idempotent
+/// `200 {"removed": false}`.
+async fn delete_artifact(
+    State(state): State<Arc<BridgeState>>,
+    Path(artifact_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Reject a path, `..` or empty id before it can reach the store, using the
+    // exact `safe_token` rule manifest validation enforces.
+    if !safe_artifact_id(&artifact_id) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_artifact_id",
+            message: "Invalid bridge artifact id".into(),
+        });
+    }
+    let removed = state
+        .app
+        .remove_bridge_artifact(&artifact_id)
+        .await
+        .map_err(from_app_error)?;
+    Ok(Json(json!({"removed": removed})))
+}
+
+/// Build the protected managed-bridge router. The parent router mounts this.
+pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
+    let state = Arc::new(BridgeState { app });
+    let routes = Router::new()
+        .route(
+            "/api/instances/:id/bridge",
+            get(get_bridge).post(post_bridge).delete(delete_bridge),
+        )
+        .route("/api/bridge/artifacts", get(list_artifacts))
+        .route("/api/bridge/artifacts/:artifact_id", delete(delete_artifact))
+        .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
+        .with_state(state);
+    auth::protected_router(routes, authenticator, origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::{ApplicationConfig, ProcessInspector, SqliteStore};
+    use crate::auth::{Actor, AuthError};
+    use std::sync::Arc;
+
+    struct NoopInspector;
+    impl ProcessInspector for NoopInspector {
+        fn ensure_stopped(&self, _: &std::path::Path) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn identity(&self, _: u32) -> Option<String> {
+            None
+        }
+    }
+
+    async fn empty_application() -> (Arc<Application>, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let instances_root = root.join("instances");
+        let java_root = root.join("java");
+        std::fs::create_dir_all(&instances_root).unwrap();
+        std::fs::create_dir_all(&java_root).unwrap();
+        let config = ApplicationConfig {
+            database_path: root.join("state/db.sqlite"),
+            instances_root,
+            java_roots: vec![java_root],
+        };
+        let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        let app = Application::initialize_with_inspector(config, store, Arc::new(NoopInspector))
+            .await
+            .unwrap();
+        (app, temp)
+    }
+
+    struct StubAuth;
+    #[async_trait::async_trait]
+    impl Authenticator for StubAuth {
+        async fn authenticate(&self, _session: &str) -> Result<Actor, AuthError> {
+            Ok(Actor {
+                sub: "user:test".into(),
+                username: "test".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_routes_require_auth_and_404_for_unknown_instance() {
+        let (app, _temp) = empty_application().await;
+        let router = router(app, Arc::new(StubAuth), "http://localhost:3000".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // No session cookie: the shared auth middleware rejects the request.
+        let unauth = client
+            .get(format!("{base}/api/instances/ghost/bridge"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Authenticated but unknown instance: every verb is a 404.
+        let get = client
+            .get(format!("{base}/api/instances/ghost/bridge"))
+            .header("Cookie", "auth_session=test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let post = client
+            .post(format!("{base}/api/instances/ghost/bridge"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let delete = client
+            .delete(format!("{base}/api/instances/ghost/bridge"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delete.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    fn seed_artifact(root: &std::path::Path, artifact_id: &str, bridge_version: &str) {
+        let manifests = root.join("bridge-artifacts/manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "artifact_id": artifact_id,
+            "bridge_version": bridge_version,
+            "protocol": 1,
+            "loader": "neoforge",
+            "mc_versions": ["1.20.4"],
+            "loader_versions": ["20.4.237"],
+            "java_major": 17,
+            "sha256": "a".repeat(64),
+            "size": 16,
+            "file": format!("{artifact_id}.jar"),
+        });
+        std::fs::write(
+            manifests.join(format!("{artifact_id}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn artifact_store_routes_list_newest_first_and_delete_idempotently() {
+        let (app, temp) = empty_application().await;
+        let root = temp.path().canonicalize().unwrap();
+        seed_artifact(&root, "bridge-1", "0.1.0");
+        seed_artifact(&root, "bridge-2", "0.2.0");
+        let router = router(app, Arc::new(StubAuth), "http://localhost:3000".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // GET is read-only: no CSRF headers required.
+        let list = client
+            .get(format!("{base}/api/bridge/artifacts"))
+            .header("Cookie", "auth_session=test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = list.json().await.unwrap();
+        let artifacts = body["artifacts"].as_array().unwrap();
+        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts[0]["artifact_id"], "bridge-2");
+        assert_eq!(artifacts[1]["artifact_id"], "bridge-1");
+        assert!(artifacts[0].get("schema").is_none());
+        assert_eq!(artifacts[0]["loader"], "neoforge");
+
+        // An unsafe id is rejected with 400 before touching the store.
+        let unsafe_id = client
+            .delete(format!("{base}/api/bridge/artifacts/bad~id"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsafe_id.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Removing an existing artifact reports true, then is idempotent.
+        for expected in [true, false] {
+            let removed = client
+                .delete(format!("{base}/api/bridge/artifacts/bridge-1"))
+                .header("Cookie", "auth_session=test")
+                .header("Origin", "http://localhost:3000")
+                .header("X-MCS-Request", "1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(removed.status(), reqwest::StatusCode::OK);
+            let body: serde_json::Value = removed.json().await.unwrap();
+            assert_eq!(body["removed"], expected);
+        }
+    }
+}

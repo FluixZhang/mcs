@@ -77,6 +77,16 @@ impl ConfigValue {
             _ => None,
         }
     }
+
+    /// Mask a value for display. A non-empty string becomes the fixed
+    /// placeholder `******`; every other value is returned unchanged. This is
+    /// the single definition of secret redaction shared by every store.
+    pub fn masked(&self) -> ConfigValue {
+        match self {
+            Self::String(text) if !text.is_empty() => Self::String("******".into()),
+            other => other.clone(),
+        }
+    }
 }
 
 /// 由组件主动声明的配置项定义

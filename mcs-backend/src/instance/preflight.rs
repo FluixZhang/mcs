@@ -38,6 +38,23 @@ impl PreflightChecker {
         instance: &InstanceMetadata,
         other_running_instances: &[InstanceMetadata],
     ) -> PreflightReport {
+        match tokio::time::timeout(std::time::Duration::from_secs(10),
+            Self::check_inner(instance, other_running_instances)).await {
+            Ok(report) => report,
+            Err(_) => PreflightReport {
+                passed: false, instance_id: instance.id.clone(),
+                checks: vec![PreflightCheckItem {
+                    name: "preflight_timeout".into(), title: "预飞检查超时".into(),
+                    status: PreflightStatus::Failed,
+                    message: "预飞检查超过总时间限制".into(), detail: None,
+                }],
+            },
+        }
+    }
+
+    async fn check_inner(
+        instance: &InstanceMetadata, other_running_instances: &[InstanceMetadata],
+    ) -> PreflightReport {
         let mut checks = Vec::new();
 
         // 1. 端口可用性与冲突检测 (server-port 与 rcon.port)
@@ -78,12 +95,16 @@ async fn check_port_availability(
     instance_dir: &Path,
     other_running_instances: &[InstanceMetadata],
 ) -> PreflightCheckItem {
-    let port = parse_server_port_from_properties(instance_dir).await.unwrap_or(25565);
+    let port = match parse_server_port_from_properties(instance_dir).await {
+        Ok(port) => port.unwrap_or(25565), Err(error) => return unsafe_properties(error),
+    };
 
     // 1. 检查是否有其他运行中的实例声明了此端口
     for other in other_running_instances {
         if other.state == InstanceState::Running {
-            let other_port = parse_server_port_from_properties(&other.instance_dir).await.unwrap_or(25565);
+            let other_port = match parse_server_port_from_properties(&other.instance_dir).await {
+                Ok(port) => port.unwrap_or(25565), Err(error) => return unsafe_properties(error),
+            };
             if other_port == port {
                 return PreflightCheckItem {
                     name: "port_availability".to_string(),
@@ -118,48 +139,71 @@ async fn check_port_availability(
     }
 }
 
-/// 读取 server.properties 中的 server-port
-async fn parse_server_port_from_properties(instance_dir: &Path) -> Option<u16> {
-    let props_path = instance_dir.join("server.properties");
-    if !props_path.exists() {
-        return None;
-    }
+const CONFIG_LIMIT: u64 = 64 * 1024;
 
-    if let Ok(content) = tokio::fs::read_to_string(&props_path).await {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('#') || trimmed.starts_with('!') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == "server-port" {
-                    return v.trim().parse::<u16>().ok();
-                }
+async fn read_config(instance_dir: &Path, name: &'static str) -> std::io::Result<String> {
+    let directory = instance_dir.to_owned();
+    let work = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        use super::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
+        let dir = open_directory_nofollow(&directory)?;
+        let file = open_relative(&dir, std::ffi::OsStr::new(name), libc::O_RDONLY)?;
+        require_single_link_regular(&file)?;
+        if file.metadata()?.len() > CONFIG_LIMIT {
+            return Err(std::io::Error::other("Configuration exceeds size limit"));
+        }
+        let mut bytes = Vec::new();
+        // The bounded read also handles a file growing after fstat.
+        file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > CONFIG_LIMIT {
+            return Err(std::io::Error::other("Configuration exceeds size limit"));
+        }
+        String::from_utf8(bytes).map_err(|_| std::io::Error::other("Configuration is not UTF-8"))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), work).await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Configuration read timed out"))?
+        .map_err(std::io::Error::other)?
+}
+
+fn unsafe_properties(error: std::io::Error) -> PreflightCheckItem {
+    PreflightCheckItem {
+        name: "port_availability".into(), title: "服务器配置读取".into(),
+        status: PreflightStatus::Failed,
+        message: format!("无法安全读取 server.properties: {error}"), detail: None,
+    }
+}
+
+/// 读取 server.properties 中的 server-port
+async fn parse_server_port_from_properties(instance_dir: &Path) -> std::io::Result<Option<u16>> {
+    let content = match read_config(instance_dir, "server.properties").await {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut port = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(['#', '!']) { continue; }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == "server-port" {
+                port = Some(v.trim().parse::<u16>().map_err(std::io::Error::other)?);
             }
         }
     }
-    None
+    Ok(port)
 }
 
 /// 检查 EULA 状态
 async fn check_eula_status(instance_dir: &Path) -> PreflightCheckItem {
-    let eula_path = instance_dir.join("eula.txt");
-    if !eula_path.exists() {
-        return PreflightCheckItem {
-            name: "eula_agreed".to_string(),
-            title: "Minecraft EULA 协议确认".to_string(),
-            status: PreflightStatus::Failed,
-            message: "未检测到 eula.txt 文件，服务端开机将因未接受协议而退出".to_string(),
-            detail: Some("请在实例配置中确认同意 EULA 协议".to_string()),
-        };
-    }
-
-    match tokio::fs::read_to_string(&eula_path).await {
+    match read_config(instance_dir, "eula.txt").await {
         Ok(content) => {
-            let agreed = content.lines().any(|l| {
-                let trimmed = l.trim().to_lowercase();
-                trimmed == "eula=true" || trimmed.starts_with("eula=true")
-            });
+            // Java properties use the last assignment; never accept trueevil.
+            let agreed = content.lines().filter_map(|line| {
+                let line = line.trim();
+                if line.starts_with(['#', '!']) { return None; }
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "eula").then(|| value.trim() == "true")
+            }).next_back().unwrap_or(false);
 
             if agreed {
                 PreflightCheckItem {
@@ -189,8 +233,47 @@ async fn check_eula_status(instance_dir: &Path) -> PreflightCheckItem {
     }
 }
 
+// Validate the exact explicit JVM entry, not an unrelated server.jar elsewhere.
+// Paths are interpreted relative to LaunchSpec.working_dir, just as Java does.
+fn explicit_entrypoint_validity(instance: &InstanceMetadata) -> Option<bool> {
+    let args = &instance.launch_spec.jvm_args;
+    let mut entries = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-jar" {
+            let Some(path) = args.get(index + 1) else { return Some(false); };
+            entries.push(path.as_str());
+            break; // subsequent arguments belong to the application, not the JVM
+        }
+        if let Some(path) = args[index].strip_prefix('@') { entries.push(path); }
+        index += 1;
+    }
+    if entries.is_empty() { return None; }
+    let Ok(root) = instance.instance_dir.canonicalize() else { return Some(false); };
+    let Ok(working) = instance.launch_spec.working_dir.canonicalize() else { return Some(false); };
+    if !working.starts_with(&root) { return Some(false); }
+    Some(entries.into_iter().all(|entry| {
+        let path = Path::new(entry);
+        if path.as_os_str().is_empty() || path.is_absolute()
+            || path.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return false;
+        }
+        working.join(path).canonicalize().is_ok_and(|resolved| {
+            resolved.starts_with(&root) && resolved.is_file()
+        })
+    }))
+}
+
 /// 检查入口引导文件是否存在 (unix_args.txt 或 server.jar)
 async fn check_entrypoint_validity(instance: &InstanceMetadata) -> PreflightCheckItem {
+    if let Some(valid) = explicit_entrypoint_validity(instance) {
+        return PreflightCheckItem {
+            name: "entrypoint_exists".into(), title: "服务端引导入口检测".into(),
+            status: if valid { PreflightStatus::Pass } else { PreflightStatus::Failed },
+            message: if valid { "显式 JVM 引导文件就绪" } else { "显式 JVM 引导文件缺失或不在实例目录内" }.into(),
+            detail: None,
+        };
+    }
     let inst_dir = &instance.instance_dir;
 
     // 检查是否存在 loader unix_args.txt
@@ -262,24 +345,61 @@ async fn check_java_environment(instance: &InstanceMetadata) -> PreflightCheckIt
         };
     }
 
-    // 针对 MC 版本对 Java 版本的合理性预警
+    use crate::jvm::{DefaultJvmRuleEngine, JvmRuleEngine};
     let mc_ver = &instance.mc_version;
-    let expected_major = if mc_ver.starts_with("1.12") || mc_ver.starts_with("1.7") {
-        8
-    } else if mc_ver.starts_with("1.17") {
-        16
-    } else if mc_ver.starts_with("1.18") || mc_ver.starts_with("1.19") || mc_ver.starts_with("1.20.1") || mc_ver.starts_with("1.20.2") || mc_ver.starts_with("1.20.3") || mc_ver.starts_with("1.20.4") {
-        17
-    } else {
-        21
+    let expected_major = match DefaultJvmRuleEngine::new()
+        .resolve_requirement(mc_ver, instance.loader) {
+        Ok(requirement) => requirement.recommended_major,
+        Err(error) => return PreflightCheckItem {
+            name: "java_compatibility".into(), title: "Java 运行环境检测".into(),
+            status: PreflightStatus::Warning,
+            message: format!("Java 路径有效，但无法推断 MC 版本的 Java 要求: {error}"),
+            detail: None,
+        },
     };
-
+    // 报告实例实际使用的 JVM 主版本，而不仅仅是推荐值：两者可能不同
+    // （例如某 MC 版本推荐 21，但实际配置的 java 是 25）。探测失败时不臆造版本，
+    // 回退为仅推荐值的措辞。
+    let message = match probe_java_major(java_path).await {
+        Some(actual_major) => format!(
+            "Java 路径有效，实际运行时 Java {}（该 MC 版本推荐 Java {}）",
+            actual_major, expected_major
+        ),
+        None => format!("Java 路径有效，推荐主版本 Java {} (当前 MC {})", expected_major, mc_ver),
+    };
     PreflightCheckItem {
         name: "java_compatibility".to_string(),
         title: "Java 运行环境检测".to_string(),
         status: PreflightStatus::Pass,
-        message: format!("Java 路径有效，推荐主版本 Java {} (当前 MC {})", expected_major, mc_ver),
+        message,
         detail: None,
+    }
+}
+
+/// 探测实例实际将运行的 Java 主版本（执行 `java -version`）。任何失败
+/// （二进制无效、超时、输出无法解析）都返回 `None`，由调用方回退到推荐值，
+/// 绝不臆造版本号。
+async fn probe_java_major(java_path: &Path) -> Option<u32> {
+    use crate::jvm::{JvmProbe, SystemProcessProbe};
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        SystemProcessProbe::new().probe(java_path),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|runtime| runtime.major_version)
+}
+
+fn explicit_max_heap_mb(args: &[String]) -> Option<u32> {
+    let value = args.iter().take_while(|arg| arg.as_str() != "-jar")
+        .filter_map(|arg| arg.strip_prefix("-Xmx")).last()?;
+    // Keep the existing memory syntax, but avoid overflowing on untrusted G values.
+    let upper = value.trim().to_ascii_uppercase();
+    if let Some(gib) = upper.strip_suffix('G') {
+        gib.parse::<u32>().ok()?.checked_mul(1024)
+    } else {
+        parse_memory_to_mb(value)
     }
 }
 
@@ -288,7 +408,7 @@ async fn check_memory_headroom(instance: &InstanceMetadata) -> PreflightCheckIte
     let xmx_mb = if let Some(ref opts) = instance.jvm_options {
         parse_memory_to_mb(&opts.xmx).unwrap_or(2048)
     } else {
-        2048
+        explicit_max_heap_mb(&instance.launch_spec.jvm_args).unwrap_or(2048)
     };
 
     let available_mb = get_host_available_memory_mb().await.unwrap_or(4096);
@@ -348,6 +468,155 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn explicit_launch_heap_and_mc_120_java_recommendation() {
+        let game = tempdir().unwrap();
+        let java = game.path().join("java");
+        std::fs::write(&java, "not executed by preflight").unwrap();
+        let mut instance = InstanceMetadata {
+            id: "explicit".into(), name: "explicit".into(), mc_version: "1.20".into(),
+            loader: None, loader_version: None, instance_dir: game.path().into(),
+            launch_spec: LaunchSpec {
+                java_path: java, working_dir: game.path().into(),
+                jvm_args: vec!["-Xms512M".into(), "-Xmx1024M".into(), "-jar".into(), "forge.jar".into(), "nogui".into()],
+                env: HashMap::new(),
+            },
+            jvm_options: None, state: InstanceState::Stopped, pid: None,
+            modpack_info: None, created_at: String::new(), updated_at: String::new(),
+        };
+        assert_eq!(explicit_max_heap_mb(&instance.launch_spec.jvm_args), Some(1024));
+        assert!(check_memory_headroom(&instance).await.message.contains("1024 MB"));
+        let java = check_java_environment(&instance).await;
+        assert_eq!(java.status, PreflightStatus::Pass);
+        // The fake java file is not executable, so the probe fails and the
+        // check must fall back to the recommendation-only wording (no invented
+        // actual runtime version).
+        assert!(java.message.contains("推荐主版本 Java 17"), "{}", java.message);
+        assert!(!java.message.contains("实际运行时"), "{}", java.message);
+        for (args, expected) in [
+            (vec!["-Xmx1G", "-Xmx3G"], Some(3072)),
+            (vec!["-Xmx512m", "-jar", "server.jar", "-Xmx9G"], Some(512)),
+            (vec!["-Xmxinvalid"], None),
+            (vec!["-Xmx4294967295G"], None),
+            (vec!["-Xms512M"], None),
+        ] {
+            instance.launch_spec.jvm_args = args.into_iter().map(String::from).collect();
+            assert_eq!(explicit_max_heap_mb(&instance.launch_spec.jvm_args), expected);
+            if expected.is_none() {
+                assert!(check_memory_headroom(&instance).await.message.contains("2048 MB"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn java_environment_reports_actual_probed_major() {
+        use std::os::unix::fs::PermissionsExt;
+        let game = tempdir().unwrap();
+        let java = game.path().join("java");
+        // A real executable that reports a JVM different from the recommendation
+        // for MC 1.20 (Java 17). The check must report BOTH facts.
+        std::fs::write(
+            &java,
+            "#!/bin/sh\necho 'openjdk version \"25.0.1\" 2025-10-21' >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let instance = InstanceMetadata {
+            id: "probe".into(), name: "probe".into(), mc_version: "1.20".into(),
+            loader: None, loader_version: None, instance_dir: game.path().into(),
+            launch_spec: LaunchSpec {
+                java_path: java, working_dir: game.path().into(),
+                jvm_args: vec!["-jar".into(), "server.jar".into()],
+                env: HashMap::new(),
+            },
+            jvm_options: None, state: InstanceState::Stopped, pid: None,
+            modpack_info: None, created_at: String::new(), updated_at: String::new(),
+        };
+        let java_check = check_java_environment(&instance).await;
+        assert_eq!(java_check.status, PreflightStatus::Pass);
+        assert!(java_check.message.contains("实际运行时 Java 25"), "{}", java_check.message);
+        assert!(java_check.message.contains("推荐 Java 17"), "{}", java_check.message);
+    }
+
+    #[tokio::test]
+    async fn java_environment_falls_back_when_probe_fails() {
+        let game = tempdir().unwrap();
+        let java = game.path().join("java");
+        // Not an executable JVM: the probe must fail and never fabricate a version.
+        std::fs::write(&java, "not a jvm").unwrap();
+        let instance = InstanceMetadata {
+            id: "noprobe".into(), name: "noprobe".into(), mc_version: "1.20".into(),
+            loader: None, loader_version: None, instance_dir: game.path().into(),
+            launch_spec: LaunchSpec {
+                java_path: java, working_dir: game.path().into(),
+                jvm_args: vec!["-jar".into(), "server.jar".into()],
+                env: HashMap::new(),
+            },
+            jvm_options: None, state: InstanceState::Stopped, pid: None,
+            modpack_info: None, created_at: String::new(), updated_at: String::new(),
+        };
+        let java_check = check_java_environment(&instance).await;
+        assert_eq!(java_check.status, PreflightStatus::Pass);
+        assert!(java_check.message.contains("推荐主版本 Java 17"), "{}", java_check.message);
+        assert!(!java_check.message.contains("实际运行时"), "{}", java_check.message);
+    }
+
+    #[tokio::test]
+    async fn unsafe_configuration_files_fail_closed_without_hanging() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let game = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let external = outside.path().join("config");
+        std::fs::write(&external, "eula=true\nserver-port=25565\n").unwrap();
+        for name in ["eula.txt", "server.properties"] {
+            let path = game.path().join(name);
+            symlink(&external, &path).unwrap();
+            assert!(read_config(game.path(), name).await.is_err());
+            std::fs::remove_file(&path).unwrap();
+            std::fs::hard_link(&external, &path).unwrap();
+            assert!(read_config(game.path(), name).await.is_err());
+            std::fs::remove_file(&path).unwrap();
+            let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            // Check the actual matching preflight item; the other missing config
+            // retains its ordinary default behavior.
+            tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                assert!(read_config(game.path(), name).await.is_err());
+                if name == "eula.txt" {
+                    assert_eq!(check_eula_status(game.path()).await.status, PreflightStatus::Failed);
+                } else {
+                    assert_eq!(check_port_availability(game.path(), &[]).await.status, PreflightStatus::Failed);
+                }
+            }).await.expect("FIFO must not block open/read");
+            std::fs::remove_file(&path).unwrap();
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(CONFIG_LIMIT + 1).unwrap();
+            assert!(read_config(game.path(), name).await.is_err());
+            if name == "eula.txt" {
+                assert_eq!(check_eula_status(game.path()).await.status, PreflightStatus::Failed);
+            } else {
+                assert_eq!(check_port_availability(game.path(), &[]).await.status, PreflightStatus::Failed);
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(external).unwrap(), "eula=true\nserver-port=25565\n");
+    }
+
+    #[tokio::test]
+    async fn eula_requires_an_exact_true_value_and_respects_last_assignment() {
+        let temp = tempdir().unwrap();
+        for (content, pass) in [
+            ("eula=trueevil", false), ("# eula=true", false),
+            ("eula=true\neula=false", false), ("not-eula=true", false),
+            ("eula=TRUE", false), ("eula=true # comment", false),
+            (" eula = true \n", true), ("eula=false\neula=true", true),
+        ] {
+            std::fs::write(temp.path().join("eula.txt"), content).unwrap();
+            assert_eq!(check_eula_status(temp.path()).await.status == PreflightStatus::Pass, pass, "{content}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_preflight_checks_pass_and_failure() {
         let temp = tempdir().unwrap();
         let inst_dir = temp.path().join("preflight_inst");
@@ -362,6 +631,7 @@ mod tests {
             name: "Preflight Test Server".to_string(),
             mc_version: "1.20.4".to_string(),
             loader: Some(ModLoaderType::NeoForge),
+            loader_version: None,
             instance_dir: inst_dir.clone(),
             launch_spec: LaunchSpec {
                 working_dir: inst_dir.clone(),
@@ -400,12 +670,33 @@ mod tests {
         assert!(report_2.checks.iter().any(|c| c.name == "eula_agreed" && c.status == PreflightStatus::Pass));
         assert!(report_2.checks.iter().any(|c| c.name == "port_availability" && c.status == PreflightStatus::Pass));
 
+        // Explicit Forge jar / argument-file entries override legacy auto-detection.
+        let mut explicit = instance.clone();
+        let forge = "forge-1.12.2-14.23.5.2860.jar";
+        std::fs::write(inst_dir.join(forge), "jar").unwrap();
+        explicit.launch_spec.jvm_args = vec!["-Xms1G".into(), "-Xmx2G".into(), "-jar".into(), forge.into(), "nogui".into()];
+        assert_eq!(check_entrypoint_validity(&explicit).await.status, PreflightStatus::Pass);
+        explicit.launch_spec.jvm_args = vec!["@libraries/net/neoforged/neoforge/20.4.80/unix_args.txt".into(), "nogui".into()];
+        assert_eq!(check_entrypoint_validity(&explicit).await.status, PreflightStatus::Pass);
+        for entry in ["missing.jar", "../outside.jar", "/etc/passwd"] {
+            explicit.launch_spec.jvm_args = vec!["-jar".into(), entry.into()];
+            assert_eq!(check_entrypoint_validity(&explicit).await.status, PreflightStatus::Failed);
+            explicit.launch_spec.jvm_args = vec![format!("@{entry}")];
+            assert_eq!(check_entrypoint_validity(&explicit).await.status, PreflightStatus::Failed);
+        }
+        std::os::unix::fs::symlink(&fake_java, inst_dir.join("escape.jar")).unwrap();
+        explicit.launch_spec.jvm_args = vec!["-jar".into(), "escape.jar".into()];
+        assert_eq!(check_entrypoint_validity(&explicit).await.status, PreflightStatus::Failed);
+        explicit.launch_spec.jvm_args = vec!["-jar".into()];
+        assert_eq!(check_entrypoint_validity(&explicit).await.status, PreflightStatus::Failed);
+
         // 测试冲突：另一个运行中的实例占用了 29584
         let other_running = InstanceMetadata {
             id: "other_running".to_string(),
             name: "Other Server".to_string(),
             mc_version: "1.20.4".to_string(),
             loader: None,
+            loader_version: None,
             instance_dir: inst_dir.clone(), // 相同目录或相同 port 配置
             launch_spec: instance.launch_spec.clone(),
             jvm_options: None,

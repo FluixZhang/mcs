@@ -1,0 +1,1089 @@
+//! Real TCP HTTP -> online SessionAuth -> Application -> SQLite -> owned child.
+//! Linux-only: the production ownership/recovery checks intentionally use /proc.
+#![cfg(target_os = "linux")]
+
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
+use mcs_backend::{
+    api,
+    application::{
+        AppError, Application, ApplicationConfig, ApplicationStore, LinuxProcessInspector,
+        ProcessInspector, RunRecord, SqliteStore, StoredInstance,
+    },
+    auth::{AuthConfig, SessionAuth},
+    instance::InstanceState,
+};
+use reqwest::{Client, Method, RequestBuilder};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, task::JoinHandle};
+
+// Unlike the production inspector, this fixture is not a host-wide supervisor:
+// the tests own unique temp directories and can only observe readable processes.
+// Ignore unrelated opaque /proc entries on shared CI hosts; never replace the
+// production fail-closed policy, or stub out detection of our real children.
+struct TestProcessInspector;
+impl ProcessInspector for TestProcessInspector {
+    fn ensure_stopped(&self, directory: &Path) -> Result<(), AppError> {
+        for entry in fs::read_dir("/proc").map_err(|_| AppError::Unavailable)? {
+            let entry = entry.map_err(|_| AppError::Unavailable)?;
+            if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+                continue;
+            }
+            if let Ok(cwd) = fs::read_link(entry.path().join("cwd")) {
+                if cwd == directory || cwd.starts_with(directory) {
+                    return Err(AppError::Conflict(
+                        "Live process in test instance directory".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn identity(&self, pid: u32) -> Option<String> {
+        LinuxProcessInspector.identity(pid)
+    }
+}
+
+const ORIGIN: &str = "http://mcs.test";
+const ACTOR: &str = "user:stage1-admin";
+// Never invoke a system JVM or download a Minecraft jar. -version is deliberately
+// on stderr, as with Java. Fixture files select a natural crash or a bad probe.
+const JAVA: &str = r##"#!/bin/sh
+if [ "$1" = '-version' ]; then
+  if [ -f "$(dirname "$0")/invalid" ]; then echo 'not a JVM' >&2; exit 1; fi
+  echo 'openjdk version "17.0.12"' >&2
+  exit 0
+fi
+echo "$$" > fixture.pid
+if [ -f crash ]; then echo 'fixture crash' >&2; exit 7; fi
+while IFS= read -r line; do
+  if [ "$line" = stop ]; then echo stop > fixture.stopped; exit 0; fi
+done
+exit 7
+"##;
+
+async fn verify(headers: HeaderMap) -> axum::response::Response {
+    // Assert the real SessionAuth scopes upstream verification, forwarding only
+    // the session cookie (not client-provided identity or unrelated cookies).
+    assert_eq!(headers.get("x-app-client-id").unwrap(), "mcs");
+    assert!(headers.get("x-auth-sub").is_none());
+    let cookie = headers.get("cookie").unwrap().to_str().unwrap();
+    let roles = match cookie {
+        "auth_session=admin" => json!(["admin"]),
+        "auth_session=reader" => json!(["user"]),
+        "auth_session=broken" => return StatusCode::BAD_GATEWAY.into_response(),
+        "auth_session=malformed" => return (StatusCode::OK, "not-json").into_response(),
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    Json(json!({"valid":true,"sub":ACTOR,"username":"stage1","roles":roles})).into_response()
+}
+
+async fn serve(router: Router) -> (String, JoinHandle<()>, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (url, task, shutdown)
+}
+
+struct Fixture {
+    _temp: TempDir,
+    config: ApplicationConfig,
+    java: PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let config = ApplicationConfig {
+            database_path: root.join("state/application.sqlite"),
+            instances_root: root.join("instances"),
+            java_roots: vec![root.join("runtimes")],
+        };
+        fs::create_dir_all(&config.instances_root).unwrap();
+        let java = root.join("runtimes/mock/bin/java");
+        fs::create_dir_all(java.parent().unwrap()).unwrap();
+        fs::write(&java, JAVA).unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            _temp: temp,
+            config,
+            java,
+        }
+    }
+    fn registration(&self, id: &str) -> Value {
+        self.registration_at(id, &self.config.instances_root.join(id))
+    }
+    fn registration_at(&self, id: &str, dir: &Path) -> Value {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("server.jar"), b"test fixture, not a jar").unwrap();
+        fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            dir.join("server.properties"),
+            format!("server-port={port}\n"),
+        )
+        .unwrap();
+        json!({"id":id,"name":format!("Server {id}"),"mc_version":"1.20.4","loader":null,
+            "instance_dir":dir,"java_path":self.java,"entrypoint":{"kind":"jar","path":"server.jar"},
+            "min_memory_mb":128,"max_memory_mb":256})
+    }
+    async fn open(&self) -> Harness {
+        let store = Arc::new(SqliteStore::open(&self.config.database_path).await.unwrap());
+        self.open_repository(store.clone(), store).await
+    }
+    async fn open_repository(
+        &self,
+        store: Arc<SqliteStore>,
+        repository: Arc<dyn ApplicationStore>,
+    ) -> Harness {
+        let app = Application::initialize_with_inspector(
+            self.config.clone(),
+            repository,
+            Arc::new(TestProcessInspector),
+        )
+        .await
+        .unwrap();
+        let reconciler = app.spawn_reconciler();
+        let (auth_url, upstream, upstream_shutdown) =
+            serve(Router::new().route("/verify", get(verify))).await;
+        let auth = SessionAuth::with_limits(
+            AuthConfig {
+                verify_url: format!("{auth_url}/verify"),
+                client_id: "mcs".into(),
+                allowed_origin: ORIGIN.into(),
+            },
+            Duration::from_millis(500),
+            32,
+        )
+        .unwrap();
+        let (url, server, server_shutdown) =
+            serve(api::router(app.clone(), Arc::new(auth), ORIGIN.into())).await;
+        Harness {
+            app,
+            store,
+            url,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap(),
+            tasks: vec![server, upstream, reconciler],
+            shutdown: vec![server_shutdown, upstream_shutdown],
+        }
+    }
+}
+struct Harness {
+    app: Arc<Application>,
+    store: Arc<SqliteStore>,
+    url: String,
+    client: Client,
+    tasks: Vec<JoinHandle<()>>,
+    shutdown: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+impl Harness {
+    fn raw(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client.request(method, format!("{}{path}", self.url))
+    }
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.raw(method, path)
+            .header("Cookie", "auth_session=admin; unrelated=not-forwarded")
+            .header("Origin", ORIGIN)
+            .header("X-MCS-Request", "1")
+    }
+    async fn json(&self, method: Method, path: &str, body: Option<Value>, expected: u16) -> Value {
+        let mut req = self.request(method, path);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        check(req, expected).await
+    }
+    async fn register(&self, body: Value) -> Value {
+        self.json(Method::POST, "/api/instances", Some(body), 201)
+            .await
+    }
+    async fn action(&self, id: &str, action: &str, expected: u16) -> Value {
+        let body = (action == "recover").then(|| json!({"confirm_stopped":true}));
+        self.json(
+            Method::POST,
+            &format!("/api/instances/{id}/{action}"),
+            body,
+            expected,
+        )
+        .await
+    }
+    async fn detail(&self, id: &str) -> Value {
+        self.json(Method::GET, &format!("/api/instances/{id}"), None, 200)
+            .await
+    }
+    async fn runs(&self, id: &str) -> Value {
+        self.json(Method::GET, &format!("/api/instances/{id}/runs"), None, 200)
+            .await
+    }
+    async fn wait_state(&self, id: &str, state: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let value = self.detail(id).await;
+                if value["metadata"]["state"] == state {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("lifecycle state did not converge")
+    }
+    async fn close(mut self) {
+        self.app.shutdown().await.unwrap();
+        // Gracefully drain HTTP connections so their cloned Router state cannot
+        // retain the application locks past close(), even with keep-alive clients.
+        for shutdown in self.shutdown.drain(..) {
+            let _ = shutdown.send(());
+        }
+        for task in self.tasks.drain(..) {
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("test server did not shut down")
+                .unwrap();
+        }
+    }
+}
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if self.tasks.is_empty() {
+            return;
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
+        // Also clean up on an assertion panic; never leave fixture children alive.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let app = self.app.clone();
+            runtime.spawn(async move {
+                let _ = app.shutdown().await;
+            });
+        }
+    }
+}
+async fn check(request: RequestBuilder, expected: u16) -> Value {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status.as_u16(), expected, "response: {text}");
+    serde_json::from_str(&text).expect("API must return JSON")
+}
+fn assert_reaped(pid: u32) {
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "owned child {pid} was not reaped"
+    );
+}
+fn identity(pid: u32) -> String {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields: Vec<_> = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    format!("{}:{pid}:{}", boot.trim(), fields[19])
+}
+
+#[tokio::test]
+async fn authentication_and_csrf_fail_closed_on_every_api() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    let routes = [
+        (Method::GET, "/api/me"),
+        (Method::GET, "/api/instances"),
+        (Method::POST, "/api/instances"),
+        (Method::GET, "/api/instances/a"),
+        (Method::DELETE, "/api/instances/a"),
+        (Method::GET, "/api/instances/a/preflight"),
+        (Method::GET, "/api/instances/a/runs"),
+        (Method::POST, "/api/instances/a/start"),
+        (Method::POST, "/api/instances/a/stop"),
+        (Method::POST, "/api/instances/a/recover"),
+    ];
+    for (method, path) in routes {
+        check(h.raw(method.clone(), path), 401).await;
+        check(
+            h.raw(method.clone(), path)
+                .header("X-Auth-Sub", ACTOR)
+                .header("X-Auth-Role", "admin")
+                .header("Origin", ORIGIN)
+                .header("X-MCS-Request", "1"),
+            401,
+        )
+        .await;
+        for (cookie, expected) in [
+            ("reader", 403),
+            ("expired", 401),
+            ("broken", 503),
+            ("malformed", 503),
+        ] {
+            check(
+                h.raw(method.clone(), path)
+                    .header("Cookie", format!("auth_session={cookie}"))
+                    .header("Origin", ORIGIN)
+                    .header("X-MCS-Request", "1")
+                    .header("X-Auth-Role", "admin"),
+                expected,
+            )
+            .await;
+        }
+        if method != Method::GET {
+            for (origin, marker) in [
+                (None, None),
+                (Some(ORIGIN), None),
+                (None, Some("1")),
+                (Some("http://evil.test"), Some("1")),
+                (Some(ORIGIN), Some("0")),
+            ] {
+                let mut req = h
+                    .raw(method.clone(), path)
+                    .header("Cookie", "auth_session=admin");
+                if let Some(value) = origin {
+                    req = req.header("Origin", value);
+                }
+                if let Some(value) = marker {
+                    req = req.header("X-MCS-Request", value);
+                }
+                check(req, 403).await;
+            }
+        }
+    }
+    let me = check(
+        h.request(Method::GET, "/api/me")
+            .header("X-Auth-Sub", "forged"),
+        200,
+    )
+    .await;
+    assert_eq!(me["user_id"], ACTOR);
+    assert_eq!(me["role"], "admin");
+    assert_eq!(
+        h.json(Method::GET, "/api/instances", None, 200).await,
+        json!([])
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn registration_validation_and_reopen_persistence() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    let registration = fixture.registration("alpha");
+    let registered = h.register(registration.clone()).await;
+    assert_eq!(registered["metadata"]["state"], "stopped");
+    assert_eq!(
+        registered["metadata"]["launch_spec"]["java_path"],
+        json!(fixture.java)
+    );
+    assert_eq!(h.detail("alpha").await, registered);
+    assert_eq!(
+        h.json(Method::GET, "/api/instances", None, 200).await,
+        json!([registered.clone()])
+    );
+    // Duplicate ID in a different tree, same path under another ID, and nested trees.
+    let mut duplicate_id = fixture.registration("other");
+    duplicate_id["id"] = json!("alpha");
+    h.json(Method::POST, "/api/instances", Some(duplicate_id), 409)
+        .await;
+    let mut duplicate_path = registration.clone();
+    duplicate_path["id"] = json!("alias");
+    h.json(Method::POST, "/api/instances", Some(duplicate_path), 409)
+        .await;
+    let nested = fixture.registration_at(
+        "nested",
+        &fixture.config.instances_root.join("alpha/nested"),
+    );
+    h.json(Method::POST, "/api/instances", Some(nested), 409)
+        .await;
+    let parent = fixture.config.instances_root.join("parent");
+    h.register(fixture.registration_at("child", &parent.join("child")))
+        .await;
+    h.json(
+        Method::POST,
+        "/api/instances",
+        Some(fixture.registration_at("parent", &parent)),
+        409,
+    )
+    .await;
+
+    let mut invalid = fixture.registration("invalid");
+    invalid["java_path"] = json!(fixture.java.with_file_name("missing"));
+    h.json(Method::POST, "/api/instances", Some(invalid), 400)
+        .await;
+    fs::write(fixture.java.parent().unwrap().join("invalid"), "").unwrap();
+    h.json(
+        Method::POST,
+        "/api/instances",
+        Some(fixture.registration("bad-probe")),
+        400,
+    )
+    .await;
+    fs::remove_file(fixture.java.parent().unwrap().join("invalid")).unwrap();
+    let outside = fixture._temp.path().join("outside");
+    h.json(
+        Method::POST,
+        "/api/instances",
+        Some(fixture.registration_at("outside", &outside)),
+        400,
+    )
+    .await;
+    let outside_java = fixture._temp.path().join("outside-java/java");
+    fs::create_dir_all(outside_java.parent().unwrap()).unwrap();
+    fs::copy(&fixture.java, &outside_java).unwrap();
+    let mut invalid = fixture.registration("outside-java");
+    invalid["java_path"] = json!(outside_java);
+    h.json(Method::POST, "/api/instances", Some(invalid), 400)
+        .await;
+    let mut invalid = fixture.registration("traversal");
+    invalid["entrypoint"]["path"] = json!("../alpha/server.jar");
+    h.json(Method::POST, "/api/instances", Some(invalid), 400)
+        .await;
+    let missing = fixture.registration("missing-jar");
+    fs::remove_file(fixture.config.instances_root.join("missing-jar/server.jar")).unwrap();
+    h.json(Method::POST, "/api/instances", Some(missing), 400)
+        .await;
+    // Invalid registrations must not leave partial durable rows.
+    assert_eq!(
+        h.json(Method::GET, "/api/instances", None, 200)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    h.close().await;
+    let h = fixture.open().await;
+    assert_eq!(h.detail("alpha").await, registered);
+    assert_eq!(h.runs("alpha").await, json!([]));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn preflight_concurrent_start_stop_and_shutdown_reap_owned_children() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    h.register(fixture.registration("alpha")).await;
+    let dir = fixture.config.instances_root.join("alpha");
+    fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+    let report = h
+        .json(Method::GET, "/api/instances/alpha/preflight", None, 200)
+        .await;
+    assert_eq!(report["passed"], false);
+    let rejected = h.action("alpha", "start", 422).await;
+    assert_eq!(rejected["error"], "preflight_failed");
+    assert_eq!(h.runs("alpha").await, json!([]));
+    fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+    let a = h.request(Method::POST, "/api/instances/alpha/start").send();
+    let b = h.request(Method::POST, "/api/instances/alpha/start").send();
+    let (a, b) = tokio::join!(a, b);
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [200, 409],
+        "only one concurrent start may own a child"
+    );
+    let running = h.wait_state("alpha", "running").await;
+    let pid = running["metadata"]["pid"].as_u64().unwrap() as u32;
+    let runs = h.runs("alpha").await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(runs[0]["actor_sub"], ACTOR);
+    assert_eq!(runs[0]["pid"], pid);
+    assert!(runs[0]["process_identity"].is_string());
+    let stopped = h.action("alpha", "stop", 200).await;
+    assert_eq!(stopped["metadata"]["state"], "stopped");
+    assert!(stopped["metadata"]["pid"].is_null());
+    assert_reaped(pid);
+    assert_eq!(
+        fs::read_to_string(dir.join("fixture.stopped")).unwrap(),
+        "stop\n"
+    );
+    let runs = h.runs("alpha").await;
+    assert_eq!(runs[0]["outcome"], "stopped");
+    assert_eq!(runs[0]["exit_code"], 0);
+    assert!(runs[0]["ended_at"].is_string());
+
+    h.register(fixture.registration("beta")).await;
+    let a = h.action("alpha", "start", 200).await;
+    let b = h.action("beta", "start", 200).await;
+    let pids = [
+        a["metadata"]["pid"].as_u64().unwrap() as u32,
+        b["metadata"]["pid"].as_u64().unwrap() as u32,
+    ];
+    h.app.shutdown().await.unwrap();
+    for pid in pids {
+        assert_reaped(pid);
+    }
+    for id in ["alpha", "beta"] {
+        assert_eq!(h.detail(id).await["metadata"]["state"], "stopped");
+        assert_eq!(h.runs(id).await[0]["exit_code"], 0);
+    }
+    h.action("alpha", "start", 503).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn natural_crash_is_audited_and_requires_explicit_recovery() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    h.register(fixture.registration("crasher")).await;
+    let dir = fixture.config.instances_root.join("crasher");
+    fs::write(dir.join("crash"), "").unwrap();
+    h.action("crasher", "start", 200).await;
+    let crashed = h.wait_state("crasher", "crashed").await;
+    assert!(crashed["last_error"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty()));
+    assert!(crashed["metadata"]["pid"].is_null());
+    let runs = h.runs("crasher").await;
+    assert_eq!(runs[0]["actor_sub"], ACTOR);
+    assert_eq!(runs[0]["exit_code"], 7);
+    assert_eq!(runs[0]["outcome"], "crashed");
+    assert!(runs[0]["ended_at"].is_string());
+    assert_reaped(runs[0]["pid"].as_u64().unwrap() as u32);
+    h.action("crasher", "start", 409).await;
+    h.action("crasher", "stop", 409).await;
+    h.json(
+        Method::POST,
+        "/api/instances/crasher/recover",
+        Some(json!({"confirm_stopped":false})),
+        400,
+    )
+    .await;
+    fs::remove_file(dir.join("crash")).unwrap();
+    assert_eq!(
+        h.action("crasher", "recover", 200).await["metadata"]["state"],
+        "stopped"
+    );
+    h.action("crasher", "start", 200).await;
+    h.action("crasher", "stop", 200).await;
+    assert_eq!(h.runs("crasher").await.as_array().unwrap().len(), 2);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn interrupted_records_are_quarantined_without_signalling_historical_pids() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    h.register(fixture.registration("interrupted")).await;
+    h.close().await;
+    // Simulate a supervisor interruption in SQLite, NOT by killing the test
+    // runner. A real live parent PID is the strongest no-signal regression check.
+    let store = SqliteStore::open(&fixture.config.database_path)
+        .await
+        .unwrap();
+    let parent_pid: u32 = fs::read_to_string("/proc/self/stat")
+        .unwrap()
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut instance: StoredInstance = store.get_instance("interrupted").await.unwrap();
+    instance.metadata.state = InstanceState::Running;
+    instance.metadata.pid = Some(parent_pid);
+    let mut record = RunRecord {
+        id: "interrupted-run".into(),
+        instance_id: "interrupted".into(),
+        actor_sub: ACTOR.into(),
+        started_at: "00000000000000000001".into(),
+        ended_at: None,
+        pid: Some(parent_pid),
+        process_identity: Some(identity(parent_pid)),
+        outcome: "running".into(),
+        error: None,
+        exit_code: None,
+    };
+    store.begin_run(&instance, &record).await.unwrap();
+    drop(store);
+    let h = fixture.open().await;
+    let interrupted = h.detail("interrupted").await;
+    assert_eq!(interrupted["metadata"]["state"], "crashed");
+    assert_eq!(interrupted["recovery_required"], true);
+    assert!(interrupted["metadata"]["pid"].is_null());
+    assert!(interrupted["last_error"].is_string());
+    let runs = h.runs("interrupted").await;
+    assert_eq!(runs[0]["outcome"], "interrupted");
+    assert!(runs[0]["ended_at"].is_string());
+    h.action("interrupted", "start", 409).await;
+    h.action("interrupted", "stop", 409).await;
+    // Historical process identity is live even though its cwd is elsewhere.
+    h.action("interrupted", "recover", 409).await;
+    assert_eq!(
+        identity(parent_pid),
+        record.process_identity.clone().unwrap()
+    );
+    record = h.store.list_runs("interrupted", 1).await.unwrap().remove(0);
+    record.process_identity = Some("stale-identity".into());
+    h.store.save_run(record).await.unwrap();
+    // An unrecorded live process in the tree must also block recovery.
+    let dir = fixture.config.instances_root.join("interrupted");
+    let mut external = tokio::process::Command::new(&fixture.java)
+        .arg("server.jar")
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let external_pid = external.id().unwrap();
+    h.action("interrupted", "recover", 409).await;
+    assert!(
+        external.try_wait().unwrap().is_none(),
+        "recovery must not kill an unowned child"
+    );
+    external.kill().await.unwrap();
+    external.wait().await.unwrap();
+    assert_reaped(external_pid);
+    let recovered = h.action("interrupted", "recover", 200).await;
+    assert_eq!(recovered["recovery_required"], false);
+    assert_eq!(recovered["metadata"]["state"], "stopped");
+    assert!(Path::new(&format!("/proc/{parent_pid}")).exists());
+    h.action("interrupted", "start", 200).await;
+    h.action("interrupted", "stop", 200).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn delete_route_removes_records_and_honors_delete_files() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    h.register(fixture.registration("doomed")).await;
+    // A real lifecycle gives the instance a durable run to clean up.
+    h.action("doomed", "start", 200).await;
+    h.action("doomed", "stop", 200).await;
+    assert_eq!(h.runs("doomed").await.as_array().unwrap().len(), 1);
+    let dir = fixture.config.instances_root.join("doomed");
+    assert!(dir.is_dir());
+
+    // Unknown instance -> 404 before any ownership change.
+    check(h.request(Method::DELETE, "/api/instances/ghost"), 404).await;
+
+    // delete_files defaults to false: the record goes, the files stay.
+    let response = h
+        .request(Method::DELETE, "/api/instances/doomed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(response.text().await.unwrap().is_empty());
+    assert!(dir.is_dir());
+    check(h.request(Method::GET, "/api/instances/doomed"), 404).await;
+    // A second delete is 404, never a fabricated success.
+    check(h.request(Method::DELETE, "/api/instances/doomed"), 404).await;
+
+    // delete_files=true removes the directory recursively.
+    h.register(fixture.registration("doomed-files")).await;
+    let dir = fixture.config.instances_root.join("doomed-files");
+    let response = h
+        .request(Method::DELETE, "/api/instances/doomed-files?delete_files=true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(!dir.exists());
+    // A malformed flag is a client error, never a silent default.
+    h.register(fixture.registration("bad-flag")).await;
+    h.json(
+        Method::DELETE,
+        "/api/instances/bad-flag?delete_files=maybe",
+        None,
+        400,
+    )
+    .await;
+    assert!(fixture.config.instances_root.join("bad-flag").is_dir());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn delete_route_refuses_running_and_allows_reaped_crash() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    h.register(fixture.registration("busy")).await;
+    h.action("busy", "start", 200).await;
+    h.wait_state("busy", "running").await;
+    check(h.request(Method::DELETE, "/api/instances/busy"), 409).await;
+    // The refused delete leaves the running instance untouched.
+    assert_eq!(h.detail("busy").await["metadata"]["state"], "running");
+    h.action("busy", "stop", 200).await;
+    let response = h
+        .request(Method::DELETE, "/api/instances/busy")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+
+    // A crashed instance whose child is reaped is deletable without recovery.
+    h.register(fixture.registration("crashed-delete")).await;
+    let dir = fixture.config.instances_root.join("crashed-delete");
+    fs::write(dir.join("crash"), "").unwrap();
+    h.action("crashed-delete", "start", 200).await;
+    h.wait_state("crashed-delete", "crashed").await;
+    let response = h
+        .request(
+            Method::DELETE,
+            "/api/instances/crashed-delete?delete_files=true",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(!dir.exists());
+    h.close().await;
+}
+
+#[test]
+fn linux_process_inspector_identity_uses_real_kernel_process_identity() {
+    let inspector = LinuxProcessInspector;
+    let pid = std::process::id();
+    assert_eq!(inspector.identity(pid), Some(identity(pid)));
+    assert_eq!(inspector.identity(u32::MAX), None);
+}
+
+// Fault injection stays at the public repository boundary. All successful
+// operations still exercise SQLite, including the cleanup after a failed commit.
+struct FailingStore {
+    inner: Arc<SqliteStore>,
+    fail_begin: std::sync::atomic::AtomicBool,
+    fail_running: std::sync::atomic::AtomicBool,
+    fail_spawn_terminal: std::sync::atomic::AtomicBool,
+    fail_recovered: std::sync::atomic::AtomicBool,
+    spawned_pid: std::sync::atomic::AtomicU32,
+}
+#[async_trait::async_trait]
+impl ApplicationStore for FailingStore {
+    async fn list_instances(
+        &self,
+    ) -> Result<Vec<StoredInstance>, mcs_backend::application::StoreError> {
+        self.inner.list_instances().await
+    }
+    async fn get_instance(
+        &self,
+        id: &str,
+    ) -> Result<StoredInstance, mcs_backend::application::StoreError> {
+        self.inner.get_instance(id).await
+    }
+    async fn insert_instance(
+        &self,
+        instance: StoredInstance,
+    ) -> Result<(), mcs_backend::application::StoreError> {
+        self.inner.insert_instance(instance).await
+    }
+    async fn save_instance(
+        &self,
+        instance: StoredInstance,
+    ) -> Result<(), mcs_backend::application::StoreError> {
+        if instance.metadata.state == InstanceState::Stopped
+            && self
+                .fail_recovered
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(mcs_backend::application::StoreError::Unavailable(
+                "fixture recovered-state commit failure".into(),
+            ));
+        }
+        self.inner.save_instance(instance).await
+    }
+    async fn begin_run(
+        &self,
+        instance: &StoredInstance,
+        run: &RunRecord,
+    ) -> Result<(), mcs_backend::application::StoreError> {
+        if self
+            .fail_begin
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(mcs_backend::application::StoreError::Unavailable(
+                "fixture begin_run failure".into(),
+            ));
+        }
+        self.inner.begin_run(instance, run).await
+    }
+    async fn save_state(
+        &self,
+        instance: &StoredInstance,
+        run: &RunRecord,
+    ) -> Result<(), mcs_backend::application::StoreError> {
+        if run.outcome == "spawn_failed"
+            && self
+                .fail_spawn_terminal
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(mcs_backend::application::StoreError::Unavailable(
+                "fixture spawn-failed terminal commit failure".into(),
+            ));
+        }
+        if let Some(pid) = instance.metadata.pid {
+            if self
+                .fail_running
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.spawned_pid
+                    .store(pid, std::sync::atomic::Ordering::SeqCst);
+                return Err(mcs_backend::application::StoreError::Unavailable(
+                    "fixture running commit failure".into(),
+                ));
+            }
+        }
+        self.inner.save_state(instance, run).await
+    }
+    async fn save_run(&self, run: RunRecord) -> Result<(), mcs_backend::application::StoreError> {
+        self.inner.save_run(run).await
+    }
+    async fn list_runs(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>, mcs_backend::application::StoreError> {
+        self.inner.list_runs(id, limit).await
+    }
+}
+
+#[tokio::test]
+async fn persistence_failures_never_acknowledge_an_untracked_child() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let fixture = Fixture::new();
+    let store = Arc::new(
+        SqliteStore::open(&fixture.config.database_path)
+            .await
+            .unwrap(),
+    );
+    let failures = Arc::new(FailingStore {
+        inner: store.clone(),
+        fail_begin: AtomicBool::new(true),
+        fail_running: AtomicBool::new(false),
+        fail_spawn_terminal: AtomicBool::new(false),
+        fail_recovered: AtomicBool::new(false),
+        spawned_pid: AtomicU32::new(0),
+    });
+    let h = fixture.open_repository(store, failures.clone()).await;
+    h.register(fixture.registration("durable")).await;
+    // No durable intent -> no spawn, no incomplete run, still stopped.
+    h.action("durable", "start", 503).await;
+    assert!(!fixture
+        .config
+        .instances_root
+        .join("durable/fixture.pid")
+        .exists());
+    assert_eq!(h.runs("durable").await, json!([]));
+    assert_eq!(h.detail("durable").await["metadata"]["state"], "stopped");
+
+    // A failed running-state commit must stop and reap the already spawned
+    // child before returning an error, rather than orphan it or return 200.
+    failures.fail_running.store(true, Ordering::SeqCst);
+    h.action("durable", "start", 503).await;
+    let pid = failures.spawned_pid.load(Ordering::SeqCst);
+    assert_ne!(pid, 0, "failure must occur after a real child was spawned");
+    assert_reaped(pid);
+    let stopped = h.detail("durable").await;
+    assert_eq!(stopped["metadata"]["state"], "stopped");
+    assert!(stopped["metadata"]["pid"].is_null());
+    let runs = h.runs("durable").await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(runs[0]["actor_sub"], ACTOR);
+    assert_eq!(runs[0]["exit_code"], 0);
+    assert!(runs[0]["ended_at"].is_string());
+    // A transient repository outage does not permanently wedge the instance.
+    h.action("durable", "start", 200).await;
+    h.action("durable", "stop", 200).await;
+    h.close().await;
+}
+
+fn fault_store(inner: Arc<SqliteStore>) -> Arc<FailingStore> {
+    Arc::new(FailingStore {
+        inner,
+        fail_begin: Default::default(),
+        fail_running: Default::default(),
+        fail_spawn_terminal: Default::default(),
+        fail_recovered: Default::default(),
+        spawned_pid: Default::default(),
+    })
+}
+
+#[tokio::test]
+async fn spawn_failed_terminal_commit_is_retried_before_new_lifecycle_operations() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new();
+    let store = Arc::new(
+        SqliteStore::open(&fixture.config.database_path)
+            .await
+            .unwrap(),
+    );
+    let failures = fault_store(store.clone());
+    let h = fixture.open_repository(store, failures.clone()).await;
+    h.register(fixture.registration("spawn-failure")).await;
+    // A non-executable Java file passes path/preflight checks but fails the real
+    // exec syscall, after begin_run has durably stored the starting intent.
+    fs::set_permissions(&fixture.java, fs::Permissions::from_mode(0o644)).unwrap();
+    failures.fail_spawn_terminal.store(true, Ordering::SeqCst);
+    h.action("spawn-failure", "start", 503).await;
+    let stale = h.store.get_instance("spawn-failure").await.unwrap();
+    assert_eq!(stale.metadata.state, InstanceState::Starting);
+    let stale_run = h.store.list_runs("spawn-failure", 10).await.unwrap();
+    assert_eq!(stale_run.len(), 1);
+    assert_eq!(stale_run[0].outcome, "starting");
+    assert!(stale_run[0].ended_at.is_none());
+    assert!(!fixture
+        .config
+        .instances_root
+        .join("spawn-failure/fixture.pid")
+        .exists());
+    // Pending terminal state must not be bypassed, including by a second start.
+    h.action("spawn-failure", "start", 503).await;
+    h.json(Method::GET, "/api/instances/spawn-failure", None, 503)
+        .await;
+    fs::set_permissions(&fixture.java, fs::Permissions::from_mode(0o755)).unwrap();
+    failures.fail_spawn_terminal.store(false, Ordering::SeqCst);
+    let flushed = h.detail("spawn-failure").await;
+    assert_eq!(flushed["metadata"]["state"], "stopped");
+    assert!(flushed["metadata"]["pid"].is_null());
+    assert!(flushed["last_error"].is_string());
+    let runs = h.runs("spawn-failure").await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(runs[0]["outcome"], "spawn_failed");
+    assert_eq!(runs[0]["actor_sub"], ACTOR);
+    assert!(runs[0]["ended_at"].is_string());
+    assert!(runs[0]["error"].is_string());
+    assert!(runs[0]["pid"].is_null());
+    h.action("spawn-failure", "start", 200).await;
+    h.action("spawn-failure", "stop", 200).await;
+    h.close().await;
+    let h = fixture.open().await;
+    assert_eq!(
+        h.detail("spawn-failure").await["metadata"]["state"],
+        "stopped"
+    );
+    assert_eq!(h.runs("spawn-failure").await.as_array().unwrap().len(), 2);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn recovery_acknowledgement_commit_failure_does_not_split_manager_and_store() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new();
+    let store = Arc::new(
+        SqliteStore::open(&fixture.config.database_path)
+            .await
+            .unwrap(),
+    );
+    let failures = fault_store(store.clone());
+    let h = fixture.open_repository(store, failures.clone()).await;
+    h.register(fixture.registration("recover-failure")).await;
+    let crash_file = fixture.config.instances_root.join("recover-failure/crash");
+    fs::write(&crash_file, "").unwrap();
+    h.action("recover-failure", "start", 200).await;
+    h.wait_state("recover-failure", "crashed").await;
+    fs::remove_file(crash_file).unwrap();
+    failures.fail_recovered.store(true, Ordering::SeqCst);
+    h.action("recover-failure", "recover", 503).await;
+    assert_eq!(
+        h.store
+            .get_instance("recover-failure")
+            .await
+            .unwrap()
+            .metadata
+            .state,
+        InstanceState::Crashed
+    );
+    // The manager has already acknowledged the crash. Requests must flush that
+    // pending acknowledgement, not invoke it twice or start from stale SQLite.
+    h.action("recover-failure", "recover", 503).await;
+    h.action("recover-failure", "start", 503).await;
+    failures.fail_recovered.store(false, Ordering::SeqCst);
+    let recovered = h.detail("recover-failure").await;
+    assert_eq!(recovered["metadata"]["state"], "stopped");
+    assert_eq!(recovered["recovery_required"], false);
+    assert!(recovered["metadata"]["pid"].is_null());
+    assert_eq!(
+        h.store
+            .get_instance("recover-failure")
+            .await
+            .unwrap()
+            .metadata
+            .state,
+        InstanceState::Stopped
+    );
+    // No second recover call is needed after persistence comes back.
+    h.action("recover-failure", "start", 200).await;
+    h.action("recover-failure", "stop", 200).await;
+    h.close().await;
+    let h = fixture.open().await;
+    assert_eq!(
+        h.detail("recover-failure").await["metadata"]["state"],
+        "stopped"
+    );
+    assert_eq!(h.runs("recover-failure").await.as_array().unwrap().len(), 2);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn different_databases_cannot_supervise_the_same_canonical_instances_root() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    let mut second_config = fixture.config.clone();
+    second_config.database_path = fixture._temp.path().join("second-state/application.sqlite");
+    let second_store = Arc::new(
+        SqliteStore::open(&second_config.database_path)
+            .await
+            .unwrap(),
+    );
+    let second = Application::initialize_with_inspector(
+        second_config.clone(),
+        second_store.clone(),
+        Arc::new(TestProcessInspector),
+    )
+    .await;
+    assert!(
+        matches!(second, Err(AppError::Conflict(_))),
+        "a different database must not bypass instance-root ownership"
+    );
+    // A symlink spelling of the same root must acquire the same canonical lock.
+    let alias = fixture._temp.path().join("instance-root-alias");
+    std::os::unix::fs::symlink(&fixture.config.instances_root, &alias).unwrap();
+    second_config.instances_root = alias;
+    let second = Application::initialize_with_inspector(
+        second_config.clone(),
+        second_store.clone(),
+        Arc::new(TestProcessInspector),
+    )
+    .await;
+    assert!(matches!(second, Err(AppError::Conflict(_))));
+    h.close().await;
+    // Failed initialization must release its database lock; closing the first
+    // application must release its root lock, allowing a later supervisor.
+    let second = Application::initialize_with_inspector(
+        second_config,
+        second_store,
+        Arc::new(TestProcessInspector),
+    )
+    .await
+    .unwrap();
+    second.shutdown().await.unwrap();
+}

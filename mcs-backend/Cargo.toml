@@ -2,6 +2,7 @@
 name = "mcs-backend"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 
 [lib]
 name = "mcs_backend"
@@ -32,6 +33,7 @@ path = "src/bin/bridge_artifact.rs"
 name = "verify-bridge"
 path = "src/bin/verify_bridge.rs"
 [dependencies]
+libc = "0.2"
 axum = { version = "0.7", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
@@ -43,6 +45,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 async-trait = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 sha1 = "0.10"
 flate2 = "1.0"
@@ -51,6 +54,7 @@ futures-util = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 thiserror = "1.0"
 toml = "0.8"
+tempfile = "3.17"
 
 [dev-dependencies]
 tempfile = "3.17"

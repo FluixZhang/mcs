@@ -157,15 +157,7 @@ impl ConfigStore for InMemoryConfigStore {
 
                 // 秘密脱敏
                 let final_val = if mask_secrets && field_def.field_type == ConfigFieldType::Secret {
-                    if let ConfigValue::String(ref s) = val {
-                        if s.is_empty() {
-                            ConfigValue::String("".to_string())
-                        } else {
-                            ConfigValue::String("******".to_string())
-                        }
-                    } else {
-                        val
-                    }
+                    val.masked()
                 } else {
                     val
                 };

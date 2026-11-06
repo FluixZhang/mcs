@@ -42,6 +42,50 @@ pub struct BridgeConfig {
     pub queue_capacity: usize,
     pub max_pending: usize,
 }
+/// Environment variable that overrides the built-in bridge runtime socket root.
+/// It must be an absolute path so a relative value cannot silently create a
+/// socket tree under the process working directory.
+const BRIDGE_RUNTIME_ROOT_ENV: &str = "MCS_BRIDGE_RUNTIME_ROOT";
+/// Container-correct built-in default. The production container mounts the host
+/// data directory at `/data`, so per-run sockets live under `/data/bridge-runtime`
+/// rather than a host path that would be re-created inside the container.
+const DEFAULT_BRIDGE_RUNTIME_ROOT: &str = "/data/bridge-runtime";
+
+/// Validate a `MCS_BRIDGE_RUNTIME_ROOT` override; relative paths are rejected.
+fn parse_runtime_root_env(value: &str) -> Result<PathBuf, crate::config::ConfigError> {
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(crate::config::ConfigError::ValidationError {
+            key: "runtime_root".into(),
+            reason: format!("{BRIDGE_RUNTIME_ROOT_ENV} must be an absolute path"),
+        });
+    }
+    Ok(path)
+}
+
+/// Resolve the runtime socket root with the documented precedence: a persisted
+/// config-store override wins, then `MCS_BRIDGE_RUNTIME_ROOT`, then
+/// [`DEFAULT_BRIDGE_RUNTIME_ROOT`]. `store_value` must only be `Some` when the
+/// store holds an override, i.e. a value that differs from the schema default
+/// (the config stores persist only such values).
+fn resolve_runtime_root(
+    store_value: Option<&str>,
+    env_value: Option<&str>,
+) -> Result<PathBuf, crate::config::ConfigError> {
+    if let Some(value) = store_value {
+        return Ok(PathBuf::from(value));
+    }
+    match env_value {
+        Some(value) if !value.trim().is_empty() => parse_runtime_root_env(value),
+        _ => Ok(PathBuf::from(DEFAULT_BRIDGE_RUNTIME_ROOT)),
+    }
+}
+
+/// Read the process environment override, if any.
+fn runtime_root_env_value() -> Option<String> {
+    std::env::var(BRIDGE_RUNTIME_ROOT_ENV).ok()
+}
+
 impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
@@ -52,7 +96,8 @@ impl Default for BridgeConfig {
                 mc_version: String::new(),
                 bridge_version: String::new(),
             },
-            runtime_root: PathBuf::from("/data/srv/mcs/data/bridge-runtime"),
+            runtime_root: resolve_runtime_root(None, runtime_root_env_value().as_deref())
+                .unwrap_or_else(|_| PathBuf::from(DEFAULT_BRIDGE_RUNTIME_ROOT)),
             handshake_timeout: Duration::from_secs(5),
             frame_timeout: Duration::from_secs(30),
             ready_timeout: Duration::from_secs(60),
@@ -603,10 +648,12 @@ impl BridgeConfig {
             key: "runtime_root".into(),
             label: "Runtime socket root".into(),
             description:
-                "Private manager-owned directory for per-run Unix sockets; applied to new runs."
+                "Private manager-owned directory for per-run Unix sockets; applied to new runs. \
+                 Overridable with the MCS_BRIDGE_RUNTIME_ROOT environment variable (must be an \
+                 absolute path); a persisted value here wins over the environment."
                     .into(),
             field_type: ConfigFieldType::Path,
-            default_value: ConfigValue::String(defaults.runtime_root.to_string_lossy().into_owned()),
+            default_value: ConfigValue::String(DEFAULT_BRIDGE_RUNTIME_ROOT.into()),
             requires_restart: false,
             group: "Bridge IPC".into(),
         });
@@ -638,7 +685,12 @@ impl BridgeConfig {
                         key: field.key.clone(),
                         reason: "expected nonempty runtime directory path".into(),
                     })?;
-                runtime_root = PathBuf::from(path);
+                // The store returns the schema default when the admin has not
+                // persisted an override, so an equal value means "no override"
+                // and resolution falls through to the environment/default.
+                let store_override = (path != DEFAULT_BRIDGE_RUNTIME_ROOT).then_some(path);
+                runtime_root =
+                    resolve_runtime_root(store_override, runtime_root_env_value().as_deref())?;
                 continue;
             }
             let number = value.as_u64().ok_or_else(|| ConfigError::ValidationError {
@@ -670,6 +722,45 @@ mod tests {
     use super::*;
     use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
     type Peer = (BufReader<OwnedReadHalf>, OwnedWriteHalf);
+
+    /// Serializes tests that mutate or assert the process-global runtime-root
+    /// environment variable.
+    static RUNTIME_ROOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_runtime_root_env() -> std::sync::MutexGuard<'static, ()> {
+        RUNTIME_ROOT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets `MCS_BRIDGE_RUNTIME_ROOT` for a test and restores the prior value on
+    /// drop, so a failing assertion cannot leak the override into other tests.
+    struct RuntimeRootEnv(Option<std::ffi::OsString>);
+    impl RuntimeRootEnv {
+        fn set(value: &str) -> Self {
+            let previous = std::env::var_os(BRIDGE_RUNTIME_ROOT_ENV);
+            std::env::set_var(BRIDGE_RUNTIME_ROOT_ENV, value);
+            Self(previous)
+        }
+    }
+    impl Drop for RuntimeRootEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var(BRIDGE_RUNTIME_ROOT_ENV, value),
+                None => std::env::remove_var(BRIDGE_RUNTIME_ROOT_ENV),
+            }
+        }
+    }
+
+    fn test_identity() -> BridgeIdentity {
+        BridgeIdentity {
+            run_id: "r".into(),
+            loader: "neoforge".into(),
+            loader_version: "v".into(),
+            mc_version: "1.20.4".into(),
+            bridge_version: "0.1.0".into(),
+        }
+    }
     async fn setup() -> (tempfile::TempDir, Arc<BridgeRuntime>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -883,6 +974,7 @@ mod tests {
     }
     #[tokio::test]
     async fn schema_defaults_match_runtime_defaults() {
+        let _env_guard = lock_runtime_root_env();
         let store = crate::config::InMemoryConfigStore::new();
         BridgeConfig::register_schema(&store).await.unwrap();
         let defaults = BridgeConfig::default();
@@ -902,6 +994,7 @@ mod tests {
     #[tokio::test]
     async fn config_store_roundtrip_and_validation() {
         use crate::config::{ConfigStore, ConfigValue, InMemoryConfigStore};
+        let _env_guard = lock_runtime_root_env();
         let store = InMemoryConfigStore::new();
         BridgeConfig::register_schema(&store).await.unwrap();
         store
@@ -929,6 +1022,93 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[test]
+    fn runtime_root_resolution_order_is_store_then_env_then_default() {
+        // A persisted config-store override wins over the environment variable.
+        assert_eq!(
+            resolve_runtime_root(Some("/data/store-runtime"), Some("/data/env-runtime")).unwrap(),
+            PathBuf::from("/data/store-runtime")
+        );
+        // The environment variable overrides the built-in default.
+        assert_eq!(
+            resolve_runtime_root(None, Some("/data/env-runtime")).unwrap(),
+            PathBuf::from("/data/env-runtime")
+        );
+        // A blank environment value is ignored, not treated as a path.
+        assert_eq!(
+            resolve_runtime_root(None, Some("   ")).unwrap(),
+            PathBuf::from(DEFAULT_BRIDGE_RUNTIME_ROOT)
+        );
+        // No env and no store value fall back to the container-correct default.
+        assert_eq!(
+            resolve_runtime_root(None, None).unwrap(),
+            PathBuf::from(DEFAULT_BRIDGE_RUNTIME_ROOT)
+        );
+    }
+
+    #[test]
+    fn relative_runtime_root_env_is_rejected() {
+        let error = resolve_runtime_root(None, Some("bridge-runtime")).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::config::ConfigError::ValidationError { ref key, .. } if key == "runtime_root"
+        ));
+        let message = error.to_string();
+        assert!(message.contains(BRIDGE_RUNTIME_ROOT_ENV));
+        assert!(message.contains("absolute"));
+    }
+
+    #[test]
+    fn schema_reports_env_independent_runtime_root_default() {
+        let field = BridgeConfig::schema()
+            .into_iter()
+            .find(|field| field.key == "runtime_root")
+            .unwrap();
+        assert_eq!(
+            field.default_value,
+            crate::config::ConfigValue::String(DEFAULT_BRIDGE_RUNTIME_ROOT.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn from_store_resolves_runtime_root_from_env_and_rejects_relative() {
+        use crate::config::{ConfigStore, ConfigValue, InMemoryConfigStore};
+        let _env_guard = lock_runtime_root_env();
+        let store = InMemoryConfigStore::new();
+        BridgeConfig::register_schema(&store).await.unwrap();
+
+        // The environment variable overrides the built-in default.
+        let env = RuntimeRootEnv::set("/data/from-env");
+        let config = BridgeConfig::from_store(&store, test_identity()).await.unwrap();
+        assert_eq!(config.runtime_root, PathBuf::from("/data/from-env"));
+
+        // A persisted config-store value still wins over the environment variable.
+        store
+            .set(
+                "bridge",
+                "runtime_root",
+                ConfigValue::String("/data/from-store".into()),
+            )
+            .await
+            .unwrap();
+        let config = BridgeConfig::from_store(&store, test_identity()).await.unwrap();
+        assert_eq!(config.runtime_root, PathBuf::from("/data/from-store"));
+        drop(env);
+        store.reset("bridge", "runtime_root").await.unwrap();
+
+        // A relative environment value is rejected with a validation error.
+        let env = RuntimeRootEnv::set("relative/bridge-runtime");
+        assert!(matches!(
+            BridgeConfig::from_store(&store, test_identity()).await,
+            Err(crate::config::ConfigError::ValidationError { .. })
+        ));
+        drop(env);
+
+        // With no env and no store value the container-correct default applies.
+        let config = BridgeConfig::from_store(&store, test_identity()).await.unwrap();
+        assert_eq!(config.runtime_root, PathBuf::from(DEFAULT_BRIDGE_RUNTIME_ROOT));
     }
 
     #[tokio::test]

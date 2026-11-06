@@ -1,7 +1,7 @@
 use super::defaults;
 use crate::config::traits::ConfigStore;
 use crate::fetcher::cache::{ArtifactCacheStore, DiskCasArtifactCache};
-use crate::fetcher::curseforge::CurseForgeArtifactFetcher;
+use crate::fetcher::curseforge::{build_versions, CurseForgeArtifactFetcher};
 use crate::fetcher::modrinth::ModrinthArtifactFetcher;
 use crate::fetcher::paper::PaperArtifactFetcher;
 use crate::fetcher::traits::ArtifactFetcher;
@@ -175,6 +175,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                 })?;
 
                 let mod_info = CurseForgeArtifactFetcher::get_mod(&self.client, &base_url, &api_key, mod_id).await?;
+                let desc_html = CurseForgeArtifactFetcher::get_mod_description(&self.client, &base_url, &api_key, mod_id).await.unwrap_or_default();
                 let files = CurseForgeArtifactFetcher::get_mod_files(&self.client, &base_url, &api_key, mod_id).await?;
 
                 let name = mod_info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -187,51 +188,37 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                     .map(|s| s.to_string());
                 let download_count = mod_info.get("downloadCount").and_then(|v| v.as_u64()).unwrap_or(0);
 
-                let mut versions = Vec::new();
-                for f in &files {
-                    let mut hashes = HashMap::new();
-                    if let Some(h) = &f.sha1 {
-                        hashes.insert("sha1".to_string(), h.clone());
+                // 收集所有被客户端文件明确关联的服务端包 ID，批量拉取其真实元数据。
+                // 绝不伪造文件名/大小/URL：仅当平台确实关联且元数据可得时才挂载 server 资源。
+                let linked_server_ids: Vec<u64> = files
+                    .iter()
+                    .filter_map(|f| f.server_pack_file_id)
+                    .collect();
+                let servers: HashMap<u64, CurseForgeFileMeta> = if linked_server_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    // 服务端包元数据拉取失败不得导致整个版本详情失败：降级为空，仅保留关联 ID。
+                    match CurseForgeArtifactFetcher::batch_get_files(
+                        &self.client,
+                        &base_url,
+                        &api_key,
+                        &linked_server_ids,
+                    )
+                    .await
+                    {
+                        Ok(fetched) => fetched.into_iter().map(|f| (f.id, f)).collect(),
+                        Err(e) => {
+                            tracing::warn!(
+                                "Failed to batch-resolve CurseForge server pack files: {e}"
+                            );
+                            HashMap::new()
+                        }
                     }
+                };
 
-                    let server_pack_kind = if f.is_server_pack {
-                        ServerPackKind::StandaloneServerPack
-                    } else if let Some(sp_id) = f.server_pack_file_id {
-                        ServerPackKind::LinkedServerPack {
-                            companion_file_id: sp_id.to_string(),
-                            companion_download_url: None,
-                            companion_filename: "server_pack.zip".into(),
-                            companion_size: 0,
-                        }
-                    } else {
-                        ServerPackKind::ClientManifestOnly {
-                            mod_count: 0,
-                            has_loader_installer: false,
-                        }
-                    };
-
-                    let primary_file = ModpackFile {
-                        file_id: f.id.to_string(),
-                        filename: f.file_name.clone(),
-                        size_bytes: f.size_bytes,
-                        download_url: f.download_url.clone(),
-                        is_download_restricted: f.download_url.is_none(),
-                        hashes,
-                        server_pack_kind,
-                    };
-
-                    versions.push(ModpackVersionSummary {
-                        version_id: f.id.to_string(),
-                        version_name: f.display_name.clone(),
-                        version_number: f.file_name.clone(),
-                        channel: ReleaseChannel::Release,
-                        game_versions: f.game_versions.clone(),
-                        loaders: vec![],
-                        published_at: "".to_string(),
-                        download_count: 0,
-                        primary_file,
-                    });
-                }
+                // 每个逻辑客户端发布版本暴露其原始主文件 + 实际关联的服务端包资源，
+                // 已被关联的服务端包不会作为独立版本重复列出。
+                let versions = build_versions(&files, &servers);
 
                 Ok(ModpackDetail {
                     summary: ModpackSummary {
@@ -251,7 +238,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                         loaders: vec![],
                         updated_at: "".to_string(),
                     },
-                    description_markdown: "".to_string(),
+                    description_markdown: desc_html,
                     website_url: None,
                     wiki_url: None,
                     issues_url: None,

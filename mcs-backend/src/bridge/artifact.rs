@@ -50,7 +50,10 @@ fn invalid(message: impl Into<String>) -> BridgeArtifactError {
     BridgeArtifactError::Invalid(message.into())
 }
 
-/// Schema 1 intentionally contains exact version sets, never optimistic ranges.
+/// Schema 1 accepts either exact dotted versions or a small comparator
+/// expression per entry: a whitespace-separated conjunction of `>=X`, `>X`,
+/// `<=X`, `<X`, `=X` and bare `X` comparators over dotted numeric versions.
+/// No OR, wildcards or pre-release suffixes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeArtifactManifest {
@@ -183,9 +186,12 @@ impl BridgeArtifactManifest {
             && self.loader == target_loader_str
             && self.protocol == 1
             && target.protocol == self.protocol
-            && self.java_major == target.java_major
-            && self.mc_versions.contains(&target.mc_version)
-            && self.loader_versions.contains(&target.loader_version)
+            // The declared Java major is the version the artifact was compiled for. Compiled
+            // bytecode runs on that JVM and any newer one, so a Java 17 bridge is valid on a
+            // Java 21/25 instance; a Java-8-only server still rejects a newer artifact.
+            && self.java_major <= target.java_major
+            && matches_version(&self.mc_versions, &target.mc_version)
+            && matches_version(&self.loader_versions, &target.loader_version)
     }
     fn validate(&self, max: u64) -> Result<()> {
         if self.schema != 1
@@ -199,11 +205,11 @@ impl BridgeArtifactManifest {
             || !digest_string(&self.sha256)
             || self.size == 0
             || self.size > max
-            || !exact_versions(&self.mc_versions)
-            || !exact_versions(&self.loader_versions)
+            || !version_specs(&self.mc_versions)
+            || !version_specs(&self.loader_versions)
         {
             return Err(invalid(
-                "unsupported manifest or invalid bounded exact fields",
+                "unsupported manifest or invalid bounded version fields",
             ));
         }
         Ok(())
@@ -275,7 +281,7 @@ impl BridgeArtifactManager {
         }
         Ok(manifest)
     }
-    /// Reject ambiguity instead of guessing version ordering or expanding ranges.
+    /// Reject ambiguity instead of guessing among overlapping ranges.
     pub fn select(&self, target: &BridgeCompatibility) -> Result<BridgeArtifactManifest> {
         let _guard = self
             .lock
@@ -303,6 +309,55 @@ impl BridgeArtifactManager {
             }
         }
         found.ok_or(BridgeArtifactError::Incompatible)
+    }
+    /// Deterministic selection: keep every compatible manifest and return the
+    /// strictly highest `bridge_version`. Dotted numeric segments are compared
+    /// (a single leading `v` is optional). Two compatible manifests sharing the
+    /// same highest version is an ambiguity and is rejected exactly like
+    /// [`Self::select`], never resolved by directory order.
+    pub fn select_preferred(&self, target: &BridgeCompatibility) -> Result<BridgeArtifactManifest> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| invalid("manager lock poisoned"))?;
+        let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
+        let mut best: Option<(Vec<u64>, BridgeArtifactManifest)> = None;
+        let mut tied = false;
+        let mut count = 0;
+        for entry in fs::read_dir(self.config.store_dir.join("manifests"))? {
+            count += 1;
+            if count > 4096 {
+                return Err(invalid("too many artifact manifests"));
+            }
+            let entry = entry?;
+            let manifest: BridgeArtifactManifest =
+                json(&bounded_read(&entry.path(), MAX_MANIFEST)?)?;
+            manifest.validate(self.config.max_jar_bytes)?;
+            if !manifest.is_compatible(target) {
+                continue;
+            }
+            let version = parse_bridge_version(&manifest.bridge_version)
+                .ok_or_else(|| invalid("bridge_version must be dotted numeric segments"))?;
+            match &best {
+                None => {
+                    best = Some((version, manifest));
+                    tied = false;
+                }
+                Some((current, _)) if version > *current => {
+                    best = Some((version, manifest));
+                    tied = false;
+                }
+                Some((current, _)) if version == *current => tied = true,
+                Some(_) => (),
+            }
+        }
+        match best {
+            None => Err(BridgeArtifactError::Incompatible),
+            Some(_) if tied => Err(BridgeArtifactError::Conflict(
+                "multiple compatible artifacts; select artifact_id explicitly".into(),
+            )),
+            Some((_, manifest)) => Ok(manifest),
+        }
     }
     pub fn install(
         &self,
@@ -396,6 +451,125 @@ impl BridgeArtifactManager {
         }
         Ok(true)
     }
+    /// List every valid manifest in the store, sorted deterministically.
+    ///
+    /// Bounded exactly like [`Self::select`] (4096 manifests, [`MAX_MANIFEST`]
+    /// bytes each). A manifest that cannot be read or fails validation is
+    /// skipped with a warning rather than failing the whole listing, so a single
+    /// corrupt file never hides the healthy artifacts. Read-only: nothing is
+    /// mutated. Order is loader, then newest `bridge_version`, then
+    /// `artifact_id` so the API projection is stable across directory order.
+    pub fn list(&self) -> Result<Vec<BridgeArtifactManifest>> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| invalid("manager lock poisoned"))?;
+        let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
+        let mut manifests = Vec::new();
+        let mut count = 0;
+        for entry in fs::read_dir(self.config.store_dir.join("manifests"))? {
+            count += 1;
+            if count > 4096 {
+                return Err(invalid("too many artifact manifests"));
+            }
+            let entry = entry?;
+            match bounded_read(&entry.path(), MAX_MANIFEST)
+                .and_then(|bytes| json::<BridgeArtifactManifest>(&bytes))
+                .and_then(|manifest| {
+                    manifest.validate(self.config.max_jar_bytes)?;
+                    Ok(manifest)
+                }) {
+                Ok(manifest) => manifests.push(manifest),
+                Err(error) => {
+                    tracing::warn!(%error, path = %entry.path().display(), "Skipping unreadable or invalid bridge manifest");
+                }
+            }
+        }
+        // Descending version: compare `right` against `left`, so the higher
+        // version sorts first; ties fall through to the artifact id.
+        manifests.sort_by(|left, right| {
+            left.loader
+                .cmp(&right.loader)
+                .then_with(|| compare_bridge_versions(&right.bridge_version, &left.bridge_version))
+                .then_with(|| left.artifact_id.cmp(&right.artifact_id))
+        });
+        Ok(manifests)
+    }
+    /// Remove one manifest and, when it was the last reference, its CAS object.
+    ///
+    /// Runs under the manager lock and store guard. `artifact_id` must satisfy
+    /// the same [`safe_token`] rule manifest validation uses, so a path, `..` or
+    /// an empty id is rejected and never resolved. Idempotent: a second call
+    /// reports `false`. Never follows symlinks and never removes anything outside
+    /// the store directory.
+    ///
+    /// Removing a manifest does **not** break an already-installed instance:
+    /// install copies the jar into the instance's `mods` directory, so removal
+    /// only prevents *future* selection of this artifact.
+    pub fn remove(&self, artifact_id: &str) -> Result<bool> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| invalid("manager lock poisoned"))?;
+        let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
+        // `manifest_path` enforces `safe_token`, so this never accepts a path.
+        let path = self.manifest_path(artifact_id)?;
+        let Some(bytes) = optional_read(&path, MAX_MANIFEST)? else {
+            return Ok(false);
+        };
+        // Drop the manifest first: a crash can then only leave an unreferenced
+        // CAS object, never a manifest whose object is already gone.
+        fs::remove_file(&path)?;
+        let sha256 = match json::<BridgeArtifactManifest>(&bytes) {
+            Ok(manifest) if digest_string(&manifest.sha256) => Some(manifest.sha256),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, artifact_id, "Removed an unparseable bridge manifest; CAS object retained");
+                None
+            }
+        };
+        if let Some(sha256) = sha256 {
+            if !self.sha_referenced(&sha256, artifact_id)? {
+                // `sha256` is validated lowercase hex, so the path stays inside
+                // `objects/`; `remove_file` never follows a planted symlink.
+                match fs::remove_file(self.object_path(&sha256)) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(true)
+    }
+    /// Whether any manifest other than `exclude_id` still references `sha256`.
+    /// Unreadable entries are skipped, exactly like [`Self::list`].
+    fn sha_referenced(&self, sha256: &str, exclude_id: &str) -> Result<bool> {
+        let mut count = 0;
+        for entry in fs::read_dir(self.config.store_dir.join("manifests"))? {
+            count += 1;
+            if count > 4096 {
+                return Err(invalid("too many artifact manifests"));
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if id == exclude_id || !safe_token(id) {
+                continue;
+            }
+            let Ok(bytes) = bounded_read(&entry.path(), MAX_MANIFEST) else {
+                continue;
+            };
+            if json::<BridgeArtifactManifest>(&bytes)
+                .map(|manifest| manifest.sha256 == sha256)
+                .unwrap_or(false)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn manifest_path(&self, id: &str) -> Result<PathBuf> {
         if !safe_token(id) {
             return Err(invalid("invalid artifact_id"));
@@ -440,6 +614,12 @@ fn safe_token(s: &str) -> bool {
         && s != "."
         && s != ".."
 }
+/// The exact id rule manifest validation uses ([`safe_token`]). Exposed so the
+/// API layer can reject an unsafe artifact id with a `400` before it reaches the
+/// store, without duplicating the token grammar.
+pub fn safe_artifact_id(id: &str) -> bool {
+    safe_token(id)
+}
 fn basename(s: &str) -> bool {
     safe_token(s) && !s.contains(['/', '\\'])
 }
@@ -448,14 +628,159 @@ fn digest_string(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn exact_versions(v: &[String]) -> bool {
+/// A dotted numeric version (`1.20`, `1.20.4`, `0.15.7`).
+///
+/// The platform's own loader endpoints return values that carry a trailing
+/// suffix: a Forge/NeoForge build is frequently listed as
+/// `10.13.4.1614-1.7.10` (the `<mcversion>` appended after a dash) or as
+/// `20.4.166-beta`, and Forge 1.7.10 also ships `-1710ls` builds. Only the
+/// leading dotted numeric core is significant for comparison, so it is split off
+/// before parsing. A single leading `v` and surrounding whitespace are tolerated.
+///
+/// The raw string is never mutated: this only produces the comparison key, while
+/// the manifest field and the incoming target keep their original text for
+/// display. A bare trailing separator (`1.20-`) has no suffix and stays
+/// malformed, as do empty or non-numeric segments.
+fn parse_dotted(version: &str) -> Option<Vec<u64>> {
+    let version = version.trim();
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let core = match version.find(['-', '+']) {
+        Some(index) if index + 1 < version.len() => &version[..index],
+        // A separator with an empty suffix (`1.20-`) is not a valid version.
+        Some(_) => return None,
+        None => version,
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in core.split('.') {
+        if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        segments.push(segment.parse::<u64>().ok()?);
+    }
+    Some(segments)
+}
+/// Compare dotted numeric versions segment by segment. A missing segment counts
+/// as `0`, so `1.20` compares equal to `1.20.0`.
+fn compare_dotted(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    for index in 0..a.len().max(b.len()) {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        match left.cmp(&right) {
+            std::cmp::Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comparator {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Eq,
+}
+impl Comparator {
+    fn matches(self, version: &[u64], bound: &[u64]) -> bool {
+        let ordering = compare_dotted(version, bound);
+        match self {
+            Comparator::Ge => ordering != std::cmp::Ordering::Less,
+            Comparator::Gt => ordering == std::cmp::Ordering::Greater,
+            Comparator::Le => ordering != std::cmp::Ordering::Greater,
+            Comparator::Lt => ordering == std::cmp::Ordering::Less,
+            Comparator::Eq => ordering == std::cmp::Ordering::Equal,
+        }
+    }
+}
+/// Parse one comparator token (`>=X`, `>X`, `<=X`, `<X`, `=X` or bare `X`) with
+/// `X` a dotted numeric version. The longest operator wins, so `>=` and `<=`
+/// are recognised before `>` and `<`.
+fn parse_comparator(token: &str) -> Option<(Comparator, Vec<u64>)> {
+    let (comparator, rest) = if let Some(rest) = token.strip_prefix(">=") {
+        (Comparator::Ge, rest)
+    } else if let Some(rest) = token.strip_prefix("<=") {
+        (Comparator::Le, rest)
+    } else if let Some(rest) = token.strip_prefix('>') {
+        (Comparator::Gt, rest)
+    } else if let Some(rest) = token.strip_prefix('<') {
+        (Comparator::Lt, rest)
+    } else if let Some(rest) = token.strip_prefix('=') {
+        (Comparator::Eq, rest)
+    } else {
+        (Comparator::Eq, token)
+    };
+    let bound = parse_dotted(rest)?;
+    Some((comparator, bound))
+}
+/// A version spec is a non-empty whitespace-separated conjunction of valid
+/// comparators. Empty input, trailing/leading operators, non-numeric segments,
+/// unknown operators, `||`, `*` and spaces inside a version are rejected.
+fn version_spec(spec: &str) -> bool {
+    if spec.len() > 128 {
+        return false;
+    }
+    let mut tokens = spec.split_whitespace().peekable();
+    if tokens.peek().is_none() {
+        return false;
+    }
+    tokens.all(|token| parse_comparator(token).is_some())
+}
+/// Bounded, duplicate-free list of version specs, each either an exact dotted
+/// version or a comparator expression (see [`version_spec`]).
+fn version_specs(v: &[String]) -> bool {
     !v.is_empty()
         && v.len() <= 256
-        && v.iter().enumerate().all(|(i, s)| {
-            safe_token(s)
-                && s.bytes().next().is_some_and(|b| b.is_ascii_digit())
-                && !v[..i].contains(s)
+        && v.iter()
+            .enumerate()
+            .all(|(i, s)| version_spec(s) && !v[..i].contains(s))
+}
+/// Whether any spec entry matches `target`. A bare exact entry is equality; a
+/// comparator entry must have every conjunction term satisfied.
+fn matches_version(specs: &[String], target: &str) -> bool {
+    let target = match parse_dotted(target) {
+        Some(target) => target,
+        None => return false,
+    };
+    specs.iter().any(|spec| {
+        let mut tokens = spec.split_whitespace().peekable();
+        if tokens.peek().is_none() {
+            return false;
+        }
+        tokens.all(|token| {
+            parse_comparator(token)
+                .is_some_and(|(comparator, bound)| comparator.matches(&target, &bound))
         })
+    })
+}
+/// Parse a bridge version into comparable dotted numeric segments. A single
+/// leading `v` is accepted; anything else (empty, non-numeric, or a trailing
+/// dot) is rejected so ordering is never guessed.
+fn parse_bridge_version(version: &str) -> Option<Vec<u64>> {
+    let digits = version.strip_prefix('v').unwrap_or(version);
+    if digits.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in digits.split('.') {
+        if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        segments.push(segment.parse::<u64>().ok()?);
+    }
+    Some(segments)
+}
+/// Order two bridge versions ascending. Both are parsed as dotted numeric
+/// segments when possible (a single leading `v` is allowed); otherwise the raw
+/// strings are compared so the order stays total and deterministic even for a
+/// syntactically odd but valid `safe_token` version.
+fn compare_bridge_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_bridge_version(a), parse_bridge_version(b)) {
+        (Some(a), Some(b)) => compare_dotted(&a, &b),
+        _ => a.cmp(b),
+    }
 }
 fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))
@@ -678,14 +1003,19 @@ fn reject_duplicates(mods: &Path) -> Result<()> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
         {
-            let bytes = bounded_read(&path, HARD_MAX_JAR)?;
+            // An oversized/unreadable jar cannot be a managed bridge jar; skip it.
+            let Ok(bytes) = bounded_read(&path, HARD_MAX_JAR) else { continue; };
             let suspicious_name = entry
                 .file_name()
                 .to_string_lossy()
                 .to_ascii_lowercase()
                 .replace('_', "-")
                 .contains("mcs-bridge");
-            if suspicious_name || jar_identity(&bytes)?.is_some() {
+            // Only a POSITIVELY identified bridge mod conflicts. A jar we cannot parse
+            // (odd/legacy/corrupt) is simply not the bridge, and must not fail the install
+            // of an otherwise valid, stopped instance.
+            let is_bridge = jar_identity(&bytes).ok().flatten().is_some();
+            if suspicious_name || is_bridge {
                 return Err(BridgeArtifactError::Conflict(
                     "unmanaged bridge jar in mods".into(),
                 ));

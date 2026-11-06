@@ -148,6 +148,7 @@ impl JvmProbe for SystemProcessProbe {
         }
 
         let output = tokio::process::Command::new(java_bin)
+            .kill_on_drop(true)
             .arg("-version")
             .output()
             .await

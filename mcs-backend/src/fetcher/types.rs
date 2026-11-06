@@ -54,6 +54,12 @@ pub struct CurseForgeFileMeta {
     pub sha1: Option<String>,
     pub size_bytes: u64,
     pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub download_count: u64,
+    #[serde(default)]
+    pub release_type: u32,
 }
 
 /// Fetcher 模块统一错误定义

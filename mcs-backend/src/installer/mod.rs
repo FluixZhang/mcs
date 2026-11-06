@@ -522,6 +522,9 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                 sha1: None,
                 size_bytes: 1024,
                 game_versions: vec!["1.20.1".into()],
+                published_at: String::new(),
+                download_count: 0,
+                release_type: 1,
             })
             .await;
 
@@ -666,6 +669,9 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                 sha1: None,
                 size_bytes: 2048,
                 game_versions: vec!["1.20.1".into()],
+                published_at: String::new(),
+                download_count: 0,
+                release_type: 1,
             })
             .await;
 
@@ -683,6 +689,9 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                 sha1: Some("sha1_create".into()),
                 size_bytes: 5000000,
                 game_versions: vec!["1.20.1".into()],
+                published_at: String::new(),
+                download_count: 0,
+                release_type: 1,
             })
             .await;
 
@@ -699,6 +708,9 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                 sha1: Some("sha1_jei".into()),
                 size_bytes: 1000000,
                 game_versions: vec!["1.20.1".into()],
+                published_at: String::new(),
+                download_count: 0,
+                release_type: 1,
             })
             .await;
 
@@ -715,6 +727,9 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                 sha1: None,
                 size_bytes: 200000,
                 game_versions: vec!["1.20.1".into()],
+                published_at: String::new(),
+                download_count: 0,
+                release_type: 1,
             })
             .await;
 
@@ -941,6 +956,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                             has_loader_installer: false,
                         },
                     },
+                    resources: Vec::new(),
                 }
             ],
         };

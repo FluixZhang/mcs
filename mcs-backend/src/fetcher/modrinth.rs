@@ -19,11 +19,19 @@ impl ModrinthArtifactFetcher {
         }
 
         let facets_json = serde_json::to_string(&facets).unwrap_or_default();
+        let index_param = match query.sort_by {
+            ModpackSortBy::Downloads => "downloads",
+            ModpackSortBy::Updated => "updated",
+            ModpackSortBy::Newest => "newest",
+            ModpackSortBy::Relevance => "relevance",
+        };
+
         let url = format!(
-            "{}/search?query={}&facets={}&offset={}&limit={}",
+            "{}/search?query={}&facets={}&index={}&offset={}&limit={}",
             base_url.trim_end_matches('/'),
             urlencoding_simple(query.keyword.as_deref().unwrap_or("")),
             urlencoding_simple(&facets_json),
+            index_param,
             query.offset,
             query.limit.clamp(1, 50)
         );
@@ -167,53 +175,7 @@ impl ModrinthArtifactFetcher {
 
         if let Some(arr) = vers_arr.as_array() {
             for v in arr {
-                let version_id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let version_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let version_number = v.get("version_number").and_then(|x| x.as_str()).unwrap_or("").to_string();
-
-                let files = v.get("files").and_then(|x| x.as_array());
-                let primary = files
-                    .and_then(|f_arr| f_arr.first())
-                    .cloned()
-                    .unwrap_or_default();
-
-                let filename = primary.get("filename").and_then(|x| x.as_str()).unwrap_or("modpack.mrpack").to_string();
-                let download_url = primary.get("url").and_then(|x| x.as_str()).map(|s| s.to_string());
-                let size_bytes = primary.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-
-                let mut hashes = std::collections::HashMap::new();
-                if let Some(h_obj) = primary.get("hashes").and_then(|x| x.as_object()) {
-                    for (algo, val) in h_obj {
-                        if let Some(s) = val.as_str() {
-                            hashes.insert(algo.clone(), s.to_string());
-                        }
-                    }
-                }
-
-                let p_file = ModpackFile {
-                    file_id: version_id.clone(),
-                    filename,
-                    size_bytes,
-                    download_url,
-                    is_download_restricted: false,
-                    hashes,
-                    server_pack_kind: ServerPackKind::ClientManifestOnly {
-                        mod_count: 0,
-                        has_loader_installer: false,
-                    },
-                };
-
-                versions.push(ModpackVersionSummary {
-                    version_id,
-                    version_name,
-                    version_number,
-                    channel: ReleaseChannel::Release,
-                    game_versions: vec![],
-                    loaders: vec![],
-                    published_at: v.get("date_published").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    download_count: v.get("downloads").and_then(|x| x.as_u64()).unwrap_or(0),
-                    primary_file: p_file,
-                });
+                versions.push(Self::parse_version(v));
             }
         }
 
@@ -245,9 +207,163 @@ impl ModrinthArtifactFetcher {
             versions,
         })
     }
+
+    /// 将单个 Modrinth version 对象映射为统一版本摘要，并展开其全部 files 为 resources。
+    ///
+    /// Modrinth 没有原生 per-file 服务端标志，因此不会按文件名推断 `server` 角色；
+    /// `primary` 标记决定默认资源，其余文件作为 `additional` 资源保留。
+    pub fn parse_version(v: &serde_json::Value) -> ModpackVersionSummary {
+        let version_id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let version_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let version_number = v.get("version_number").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let channel_str = v.get("version_type").and_then(|x| x.as_str()).unwrap_or("release");
+        let channel = match channel_str {
+            "beta" => ReleaseChannel::Beta,
+            "alpha" => ReleaseChannel::Alpha,
+            _ => ReleaseChannel::Release,
+        };
+        let published_at = v.get("date_published").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+        let file_values: Vec<&serde_json::Value> = v
+            .get("files")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_default();
+
+        // 主文件：优先平台 primary 标记；若都未标记则回退首个文件（与官方文档一致）。
+        let primary_idx = file_values
+            .iter()
+            .position(|f| f.get("primary").and_then(|p| p.as_bool()).unwrap_or(false))
+            .unwrap_or(0);
+
+        let mut resources = Vec::with_capacity(file_values.len());
+        let mut primary_file: Option<ModpackFile> = None;
+        for (idx, f) in file_values.iter().enumerate() {
+            let is_primary = !file_values.is_empty() && idx == primary_idx;
+            let resource = modrinth_file_to_resource(f, channel_str, &published_at, is_primary);
+            if is_primary || primary_file.is_none() {
+                primary_file = Some(modpack_file_from_resource(&resource));
+            }
+            resources.push(resource);
+        }
+        let primary_file = primary_file.unwrap_or_else(|| ModpackFile {
+            file_id: version_id.clone(),
+            filename: "modpack.mrpack".to_string(),
+            size_bytes: 0,
+            download_url: None,
+            is_download_restricted: false,
+            hashes: std::collections::HashMap::new(),
+            server_pack_kind: ServerPackKind::ClientManifestOnly {
+                mod_count: 0,
+                has_loader_installer: false,
+            },
+        });
+
+        let g_vers: Vec<String> = v
+            .get("game_versions")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|s| s.as_str().map(|x| x.to_string())).collect())
+            .unwrap_or_default();
+
+        let l_list: Vec<ModLoaderType> = v
+            .get("loaders")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        match s.as_str()?.to_lowercase().as_str() {
+                            "neoforge" => Some(ModLoaderType::NeoForge),
+                            "forge" => Some(ModLoaderType::Forge),
+                            "fabric" => Some(ModLoaderType::Fabric),
+                            "quilt" => Some(ModLoaderType::Quilt),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        ModpackVersionSummary {
+            version_id,
+            version_name,
+            version_number,
+            channel,
+            game_versions: g_vers,
+            loaders: l_list,
+            published_at,
+            download_count: v.get("downloads").and_then(|x| x.as_u64()).unwrap_or(0),
+            primary_file,
+            resources,
+        }
+    }
 }
 
-fn urlencoding_simple(s: &str) -> String {
+/// 将 Modrinth file JSON 对象映射为版本资源（保留原始 file_type，缺失即 null）。
+fn modrinth_file_to_resource(
+    f: &serde_json::Value,
+    channel: &str,
+    published_at: &str,
+    primary: bool,
+) -> VersionResource {
+    let file_id = f.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let filename = f.get("filename").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let size_bytes = f.get("size").and_then(|x| x.as_u64());
+    let download_url = f.get("url").and_then(|x| x.as_str()).map(|s| s.to_string());
+    let file_type = f.get("file_type").and_then(|x| x.as_str()).map(|s| s.to_string());
+
+    let mut hashes = std::collections::HashMap::new();
+    if let Some(h_obj) = f.get("hashes").and_then(|x| x.as_object()) {
+        for (algo, val) in h_obj {
+            if let Some(s) = val.as_str() {
+                hashes.insert(algo.clone(), s.to_string());
+            }
+        }
+    }
+
+    VersionResource {
+        file_id,
+        filename,
+        size_bytes,
+        download_url,
+        hashes,
+        role: if primary {
+            VersionResourceRole::Default
+        } else {
+            VersionResourceRole::Additional
+        },
+        primary,
+        // Modrinth 无原生 per-file 服务端标志，禁止按文件名推断。
+        is_server_pack: false,
+        recommended: primary,
+        file_type,
+        channel: Some(channel.to_string()),
+        upload_date: if published_at.is_empty() {
+            None
+        } else {
+            Some(published_at.to_string())
+        },
+        // Modrinth 仅提供 version 级下载计数，不提供 per-file 计数。
+        download_count: None,
+        is_download_restricted: false,
+    }
+}
+
+fn modpack_file_from_resource(r: &VersionResource) -> ModpackFile {
+    ModpackFile {
+        file_id: r.file_id.clone(),
+        filename: r.filename.clone(),
+        size_bytes: r.size_bytes.unwrap_or(0),
+        download_url: r.download_url.clone(),
+        is_download_restricted: r.download_url.is_none(),
+        hashes: r.hashes.clone(),
+        server_pack_kind: ServerPackKind::ClientManifestOnly {
+            mod_count: 0,
+            has_loader_installer: false,
+        },
+    }
+}
+
+pub(crate) fn urlencoding_simple(s: &str) -> String {
     let mut encoded = String::new();
     for b in s.bytes() {
         match b {
@@ -260,4 +376,85 @@ fn urlencoding_simple(s: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_with_multiple_files_exposes_all_resources() {
+        let v = serde_json::json!({
+            "id": "FLkaba1E",
+            "name": "15.0.0-beta.3 for 26.3",
+            "version_number": "15.0.0-beta.3",
+            "version_type": "beta",
+            "date_published": "2026-11-01T10:43:19.109719Z",
+            "downloads": 65892u64,
+            "game_versions": ["26.3"],
+            "loaders": ["fabric"],
+            "files": [
+                {
+                    "id": "wFY7IeBi",
+                    "hashes": {"sha1": "59aae710ad53181bb0da71998e049fb748d3f513", "sha512": "7d48d0"},
+                    "url": "https://cdn.modrinth.com/data/1KVo5zza/versions/FLkaba1E/Fabulously.Optimized-v15.0.0-beta.3.mrpack",
+                    "filename": "Fabulously.Optimized-v15.0.0-beta.3.mrpack",
+                    "primary": true,
+                    "size": 173981u64,
+                    "file_type": null
+                },
+                {
+                    "id": "Ex1kRGxR",
+                    "hashes": {"sha1": "37264762c75ebfc5903d6a350d8d09aa58ab4def"},
+                    "url": "https://cdn.modrinth.com/data/1KVo5zza/versions/FLkaba1E/cosign-bundle.zip",
+                    "filename": "cosign-bundle.zip",
+                    "primary": false,
+                    "size": 7465u64,
+                    "file_type": "sources-jar"
+                }
+            ]
+        });
+
+        let summary = ModrinthArtifactFetcher::parse_version(&v);
+        assert_eq!(summary.resources.len(), 2, "all version files must be exposed");
+
+        assert_eq!(summary.resources[0].role, VersionResourceRole::Default);
+        assert!(summary.resources[0].primary);
+        assert!(summary.resources[0].recommended);
+        assert_eq!(summary.resources[0].filename, "Fabulously.Optimized-v15.0.0-beta.3.mrpack");
+        assert_eq!(summary.resources[0].channel.as_deref(), Some("beta"));
+        assert_eq!(summary.resources[0].download_count, None, "no per-file downloads on Modrinth");
+        assert!(summary.resources[0].file_type.is_none());
+        assert!(!summary.resources[0].is_server_pack);
+
+        assert_eq!(summary.resources[1].role, VersionResourceRole::Additional);
+        assert!(!summary.resources[1].primary);
+        assert!(!summary.resources[1].recommended);
+        assert_eq!(summary.resources[1].filename, "cosign-bundle.zip");
+        assert_eq!(summary.resources[1].file_type.as_deref(), Some("sources-jar"));
+        // 不按文件名/类型推断服务端角色。
+        assert!(!summary.resources[1].is_server_pack);
+
+        // primary_file 向后兼容仍为 primary 标记的文件。
+        assert_eq!(summary.primary_file.filename, "Fabulously.Optimized-v15.0.0-beta.3.mrpack");
+        assert_eq!(summary.channel, ReleaseChannel::Beta);
+    }
+
+    #[test]
+    fn version_without_primary_flag_falls_back_to_first_file() {
+        let v = serde_json::json!({
+            "id": "v1", "name": "1.0", "version_number": "1.0", "version_type": "release",
+            "date_published": "2026-01-01T00:00:00Z", "downloads": 1u64,
+            "game_versions": ["1.20.1"], "loaders": ["fabric"],
+            "files": [
+                {"id": "a", "filename": "a.mrpack", "url": "https://x/a.mrpack", "size": 10u64, "hashes": {}, "primary": false, "file_type": null},
+                {"id": "b", "filename": "b.zip", "url": "https://x/b.zip", "size": 5u64, "hashes": {}, "primary": false, "file_type": null}
+            ]
+        });
+        let summary = ModrinthArtifactFetcher::parse_version(&v);
+        assert_eq!(summary.resources.len(), 2);
+        assert_eq!(summary.resources[0].role, VersionResourceRole::Default);
+        assert_eq!(summary.resources[1].role, VersionResourceRole::Additional);
+        assert_eq!(summary.primary_file.filename, "a.mrpack");
+    }
 }

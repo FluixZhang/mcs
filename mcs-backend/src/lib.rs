@@ -7,3 +7,15 @@ pub mod modpack;
 pub mod secret;
 #[cfg(unix)]
 pub mod bridge;
+pub mod application;
+pub mod auth;
+pub mod api;
+pub mod api_imports;
+pub mod api_modpack;
+pub mod api_ops;
+pub mod api_bridge;
+pub mod api_metrics;
+pub mod api_console;
+pub mod api_events;
+pub mod api_logs;
+pub mod api_data;

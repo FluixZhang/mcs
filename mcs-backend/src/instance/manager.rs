@@ -1,18 +1,36 @@
 use crate::instance::types::*;
 use crate::installer::types::InstallResult;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, RwLock};
 use crate::bridge::{BridgeConfig, BridgeRuntime, CommandResult, CompletionResult, TelemetrySnapshot};
 use tracing::info;
 use crate::bridge::artifact::{BridgeArtifactManager, BridgeCompatibility, BridgeInstallReceipt};
 
+/// Exit details belong to a child launched by this manager, never a restored PID.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeExit {
+    pub pid: u32,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeSnapshot {
+    pub pid: Option<u32>,
+    pub last_exit: Option<RuntimeExit>,
+}
+
 /// 实例管理器实现
 pub struct ModpackInstanceManager {
     instances: Arc<RwLock<HashMap<String, InstanceMetadata>>>,
     stdin_handles: Arc<RwLock<HashMap<String, tokio::process::ChildStdin>>>,
     processes: Arc<RwLock<HashMap<String, ProcessRun>>>,
+    snapshots: Arc<RwLock<HashMap<String, RuntimeSnapshot>>>,
+    /// Current run log id per instance, set on spawn and cleared on exit.
+    current_run_logs: Arc<RwLock<HashMap<String, String>>>,
+    shutting_down: std::sync::atomic::AtomicBool,
     bridge_runtimes: Arc<RwLock<HashMap<String, Arc<BridgeRuntime>>>>,
     bridge_config: BridgeConfig,
     bridge_runtime_root: PathBuf,
@@ -23,14 +41,29 @@ pub struct ModpackInstanceManager {
 struct ManagedBridge {
     artifacts: Arc<BridgeArtifactManager>,
     artifact_id: String,
+    bridge_version: String,
     target: BridgeCompatibility,
     enabled: bool,
+}
+
+/// Read-only view of the manager's in-memory bridge binding for one instance.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BridgeInstallationStatus {
+    pub artifact_id: String,
+    pub bridge_version: String,
+    pub enabled: bool,
 }
 
 fn bridge_failure(_error: impl std::fmt::Display) -> InstanceError {
     // Do not expose protocol payloads, filesystem details or command contents.
     InstanceError::LaunchFailed("Managed bridge operation failed".into())
 }
+
+/// Prefix shared by every `send_command` failure that means the instance is not
+/// running (its child is gone or its console stdin is unavailable). The
+/// application layer maps these to a 409 conflict, never a generic 503 that
+/// looks like a server error.
+pub const CONSOLE_UNAVAILABLE: &str = "Instance is not running";
 
 enum ProcessStop { Requested, ReadinessFailed }
 
@@ -60,12 +93,93 @@ impl ModpackInstanceManager {
             instances: Arc::new(RwLock::new(HashMap::new())),
             stdin_handles: Arc::new(RwLock::new(HashMap::new())),
             processes: Arc::new(RwLock::new(HashMap::new())),
+            snapshots: Arc::new(RwLock::new(HashMap::new())),
+            current_run_logs: Arc::new(RwLock::new(HashMap::new())),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             bridge_runtimes: Arc::new(RwLock::new(HashMap::new())),
             bridge_config,
             bridge_runtime_root,
             installed_loader_versions: RwLock::new(HashMap::new()),
             bridge_installations: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Convenience accessor for application persistence.
+    pub async fn last_exit(&self, id: &str) -> Option<RuntimeExit> {
+        self.runtime_snapshot(id).await.ok().and_then(|snapshot| snapshot.last_exit)
+    }
+
+    /// Restore metadata only. No process ownership or PID-based signalling is restored.
+    pub async fn restore_instance(&self, meta: InstanceMetadata) -> Result<(), InstanceError> {
+        if !matches!(meta.state, InstanceState::Stopped | InstanceState::Crashed) || meta.pid.is_some() {
+            return Err(InstanceError::LaunchFailed("Restore requires Stopped/Crashed with no PID".into()));
+        }
+        let mut instances = self.instances.write().await;
+        ensure_registration_available(&instances, &meta)?;
+        instances.insert(meta.id.clone(), meta);
+        Ok(())
+    }
+
+    /// An atomic state-guarded view suitable for persisting a RunRecord.
+    pub async fn runtime_snapshot(&self, id: &str) -> Result<RuntimeSnapshot, InstanceError> {
+        let instances = self.instances.read().await;
+        if !instances.contains_key(id) { return Err(InstanceError::NotFound(id.into())); }
+        Ok(self.snapshots.read().await.get(id).cloned().unwrap_or_default())
+    }
+
+    /// The run log the manager is currently supervising for `id`, if any. A
+    /// stopped instance has no current run, even though its last log remains.
+    pub async fn current_run_log(&self, id: &str) -> Option<RunLogInfo> {
+        let instance_dir = self.instances.read().await.get(id)?.instance_dir.clone();
+        let log_id = self.current_run_logs.read().await.get(id)?.clone();
+        let runs = verified_runs_dir(&instance_dir).ok().flatten()?;
+        let path = runs.join(format!("{log_id}.log"));
+        if !is_regular_file(&path) { return None; }
+        let size_bytes = std::fs::symlink_metadata(&path).ok()?.len();
+        Some(RunLogInfo {
+            started_at_ms: run_log_started_at_ms(&log_id),
+            current: true,
+            id: log_id,
+            size_bytes,
+        })
+    }
+
+    /// Every retained run log for `id`, newest first, with the current run
+    /// marked. Unknown instances are NotFound.
+    pub async fn list_run_logs(&self, id: &str) -> Result<Vec<RunLogInfo>, InstanceError> {
+        let instance_dir = {
+            let instances = self.instances.read().await;
+            instances
+                .get(id)
+                .map(|inst| inst.instance_dir.clone())
+                .ok_or_else(|| InstanceError::NotFound(id.to_string()))?
+        };
+        let current = self.current_run_logs.read().await.get(id).cloned();
+        Ok(scan_run_logs(&instance_dir, current.as_deref()))
+    }
+
+    /// Permanently reject new starts, then stop every owned child (not stored PIDs).
+    /// Call and await this before shutting down the Tokio runtime.
+    pub async fn shutdown_all(&self) -> Result<(), InstanceError> {
+        let ids = {
+            let mut guard = self.instances.write().await;
+            self.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+            let processes = self.processes.read().await;
+            for (id, run) in processes.iter() {
+                if let Some(inst) = guard.get_mut(id) { inst.state = InstanceState::Stopping; }
+                let _ = run.stop.try_send(ProcessStop::Requested);
+            }
+            processes.keys().cloned().collect::<Vec<_>>()
+        };
+        let mut errors = Vec::new();
+        for id in ids {
+            // A child can finish naturally between the snapshot and this call.
+            if let Err(error) = self.stop_instance(&id).await {
+                if self.processes.read().await.contains_key(&id) { errors.push(error.to_string()); }
+            }
+        }
+        if errors.is_empty() { Ok(()) }
+        else { Err(InstanceError::LaunchFailed(errors.join("; "))) }
     }
 
     /// Service-authorized artifact import/selection is external; this guard serializes
@@ -80,7 +194,8 @@ impl ModpackInstanceManager {
         self.validate_bridge_target(inst, &target).await?;
         let receipt = artifacts.install(inst, artifact_id, &target).map_err(bridge_failure)?;
         self.bridge_installations.write().await.insert(id.into(), ManagedBridge {
-            artifacts, artifact_id: artifact_id.into(), target, enabled: true,
+            artifacts, artifact_id: artifact_id.into(), bridge_version: receipt.bridge_version.clone(),
+            target, enabled: true,
         });
         Ok(receipt)
     }
@@ -94,7 +209,8 @@ impl ModpackInstanceManager {
         // Disabling removes the managed mod, rather than leaving a loaded mod with no IPC.
         if enabled {
             self.validate_bridge_target(inst, &bridge.target).await?;
-            bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?;
+            let receipt = bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?;
+            bridge.bridge_version = receipt.bridge_version;
         } else { bridge.artifacts.uninstall(inst).map_err(bridge_failure)?; }
         bridge.enabled = enabled;
         Ok(())
@@ -111,6 +227,57 @@ impl ModpackInstanceManager {
         Ok(removed)
     }
 
+    /// Read-only status of the manager's in-memory bridge binding. `NotFound`
+    /// when the instance is unknown; `None` when it has no managed bridge.
+    pub async fn bridge_installation(&self, id: &str) -> Result<Option<BridgeInstallationStatus>, InstanceError> {
+        if !self.instances.read().await.contains_key(id) {
+            return Err(InstanceError::NotFound(id.into()));
+        }
+        Ok(self.bridge_installations.read().await.get(id).map(|bridge| BridgeInstallationStatus {
+            artifact_id: bridge.artifact_id.clone(),
+            bridge_version: bridge.bridge_version.clone(),
+            enabled: bridge.enabled,
+        }))
+    }
+
+    /// Derive the exact bridge compatibility facts for an instance: a supported
+    /// loader, a non-empty Minecraft version, a loader version agreed on by the
+    /// receipt, the persisted metadata and the launch args, and the probed Java
+    /// major. Any disagreement between the known sources fails closed.
+    pub async fn resolve_bridge_target(&self, id: &str) -> Result<BridgeCompatibility, InstanceError> {
+        let inst = self.get_instance(id).await.ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        let loader = inst.loader.ok_or_else(|| bridge_failure("instance has no supported loader"))?;
+        if !matches!(
+            loader,
+            crate::modpack::ModLoaderType::NeoForge
+                | crate::modpack::ModLoaderType::Forge
+                | crate::modpack::ModLoaderType::Fabric
+        ) {
+            return Err(bridge_failure("instance loader does not support the managed bridge"));
+        }
+        if inst.mc_version.trim().is_empty() {
+            return Err(bridge_failure("instance Minecraft version is unavailable"));
+        }
+        let receipt_version = self.installed_loader_versions.read().await.get(&inst.id).cloned();
+        let metadata_version = inst.loader_version.clone();
+        let args_version = loader_version_from_args(&inst)?;
+        let disk_version = fabric_loader_version_from_disk(&inst);
+        let loader_version = agree_loader_versions([
+            receipt_version.as_deref(),
+            metadata_version.as_deref(),
+            args_version.as_deref(),
+            disk_version.as_deref(),
+        ])?;
+        let java_major = probe_bridge_java(&inst.launch_spec.java_path).await?;
+        Ok(BridgeCompatibility {
+            mc_version: inst.mc_version,
+            loader,
+            loader_version,
+            java_major,
+            protocol: 1,
+        })
+    }
+
     async fn validate_bridge_target(&self, inst: &InstanceMetadata, target: &BridgeCompatibility) -> Result<(), InstanceError> {
         if inst.loader != Some(target.loader)
             || inst.mc_version != target.mc_version
@@ -120,10 +287,15 @@ impl ModpackInstanceManager {
         }
         let receipt_version = self.installed_loader_versions.read().await.get(&inst.id).cloned();
         let args_version = loader_version_from_args(inst)?;
-        if receipt_version.as_ref().zip(args_version.as_ref()).is_some_and(|(a,b)| a != b) {
-            return Err(bridge_failure("loader facts disagree"));
-        }
-        let actual_loader = args_version.or(receipt_version).ok_or_else(|| bridge_failure("loader version unavailable"))?;
+        // Cross-check the persisted metadata version too, so a drifted record is
+        // rejected rather than silently accepted from a single source.
+        let disk_version = fabric_loader_version_from_disk(inst);
+        let actual_loader = agree_loader_versions([
+            receipt_version.as_deref(),
+            inst.loader_version.as_deref(),
+            args_version.as_deref(),
+            disk_version.as_deref(),
+        ])?;
         if actual_loader != target.loader_version { return Err(bridge_failure("loader mismatch")); }
         let actual_java = probe_bridge_java(&inst.launch_spec.java_path).await?;
         if actual_java != target.java_major { return Err(bridge_failure("Java mismatch")); }
@@ -237,6 +409,7 @@ impl ModpackInstanceManager {
             name: display_name,
             mc_version: res.receipt.mc_version.clone(),
             loader: res.receipt.loader,
+            loader_version: res.receipt.loader_version.clone(),
             instance_dir,
             launch_spec: res.launch_spec.clone(),
             jvm_options: Some(crate::instance::launch_args::InstanceJvmOptions {
@@ -255,6 +428,7 @@ impl ModpackInstanceManager {
         };
 
         let mut lock = self.instances.write().await;
+        ensure_registration_available(&lock, &meta)?;
         let mut loader_versions = self.installed_loader_versions.write().await;
         if let Some(version) = &res.receipt.loader_version {
             loader_versions.insert(meta.id.clone(), version.clone());
@@ -330,14 +504,13 @@ impl ModpackInstanceManager {
             return Err(InstanceError::NotStopped(id.to_string(), inst.state));
         }
 
-        // 重新同步 launch_spec 中的参数列表
-        let unix_args_path = find_unix_args_file(&inst.instance_dir).await;
-        let target_jar = find_server_jar_file(&inst.instance_dir).await;
+        // 重新同步 launch_spec 中的参数列表 (与安装期共享同一套解析)
+        let target = crate::installer::loader::resolve_launch_target(&inst.instance_dir);
 
         let synthesized = new_opts.synthesize_args(
             &inst.instance_dir,
-            unix_args_path.as_deref(),
-            target_jar.as_deref(),
+            target.unix_args.as_deref(),
+            target.jar.as_deref(),
         );
 
         inst.launch_spec.java_path = new_opts.java_path.clone();
@@ -362,12 +535,11 @@ impl ModpackInstanceManager {
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
 
         let preview = if let Some(ref opts) = inst.jvm_options {
-            let unix_args_path = find_unix_args_file(&inst.instance_dir).await;
-            let target_jar = find_server_jar_file(&inst.instance_dir).await;
+            let target = crate::installer::loader::resolve_launch_target(&inst.instance_dir);
             opts.synthesize_command_preview(
                 &inst.instance_dir,
-                unix_args_path.as_deref(),
-                target_jar.as_deref(),
+                target.unix_args.as_deref(),
+                target.jar.as_deref(),
             )
         } else {
             format!(
@@ -383,26 +555,47 @@ impl ModpackInstanceManager {
     /// 统一启动实例 (适用于 Vanilla / Paper / NeoForge / Fabric 各类服务端)
     pub async fn start_instance(&self, id: &str) -> Result<u32, InstanceError> {
         let mut lock = self.instances.write().await;
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(InstanceError::LaunchFailed("Instance manager is shutting down".into()));
+        }
         let inst = lock.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
         if inst.state != InstanceState::Stopped {
             return Err(InstanceError::NotStopped(id.to_string(), inst.state));
         }
 
+        self.snapshots.write().await.insert(id.into(), RuntimeSnapshot::default());
         if !inst.launch_spec.java_path.exists() {
             return Err(InstanceError::JavaNotFound(inst.launch_spec.java_path.clone()));
         }
 
         // 如果用户配置了结构化 jvm_options，则实时刷新一次合成参数
         if let Some(ref opts) = inst.jvm_options {
-            let unix_args_path = find_unix_args_file(&inst.instance_dir).await;
-            let target_jar = find_server_jar_file(&inst.instance_dir).await;
+            let target = crate::installer::loader::resolve_launch_target(&inst.instance_dir);
             inst.launch_spec.jvm_args = opts.synthesize_args(
                 &inst.instance_dir,
-                unix_args_path.as_deref(),
-                target_jar.as_deref(),
+                target.unix_args.as_deref(),
+                target.jar.as_deref(),
             );
         }
 
+        // Legacy Forge 1.7.10 launchers crash under Java 8u20+ before Minecraft starts
+        // (MinecraftForge/FML PR #501). Apply the shared installer patch here too so
+        // already-registered instances are repaired at launch time. Idempotent.
+        if inst.loader == Some(crate::modpack::ModLoaderType::Forge) {
+            let target = crate::installer::loader::resolve_launch_target(&inst.instance_dir);
+            if let Some(jar) = target.jar.as_deref() {
+                if jar.starts_with("forge-") && jar.ends_with(".jar") {
+                    if let Err(error) =
+                        crate::installer::loader::patch_legacy_forge_launcher(&inst.instance_dir.join(jar))
+                    {
+                        tracing::warn!(%error, instance = %inst.id, "Legacy Forge launcher compatibility patch skipped");
+                    }
+                }
+            }
+        }
+
+        let mut process_log = open_process_log(&inst.instance_dir)?;
+        let run_log_id = process_log.log_id().to_string();
         let runtime = self.prepare_bridge(inst).await?;
         let mut cmd = tokio::process::Command::new(&inst.launch_spec.java_path);
         cmd.current_dir(&inst.launch_spec.working_dir);
@@ -414,17 +607,26 @@ impl ModpackInstanceManager {
         cmd.env_remove("MCS_BRIDGE_SECRET");
         if let Some(runtime) = &runtime { cmd.envs(runtime.session().env_vars()); }
         cmd.stdin(std::process::Stdio::piped());
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
+                // A run that never spawned must not leave an empty log behind.
+                process_log.discard();
                 if let Some(runtime) = runtime { close_bridge(&runtime).await; }
                 return Err(error.into());
             }
         };
         let pid = child.id().expect("spawned child has a PID");
+        // Remember and retain this run's log before the child can write to it.
+        self.current_run_logs.write().await.insert(id.to_owned(), run_log_id.clone());
+        prune_run_logs(&inst.instance_dir, RUN_LOG_RETENTION);
+        self.snapshots.write().await.insert(id.into(), RuntimeSnapshot { pid: Some(pid), last_exit: None });
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let mut log_task = tokio::spawn(capture_process_log(stdout, stderr, process_log));
         if let Some(stdin) = child.stdin.take() { self.stdin_handles.write().await.insert(id.to_owned(), stdin); }
         if let Some(runtime) = &runtime { self.bridge_runtimes.write().await.insert(id.to_owned(), runtime.clone()); }
         inst.state = if runtime.is_some() { InstanceState::Starting } else { InstanceState::Running };
@@ -433,9 +635,11 @@ impl ModpackInstanceManager {
         let (done_tx, done) = watch::channel(false);
         self.processes.write().await.insert(id.to_owned(), ProcessRun { stop: stop.clone(), done });
         let instances = self.instances.clone();
+        let snapshots = self.snapshots.clone();
         let stdins = self.stdin_handles.clone();
         let processes = self.processes.clone();
         let runtimes = self.bridge_runtimes.clone();
+        let current_run_logs = self.current_run_logs.clone();
         let instance_id = id.to_owned();
         if let Some(runtime) = runtime.clone() {
             let instances = instances.clone();
@@ -459,6 +663,20 @@ impl ModpackInstanceManager {
                 result = child.wait() => result,
                 reason = stop_rx.recv() => {
                     readiness_failed = matches!(reason, Some(ProcessStop::ReadinessFailed));
+                    // Ask Minecraft to save and stop via stdin before OS escalation.
+                    use tokio::io::AsyncWriteExt;
+                    let graceful = async {
+                        let mut handles = stdins.write().await;
+                        if let Some(stdin) = handles.get_mut(&instance_id) {
+                            let _ = stdin.write_all(b"stop\n").await;
+                            let _ = stdin.flush().await;
+                        }
+                        drop(handles);
+                        child.wait().await
+                    };
+                    if let Ok(result) = tokio::time::timeout(stop_grace, graceful).await {
+                        result
+                    } else {
                     // Graceful termination, then bounded escalation, always wait/reap.
                     #[cfg(unix)]
                     {
@@ -470,7 +688,15 @@ impl ModpackInstanceManager {
                         Ok(result) => result,
                         Err(_) => { let _ = child.start_kill(); child.wait().await }
                     }
+                    }
                 }
+            };
+            // Descendants may retain inherited pipes; never wait unboundedly for EOF.
+            let log_error = match tokio::time::timeout(std::time::Duration::from_secs(1), &mut log_task).await {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(error))) => Some(format!("Process log failed: {error}")),
+                Ok(Err(error)) => Some(format!("Process log task failed: {error}")),
+                Err(_) => { log_task.abort(); Some("Process log drain timed out".into()) }
             };
             let mut lock = instances.write().await;
             if let Some(inst) = lock.get_mut(&instance_id) {
@@ -479,6 +705,17 @@ impl ModpackInstanceManager {
                     runtimes.write().await.remove(&instance_id);
                     stdins.write().await.remove(&instance_id);
                     processes.write().await.remove(&instance_id);
+                    current_run_logs.write().await.remove(&instance_id);
+                    let error = if readiness_failed { Some("Bridge readiness failed".into()) }
+                        else { match &status {
+                            Err(error) => Some(error.to_string()),
+                            Ok(status) if !status.success() => Some(format!("Process exited with {status}")),
+                            _ => log_error,
+                        }};
+                    snapshots.write().await.insert(instance_id.clone(), RuntimeSnapshot {
+                        pid: None,
+                        last_exit: Some(RuntimeExit { pid, exit_code: status.as_ref().ok().and_then(|s| s.code()), error }),
+                    });
                     inst.pid = None;
                     inst.state = if readiness_failed { InstanceState::Crashed }
                     else if inst.state == InstanceState::Stopping || status.as_ref().is_ok_and(|s| s.success()) {
@@ -492,39 +729,69 @@ impl ModpackInstanceManager {
         Ok(pid)
     }
 
-    /// 向正在运行的实例控制台发送指令 (通过子进程 stdin)
+    /// 向正在运行的实例控制台发送指令。
+    ///
+    /// Routing rule: the child's **stdin** is always preferred. Writing the
+    /// command line to stdin makes the dedicated server execute it itself and
+    /// echo the feedback to its stdout, which the manager captures into the run
+    /// log the console streams. The bridge's `command` IPC instead returns the
+    /// captured output over the socket, and the console API has no channel to
+    /// display it, so every command that produces output but no self-logged side
+    /// effect (e.g. `list`, `help`, `time query daytime`) would silently vanish.
+    /// The bridge path is therefore only a fallback for a bridge-only deployment
+    /// that has no usable stdin handle. The bridge IPC command capability itself
+    /// is left intact for other callers.
+    ///
+    /// The command is forwarded verbatim: the API layer already validates it and
+    /// strips a single leading `/`, so this method never re-interprets it.
     pub async fn send_command(&self, id: &str, command: &str) -> Result<(), InstanceError> {
         use tokio::io::AsyncWriteExt;
         let lock = self.instances.read().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
         if inst.state != InstanceState::Running {
-            return Err(InstanceError::LaunchFailed("Instance is not running".into()));
+            return Err(InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into()));
         }
+        // Prefer the child's stdin so the server executes the command and writes
+        // the result to stdout (the run log the console tails).
+        {
+            let mut stdin_map = self.stdin_handles.write().await;
+            if let Some(stdin) = stdin_map.get_mut(id) {
+                let cmd_with_newline = if command.ends_with('\n') {
+                    command.to_string()
+                } else {
+                    format!("{}\n", command)
+                };
+
+                let written = async {
+                    stdin.write_all(cmd_with_newline.as_bytes()).await?;
+                    stdin.flush().await
+                }
+                .await;
+                if let Err(error) = written {
+                    // A closed stdin pipe means the child has exited: the instance is
+                    // no longer running. Report that state conflict honestly instead
+                    // of masquerading as a generic server error, and do NOT fall back
+                    // to the bridge (a present stdin handle means this is not a
+                    // bridge-only deployment).
+                    tracing::debug!(%error, instance = id, "Console stdin write failed; child is gone");
+                    return Err(InstanceError::LaunchFailed(format!(
+                        "{CONSOLE_UNAVAILABLE}: console stdin to '{id}' is closed"
+                    )));
+                }
+                info!("Sent console command to instance '{}'.", id);
+                return Ok(());
+            }
+        }
+        // No usable stdin handle: only now fall back to the bridge. Its captured
+        // output is not routed to the console stream, so this is a last resort for
+        // a bridge-only deployment, never the default path.
         if let Some(runtime) = self.bridge_runtimes.read().await.get(id).cloned() {
             let result = runtime.command(command).await.map_err(bridge_failure)?;
             return if result.success { Ok(()) } else { Err(InstanceError::LaunchFailed("Bridge command failed".into())) };
         }
-        let mut stdin_map = self.stdin_handles.write().await;
-        if let Some(stdin) = stdin_map.get_mut(id) {
-            let cmd_with_newline = if command.ends_with('\n') {
-                command.to_string()
-            } else {
-                format!("{}\n", command)
-            };
-
-            stdin
-                .write_all(cmd_with_newline.as_bytes())
-                .await
-                .map_err(InstanceError::Io)?;
-            stdin.flush().await.map_err(InstanceError::Io)?;
-            info!("Sent console command to instance '{}'.", id);
-            Ok(())
-        } else {
-            Err(InstanceError::LaunchFailed(format!(
-                "Cannot send command: instance '{}' is not running or stdin is unavailable",
-                id
-            )))
-        }
+        Err(InstanceError::LaunchFailed(format!(
+            "{CONSOLE_UNAVAILABLE}: console stdin for '{id}' is unavailable"
+        )))
     }
 
     /// 执行实例启动前的预飞健康巡检
@@ -538,7 +805,9 @@ impl ModpackInstanceManager {
             .cloned()
             .collect();
 
-        Ok(crate::instance::preflight::PreflightChecker::check(inst, &others).await)
+        let inst = inst.clone();
+        drop(lock); // Filesystem/probe work must never hold the global lifecycle gate.
+        Ok(crate::instance::preflight::PreflightChecker::check(&inst, &others).await)
     }
 
     /// 1. 获取指定实例所有已安装模组列表 (只读操作，任何状态均可调用)
@@ -650,6 +919,40 @@ impl ModpackInstanceManager {
         Ok(inst.clone())
     }
 
+    /// Remove an instance the application no longer wants to supervise.
+    ///
+    /// The caller must have established that the instance is terminal. This
+    /// reuses the live-child ownership checks of [`Self::acknowledge_crash`], so
+    /// a live or unreaped child can never be silently dropped. The run-log
+    /// binding, runtime snapshot, managed bridge binding and any bridge runtime
+    /// are cleared with the metadata (a lingering bridge runtime is closed, not
+    /// treated as a live child).
+    pub async fn remove_instance(&self, id: &str) -> Result<(), InstanceError> {
+        let mut instances = self.instances.write().await;
+        let inst = instances
+            .get(id)
+            .ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        if inst.pid.is_some()
+            || self.processes.read().await.contains_key(id)
+            || self.stdin_handles.read().await.contains_key(id)
+        {
+            return Err(InstanceError::LaunchFailed(
+                "Instance still owns a live process; deletion requires a reaped child".into(),
+            ));
+        }
+        instances.remove(id);
+        // Close any bridge runtime before the metadata is dropped. A fully reaped
+        // instance normally has none; closing is defensive so no stale IPC
+        // endpoint outlives the instance it belonged to.
+        if let Some(runtime) = self.bridge_runtimes.write().await.remove(id) {
+            close_bridge(&runtime).await;
+        }
+        self.current_run_logs.write().await.remove(id);
+        self.snapshots.write().await.remove(id);
+        self.bridge_installations.write().await.remove(id);
+        Ok(())
+    }
+
     /// Mark Stopping under the state guard; only the child owner may mark Stopped.
     pub async fn stop_instance(&self, id: &str) -> Result<(), InstanceError> {
         let (stop, mut done) = {
@@ -663,8 +966,9 @@ impl ModpackInstanceManager {
         };
         let _ = stop.try_send(ProcessStop::Requested);
         // A timeout is an error, never permission to advertise Stopped before reaping.
-        let deadline = self.bridge_config.request_timeout.saturating_mul(2)
-            .saturating_add(self.bridge_config.write_timeout);
+        let deadline = self.bridge_config.request_timeout.saturating_mul(3)
+            .saturating_add(self.bridge_config.write_timeout)
+            .saturating_add(std::time::Duration::from_secs(2));
         tokio::time::timeout(deadline, async {
             loop {
                 if *done.borrow_and_update() { return Ok(()); }
@@ -725,6 +1029,325 @@ impl ModpackInstanceManager {
     }
 }
 
+
+fn ensure_registration_available(
+    instances: &HashMap<String, InstanceMetadata>, meta: &InstanceMetadata,
+) -> Result<(), InstanceError> {
+    if instances.contains_key(&meta.id) {
+        return Err(InstanceError::LaunchFailed("Instance ID already registered".into()));
+    }
+    let directory = normalized_directory(&meta.instance_dir)?;
+    for existing in instances.values() {
+        if normalized_directory(&existing.instance_dir)? == directory {
+            return Err(InstanceError::LaunchFailed("Instance directory already registered".into()));
+        }
+    }
+    Ok(())
+}
+
+// Resolve existing ancestors as well as lexical aliases of not-yet-created paths.
+fn normalized_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut result = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::ParentDir => { result.pop(); }
+            std::path::Component::CurDir => (),
+            part => result.push(part),
+        }
+        match result.canonicalize() {
+            Ok(canonical) => result = canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(result)
+}
+
+const PROCESS_LOG_LIMIT: u64 = 4 * 1024 * 1024;
+
+// Every component is opened relative to a pinned directory descriptor. Never
+// canonicalize-then-open: an untrusted instance tree may change between syscalls.
+pub(super) fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let absolute = std::path::absolute(path)?;
+    let mut dir = std::fs::File::open("/")?;
+    for component in absolute.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => (),
+            std::path::Component::Normal(name) => {
+                dir = open_relative(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            }
+            _ => return Err(std::io::Error::other("Unsafe directory component")),
+        }
+    }
+    Ok(dir)
+}
+
+pub(super) fn open_relative(
+    dir: &std::fs::File, name: &std::ffi::OsStr, flags: i32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    if name.as_bytes().contains(&b'/') || name == "." || name == ".." {
+        return Err(std::io::Error::other("Expected one safe path component"));
+    }
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: dir is live and name is NUL-terminated. The returned fd has one owner.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(),
+        flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC, 0o600) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+pub(super) fn require_single_link_regular(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::other("Expected a single-link regular file"));
+    }
+    Ok(())
+}
+
+/// Maximum number of per-run log files retained for one instance.
+pub const RUN_LOG_RETENTION: usize = 50;
+/// Subdirectory (under `logs`) that holds one file per supervised run.
+const RUN_LOG_SUBDIR: &str = "runs";
+
+/// One per-run process log, as reported to the console and the logs API.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunLogInfo {
+    /// Filesystem-safe, sortable id derived from the spawn instant.
+    pub id: String,
+    /// Spawn instant in epoch milliseconds (the numeric prefix of `id`).
+    pub started_at_ms: u64,
+    /// Current size of the run log on disk.
+    pub size_bytes: u64,
+    /// Whether this is the run the manager is currently supervising.
+    pub current: bool,
+}
+
+/// Whether `id` is a plain `<digits>` or `<digits>-<n>` run log id. Anything
+/// containing a path separator, a dot or other bytes is rejected, so an id can
+/// never escape `logs/runs`.
+pub fn valid_run_log_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    let Some(first) = parts.next() else { return false; };
+    if first.is_empty() || !first.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(suffix) => {
+            !suffix.is_empty()
+                && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
+/// The numeric spawn instant encoded in a run log id.
+fn run_log_started_at_ms(id: &str) -> u64 {
+    id.split('-')
+        .next()
+        .and_then(|prefix| prefix.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Strip the `.log` suffix and return the id only when it is a valid run id.
+fn run_log_id_from_name(name: &str) -> Option<String> {
+    let id = name.strip_suffix(".log")?;
+    valid_run_log_id(id).then(|| id.to_string())
+}
+
+/// Resolve `<instance_dir>/logs/runs` only when both `logs` and `runs` are real
+/// directories, never symlinks. `Ok(None)` means it does not exist yet.
+fn verified_runs_dir(instance_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let logs = instance_dir.join("logs");
+    match std::fs::symlink_metadata(&logs) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err(std::io::Error::other("logs is not a real directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let runs = logs.join(RUN_LOG_SUBDIR);
+    match std::fs::symlink_metadata(&runs) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(Some(runs)),
+        Ok(_) => Err(std::io::Error::other("runs is not a real directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// True only for a single-link regular file (never a symlink, directory or FIFO).
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Every per-run log inside `logs/runs`, newest first. `current_id` marks the
+/// active run. Non-regular entries and unknown names are skipped, never opened.
+pub fn scan_run_logs(instance_dir: &Path, current_id: Option<&str>) -> Vec<RunLogInfo> {
+    let Ok(Some(runs)) = verified_runs_dir(instance_dir) else { return Vec::new(); };
+    let Ok(entries) = std::fs::read_dir(&runs) else { return Vec::new(); };
+    let mut logs: Vec<RunLogInfo> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = run_log_id_from_name(name.to_str()?)?;
+            let path = runs.join(format!("{id}.log"));
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || meta.file_type().is_symlink() { return None; }
+            Some(RunLogInfo {
+                started_at_ms: run_log_started_at_ms(&id),
+                current: current_id == Some(id.as_str()),
+                id,
+                size_bytes: meta.len(),
+            })
+        })
+        .collect();
+    logs.sort_by(|left, right| {
+        right
+            .started_at_ms
+            .cmp(&left.started_at_ms)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    logs
+}
+
+/// Delete all but the newest `keep` run logs. Only regular files are ever
+/// removed; directories, symlinks and unknown names are left untouched.
+fn prune_run_logs(instance_dir: &Path, keep: usize) {
+    let Ok(Some(runs)) = verified_runs_dir(instance_dir) else { return; };
+    // `scan_run_logs` is newest-first: keep the first `keep` and delete the rest.
+    let logs = scan_run_logs(instance_dir, None);
+    for log in logs.into_iter().skip(keep) {
+        for name in [format!("{}.log", log.id), format!("{}.log.1", log.id)] {
+            let path = runs.join(name);
+            if is_regular_file(&path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+struct ProcessLog {
+    runs: std::fs::File,
+    file: std::fs::File,
+    log_id: String,
+    size: u64,
+}
+
+impl ProcessLog {
+    fn log_id(&self) -> &str { &self.log_id }
+
+    fn file_name(&self) -> String { format!("{}.log", self.log_id) }
+
+    /// Remove the not-yet-used file after a failed spawn.
+    fn discard(&self) {
+        use std::os::fd::AsRawFd;
+        if let Ok(name) = std::ffi::CString::new(self.file_name()) {
+            // SAFETY: the descriptor and NUL-terminated name are live.
+            let _ = unsafe { libc::unlinkat(self.runs.as_raw_fd(), name.as_ptr(), 0) };
+        }
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = self.runs.as_raw_fd();
+        let current = std::ffi::CString::new(self.file_name())?;
+        let rotated = std::ffi::CString::new(format!("{}.log.1", self.log_id))?;
+        // unlink/rename operate on directory entries, never dereference their targets.
+        // SAFETY: descriptor and both constant C strings remain live for each call.
+        if unsafe { libc::unlinkat(fd, rotated.as_ptr(), 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound { return Err(error); }
+        }
+        if unsafe { libc::renameat(fd, current.as_ptr(), fd, rotated.as_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Exclusive creation makes a concurrent replacement fail closed, not truncate
+        // or append to a substituted symlink/hard link/FIFO.
+        self.file = open_relative(&self.runs, std::ffi::OsStr::new(&self.file_name()),
+            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_EXCL)?;
+        require_single_link_regular(&self.file)?;
+        self.size = 0;
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        require_single_link_regular(&self.file)?;
+        if self.size + bytes.len() as u64 > PROCESS_LOG_LIMIT { self.rotate()?; }
+        self.file.write_all(bytes)?;
+        self.size += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+fn open_process_log(directory: &std::path::Path) -> std::io::Result<ProcessLog> {
+    use std::os::fd::AsRawFd;
+    let root = open_directory_nofollow(directory)?;
+    // SAFETY: the descriptor is live and the name is a constant C string.
+    if unsafe { libc::mkdirat(root.as_raw_fd(), c"logs".as_ptr(), 0o700) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error); }
+    }
+    let logs = open_relative(&root, std::ffi::OsStr::new("logs"), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    // SAFETY: the descriptor is live and the name is a constant C string.
+    if unsafe { libc::mkdirat(logs.as_raw_fd(), c"runs".as_ptr(), 0o700) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error); }
+    }
+    let runs = open_relative(&logs, std::ffi::OsStr::new("runs"), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    // A fresh file per run: the id is the spawn instant in epoch milliseconds,
+    // with a `-N` suffix when two runs share the same millisecond.
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut file = None;
+    let mut log_id = String::new();
+    for attempt in 1..=1000u32 {
+        let candidate = if attempt == 1 { base.to_string() } else { format!("{base}-{attempt}") };
+        let name = format!("{candidate}.log");
+        match open_relative(&runs, std::ffi::OsStr::new(&name),
+            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_EXCL) {
+            Ok(opened) => { log_id = candidate; file = Some(opened); break; }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let file = file.ok_or_else(|| std::io::Error::other("Could not allocate a unique run log id"))?;
+    require_single_link_regular(&file)?;
+    Ok(ProcessLog { runs, file, log_id, size: 0 })
+}
+
+async fn capture_process_log(
+    mut stdout: tokio::process::ChildStdout, mut stderr: tokio::process::ChildStderr,
+    mut log: ProcessLog,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut out = [0u8; 8192];
+    let mut err = [0u8; 8192];
+    let (mut out_open, mut err_open) = (true, true);
+    while out_open || err_open {
+        let bytes = tokio::select! {
+            result = stdout.read(&mut out), if out_open => {
+                let count = result?;
+                if count == 0 { out_open = false; continue; }
+                &out[..count]
+            }
+            result = stderr.read(&mut err), if err_open => {
+                let count = result?;
+                if count == 0 { err_open = false; continue; }
+                &err[..count]
+            }
+        };
+        log.append(bytes)?;
+    }
+    Ok(())
+}
 
 async fn await_bridge_readiness(
     instances: &RwLock<HashMap<String, InstanceMetadata>>, id: &str, pid: u32,
@@ -798,6 +1421,24 @@ fn ensure_private_runtime_root(root: &std::path::Path) -> Result<(), InstanceErr
     Ok(())
 }
 
+/// Agree on a single loader version across every known source. Empty values are
+/// treated as absent; the first non-empty value wins and any later value that
+/// differs fails closed.
+fn agree_loader_versions<'a>(
+    sources: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<String, InstanceError> {
+    let mut agreed: Option<&str> = None;
+    for source in sources {
+        let Some(value) = source.filter(|value| !value.trim().is_empty()) else { continue; };
+        match agreed {
+            None => agreed = Some(value),
+            Some(previous) if previous != value => return Err(bridge_failure("loader facts disagree")),
+            Some(_) => (),
+        }
+    }
+    agreed.map(str::to_owned).ok_or_else(|| bridge_failure("loader version unavailable"))
+}
+
 fn loader_version_from_args(inst: &InstanceMetadata) -> Result<Option<String>, InstanceError> {
     let mut found: Option<String> = None;
     for arg in &inst.launch_spec.jvm_args {
@@ -825,6 +1466,37 @@ fn loader_version_from_args(inst: &InstanceMetadata) -> Result<Option<String>, I
         found = Some(version.to_owned());
     }
     Ok(found)
+}
+
+/// Fabric ships no `@unix_args.txt`, so an instance registered before the loader
+/// version was persisted has no in-memory receipt. The downloaded Fabric loader
+/// library on disk is an authoritative local fact; return it only when exactly
+/// one valid version directory is present, never guessing on ambiguity.
+fn fabric_loader_version_from_disk(inst: &InstanceMetadata) -> Option<String> {
+    if inst.loader != Some(crate::modpack::ModLoaderType::Fabric) {
+        return None;
+    }
+    let dir = inst.instance_dir.join("libraries/net/fabricmc/fabric-loader");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut found: Option<String> = None;
+    for entry in entries.flatten() {
+        let Some(version) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+        if version.is_empty()
+            || !version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+_".contains(&byte))
+        {
+            continue;
+        }
+        let jar = entry.path().join(format!("fabric-loader-{version}.jar"));
+        let Ok(meta) = std::fs::symlink_metadata(&jar) else { continue; };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if found.as_deref().is_some_and(|previous| previous != version) {
+            return None;
+        }
+        found = Some(version);
+    }
+    found
 }
 
 async fn probe_bridge_java(java: &std::path::Path) -> Result<u32, InstanceError> {
@@ -863,51 +1535,220 @@ async fn close_bridge(runtime: &BridgeRuntime) {
     if let Some(directory) = directory { let _ = std::fs::remove_dir(directory); }
 }
 
-/// 探测实例目录下是否存在 Loader 生成的只读 unix_args.txt
-async fn find_unix_args_file(instance_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let libraries = instance_dir.join("libraries");
-    if !libraries.exists() {
-        return None;
-    }
-
-    let mut stack = vec![libraries];
-    while let Some(dir) = stack.pop() {
-        if let Ok(mut read) = tokio::fs::read_dir(&dir).await {
-            while let Ok(Some(entry)) = read.next_entry().await {
-                let path = entry.path();
-                if path.is_file() {
-                    if entry.file_name() == "unix_args.txt" {
-                        if let Ok(rel) = path.strip_prefix(instance_dir) {
-                            return Some(rel.to_path_buf());
-                        }
-                    }
-                } else if path.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 探测实例目录下的核心 jar 文件 (server.jar / paper.jar / fabric-server-launch.jar)
-async fn find_server_jar_file(instance_dir: &std::path::Path) -> Option<String> {
-    let candidates = [
-        "fabric-server-launch.jar",
-        "paper.jar",
-        "server.jar",
-    ];
-
-    for name in &candidates {
-        if instance_dir.join(name).exists() {
-            return Some(name.to_string());
-        }
-    }
-    None
-}
 #[cfg(test)]
 mod managed_lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn process_log_rejects_symlinked_log_tree_without_mutating_targets() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let game = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // `logs` is a symlink: never follow it.
+        symlink(outside.path(), game.path().join("logs")).unwrap();
+        assert!(open_process_log(game.path()).is_err());
+        assert!(!outside.path().join("runs").exists());
+
+        // `logs/runs` is a symlink: never follow it either.
+        std::fs::remove_file(game.path().join("logs")).unwrap();
+        std::fs::create_dir(game.path().join("logs")).unwrap();
+        symlink(outside.path(), game.path().join("logs/runs")).unwrap();
+        assert!(open_process_log(game.path()).is_err());
+        assert!(!outside.path().join("runs").exists());
+
+        // A clean tree yields a fresh, single-link regular file.
+        std::fs::remove_file(game.path().join("logs/runs")).unwrap();
+        let log = open_process_log(game.path()).unwrap();
+        assert!(valid_run_log_id(log.log_id()));
+        let path = game.path().join("logs/runs").join(format!("{}.log", log.log_id()));
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(meta.nlink(), 1);
+    }
+
+    #[test]
+    fn process_log_rotation_stays_on_pinned_dirfd_after_directory_replacement() {
+        use std::os::unix::fs::symlink;
+        let game = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("run.log");
+        std::fs::write(&target, b"untouched").unwrap();
+        let mut log = open_process_log(game.path()).unwrap();
+        let id = log.log_id().to_string();
+        log.append(&vec![b'x'; PROCESS_LOG_LIMIT as usize]).unwrap();
+        std::fs::rename(game.path().join("logs"), game.path().join("pinned")).unwrap();
+        symlink(outside.path(), game.path().join("logs")).unwrap();
+        log.append(b"rotate safely").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(game.path().join("pinned/runs").join(format!("{id}.log"))).unwrap(), b"rotate safely");
+        // Creating a hard link after opening is also detected before subsequent writes.
+        std::fs::hard_link(game.path().join("pinned/runs").join(format!("{id}.log")), outside.path().join("linked")).unwrap();
+        assert!(log.append(b"must not write").is_err());
+        assert_eq!(std::fs::read(outside.path().join("linked")).unwrap(), b"rotate safely");
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_active_metadata_and_duplicate_identity_or_directory() {
+        let (manager, _root) = instance("exit 0").await;
+        let original = manager.get_instance("test").await.unwrap();
+        for state in [InstanceState::Running, InstanceState::Starting, InstanceState::Stopping] {
+            let mut meta = original.clone();
+            meta.id = "restored".into(); meta.state = state;
+            assert!(manager.restore_instance(meta).await.is_err());
+        }
+        let mut meta = original.clone(); meta.pid = Some(123);
+        assert!(manager.restore_instance(meta).await.is_err());
+        let mut meta = original.clone(); meta.name = "replacement".into();
+        assert!(manager.restore_instance(meta).await.is_err());
+        let mut meta = original.clone(); meta.id = "alias".into();
+        meta.instance_dir = meta.instance_dir.join(".");
+        assert!(manager.restore_instance(meta).await.is_err());
+        assert_eq!(manager.get_instance("test").await.unwrap(), original);
+        let restored = ModpackInstanceManager::new();
+        let mut meta = original.clone(); meta.state = InstanceState::Crashed;
+        restored.restore_instance(meta).await.unwrap();
+        assert!(restored.processes.read().await.is_empty());
+        assert!(restored.last_exit("test").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn installed_registration_never_overwrites_existing_id_or_directory() {
+        let (manager, _root) = instance("exit 0").await;
+        let original = manager.get_instance("test").await.unwrap();
+        let mut result = InstallResult {
+            instance_id: original.id.clone(), launch_spec: original.launch_spec.clone(), warnings: vec![],
+            receipt: crate::installer::types::InstallReceipt {
+                instance_id: original.id.clone(), mc_version: "other".into(), loader: None,
+                loader_version: Some("overwrite".into()), server_jar_path: "server.jar".into(),
+                installed_at: "now".into(), modpack_origin: None,
+            },
+        };
+        assert!(manager.register_installed(&result, Some("overwrite"), original.instance_dir.join("different")).await.is_err());
+        result.instance_id = "different".into();
+        assert!(manager.register_installed(&result, None, original.instance_dir.clone()).await.is_err());
+        assert_eq!(manager.get_instance("test").await.unwrap(), original);
+        assert!(manager.installed_loader_versions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exit_details_and_diagnostics_survive_and_restart_clears_exit() {
+        let (manager, root) = instance("echo diagnostic; echo failure >&2; exit 23").await;
+        let pid = manager.start_instance("test").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while manager.last_exit("test").await.is_none() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let exit = manager.last_exit("test").await.unwrap();
+        assert_eq!(exit.pid, pid); assert_eq!(exit.exit_code, Some(23));
+        assert!(exit.error.is_some());
+        let log = std::fs::read_to_string(
+            root.path().join("logs/runs").join(format!("{}.log", manager.list_run_logs("test").await.unwrap()[0].id)),
+        ).unwrap();
+        assert!(log.contains("diagnostic") && log.contains("failure"));
+        manager.acknowledge_crash("test").await.unwrap();
+        manager.instances.write().await.get_mut("test").unwrap().launch_spec.jvm_args =
+            vec!["-c".into(), "read line; exit 0".into()];
+        let pid = manager.start_instance("test").await.unwrap();
+        assert_eq!(manager.runtime_snapshot("test").await.unwrap(), RuntimeSnapshot { pid: Some(pid), last_exit: None });
+        manager.stop_instance("test").await.unwrap();
+        assert_eq!(manager.last_exit("test").await.unwrap().exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_console_stop_to_all_owned_children_and_rejects_restart() {
+        let (manager, root) = instance("read line; echo \"$line\" > saved; exit 0").await;
+        let second = tempfile::tempdir().unwrap();
+        let mut meta = manager.get_instance("test").await.unwrap();
+        meta.id = "second".into(); meta.instance_dir = second.path().into();
+        meta.launch_spec.working_dir = second.path().into();
+        manager.restore_instance(meta).await.unwrap();
+        manager.start_instance("test").await.unwrap();
+        manager.start_instance("second").await.unwrap();
+        manager.shutdown_all().await.unwrap();
+        for directory in [root.path(), second.path()] {
+            assert_eq!(std::fs::read_to_string(directory.join("saved")).unwrap(), "stop\n");
+        }
+        assert!(manager.processes.read().await.is_empty());
+        assert!(manager.start_instance("test").await.is_err());
+        manager.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn process_log_rotation_is_bounded() {
+        let (manager, root) = instance("head -c 9000000 /dev/zero; exit 0").await;
+        manager.start_instance("test").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while manager.last_exit("test").await.is_none() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let logs = manager.list_run_logs("test").await.unwrap();
+        assert_eq!(logs.len(), 1);
+        let id = logs[0].id.clone();
+        let runs = root.path().join("logs/runs");
+        for name in [format!("{id}.log"), format!("{id}.log.1")] {
+            let size = std::fs::metadata(runs.join(name)).unwrap().len();
+            assert!(size > 0 && size <= PROCESS_LOG_LIMIT);
+        }
+        assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn two_runs_produce_distinct_log_files_and_track_the_current_one() {
+        let (manager, root) = instance("read line; echo \"$line\"; exit 0").await;
+        manager.start_instance("test").await.unwrap();
+        let first = manager.current_run_log("test").await.expect("current run during first run");
+        assert!(first.current);
+        manager.stop_instance("test").await.unwrap();
+        // After the child exits there is no current run, but the log remains.
+        assert!(manager.current_run_log("test").await.is_none());
+
+        manager.start_instance("test").await.unwrap();
+        let second = manager.current_run_log("test").await.expect("current run during second run");
+        assert!(second.current);
+        manager.stop_instance("test").await.unwrap();
+
+        assert_ne!(first.id, second.id, "each run gets its own log id");
+        let logs = manager.list_run_logs("test").await.unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].id, second.id, "newest first");
+        assert_eq!(logs[1].id, first.id);
+        assert!(!logs[0].current && !logs[1].current, "no current run after stop");
+        for log in &logs {
+            assert!(valid_run_log_id(&log.id));
+            assert!(root.path().join("logs/runs").join(format!("{}.log", log.id)).is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_prunes_to_the_newest_run_logs_and_skips_non_files() {
+        let (manager, root) = instance("exit 0").await;
+        let runs = root.path().join("logs/runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"secret").unwrap();
+        // 55 synthetic run logs plus two decoys that must never be touched.
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 - 10_000;
+        for n in 0..55u64 {
+            std::fs::write(runs.join(format!("{}.log", base + n)), b"x\n").unwrap();
+        }
+        std::fs::create_dir(runs.join("9999999999999.log")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), runs.join("8888888888888.log")).unwrap();
+
+        manager.start_instance("test").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while manager.last_exit("test").await.is_none() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+
+        let logs = manager.list_run_logs("test").await.unwrap();
+        assert_eq!(logs.len(), RUN_LOG_RETENTION, "retention keeps exactly the newest 50");
+        let kept: std::collections::HashSet<u64> = logs.iter().map(|log| log.started_at_ms).collect();
+        for n in 0..6u64 { assert!(!kept.contains(&(base + n)), "oldest run log {n} must be pruned"); }
+        for n in 6..55u64 { assert!(kept.contains(&(base + n)), "newer run log {n} must be retained"); }
+        assert!(runs.join("9999999999999.log").is_dir(), "directories are never pruned");
+        assert!(std::fs::symlink_metadata(runs.join("8888888888888.log")).unwrap().file_type().is_symlink(), "symlinks are never pruned");
+        assert_eq!(std::fs::read(outside.path().join("secret")).unwrap(), b"secret");
+        assert!(matches!(manager.list_run_logs("ghost").await, Err(InstanceError::NotFound(_))));
+    }
 
     #[tokio::test]
     async fn launch_strips_legacy_ipc_secret_without_issuing_token() {
@@ -1063,6 +1904,47 @@ mod managed_lifecycle_tests {
         assert!(manager.validate_bridge_target(&inst, &target()).await.is_err());
     }
 
+    #[tokio::test]
+    async fn resolve_bridge_target_prefers_receipt_then_metadata_and_rejects_disagreement() {
+        let (manager, _root) = bridge_candidate(17).await;
+        // Launch args are the last-resort source.
+        let resolved = manager.resolve_bridge_target("test").await.unwrap();
+        assert_eq!(resolved.loader_version, "20.4.237");
+        assert_eq!(resolved.mc_version, "1.20.4");
+        assert_eq!(resolved.loader, crate::modpack::ModLoaderType::NeoForge);
+        assert_eq!(resolved.java_major, 17);
+        assert_eq!(resolved.protocol, 1);
+
+        // Receipt (installed_loader_versions) is preferred when present.
+        manager.instances.write().await.get_mut("test").unwrap().launch_spec.jvm_args.clear();
+        manager.installed_loader_versions.write().await.insert("test".into(), "20.4.237".into());
+        assert_eq!(manager.resolve_bridge_target("test").await.unwrap().loader_version, "20.4.237");
+
+        // Falls back to the persisted metadata when the receipt is absent.
+        manager.installed_loader_versions.write().await.remove("test");
+        manager.instances.write().await.get_mut("test").unwrap().loader_version = Some("20.4.237".into());
+        assert_eq!(manager.resolve_bridge_target("test").await.unwrap().loader_version, "20.4.237");
+
+        // Any disagreement between the sources fails closed.
+        manager.installed_loader_versions.write().await.insert("test".into(), "20.4.999".into());
+        assert!(manager.resolve_bridge_target("test").await.is_err());
+
+        // A missing instance is NotFound.
+        assert!(matches!(manager.resolve_bridge_target("ghost").await, Err(InstanceError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn validate_bridge_target_rejects_drifted_metadata_version() {
+        let (manager, _root) = bridge_candidate(17).await;
+        let mut inst = manager.get_instance("test").await.unwrap();
+        // The persisted metadata alone can reject a drifted record.
+        inst.loader_version = Some("20.4.238".into());
+        assert!(manager.validate_bridge_target(&inst, &target()).await.is_err());
+        // Agreeing metadata is accepted.
+        inst.loader_version = Some("20.4.237".into());
+        manager.validate_bridge_target(&inst, &target()).await.unwrap();
+    }
+
     #[test]
     fn runtime_root_is_private_configurable_and_rejects_symlink_parents() {
         use std::os::unix::fs::PermissionsExt;
@@ -1090,6 +1972,7 @@ mod managed_lifecycle_tests {
         );
         manager.instances.write().await.insert("test".into(), InstanceMetadata {
             id: "test".into(), name: "test".into(), mc_version: "1.20.4".into(), loader: None,
+            loader_version: None,
             instance_dir: root.path().to_owned(),
             launch_spec: crate::installer::types::LaunchSpec {
                 java_path: "/bin/sh".into(), working_dir: root.path().to_owned(),
@@ -1166,6 +2049,37 @@ mod managed_lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn remove_instance_rejects_live_children_and_clears_reaped_state() {
+        let (manager, _root) = instance("exec sleep 60").await;
+        assert!(matches!(
+            manager.remove_instance("ghost").await,
+            Err(InstanceError::NotFound(_))
+        ));
+        // A live child (and its bridge ownership) blocks removal.
+        manager.start_instance("test").await.unwrap();
+        assert!(manager.remove_instance("test").await.is_err());
+        manager.stop_instance("test").await.unwrap();
+        // A crashed, fully reaped instance is removable without recovery.
+        manager
+            .set_instance_state_for_test("test", InstanceState::Crashed, None)
+            .await;
+        manager
+            .current_run_logs
+            .write()
+            .await
+            .insert("test".into(), "retained".into());
+        manager.remove_instance("test").await.unwrap();
+        assert!(manager.get_instance("test").await.is_none());
+        assert!(manager.current_run_logs.read().await.get("test").is_none());
+        assert!(manager.snapshots.read().await.get("test").is_none());
+        // Removal is not idempotent-by-fabrication: a second call is NotFound.
+        assert!(matches!(
+            manager.remove_instance("test").await,
+            Err(InstanceError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn all_transitional_states_reject_start_without_spawn() {
         let (manager, _root) = instance("exec sleep 60").await;
         for state in [InstanceState::Starting, InstanceState::Stopping, InstanceState::Running, InstanceState::Crashed] {
@@ -1185,5 +2099,165 @@ mod managed_lifecycle_tests {
         assert_eq!(manager.get_instance("test").await.unwrap().state, InstanceState::Stopped);
         assert!(manager.processes.read().await.is_empty());
         assert!(manager.stdin_handles.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn console_command_to_a_missing_stdin_reports_not_running() {
+        let (manager, _root) = instance("exec sleep 60").await;
+        // A Running instance with no bound stdin cannot accept a command.
+        manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
+        let error = manager.send_command("test", "list").await.unwrap_err();
+        assert!(
+            matches!(error, InstanceError::LaunchFailed(ref message) if message.starts_with(CONSOLE_UNAVAILABLE)),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn console_command_write_to_a_dead_child_reports_not_running() {
+        let (manager, _root) = instance("exec sleep 60").await;
+        // Spawn an unrelated child, then reap it so its stdin pipe has no reader.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let _ = child.wait().await;
+        // Present the dead child's stdin as if the instance were still Running.
+        manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
+        manager.stdin_handles.write().await.insert("test".into(), stdin);
+
+        let error = manager.send_command("test", "list").await.unwrap_err();
+        assert!(
+            matches!(error, InstanceError::LaunchFailed(ref message) if message.starts_with(CONSOLE_UNAVAILABLE)),
+            "a closed stdin must be reported as not-running, got {error:?}"
+        );
+    }
+
+    /// A failed stdin write is a not-running conflict even when a bridge runtime
+    /// is present: a present stdin handle means this is not a bridge-only
+    /// deployment, so the bridge must never be consulted as a fallback.
+    #[tokio::test]
+    async fn console_command_failed_stdin_write_never_falls_back_to_the_bridge() {
+        let (manager, root) = instance("exec sleep 60").await;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let _ = child.wait().await;
+        manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
+        manager.stdin_handles.write().await.insert("test".into(), stdin);
+        let (runtime, _companion) = connected_bridge(&root.path().join("runtime")).await;
+        manager.bridge_runtimes.write().await.insert("test".into(), runtime.clone());
+
+        let error = manager.send_command("test", "list").await.unwrap_err();
+        assert!(
+            matches!(error, InstanceError::LaunchFailed(ref message) if message.starts_with(CONSOLE_UNAVAILABLE)),
+            "a closed stdin must be reported as not-running, never a bridge failure, got {error:?}"
+        );
+        runtime.close().await;
+        manager.bridge_runtimes.write().await.remove("test");
+    }
+
+    /// With a stdin handle present, the command is written to stdin and the
+    /// bridge is never called, even when a bridge runtime is bound.
+    #[tokio::test]
+    async fn console_command_prefers_stdin_and_never_calls_the_bridge() {
+        let (manager, root) = instance("read line; printf '%s' \"$line\" > saved; exec sleep 60").await;
+        manager.start_instance("test").await.unwrap();
+        // Bind a bridge runtime with no companion connected. A bridge call would
+        // fail (`Disconnected` -> "Managed bridge operation failed"), so a
+        // successful send plus a delivered stdin line proves stdin was used.
+        let runtime = bridge_runtime(&root.path().join("runtime")).await;
+        manager.bridge_runtimes.write().await.insert("test".into(), runtime.clone());
+
+        manager.send_command("test", "list").await.unwrap();
+
+        let saved = root.path().join("saved");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !std::fs::read_to_string(&saved).is_ok_and(|value| !value.is_empty()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "list");
+
+        runtime.close().await;
+        manager.bridge_runtimes.write().await.remove("test");
+        manager.stop_instance("test").await.unwrap();
+    }
+
+    /// With no stdin handle but a bridge runtime, the bridge path is used and the
+    /// command reaches the connected companion.
+    #[tokio::test]
+    async fn console_command_uses_the_bridge_when_no_stdin_is_available() {
+        let (manager, root) = instance("exec sleep 60").await;
+        // Running but with no stdin handle bound (bridge-only deployment).
+        manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
+        let (runtime, companion) = connected_bridge(&root.path().join("runtime")).await;
+        manager.bridge_runtimes.write().await.insert("test".into(), runtime.clone());
+
+        manager.send_command("test", "list").await.unwrap();
+
+        assert_eq!(companion.await.unwrap(), "list");
+        runtime.close().await;
+        manager.bridge_runtimes.write().await.remove("test");
+    }
+
+    /// Bind a bridge runtime and drive the companion side of the IPC handshake
+    /// far enough to deliver `command` requests. Returns the runtime and a task
+    /// resolving to the command text the bridge was asked to run.
+    async fn connected_bridge(root: &std::path::Path) -> (Arc<BridgeRuntime>, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        std::fs::create_dir_all(root).unwrap();
+        let runtime = bridge_runtime(root).await;
+        let socket = runtime.session().socket_path.clone();
+        let companion = tokio::spawn(async move {
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            let hello = serde_json::json!({"type":"hello","protocol":1,"run_id":"run-1",
+                "mc_version":"1.20.4","loader":"fabric","loader_version":"0.16.0",
+                "bridge_version":"0.1.0","capabilities":["command","complete","telemetry"]});
+            stream.get_mut().write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.contains("hello_ack"), "got {line:?}");
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let id = request["id"].clone();
+            let command = request["command"].as_str().unwrap().to_owned();
+            let reply = serde_json::json!({"id": id, "type":"command_result", "success": true, "output": ["mock"]});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            stream.get_mut().flush().await.unwrap();
+            command
+        });
+        // The runtime is only Ready once the companion handshake has completed.
+        runtime.wait_ready().await.unwrap();
+        (runtime, companion)
+    }
+
+    /// Bind a bridge runtime with no companion; a command would fail, so this is
+    /// only used to prove the bridge path was *not* taken.
+    async fn bridge_runtime(root: &std::path::Path) -> Arc<BridgeRuntime> {
+        std::fs::create_dir_all(root).unwrap();
+        let mut config = BridgeConfig::default();
+        config.identity.run_id = "run-1".into();
+        config.identity.loader = "fabric".into();
+        config.identity.loader_version = "0.16.0".into();
+        config.identity.mc_version = "1.20.4".into();
+        config.identity.bridge_version = "0.1.0".into();
+        config.runtime_root = root.to_owned();
+        BridgeRuntime::bind(root.join("ipc.sock"), config).await.unwrap()
     }
 }

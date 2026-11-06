@@ -123,6 +123,67 @@ pub enum ServerPackKind {
     HeuristicRequired,
 }
 
+/// 版本内单个可下载资源的角色
+///
+/// - `server`：平台显式标记或明确关联的服务端资源（不按文件名推断）。
+///   注意：该字段仅声明“平台将其标记为服务端资源”，**不保证**其为可直接启动的服务端包
+///   （例如 CurseForge 上被标记 `isServerPack=true` 的文件实际可能是 PrismLauncher 客户端包）。
+///   是否可自动开服必须由安装流程解压检查后判定，本层不做保证、不自动启动。
+/// - `default`：该版本的默认/主文件（客户端整合包本体）
+/// - `additional`：同一版本下的其余附加文件
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VersionResourceRole {
+    Server,
+    #[default]
+    Default,
+    Additional,
+}
+
+/// 版本内单个可下载资源（直接映射平台原始文件字段，缺失即 null，不伪造 name/size/url）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VersionResource {
+    /// 平台文件 ID（CurseForge fileId / Modrinth file id）
+    pub file_id: String,
+    pub filename: String,
+    /// 文件大小（字节），平台未返回时为 null
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// 实际下载直链，缺失或被平台禁止分发时为 null
+    #[serde(default)]
+    pub download_url: Option<String>,
+    /// 校验和列表（算法名 -> 哈希值，如 sha1, sha512, md5）
+    #[serde(default)]
+    pub hashes: HashMap<String, String>,
+    /// 资源角色：server / default / additional
+    pub role: VersionResourceRole,
+    /// 是否为平台标记的默认/主文件
+    #[serde(default)]
+    pub primary: bool,
+    /// 是否为平台显式标记的服务端资源（如 CurseForge isServerPack / serverPackFileId）。
+    /// 仅代表平台声明，不保证其为可直接启动的服务端包；禁止按名称推断。
+    #[serde(default)]
+    pub is_server_pack: bool,
+    /// 是否为该版本推荐安装的资源（存在关联服务端包时指向服务端包）
+    #[serde(default)]
+    pub recommended: bool,
+    /// 平台原始文件类型（如 Modrinth file_type），缺失时为 null
+    #[serde(default)]
+    pub file_type: Option<String>,
+    /// 平台原始发布渠道（release / beta / alpha），缺失时为 null
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// 上传/发布时间（RFC3339），缺失时为 null
+    #[serde(default)]
+    pub upload_date: Option<String>,
+    /// 平台下载次数，缺失时为 null
+    #[serde(default)]
+    pub download_count: Option<u64>,
+    /// 是否被作者或平台禁止第三方程序直链下载
+    #[serde(default)]
+    pub is_download_restricted: bool,
+}
+
 /// 整合包实体文件元数据
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModpackFile {
@@ -149,8 +210,11 @@ pub struct ModpackVersionSummary {
     pub loaders: Vec<ModLoaderType>,
     pub published_at: String,
     pub download_count: u64,
-    /// 关联的主文件
+    /// 关联的主文件（向后兼容，保留；推荐资源以 resources 为准）
     pub primary_file: ModpackFile,
+    /// 该版本实际可下载资源清单（含平台明确关联的服务端包），缺失时为空数组
+    #[serde(default)]
+    pub resources: Vec<VersionResource>,
 }
 
 /// 整合包完整详情元数据

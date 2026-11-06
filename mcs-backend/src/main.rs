@@ -2,6 +2,8 @@ mod listen_config;
 mod web;
 
 use listen_config::ListenConfig;
+use mcs_backend::{application::{Application, ApplicationConfig, SqliteStore}, auth::{AuthConfig, SessionAuth}};
+use std::sync::Arc;
 use tracing::info;
 
 #[tokio::main]
@@ -14,12 +16,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let addr = ListenConfig::from_env()?.addr();
-
+    let auth_config = AuthConfig::from_env()?;
+    let origin = auth_config.allowed_origin.clone();
+    let authenticator = Arc::new(SessionAuth::new(auth_config)?);
+    let config = ApplicationConfig::from_env()?;
+    let repository = Arc::new(SqliteStore::open(&config.database_path).await?);
+    let application = Application::initialize(config, repository).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let reconciler = application.spawn_reconciler();
     info!("MCS Backend & Web listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, web::router())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let shutdown_app = application.clone();
+    let result = axum::serve(listener, web::router(application.clone(), authenticator, origin))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            if let Err(error) = shutdown_app.shutdown().await {
+                tracing::error!(%error, "Failed to fully stop application during shutdown");
+            }
+        }).await;
+    reconciler.abort();
+    application.shutdown().await?;
+    result?;
     Ok(())
 }
 

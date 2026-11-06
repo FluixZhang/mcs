@@ -16,6 +16,22 @@ pub struct InstallRequest {
 /// 安装目标类型
 #[derive(Debug, Clone)]
 pub enum InstallTarget {
+    /// Local uploads are read directly, never exposed through an HTTP URL.
+    LocalArchive {
+        archive_path: PathBuf,
+        format: String,
+        origin: Option<crate::instance::ModpackOriginInfo>,
+    },
+    /// A provider-linked server archive (e.g. CurseForge `serverPackFileId`/`isServerPack`)
+    /// whose Minecraft/loader metadata is trusted from the paired client manifest and is
+    /// cross-checked against the archive's own file evidence. It is never guessed.
+    ServerArchive {
+        archive_path: PathBuf,
+        mc_version: String,
+        loader: Option<ModLoaderType>,
+        loader_version: Option<String>,
+        origin: Option<crate::instance::ModpackOriginInfo>,
+    },
     Vanilla {
         mc_version: String,
     },
