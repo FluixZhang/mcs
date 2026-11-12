@@ -1,0 +1,529 @@
+//! External HTTP integration: only private temporary instances, no host process scan.
+#![cfg(target_os = "linux")]
+use async_trait::async_trait;
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+    response::Response,
+    Router,
+};
+use mcs_backend::{
+    api,
+    application::{
+        AppError, Application, ApplicationConfig, ApplicationStore, ProcessInspector, SqliteStore,
+    },
+    auth::{Actor, AuthError, Authenticator},
+    instance::InstanceState,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const BASE: &str = "/api/instances/files-test/files";
+const ORIGIN: &str = "http://files.test";
+const ACTOR: &str = "user:files-admin";
+struct FakeAuth;
+#[async_trait]
+impl Authenticator for FakeAuth {
+    async fn authenticate(&self, session: &str) -> Result<Actor, AuthError> {
+        match session {
+            "admin" => Ok(Actor {
+                sub: ACTOR.into(),
+                username: "files-admin".into(),
+            }),
+            "reader" => Err(AuthError::Forbidden),
+            _ => Err(AuthError::Unauthorized),
+        }
+    }
+}
+// Never inspect /proc or accept directories outside this fixture. No server is launched.
+struct TestInspector {
+    directory: PathBuf,
+    busy: Arc<AtomicBool>,
+}
+impl ProcessInspector for TestInspector {
+    fn ensure_stopped(&self, directory: &Path) -> Result<(), AppError> {
+        if directory != self.directory {
+            return Err(AppError::Unavailable);
+        }
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(AppError::Conflict("fixture process running".into()));
+        }
+        Ok(())
+    }
+    fn identity(&self, _: u32) -> Option<String> {
+        None
+    }
+}
+struct Fixture {
+    _temp: TempDir,
+    dir: PathBuf,
+    app: Arc<Application>,
+    store: Arc<SqliteStore>,
+    router: Router,
+    busy: Arc<AtomicBool>,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let config = ApplicationConfig {
+            database_path: root.join("state/db.sqlite"),
+            instances_root: root.join("instances"),
+            java_roots: vec![root.join("java")],
+        };
+        let dir = config.instances_root.join("files-test");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&config.java_roots[0]).unwrap();
+        let java = config.java_roots[0].join("java");
+        fs::write(&java, "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = -version ]; then echo 'openjdk version \"17.0.12\"' >&2; exit 0; fi; done\nexit 91\n").unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("server.jar"), b"fixture only").unwrap();
+        fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        fs::write(dir.join("server.properties"), "server-port=25565\n").unwrap();
+        let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        let busy = Arc::new(AtomicBool::new(false));
+        let app = Application::initialize_with_inspector(
+            config,
+            store.clone(),
+            Arc::new(TestInspector {
+                directory: dir.clone(),
+                busy: busy.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let router = api::router(app.clone(), Arc::new(FakeAuth), ORIGIN.into()).merge(
+            mcs_backend::api_instance_files::router(app.clone(), Arc::new(FakeAuth), ORIGIN.into()),
+        );
+        let f = Self {
+            _temp: temp,
+            dir,
+            app,
+            store,
+            router,
+            busy,
+        };
+        let req = f.request("POST", "/api/instances", json!({"id":"files-test","name":"Files fixture","mc_version":"1.20.4","loader":null,"instance_dir":f.dir,"java_path":java,"entrypoint":{"kind":"jar","path":"server.jar"},"min_memory_mb":128,"max_memory_mb":256}));
+        f.check(req, 201, false).await;
+        f
+    }
+    fn request(&self, method: &str, uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", "auth_session=admin")
+            .header("origin", ORIGIN)
+            .header("x-mcs-request", "1")
+            .header("x-auth-sub", "spoofed")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+    async fn send(&self, req: Request<Body>) -> Response {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.router.clone().oneshot(req),
+        )
+        .await
+        .expect("HTTP request timed out")
+        .unwrap()
+    }
+    async fn check(&self, req: Request<Body>, status: u16, file_headers: bool) -> Value {
+        let r = self.send(req).await;
+        let actual = r.status();
+        if file_headers {
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        }
+        let bytes = to_bytes(r.into_body(), 8 * 1024 * 1024).await.unwrap();
+        assert_eq!(
+            actual.as_u16(),
+            status,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        if status >= 400 {
+            assert!(v["error"].is_string());
+        }
+        v
+    }
+    async fn json(&self, method: &str, suffix: &str, body: Value, status: u16) -> Value {
+        self.check(
+            self.request(method, &format!("{BASE}{suffix}"), body),
+            status,
+            true,
+        )
+        .await
+    }
+    async fn list(&self, path: &str) -> Value {
+        self.json("GET", &format!("?path={path}"), Value::Null, 200)
+            .await
+    }
+    async fn create(&self, path: &str, kind: &str) -> Value {
+        let parent = path.rsplit_once('/').map(|v| v.0).unwrap_or("");
+        let rev = self.list(parent).await["revision"].clone();
+        self.json(
+            "POST",
+            "/create",
+            json!({"path":path,"kind":kind,"expected_revision":rev}),
+            200,
+        )
+        .await
+    }
+    async fn entry_revision(&self, path: &str) -> Value {
+        let parent = path.rsplit_once('/').map(|v| v.0).unwrap_or("");
+        self.list(parent).await["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == path)
+            .unwrap()["revision"]
+            .clone()
+    }
+    async fn upload(&self, path: &str, bytes: &[u8], extra: bool, expected: u16) -> Value {
+        let parent = path.rsplit_once('/').unwrap().0;
+        let rev = self.list(parent).await["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut body = b"--fixture-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"untrusted.txt\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+        body.extend_from_slice(bytes);
+        if extra {
+            body.extend_from_slice(b"\r\n--fixture-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"second.txt\"\r\n\r\nsecond");
+        }
+        body.extend_from_slice(b"\r\n--fixture-boundary--\r\n");
+        let mut req = self.request(
+            "POST",
+            &format!("{BASE}/upload?path={path}&expected_revision={rev}"),
+            Value::Null,
+        );
+        req.headers_mut().insert(
+            "content-type",
+            "multipart/form-data; boundary=fixture-boundary"
+                .parse()
+                .unwrap(),
+        );
+        *req.body_mut() = Body::from(body);
+        self.check(req, expected, true).await
+    }
+}
+
+#[tokio::test]
+async fn real_file_workflow_revisions_streaming_and_durable_audit() {
+    let f = Fixture::new().await;
+    let mut operations = vec![];
+    operations.push(f.create("config", "directory").await);
+    operations.push(f.create("config/empty.txt", "file").await);
+    let initial = f
+        .json("GET", "/text?path=config/empty.txt", Value::Null, 200)
+        .await;
+    assert_eq!(initial["content"], "");
+    assert_eq!(initial["editable"], true);
+    operations.push(f.json("PUT", "/text", json!({"path":"config/empty.txt","expected_revision":initial["revision"],"content":"first\n"}), 200).await);
+    f.json("PUT", "/text", json!({"path":"config/empty.txt","expected_revision":initial["revision"],"content":"stale\n"}), 409).await;
+    assert_eq!(
+        fs::read(f.dir.join("config/empty.txt")).unwrap(),
+        b"first\n"
+    );
+    let original = "\u{feff}hello=one\r\nsecond=two\r\n";
+    operations.push(
+        f.upload("config/bom.txt", original.as_bytes(), false, 200)
+            .await,
+    );
+    let text = f
+        .json("GET", "/text?path=config/bom.txt", Value::Null, 200)
+        .await;
+    assert_eq!(text["content"], original);
+    assert_eq!(text["bom"], true);
+    assert_eq!(text["newline"], "crlf");
+    assert_eq!(text["encoding"], "utf-8");
+    assert_eq!(text["truncated"], false);
+    let saved = "\u{feff}hello=changed\r\nsecond=two\r\n";
+    let edit = f
+        .json(
+            "PUT",
+            "/text",
+            json!({"path":"config/bom.txt","expected_revision":text["revision"],"content":saved}),
+            200,
+        )
+        .await;
+    assert_ne!(edit["revision"], text["revision"]);
+    operations.push(edit.clone());
+    let reread = f
+        .json("GET", "/text?path=config/bom.txt", Value::Null, 200)
+        .await;
+    assert_eq!(reread["content"], saved);
+    assert_eq!(reread["revision"], edit["revision"]);
+    assert_eq!(
+        fs::read(f.dir.join("config/bom.txt")).unwrap(),
+        saved.as_bytes()
+    );
+    f.json(
+        "PUT",
+        "/text",
+        json!({"path":"config/bom.txt","expected_revision":text["revision"],"content":original}),
+        409,
+    )
+    .await;
+    let response = f
+        .send(f.request(
+            "GET",
+            &format!("{BASE}/download?path=config/bom.txt"),
+            Value::Null,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    let disposition = response.headers()["content-disposition"].to_str().unwrap();
+    assert!(disposition.starts_with("attachment; filename=\"bom.txt\""));
+    assert!(!disposition.contains("config/"));
+    assert_eq!(
+        response.headers()["content-length"].to_str().unwrap(),
+        saved.len().to_string()
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+        saved.as_bytes()
+    );
+    let search = f
+        .json(
+            "POST",
+            "/search",
+            json!({"path":"config","query":"hello=changed","mode":"content","include_logs":false}),
+            200,
+        )
+        .await;
+    assert_eq!(search["partial"], false);
+    assert!(search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["path"] == "config/bom.txt" && hit["line"] == 1));
+    operations.push(f.create("data", "directory").await);
+    for (from, to, parent) in [
+        ("config/bom.txt", "config/renamed.txt", "config"),
+        ("config/renamed.txt", "data/moved.txt", "data"),
+    ] {
+        let rev = f.entry_revision(from).await;
+        let dest = f.list(parent).await["revision"].clone();
+        operations.push(f.json("POST", "/move", json!({"path":from,"destination":to,"expected_revision":rev,"destination_revision":dest,"confirmed":true}), 200).await);
+        assert!(!f.dir.join(from).exists());
+        assert_eq!(fs::read(f.dir.join(to)).unwrap(), saved.as_bytes());
+    }
+    let rev = f.entry_revision("data").await;
+    f.json(
+        "POST",
+        "/delete",
+        json!({"path":"data","expected_revision":rev,"confirmed":true}),
+        409,
+    )
+    .await;
+    for path in ["data/moved.txt", "data", "config/empty.txt", "config"] {
+        let rev = f.entry_revision(path).await;
+        operations.push(
+            f.json(
+                "POST",
+                "/delete",
+                json!({"path":path,"expected_revision":rev,"confirmed":true}),
+                200,
+            )
+            .await,
+        );
+        assert!(!f.dir.join(path).exists());
+    }
+    let events = f.store.list_events("files-test", 200).await.unwrap();
+    for op in operations {
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|e| e.details["operation_id"] == op["operation_id"])
+            .collect();
+        assert_eq!(matching.len(), 2, "intent + result for {op}");
+        let intent = matching.iter().find(|e| e.kind == "file_intent").unwrap();
+        let result = matching.iter().find(|e| e.kind == "file_result").unwrap();
+        assert!(intent.id < result.id);
+        assert_eq!(result.details["actor"], ACTOR);
+        assert_eq!(result.details["result"], "committed");
+        assert!(result.details["old_revision"].is_string());
+        assert!(result.details["path"].is_string());
+        assert!(result.details.get("content").is_none());
+    }
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "file_result" && e.details["result"] == "failed"));
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn authentication_csrf_and_unsafe_paths_fail_closed() {
+    let f = Fixture::new().await;
+    for suffix in [
+        "",
+        "/text?path=server.properties",
+        "/download?path=server.jar",
+    ] {
+        let mut req = f.request("GET", &format!("{BASE}{suffix}"), Value::Null);
+        req.headers_mut().remove("cookie");
+        f.check(req, 401, false).await;
+    }
+    let mut req = f.request("GET", BASE, Value::Null);
+    req.headers_mut()
+        .insert("cookie", "auth_session=reader".parse().unwrap());
+    f.check(req, 403, false).await;
+    for suffix in ["/create", "/search", "/upload?path=config/x"] {
+        for missing in ["origin", "x-mcs-request"] {
+            let mut req = f.request("POST", &format!("{BASE}{suffix}"), json!({}));
+            req.headers_mut().remove(missing);
+            f.check(req, 403, false).await;
+        }
+    }
+    f.create("config", "directory").await;
+    f.json(
+        "POST",
+        "/create",
+        json!({"path":"config/no-rev.txt","kind":"file"}),
+        428,
+    )
+    .await;
+    for path in [
+        "server.properties",
+        ".env",
+        ".mcs/key",
+        "config/credentials.txt",
+        "config/Bridge.txt",
+    ] {
+        f.json("GET", &format!("/text?path={path}"), Value::Null, 403)
+            .await;
+        f.json(
+            "POST",
+            "/create",
+            json!({"path":path,"kind":"file","expected_revision":"denied"}),
+            403,
+        )
+        .await;
+    }
+    for path in [
+        "../outside",
+        "%2Ftmp%2Foutside",
+        "config%2F..%2Fserver.properties",
+        "config%5Coutside",
+        "config%2F%2Fx",
+        "config%00x",
+    ] {
+        f.json("GET", &format!("/text?path={path}"), Value::Null, 400)
+            .await;
+    }
+    for path in [
+        "../outside",
+        "/tmp/outside",
+        "config/../outside",
+        "config//x",
+        "config\\x",
+    ] {
+        f.json(
+            "POST",
+            "/create",
+            json!({"path":path,"kind":"file","expected_revision":"denied"}),
+            400,
+        )
+        .await;
+    }
+    let outside = f._temp.path().join("outside.txt");
+    fs::write(&outside, "outside sentinel").unwrap();
+    symlink(&outside, f.dir.join("config/link.txt")).unwrap();
+    fs::hard_link(&outside, f.dir.join("config/hard.txt")).unwrap();
+    for path in ["config/link.txt", "config/hard.txt"] {
+        for endpoint in ["text", "download"] {
+            f.json("GET", &format!("/{endpoint}?path={path}"), Value::Null, 403)
+                .await;
+        }
+        f.json(
+            "PUT",
+            "/text",
+            json!({"path":path,"expected_revision":"denied","content":"damage"}),
+            403,
+        )
+        .await;
+        f.json(
+            "POST",
+            "/delete",
+            json!({"path":path,"expected_revision":"denied","confirmed":true}),
+            403,
+        )
+        .await;
+    }
+    assert_eq!(fs::read_to_string(outside).unwrap(), "outside sentinel");
+    let listing = f.list("config").await;
+    for entry in listing["entries"].as_array().unwrap() {
+        assert_eq!(entry["capabilities"]["editable"], false);
+        assert_eq!(entry["capabilities"]["download"], false);
+    }
+    for path in ["config/run.sh", "config/payload.jar", "mods/new.jar"] {
+        f.json(
+            "POST",
+            "/create",
+            json!({"path":path,"kind":"file","expected_revision":"denied"}),
+            403,
+        )
+        .await;
+    }
+    f.upload("config/multiple.txt", b"first", true, 400).await;
+    assert!(!f.dir.join("config/multiple.txt").exists());
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn running_and_recovery_instances_refuse_writes() {
+    let f = Fixture::new().await;
+    f.create("config", "directory").await;
+    f.create("config/file.txt", "file").await;
+    let text = f
+        .json("GET", "/text?path=config/file.txt", Value::Null, 200)
+        .await;
+    // Simulate a live process discovered by the bounded inspector, without spawning one.
+    f.busy.store(true, Ordering::SeqCst);
+    f.json(
+        "PUT",
+        "/text",
+        json!({"path":"config/file.txt","expected_revision":text["revision"],"content":"blocked"}),
+        409,
+    )
+    .await;
+    f.busy.store(false, Ordering::SeqCst);
+    let mut stored = f.store.get_instance("files-test").await.unwrap();
+    stored.metadata.state = InstanceState::Stopped;
+    stored.recovery_required = true;
+    f.store.save_instance(stored).await.unwrap();
+    let listing = f.list("config").await;
+    assert_eq!(listing["capabilities"]["create"], false);
+    f.json(
+        "POST",
+        "/create",
+        json!({"path":"config/recovery.txt","kind":"file","expected_revision":listing["revision"]}),
+        409,
+    )
+    .await;
+    f.json(
+        "PUT",
+        "/text",
+        json!({"path":"config/file.txt","expected_revision":text["revision"],"content":"blocked"}),
+        409,
+    )
+    .await;
+    assert_eq!(fs::read(f.dir.join("config/file.txt")).unwrap(), b"");
+    assert!(!f.dir.join("config/recovery.txt").exists());
+    f.app.shutdown().await.unwrap();
+}

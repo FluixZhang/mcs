@@ -329,7 +329,29 @@ impl Application {
         if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
             return Err(E::from(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into())));
         }
+        if instance.metadata.pid.is_some() || instance.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:")) {
+            return Err(E::from(AppError::Conflict("实例未安全停止或正在删除".into())));
+        }
+        self.inspector.ensure_stopped(&instance.metadata.instance_dir).map_err(E::from)?;
         work(instance).await
+    }
+
+    /// Called only inside mod_files_write's lifecycle lease. Conservative global
+    /// reserve for one maximum-sized backup bundle across registered instances.
+    pub(crate) async fn check_file_backup_budget(&self) -> Result<(), AppError> {
+        let instances = self.store.list_instances().await?;
+        tokio::task::spawn_blocking(move || {
+            let mut total = 0u64;
+            for instance in instances {
+                let fd = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(|_| AppError::Unavailable)?;
+                let bytes = crate::instance_files::Root::backup_bytes_at(fd).map_err(|_| AppError::Unavailable)?;
+                total = total.saturating_add(bytes);
+                if total + crate::instance_files::TEXT_LIMIT + 8192 > 100 * 1024 * 1024 {
+                    return Err(AppError::Conflict("实例文件备份达到全局100MiB预算，请先由运维归档".into()));
+                }
+            }
+            Ok(())
+        }).await.map_err(|_| AppError::Unavailable)?
     }
 
     /// Suggest an editable ID, not a reservation. The installer must exclusively

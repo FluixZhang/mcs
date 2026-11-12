@@ -20,7 +20,8 @@ import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { ConsolePanel } from './components/workspace/ConsolePanel';
 import { EventsPanel } from './components/workspace/EventsPanel';
 import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
-import { ModsPanel } from './components/workspace/ModsPanel';
+import { ModsWorkspace } from './components/workspace/files/ModsWorkspace';
+import type { LeaveGuard } from './components/workspace/files/FileManager';
 import { JvmParametersPanel } from './components/workspace/JvmParametersPanel';
 import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
 import { ModCatalogDialog } from './components/catalog/ModCatalogDialog';
@@ -54,6 +55,10 @@ function toServerState(state: string | null | undefined): ServerState {
 }
 
 export default function App() {
+  const fileLeaveGuard = useRef<LeaveGuard | null>(null);
+  const missingInstancePrompted = useRef<string | null>(null);
+  const registerFileGuard = useCallback((guard: LeaveGuard | null) => { fileLeaveGuard.current = guard; }, []);
+  const leaveFiles = (next: () => void) => { if (fileLeaveGuard.current) fileLeaveGuard.current(next); else next(); };
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('home');
   const [instanceList, setInstanceList] = useState<InstanceWithError[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
@@ -95,11 +100,22 @@ export default function App() {
   // Applies an authoritative server list, preserving the current selection when
   // it still exists and otherwise falling back to the first instance / empty.
   const applyInstanceList = useCallback((list: InstanceWithError[]) => {
-    setInstanceList(list);
-    setSelectedInstanceId((current) => {
-      if (current && list.some((i) => i.id === current)) return current;
-      return list.length > 0 ? list[0].id : '';
-    });
+    // Preserve the whole old context when a background poll loses the edited
+    // instance. Updating only selectedId would still unmount the editor.
+    const apply = () => {
+      missingInstancePrompted.current = null;
+      setInstanceList(list);
+      setSelectedInstanceId((current) => {
+        if (current && list.some((i) => i.id === current)) return current;
+        return list.length > 0 ? list[0].id : '';
+      });
+    };
+    const current = selectedInstanceIdRef.current;
+    if (current && !list.some(instance => instance.id === current) && fileLeaveGuard.current) {
+      // 留在此处 must leave time to copy the draft, not reopen every 3 seconds.
+      if (missingInstancePrompted.current === current) return;
+      if (fileLeaveGuard.current(apply)) missingInstancePrompted.current = current;
+    } else apply();
   }, []);
 
   // 1. 拉取后端真实实例列表 (/api/instances)。轮询、手动刷新与删除后刷新共用。
@@ -204,7 +220,7 @@ export default function App() {
 
   // 切换实例
   const handleSelectInstance = (id: string) => {
-    setSelectedInstanceId(id);
+    if (id !== selectedInstanceId) leaveFiles(() => setSelectedInstanceId(id));
   };
 
   // Real start (assumes the backend state is `stopped`).
@@ -378,7 +394,7 @@ export default function App() {
           {/* 系统管理（系统配置 / Bridge 文件） */}
           <button
             type="button"
-            onClick={() => setActiveView('admin')}
+            onClick={() => leaveFiles(() => setActiveView('admin'))}
             className="mc-panel-sub px-2.5 py-1.5 border-2 border-black flex items-center gap-1.5 text-[10px] font-pixel text-[#a4ad9f] hover:text-white hover:border-[#55ff55] transition-colors"
             title="系统管理（系统配置 / Bridge 文件）"
           >
@@ -406,7 +422,7 @@ export default function App() {
                 return (
                   <button
                     key={tab.id}
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => { if (tab.id !== activeTab) leaveFiles(() => setActiveTab(tab.id)); }}
                     className={`px-4 py-2.5 text-xs font-mono-code flex items-center gap-2 border-b-2 transition-all cursor-pointer whitespace-nowrap ${
                       isActive
                         ? 'border-[#55ff55] bg-[#242823] text-white font-bold'
@@ -461,7 +477,7 @@ export default function App() {
                   )}
 
                   {activeTab === 'mods' && (
-                    <ModsPanel instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} />
+                    <ModsWorkspace key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard} />
                   )}
 
                   {activeTab === 'console' && (

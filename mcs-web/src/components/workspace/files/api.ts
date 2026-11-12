@@ -1,0 +1,55 @@
+export type Capabilities = { browse?: boolean; read?: boolean; download?: boolean; editable?: boolean; create?: boolean; delete?: boolean; move?: boolean };
+export type FileEntry = { path: string; name: string; kind: string; size?: number; mtime?: number; revision: string; capabilities: Capabilities; reason?: string };
+export type Directory = { path: string; revision: string; entries: FileEntry[]; incomplete: boolean; capabilities: Capabilities; reason?: string };
+export type TextDocument = { path: string; content: string; revision: string; encoding: string; bom: boolean; newline: string; editable: boolean; reason?: string; truncated: boolean };
+export type SearchResults = { hits: { path: string; line?: number; snippet?: string }[]; scanned: number; partial: boolean; stop_reason?: string };
+export type MutationOutcome = { revision: string | null; operation_id?: string; committed: boolean; requires_review: boolean; audit_pending: boolean };
+export function mutationOutcome(status: number, value: unknown): MutationOutcome {
+  const body = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  return {
+    revision: typeof body.revision === 'string' ? body.revision : null,
+    operation_id: typeof body.operation_id === 'string' ? body.operation_id : undefined,
+    committed: status === 202 || body.committed === true,
+    requires_review: status === 202 || body.requires_reload === true || body.durability_warning === true || body.committed === true || typeof body.revision !== 'string',
+    audit_pending: body.audit_pending === true,
+  };
+}
+export const outcomeWarning = (outcome: MutationOutcome) => (outcome.committed ? '已提交但持久化确认异常，请核对；请勿重复提交' : '提交响应缺少完整确认，结果待核对；请勿重复提交') + (outcome.audit_pending ? ' · 操作日志待核对' : '');
+export class FileFailure extends Error {
+  constructor(public status: number) { super(({ 401: '登录已失效，请重新登录', 403: '此项受保护，请使用专用管理入口', 404: '文件或目录已不存在，请刷新', 409: '文件、目录或实例状态已变化。内容已保留，请重新核对后操作', 413: '超过允许的大小或扫描限制', 415: '不支持此文件类型或编码', 428: '缺少版本信息，请刷新后重试', 429: '当前操作繁忙，请稍后重试' } as Record<number, string>)[status] || '请求失败，请稍后重试'); }
+}
+export async function filesRequest<T>(base: string, route = '', method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(base + route, { method, signal, credentials: 'same-origin', cache: 'no-store', headers: { 'X-MCS-Request': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (!response.ok) throw new FileFailure(response.status);
+  if (method !== 'GET' && route !== '/search') return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
+  return response.json();
+}
+export const parentPath = (path: string) => path.split('/').slice(0, -1).join('/');
+export const joinPath = (parent: string, name: string) => parent ? `${parent}/${name}` : name;
+export const validPath = (path: string) => !!path && !path.startsWith('/') && !path.includes('\\') && !/[\x00-\x1f\x7f]/.test(path) && path.split('/').every(part => !!part && part !== '.' && part !== '..');
+export const failureMessage = (error: unknown) => error instanceof FileFailure ? error.message : '连接中断，操作结果尚不确定；请刷新核对，勿盲目重复提交';
+export const reasonLabel = (reason?: string) => {
+  if (!reason) return '此项不可操作';
+  if (/只读路径/.test(reason)) return '只读路径';
+  if (/running|stopped|lifecycle|未停止|运行中/i.test(reason)) return '实例运行中，仅可查看';
+  if (/binary|encoding|utf|text/i.test(reason)) return '不支持此文件的文本预览';
+  if (/size|large|limit/i.test(reason)) return '文件超过读取限制';
+  if (/symlink|hardlink|special|device/i.test(reason)) return '链接或特殊文件，不可访问';
+  return '受保护或不支持，请使用专用入口';
+};
+export function uploadFile(base: string, path: string, revision: string, file: File, progress: (value: number) => void): Promise<MutationOutcome> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${base}/upload?${new URLSearchParams({ path, expected_revision: revision })}`);
+    xhr.withCredentials = true; xhr.setRequestHeader('X-MCS-Request', '1');
+    xhr.upload.onprogress = event => { if (event.lengthComputable) progress(Math.round(event.loaded / event.total * 100)); };
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) { reject(new FileFailure(xhr.status)); return; }
+      let body: unknown = null;
+      try { body = JSON.parse(xhr.responseText); } catch { /* Unconfirmed 2xx must not be called success. */ }
+      resolve(mutationOutcome(xhr.status, body));
+    };
+    xhr.onerror = () => reject(new Error('network')); xhr.onabort = () => reject(new Error('aborted'));
+    const body = new FormData(); body.append('file', file); xhr.send(body);
+  });
+}

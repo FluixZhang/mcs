@@ -21,6 +21,7 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .merge(mcs_backend::api_data::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_properties::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_mods::router(app.clone(), authenticator.clone(), origin.clone()))
+        .merge(mcs_backend::api_instance_files::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_scan_logs::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_events::router(app, authenticator, origin))
         .fallback(static_or_spa_handler)
