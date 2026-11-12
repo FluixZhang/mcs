@@ -54,7 +54,7 @@ export function SystemAdminPage({ onBack }: SystemAdminPageProps) {
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#121411] text-[#e8ece1] overflow-hidden">
       {/* 页面头：替换工作区头部，左为标题，右为管理员身份 + 返回 */}
-      <header className="bg-[#242823] border-b-4 border-[#10120f] shadow-md px-4 py-3 flex flex-wrap items-center justify-between gap-4 shrink-0">
+      <header className="mc-page-header border-b-4 border-[#10120f] shadow-md">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 bg-[#447a32] border-2 border-black flex items-center justify-center shadow-inner text-white">
             <Settings size={18} />

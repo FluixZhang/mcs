@@ -16,6 +16,7 @@ import {
   Save,
   Settings,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 
 /**
@@ -698,7 +699,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       const known = options.some((option) => option.value === value);
       return (
         <select
-          className="mc-input w-full !py-1 text-[11px]"
+          className="mc-select w-full !py-1 text-[11px]"
           value={value}
           disabled={!editable}
           onChange={(event) => updateEntry(entry, event.target.value)}
@@ -809,11 +810,11 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
   return (
     <div className="mc-panel flex flex-col w-full" data-testid="service-config-panel">
       {/* Header */}
-      <div className="bg-[#171a15] px-4 py-3 border-b-2 border-black flex items-center justify-between gap-3 flex-wrap">
+      <div className="mc-section-header px-4 py-3 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           <Settings size={16} className="shrink-0 text-[#e5c158]" />
           <div className="min-w-0">
-            <div className="font-pixel text-xs text-[#e5c158]">服务配置 · server.properties</div>
+            <div className="mc-section-title text-xs">服务配置 · server.properties</div>
             <div className="text-[10px] font-mono-code text-[#8e9988] flex items-center gap-2 flex-wrap">
               {data ? (
                 <>
@@ -838,7 +839,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             if (tab === 'raw') void loadRaw();
           }}
           disabled={state === 'loading' || saving || rawLoading}
-          className="p-1.5 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
           title="重新从服务端读取"
         >
           <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />
@@ -945,7 +946,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             {/* 全部配置 */}
             {tab === 'all' && widgetSupported && (
               <>
-                <div className="border-2 border-black bg-[#1b1f19] px-3 py-2 flex items-center gap-2 flex-wrap">
+                <div className="mc-toolbar border-2 border-black">
                   <div className="relative flex-1 min-w-[200px]">
                     <Filter size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-[#717d6b]" />
                     <input
@@ -1143,27 +1144,46 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
 
       {/* Raw-save confirmation */}
       {confirmRawSave && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="mc-panel bg-[#242823] p-5 max-w-md w-full border-4 border-black text-[#e8ece1]">
-            <div className="flex items-center gap-2 text-[#e5c158] font-pixel text-sm mb-2">
-              <AlertTriangle size={18} />
-              <span>确认保存原始文件？</span>
+        <div className="mc-dialog-overlay">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认保存原始文件"
+            onClick={(event) => event.stopPropagation()}
+            className="mc-dialog-surface mc-dialog-compact"
+          >
+            <div className="mc-dialog-header">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle size={16} className="text-[#e5c158] shrink-0" />
+                <span className="mc-dialog-title">确认保存原始文件？</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmRawSave(false)}
+                disabled={rawSaving}
+                aria-label="关闭"
+                className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50"
+              >
+                <X size={16} />
+              </button>
             </div>
-            <p className="text-xs text-[#b8c2b3] font-mono-code leading-relaxed mb-3">
-              直接编辑 server.properties 会绕过配置项的 schema 校验，格式错误可能导致服务端无法启动。请确认内容正确后再写入。
-            </p>
-            {!rawDirty && (
-              <div className="mb-3 text-[10px] text-[#e5c158] border border-[#5a4a1e] bg-[#241f10] px-2 py-1">
-                内容与当前文件相同（未修改），仍会覆盖写入。
-              </div>
-            )}
-            {rawSaveError && (
-              <div className="mb-3 flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-[10px] text-[#f0b0b0]">
-                <AlertCircle size={12} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
-                <span>{rawSaveError}</span>
-              </div>
-            )}
-            <div className="flex justify-end gap-2 mt-2">
+            <div className="mc-dialog-body space-y-3">
+              <p className="text-xs text-[#b8c2b3] font-mono-code leading-relaxed">
+                直接编辑 server.properties 会绕过配置项的 schema 校验，格式错误可能导致服务端无法启动。请确认内容正确后再写入。
+              </p>
+              {!rawDirty && (
+                <div className="text-[10px] text-[#e5c158] border border-[#5a4a1e] bg-[#241f10] px-2 py-1">
+                  内容与当前文件相同（未修改），仍会覆盖写入。
+                </div>
+              )}
+              {rawSaveError && (
+                <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-[10px] text-[#f0b0b0]">
+                  <AlertCircle size={12} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
+                  <span>{rawSaveError}</span>
+                </div>
+              )}
+            </div>
+            <div className="mc-dialog-footer">
               <button
                 type="button"
                 onClick={() => setConfirmRawSave(false)}

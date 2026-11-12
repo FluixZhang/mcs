@@ -1375,7 +1375,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       {/* 手动选择 / 更换桥接模组对话框 */}
       {bridgeDialogOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto mc-scrollbar"
+          className="mc-dialog-overlay"
           onClick={() => setBridgeDialogOpen(false)}
         >
           <div
@@ -1384,13 +1384,13 @@ export const HomePanel: React.FC<HomePanelProps> = ({
             aria-label="选择桥接模组"
             data-testid="bridge-selector-dialog"
             onClick={(event) => event.stopPropagation()}
-            className="mc-panel w-full max-w-3xl max-h-[86vh] flex flex-col bg-[#20241e] border-4 border-black text-[#e8ece1]"
+            className="mc-dialog-surface mc-dialog-default max-h-[88vh]"
           >
-            <div className="bg-[#151813] px-5 py-3.5 border-b-2 border-black flex items-center justify-between gap-3 shrink-0">
+            <div className="mc-dialog-header">
               <div className="flex items-center gap-2.5 min-w-0">
                 <Package size={16} className="shrink-0 text-[#8fdf76]" />
                 <div className="min-w-0">
-                  <div className="font-pixel text-xs text-[#e5c158]">
+                  <div className="mc-dialog-title">
                     {bridgeStatus?.installed ? '更换或卸载桥接模组' : '手动选择桥接模组'}
                   </div>
                   <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
@@ -1402,13 +1402,13 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 type="button"
                 onClick={() => setBridgeDialogOpen(false)}
                 aria-label="关闭桥接选择"
-                className="p-1.5 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors"
+                className="mc-btn mc-btn-gray shrink-0 !p-1.5"
               >
                 <X size={16} />
               </button>
             </div>
 
-            <div className="p-5 overflow-y-auto mc-scrollbar space-y-4 flex-1">
+            <div className="mc-dialog-body space-y-4">
               {/* Instance environment summary */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono-code">
                 <div className="border border-black bg-[#151813] px-3 py-2">
@@ -1587,7 +1587,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               })()}
             </div>
 
-            <div className="bg-[#151813] px-5 py-3 border-t-2 border-black flex items-center justify-between gap-3 shrink-0">
+            <div className="mc-dialog-footer justify-between">
               <div className="text-[10px] font-mono-code text-[#8e9988]">
                 {deleteBlocked
                   ? '提示：实例运行中无法修改桥接模组，请先关停实例。'
@@ -1622,7 +1622,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       {/* 启动参数（只读）对话框 */}
       {launchDialogOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-start justify-center p-4 overflow-y-auto mc-scrollbar"
+          className="mc-dialog-overlay"
           onClick={() => setLaunchDialogOpen(false)}
         >
           <div
@@ -1632,13 +1632,13 @@ export const HomePanel: React.FC<HomePanelProps> = ({
             aria-labelledby="launch-params-title"
             tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
-            className="mc-panel w-full max-w-2xl my-6 bg-[#242823] border-4 border-black text-[#e8ece1] focus:outline-none"
+            className="mc-dialog-surface mc-dialog-default max-h-[88vh] my-auto outline-none"
           >
-            <div className="bg-[#171a15] px-4 py-3 border-b-2 border-black flex items-center justify-between gap-3">
+            <div className="mc-dialog-header">
               <div className="flex items-center gap-2 min-w-0">
                 <SlidersHorizontal size={16} className="shrink-0 text-[#8fdf76]" />
                 <div className="min-w-0">
-                  <div id="launch-params-title" className="font-pixel text-xs text-[#e5c158]">
+                  <div id="launch-params-title" className="mc-dialog-title">
                     启动参数
                   </div>
                   <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
@@ -1650,13 +1650,13 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 type="button"
                 onClick={() => setLaunchDialogOpen(false)}
                 aria-label="关闭启动参数"
-                className="p-1.5 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors"
+                className="mc-btn mc-btn-gray shrink-0 !p-1.5"
               >
                 <X size={16} />
               </button>
             </div>
 
-            <div className="p-4 space-y-4">
+            <div className="mc-dialog-body space-y-4">
               {/* Context: MC version + loader/loader-version, when available. */}
               <div className="flex flex-wrap gap-2 text-[11px] font-mono-code">
                 <div className="border border-black bg-[#171a15] px-2.5 py-2">
@@ -1775,6 +1775,16 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 </>
               )}
             </div>
+
+            <div className="mc-dialog-footer">
+              <button
+                type="button"
+                onClick={() => setLaunchDialogOpen(false)}
+                className="mc-btn mc-btn-gray text-xs py-1.5 px-4"
+              >
+                关闭
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1782,7 +1792,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       {/* 删除实例确认对话框 */}
       {deleteDialogOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          className="mc-dialog-overlay"
           onClick={() => {
             if (!deleting) setDeleteDialogOpen(false);
           }}
@@ -1792,16 +1802,27 @@ export const HomePanel: React.FC<HomePanelProps> = ({
             aria-modal="true"
             aria-labelledby="delete-instance-title"
             onClick={(event) => event.stopPropagation()}
-            className="mc-panel w-full max-w-md bg-[#242823] border-4 border-black text-[#e8ece1]"
+            className="mc-dialog-surface mc-dialog-compact"
           >
-            <div className="bg-[#171a15] px-4 py-3 border-b-2 border-black flex items-center gap-2">
-              <AlertTriangle size={16} className="shrink-0 text-[#ff6b6b]" />
-              <div id="delete-instance-title" className="font-pixel text-xs text-[#ff6b6b]">
-                删除实例
+            <div className="mc-dialog-header mc-dialog-header-danger">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle size={16} className="shrink-0 text-[#ff6b6b]" />
+                <div id="delete-instance-title" className="mc-dialog-title mc-dialog-title-danger">
+                  删除实例
+                </div>
               </div>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteDialogOpen(false)}
+                aria-label="关闭"
+                className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50"
+              >
+                <X size={16} />
+              </button>
             </div>
 
-            <div className="p-4 space-y-3">
+            <div className="mc-dialog-body space-y-3">
               <p className="text-xs font-mono-code text-[#b8c2b3] leading-relaxed">
                 即将删除实例{' '}
                 <span className="font-bold text-[#e5c158]">{instance.name}</span>
@@ -1819,7 +1840,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               )}
             </div>
 
-            <div className="flex justify-end gap-2 px-4 py-3 border-t-2 border-black bg-[#1b1e19]">
+            <div className="mc-dialog-footer">
               <button
                 type="button"
                 onClick={() => setDeleteDialogOpen(false)}

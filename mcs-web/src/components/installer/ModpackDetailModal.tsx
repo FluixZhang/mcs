@@ -277,9 +277,9 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
   return (
     <div className="fixed inset-0 z-50 bg-[#1b2019]">
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="modpack-detail-title" className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#1b2019] text-[#e8ece1] outline-none">
-        <header className="flex shrink-0 items-center justify-between gap-4 border-b-2 border-black bg-[#1a1e18] px-4 py-3 sm:px-6">
-          <span className="font-pixel text-xs text-[#e5c158]">整合包详情</span>
-          <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="mc-btn mc-btn-gray shrink-0 !p-2"><X size={18} /></button>
+        <header className="mc-dialog-header">
+          <span className="mc-dialog-title">整合包详情</span>
+          <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="mc-btn mc-btn-gray shrink-0 !p-1.5"><X size={16} /></button>
         </header>
         <div className="mc-scrollbar min-h-0 flex-1 overflow-y-auto">
           <section className="border-b-2 border-black bg-[#1d231b] px-4 py-4 sm:px-6">

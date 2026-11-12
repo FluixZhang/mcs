@@ -94,7 +94,7 @@ export const InstanceSidebar: React.FC<InstanceSidebarProps> = ({ instance, isOp
             onClick={onToggle}
             aria-label={isOpen ? '收起实例概览' : '展开实例概览'}
             title={isOpen ? '收起实例概览' : '展开实例概览'}
-            className="p-1 hover:bg-[#2b3327] text-[#97a391] hover:text-white border border-transparent hover:border-black transition-colors shrink-0 cursor-pointer"
+            className="mc-btn mc-btn-gray !p-1 shrink-0 cursor-pointer"
           >
             {isOpen ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
           </button>
@@ -131,7 +131,7 @@ export const InstanceSidebar: React.FC<InstanceSidebarProps> = ({ instance, isOp
             {isModpack && info && (
               <div className="space-y-1.5">
                 <div className="text-[10px] text-[#717d6b] uppercase font-pixel px-1">整合包信息</div>
-                <div className="bg-[#171a15] border border-black p-2.5 space-y-2 text-[11px]">
+                <div className="mc-card p-2.5 space-y-2 text-[11px]">
                   <div className="flex items-center gap-2.5">
                     {info.icon_url ? (
                       <img
@@ -167,7 +167,7 @@ export const InstanceSidebar: React.FC<InstanceSidebarProps> = ({ instance, isOp
                 base server. Server/runtime facts only; unknown values omitted. */}
             <div className="space-y-1.5">
               <div className="text-[10px] text-[#717d6b] uppercase font-pixel px-1">运行环境</div>
-              <div className="bg-[#171a15] border border-black p-2.5 space-y-2 text-[11px]">
+              <div className="mc-card p-2.5 space-y-2 text-[11px]">
                 <InfoRow
                   icon={<Server size={12} className="text-[#3b82f6]" />}
                   label="Minecraft"

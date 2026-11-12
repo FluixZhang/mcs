@@ -4,10 +4,23 @@
   :root {
     --mc-font-pixel: 'Press Start 2P', monospace;
     --mc-font-mono: 'JetBrains Mono', monospace;
+    --mc-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --mc-bg-canvas: #121411;
     --mc-bg-panel: #242823;
+    --mc-bg-panel-sub: #1a1e18;
+    --mc-bg-panel-dark: #151813;
+    --mc-bg-input: #121610;
+    --mc-bg-hover: #2b3327;
     --mc-border-dark: #10120f;
     --mc-border-light: #52594e;
+    --mc-accent-green: #6eb553;
+    --mc-accent-green-bright: #55ff55;
+    --mc-accent-gold: #e5c158;
+    --mc-accent-red: #ff6b6b;
+    --mc-accent-blue: #6cdbf0;
+    --mc-text-primary: #e8ece1;
+    --mc-text-secondary: #cad8c2;
+    --mc-text-muted: #8e9988;
   }
 
   body {
@@ -34,20 +47,20 @@
 
 /* MC 经典面板 */
 .mc-panel {
-  background-color: #262b24;
-  border: 3px solid #10120f;
+  background-color: var(--mc-bg-panel, #262b24);
+  border: 3px solid var(--mc-border-dark, #10120f);
   box-shadow: 
-    inset 2px 2px 0px #4d5448,
-    inset -2px -2px 0px #171a16,
+    inset 2px 2px 0px var(--mc-border-light, #4d5448),
+    inset -2px -2px 0px var(--mc-border-shadow, #171a16),
     0 4px 12px rgba(0, 0, 0, 0.5);
 }
 
 .mc-panel-sub {
-  background-color: #1a1e18;
-  border: 2px solid #10120f;
+  background-color: var(--mc-bg-panel-sub, #1a1e18);
+  border: 2px solid var(--mc-border-dark, #10120f);
   box-shadow: 
     inset 1px 1px 0px #383e33,
-    inset -1px -1px 0px #10120f;
+    inset -1px -1px 0px var(--mc-border-dark, #10120f);
 }
 
 /* 经典 MC 按钮 - 凹凸浮雕效果 */
@@ -133,6 +146,21 @@
   filter: grayscale(80%);
 }
 
+.mc-btn:focus-visible {
+  outline: 2px solid #8fdf76;
+  outline-offset: 1px;
+}
+
+.mc-btn-red:focus-visible {
+  outline: 2px solid #ff8888;
+  outline-offset: 1px;
+}
+
+.mc-btn-sm {
+  padding: 4px 10px !important;
+  font-size: 9px !important;
+}
+
 /* 物品槽位 Item Slot */
 .mc-slot {
   width: 44px;
@@ -171,22 +199,349 @@
 
 /* 凹陷输入框 */
 .mc-input {
-  background-color: #121411;
+  background-color: var(--mc-bg-input, #121411);
   border: 2px solid #000000;
   box-shadow: 
     inset 2px 2px 0px #090a08,
     inset -1px -1px 0px #353b31;
-  color: #e8ede3;
+  color: var(--mc-text-primary, #e8ede3);
   padding: 8px 12px;
   outline: none;
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--mc-font-mono, monospace);
   font-size: 13px;
 }
 .mc-input:focus {
   border-color: #6eb553;
   box-shadow: inset 2px 2px 0px #090a08, 0 0 0 1px #6eb553;
 }
+.mc-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 
+/* 经典 MC 下拉框 */
+.mc-select {
+  background-color: var(--mc-bg-input, #121411);
+  border: 2px solid #000000;
+  box-shadow:
+    inset 2px 2px 0px #090a08,
+    inset -1px -1px 0px #353b31;
+  color: var(--mc-text-primary, #e8ede3);
+  padding: 6px 10px;
+  outline: none;
+  font-family: var(--mc-font-mono, monospace);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mc-select:focus {
+  border-color: #6eb553;
+  box-shadow: inset 2px 2px 0px #090a08, 0 0 0 1px #6eb553;
+}
+.mc-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+   共享界面语义类 (Shared UI Semantic Classes)
+   ========================================================================== */
+
+/* New semantic defaults remain overridable by Tailwind utilities. */
+@layer components {
+/* 页面顶部标题栏 */
+.mc-page-header {
+  background-color: var(--mc-bg-panel, #242823);
+  border-bottom: 3px solid var(--mc-border-dark, #10120f);
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+/* 面板/分区块头部 */
+.mc-section-header {
+  background-color: var(--mc-bg-panel-sub, #1a1e18);
+  border-bottom: 2px solid var(--mc-border-dark, #10120f);
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* 区域像素标题 */
+.mc-section-title {
+  font-family: var(--mc-font-pixel, monospace);
+  font-size: 11px;
+  color: var(--mc-accent-gold, #e5c158);
+  letter-spacing: -0.3px;
+}
+
+/* 次级嵌套卡片 */
+.mc-card {
+  background-color: var(--mc-bg-panel-sub, #1a1e18);
+  border: 2px solid var(--mc-border-dark, #10120f);
+  padding: 12px;
+}
+
+/* 指标卡片 (Metrics / Stat Card) */
+.mc-stat-card {
+  background-color: var(--mc-bg-panel-sub, #1a1e18);
+  border: 2px solid var(--mc-border-dark, #10120f);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 紧凑工具栏 (Toolbar) */
+.mc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background-color: var(--mc-bg-panel-sub, #1a1e18);
+  border: 1px solid var(--mc-border-dark, #10120f);
+}
+
+/* 统一空态组件 (Empty State) */
+.mc-empty-state {
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--mc-text-muted, #8e9988);
+  font-size: 12px;
+  font-family: var(--mc-font-mono, monospace);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* 表单字段标签 */
+.mc-form-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mc-text-secondary, #cad8c2);
+  display: block;
+  margin-bottom: 4px;
+}
+
+/* ==========================================================================
+   统一 MC 弹层系统 (Modal / Dialog System)
+   解耦外壳样式与尺寸：尺寸由 modifier class 或具体容器控制，避免破坏全屏或响应式
+   ========================================================================== */
+
+.mc-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background-color: rgba(0, 0, 0, 0.8);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.5rem;
+}
+@media (min-width: 640px) {
+  .mc-dialog-overlay {
+    padding: 1rem;
+  }
+}
+
+/* 弹窗面板外壳（仅外观修饰，不硬编码尺寸） */
+.mc-dialog-surface {
+  background-color: #242823;
+  border: 3px solid #10120f;
+  box-shadow:
+    inset 2px 2px 0px #4d5448,
+    inset -2px -2px 0px #171a16,
+    0 8px 32px rgba(0, 0, 0, 0.7);
+  color: #e8ede3;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  box-sizing: border-box;
+}
+
+div.mc-dialog-surface {
+  position: relative;
+}
+
+}
+/* 保护原生 dialog 的隐藏与定位机制 */
+dialog.mc-dialog-surface:not([open]) {
+  display: none !important;
+}
+
+dialog.mc-dialog-surface {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+}
+
+@layer components {
+/* 尺寸修饰符 (Size Modifiers) */
+.mc-dialog-compact {
+  width: 100%;
+  max-width: 28rem; /* 448px */
+  max-height: calc(100dvh - 2rem);
+}
+
+.mc-dialog-default {
+  width: 100%;
+  max-width: 48rem; /* 768px */
+  max-height: calc(100dvh - 2rem);
+}
+
+.mc-dialog-wide {
+  width: 100%;
+  max-width: 72rem; /* 1152px */
+  max-height: calc(100dvh - 2rem);
+}
+
+.mc-dialog-detail {
+  width: 100%;
+  max-width: 90rem; /* 1440px */
+  height: calc(100dvh - 2rem);
+  max-height: calc(100dvh - 2rem);
+}
+
+.mc-dialog-fullscreen {
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: 100dvh;
+  border-width: 2px;
+}
+
+}
+/* 原生 dialog 在小屏非全屏时保留边距，对应旧 w-[calc(100%-2rem)] */
+dialog.mc-dialog-surface:not(.mc-dialog-fullscreen) {
+  width: calc(100% - 2rem);
+  max-height: calc(100dvh - 2rem);
+}
+
+dialog.mc-dialog-surface.mc-dialog-fullscreen {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: 100dvh;
+}
+
+@layer components {
+/* 弹窗头部、标题、正文、底栏 */
+.mc-dialog-header {
+  background-color: #1a1e18;
+  border-bottom: 2px solid #10120f;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+@media (min-width: 640px) {
+  .mc-dialog-header {
+    padding: 14px 20px;
+  }
+}
+
+.mc-dialog-header-danger {
+  background-color: #241717;
+  border-bottom: 2px solid #3d1414;
+}
+
+.mc-dialog-title {
+  font-family: var(--mc-font-pixel, monospace);
+  font-size: 11px;
+  line-height: 1.4;
+  color: #e5c158;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-dialog-title-danger {
+  color: #ff6b6b;
+}
+
+.mc-dialog-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+@media (min-width: 640px) {
+  .mc-dialog-body {
+    padding: 20px;
+  }
+}
+
+.mc-dialog-body-no-padding {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0;
+}
+
+.mc-dialog-footer {
+  background-color: #171a15;
+  border-top: 2px solid #10120f;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+}
+@media (min-width: 640px) {
+  .mc-dialog-footer {
+    padding: 14px 20px;
+  }
+}
+
+/* 统一状态徽标与药丸 (Status Pills) */
+.mc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  font-family: var(--mc-font-mono, monospace);
+  font-size: 10px;
+  border: 1px solid transparent;
+}
+.mc-pill-green {
+  background-color: #183014;
+  border-color: #2b5924;
+  color: #55ff55;
+}
+.mc-pill-yellow {
+  background-color: #2e2410;
+  border-color: #7a5a1a;
+  color: #e5c158;
+}
+.mc-pill-red {
+  background-color: #2a1212;
+  border-color: #5c1f1f;
+  color: #ff6b6b;
+}
+.mc-pill-gray {
+  background-color: #151813;
+  border-color: #252a21;
+  color: #8e9988;
+}
+
+}
 /* 进度条 */
 .mc-progress-bar {
   background-color: #121411;

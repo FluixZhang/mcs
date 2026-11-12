@@ -275,7 +275,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       {disableClientsReason && <p className="mt-4 text-xs text-[#86947d]">{disableClientsReason}</p>}
       <div className="mt-5 flex flex-wrap justify-end gap-3"><button className={button} disabled={batchSubmitting.current} onClick={closePreview}>取消</button><button className={button} disabled={previewLoading || !!disableClientsReason} onClick={() => void fetchPreview()}><RefreshCw size={14} />重新获取清单</button><button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={!preview?.confirmation_token || !preview.total_count || previewLoading || !!disableClientsReason} onClick={() => void submitPreview()}>{batchSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在停用…</> : <><PowerOff size={14} />确认停用 {preview?.total_count ?? 0} 个模组</>}</button></div>
     </WorkspaceDialog>}
-    {modAction && <WorkspaceDialog title={modAction.forceReason ? '强制启用确认' : `${modAction.kind === 'enable' ? '启用' : modAction.kind === 'disable' ? '停用' : '删除'}模组`} onClose={() => { if (!modSubmitting.current) setModAction(null); }}>
+    {modAction && <WorkspaceDialog title={modAction.forceReason ? '强制启用确认' : `${modAction.kind === 'enable' ? '启用' : modAction.kind === 'disable' ? '停用' : '删除'}模组`} compact danger={modAction.kind === 'delete' || !!modAction.forceReason} onClose={() => { if (!modSubmitting.current) setModAction(null); }}>
       <div className="flex items-start gap-4 border-2 border-black bg-[#1d231b] p-4"><ModIcon mod={modAction.mod} /><div className="min-w-0"><h3 className="break-words font-pixel text-sm leading-7 text-[#e5c158]">{modAction.mod.name || modAction.mod.file}</h3><p className="mt-2 break-all font-mono-code text-xs text-[#8e9988]">{modAction.mod.file}</p></div></div>
       <p className="mt-4 text-sm leading-7 text-[#bdc7b7]">{modAction.kind === 'delete' ? '将删除此模组文件，无法通过启用按钮恢复。依赖它的模组可能无法正常加载。' : modAction.kind === 'disable' ? '将停用此模组，保留文件；下次启动时不再加载。依赖它的模组可能受到影响。' : '将启用此模组，下次启动时尝试加载；服务端仍会执行兼容性与文件安全检查。'}</p>
       {modAction.forceReason && <div role="alert" className="mt-3 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]"><p>{modAction.forceReason}</p><p>强制启用可能导致启动失败或模组不兼容。只有再次确认才会提交强制启用请求。</p></div>}
@@ -284,7 +284,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       {(!writable || busy) && <p className="mt-3 text-xs text-[#86947d]">请先停止实例、解决恢复状态并等待活动任务完成。</p>}
       <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={modSubmitting.current} onClick={() => { if (!modSubmitting.current) setModAction(null); }}>取消</button><button className={`${modAction.kind === 'delete' || modAction.forceReason ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-3 !py-2 !text-[10px]`} disabled={working || busy || !writable || actionStale || !actionMod || (modAction.kind === 'delete' ? !actionMod.deletable : !actionMod.toggleable)} onClick={() => void submitModAction()}>{modSubmitting.current ? <><Loader2 size={14} className="animate-spin" />提交中…</> : modAction.forceReason ? '确认强制启用' : modAction.kind === 'delete' ? '确认删除' : modAction.kind === 'disable' ? '确认停用' : '确认启用'}</button></div>
     </WorkspaceDialog>}
-    {metadataOpen && <WorkspaceDialog title="清理同步信息" onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}>
+    {metadataOpen && <WorkspaceDialog title="清理同步信息" compact danger onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}>
       <p className="text-sm leading-7 text-[#bdc7b7]">确认清理模组同步信息与诊断结果？清理后需要重新同步和诊断。</p>
       <p className="mt-3 border-2 border-[#46543b] bg-[#12170f] p-3 text-xs leading-6 text-[#a8bd99]">不会删除 JAR 文件，也不会删除历史事件日志。</p>
       {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
@@ -352,7 +352,7 @@ const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void }> = ({
         </main>
       </div>
     </WorkspaceDialog>}
-    {external && <WorkspaceDialog title="外部链接" onClose={() => setExternal(null)}>
+    {external && <WorkspaceDialog title="外部链接" compact onClose={() => setExternal(null)}>
       <p className="text-sm leading-7 text-[#bdc7b7]">此链接不会自动打开。可复制地址后自行访问，或返回阅读已关联平台的详细介绍。</p>
       <label className="mt-4 block text-xs text-[#8e9988]">链接地址<input aria-label="外部链接地址" readOnly value={external} onFocus={event => event.currentTarget.select()} className="mt-2 w-full border-2 border-[#46543b] bg-[#12170f] p-3 font-mono-code text-xs text-[#e8ece1]" /></label>
       <button className={`${button} mt-4`} onClick={() => setExternal(null)}>返回介绍</button>

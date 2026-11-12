@@ -67,7 +67,7 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
 
         {/* 性能与 CAS 缓存指示 */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-[11px] font-mono-code">
-          <div className="bg-[#121411] border border-[#232920] px-2.5 py-1.5 flex items-center gap-2">
+          <div className="mc-stat-card !flex-row items-center gap-2.5 border border-[#232920]">
             <Database size={13} className="text-[#55ff55] shrink-0" />
             <div>
               <div className="text-[9px] text-[#717d6b]">CAS 缓存命中</div>
@@ -75,7 +75,7 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
             </div>
           </div>
 
-          <div className="bg-[#121411] border border-[#232920] px-2.5 py-1.5 flex items-center gap-2">
+          <div className="mc-stat-card !flex-row items-center gap-2.5 border border-[#232920]">
             <HardDrive size={13} className="text-[#3b82f6] shrink-0" />
             <div>
               <div className="text-[9px] text-[#717d6b]">网络流量消耗</div>
@@ -85,7 +85,7 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
             </div>
           </div>
 
-          <div className="bg-[#121411] border border-[#232920] px-2.5 py-1.5 col-span-2 sm:col-span-1 flex items-center gap-2">
+          <div className="mc-stat-card !flex-row items-center gap-2.5 border border-[#232920] col-span-2 sm:col-span-1">
             <Cpu size={13} className="text-[#e5c158] shrink-0" />
             <div>
               <div className="text-[9px] text-[#717d6b]">沙箱流水线状态</div>

@@ -542,7 +542,7 @@ export default function App() {
 
       {/* 确认执行对话框 */}
       {dialogInfo && dialogInfo.open && (
-        <WorkspaceDialog title={dialogInfo.title} onClose={() => setDialogInfo(null)}>
+        <WorkspaceDialog title={dialogInfo.title} compact danger onClose={() => setDialogInfo(null)}>
             <p className="text-sm text-[#bdc7b7] leading-7">{dialogInfo.desc}</p>
             <div className="mt-5 flex flex-wrap justify-end gap-3">
               <button onClick={() => setDialogInfo(null)} className="mc-btn mc-btn-gray py-2 px-4 text-xs">

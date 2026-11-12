@@ -15,7 +15,7 @@ function sourceLabel(row?: Row, changed = false): string {
   return ({ platform_default: '平台默认', platform_managed: '平台托管', user: '用户设置', legacy: '既有配置 · 来源未记录' } as Record<string, string>)[row.source] || row.source;
 }
 function MemoryControl({ label, memory, onChange, disabled }: { label: string; memory: Memory; onChange: (v: Memory) => void; disabled: boolean }) {
-  return <label className="block border border-[#343d2d] bg-[#171c14] p-4 space-y-2">
+  return <label className="block mc-card space-y-2">
     <span className="text-xs font-bold text-[#dfe8d7]">{label}</span>
     <div className="flex gap-2">
       <input aria-label={label} className={`${inputClass} flex-1 min-w-0`} value={memory.value} disabled={disabled} placeholder="2048MB 或 4GB"
@@ -98,9 +98,9 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
     finally { setBusy(false); }
   };
   return <section className="mc-panel p-5 space-y-5 font-mono-code">
-    <header className="flex items-start justify-between gap-4">
-      <h2 className="text-base font-bold text-[#e6eddf]">JVM 启动参数</h2>
-      <button className="mc-btn mc-btn-gray px-3 py-2 flex gap-2 text-xs" disabled={busy || loading} onClick={() => { setNotice(''); void load(); void loadJava(); }}><RefreshCw size={14} />刷新</button>
+    <header className="mc-section-header -mx-5 -mt-5 mb-5 px-5 py-3">
+      <h2 className="mc-section-title text-sm">JVM 启动参数</h2>
+      <button className="mc-btn mc-btn-gray px-3 py-1.5 flex gap-2 text-xs" disabled={busy || loading} onClick={() => { setNotice(''); void load(); void loadJava(); }}><RefreshCw size={14} />刷新</button>
     </header>
     {error && <div role="alert" className="border border-[#7b3333] bg-[#2a1515] p-3 text-xs text-[#ffb0b0] whitespace-pre-wrap flex gap-2"><AlertTriangle size={16} className="shrink-0" />{error}</div>}
     {notice && <div role="status" className="border border-[#456534] bg-[#172313] p-3 text-xs text-[#a6db8e] flex gap-2"><CheckCircle2 size={16} />{notice}</div>}

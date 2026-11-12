@@ -413,7 +413,7 @@ export const ConfigSection: React.FC = () => {
       const options = entry.options ?? [];
       return (
         <select
-          className="mc-input w-full !py-1 text-[11px]"
+          className="mc-select w-full !py-1 text-[11px]"
           value={textValue}
           disabled={disabled}
           onChange={(event) => updateEntry(namespace, entry, event.target.value)}
@@ -515,12 +515,12 @@ export const ConfigSection: React.FC = () => {
 
   return (
     <div className="flex flex-col bg-[#242823] text-[#e8ece1]">
-        <div className="bg-[#171a15] px-4 py-3 border-b-2 border-black flex items-center justify-between gap-3">
+        <div className="mc-section-header px-4 py-3">
           <div className="flex items-center gap-2 min-w-0">
             <Settings size={16} className="shrink-0 text-[#e5c158]" />
             <div className="min-w-0">
-              <div className="font-pixel text-xs text-[#e5c158]">系统配置</div>
-              <div className="text-[10px] font-mono-code text-[#8e9988]">
+              <div className="mc-section-title text-xs">系统配置</div>
+              <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
                 系统 / 全局配置（服务端配置中心）· 非实例级 服务配置
               </div>
             </div>
@@ -529,14 +529,14 @@ export const ConfigSection: React.FC = () => {
             type="button"
             onClick={() => void load()}
             disabled={saving}
-            className="p-1.5 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
             title="重新读取配置"
           >
             <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />
           </button>
         </div>
 
-        <div className="border-b-2 border-black bg-[#1b1f19] px-3 py-2 flex flex-wrap items-center gap-2">
+        <div className="mc-toolbar border-t-0 border-x-0 border-b-2 border-black">
           <div className="relative flex-1 min-w-[200px]">
             <Filter size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-[#717d6b]" />
             <input
@@ -577,13 +577,13 @@ export const ConfigSection: React.FC = () => {
           )}
 
           {state === 'ready' && groups.length === 0 && (
-            <div className="py-12 text-center text-[11px] font-mono-code italic text-[#717d6b]">
+            <div className="mc-empty-state py-12">
               后端未返回任何配置分组。
             </div>
           )}
 
           {state === 'ready' && groups.length > 0 && sections.length === 0 && (
-            <div className="py-12 text-center text-[11px] font-mono-code italic text-[#717d6b]">
+            <div className="mc-empty-state py-12">
               没有匹配的配置项（可能被过滤条件或“显示只读项”开关隐藏）。
             </div>
           )}

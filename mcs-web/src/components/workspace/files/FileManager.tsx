@@ -1066,6 +1066,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       {pendingLeave && (
         <WorkspaceDialog
           title="未保存的修改"
+          compact
+          danger
           onClose={() => {
             if (!submitting.current) setPendingLeave(null);
           }}
@@ -1131,6 +1133,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               move: '移动文件 / 空目录',
             })[operation.kind]
           }
+          compact={operation.kind !== 'move'}
+          danger={operation.kind === 'delete'}
           onClose={closeOperation}
         >
           <div className="instance-files file-modal">

@@ -209,11 +209,11 @@ export function BridgeFilesSection() {
       className="flex flex-col bg-[#242823] text-[#e8ece1]"
     >
         {/* Header */}
-        <div className="bg-[#1b1e19] px-3 py-2.5 border-b-2 border-black flex items-start justify-between gap-3">
+        <div className="mc-section-header px-4 py-3">
           <div className="flex items-start gap-2.5 min-w-0">
             <Wrench size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
             <div className="min-w-0">
-              <h2 id="bridge-files-title" className="font-pixel text-xs text-[#e5c158]">
+              <h2 id="bridge-files-title" className="mc-section-title text-xs">
                 Bridge 文件管理
               </h2>
             </div>
@@ -221,7 +221,7 @@ export function BridgeFilesSection() {
         </div>
 
         {/* Toolbar: filter + refresh */}
-        <div className="px-3 py-2 border-b-2 border-black bg-[#20241e] flex flex-wrap items-center gap-2">
+        <div className="mc-toolbar border-t-0 border-x-0 border-b-2 border-black">
           <input
             type="text"
             value={filter}
@@ -279,7 +279,7 @@ export function BridgeFilesSection() {
             </div>
           ) : filtered.length === 0 ? (
             <div
-              className="text-center text-[#5f6958] py-12 italic text-xs font-mono-code"
+              className="mc-empty-state py-12"
               data-testid="bridge-files-empty"
             >
               {artifacts && artifacts.length > 0

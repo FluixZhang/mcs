@@ -297,7 +297,7 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-xs"
+      className="mc-dialog-overlay"
       onClick={onClose}
     >
       <div
@@ -308,9 +308,9 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
         tabIndex={-1}
         data-testid="task-detail-modal"
         onClick={(event) => event.stopPropagation()}
-        className="mc-panel flex h-[100dvh] max-h-[100dvh] w-full max-w-[720px] flex-col border-4 border-black bg-[#242823] text-[#e8ece1] shadow-2xl outline-none sm:h-auto sm:max-h-[calc(100dvh-2rem)]"
+        className="mc-dialog-surface mc-dialog-default max-h-[calc(100dvh-2rem)] outline-none"
       >
-        <header className="flex shrink-0 items-start justify-between gap-3 border-b-2 border-black bg-[#1a1e18] px-4 py-3">
+        <header className="mc-dialog-header">
           <div className="min-w-0">
             <div className="font-pixel text-[10px] text-[#8e9988]">任务详情</div>
             <h2 id="task-detail-title" className="mt-1 break-words font-mono-code text-[13px] leading-relaxed text-[#e5c158]">
@@ -321,13 +321,13 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
             type="button"
             onClick={onClose}
             aria-label="关闭任务详情"
-            className="shrink-0 border border-transparent p-2 text-[#97a391] hover:border-black hover:bg-[#2b3327] hover:text-white transition-colors"
+            className="mc-btn mc-btn-gray shrink-0 !p-1.5"
           >
             <X size={16} />
           </button>
         </header>
 
-        <div className="mc-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+        <div className="mc-dialog-body space-y-3">
           <div className="space-y-2 border-2 border-black bg-[#1b2118] p-3">
             <div className="flex items-center justify-between gap-2">
               <span className={`border px-1.5 py-0.5 text-[9px] font-pixel ${style.badge}`}>
@@ -380,6 +380,16 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
               <TaskResultView task={task} />
             </div>
           </div>
+        </div>
+
+        <div className="mc-dialog-footer">
+          <button
+            type="button"
+            onClick={onClose}
+            className="mc-btn mc-btn-gray py-1.5 px-4 text-xs"
+          >
+            关闭
+          </button>
         </div>
       </div>
     </div>

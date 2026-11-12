@@ -335,11 +335,11 @@ export function DataAdminSection() {
   return (
     <div data-testid="data-admin-panel" className="flex flex-col bg-[#242823] text-[#e8ece1]">
       {/* Header */}
-      <div className="bg-[#1b1e19] px-3 py-2.5 border-b-2 border-black flex items-start justify-between gap-3">
+      <div className="mc-section-header px-4 py-3">
         <div className="flex items-start gap-2.5 min-w-0">
           <HardDrive size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
           <div className="min-w-0">
-            <h2 id="data-admin-title" className="font-pixel text-xs text-[#e5c158]">
+            <h2 id="data-admin-title" className="mc-section-title text-xs">
               数据管理
             </h2>
             <p className="mt-1 text-[10px] font-mono-code text-[#8e9988] leading-relaxed">
@@ -351,7 +351,7 @@ export function DataAdminSection() {
       </div>
 
       {/* Toolbar: total + refresh */}
-      <div className="px-3 py-2 border-b-2 border-black bg-[#20241e] flex flex-wrap items-center justify-between gap-2">
+      <div className="mc-toolbar justify-between border-t-0 border-x-0 border-b-2 border-black">
         <div className="text-[10px] font-mono-code text-[#a4ad9f]">
           <span className="text-[#717d6b]">受管区域合计</span>{' '}
           <span className="text-[#55ff55] text-[12px]">{formatSize(totalBytes)}</span>
@@ -404,7 +404,7 @@ export function DataAdminSection() {
             <Loader2 size={14} className="animate-spin" /> 正在统计后端数据区域…
           </div>
         ) : !summary || summary.areas.length === 0 ? (
-          <div className="text-center text-[#5f6958] py-12 italic text-xs font-mono-code">
+          <div className="mc-empty-state py-12" data-testid="data-areas-empty">
             暂无受管的数据区域。
           </div>
         ) : (

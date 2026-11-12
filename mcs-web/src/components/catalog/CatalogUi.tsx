@@ -86,5 +86,5 @@ export function CatalogRichText({ body, format, baseUrl, onLink }: { body: strin
 export function CatalogExternalLink({ url, onClose }: { url: string; onClose: () => void }) {
   let address = '该链接不受支持，仅允许 HTTP / HTTPS 地址。';
   try { const parsed = new URL(url); if (['https:', 'http:'].includes(parsed.protocol)) address = parsed.href; } catch { /* Display a safe explanation, never navigate. */ }
-  return <WorkspaceDialog title="外部链接" onClose={onClose}><p className="text-sm leading-7 text-[#bdc7b7]">此链接不会自动打开。可复制地址后自行访问。</p><label className="mt-4 block text-xs text-[#8e9988]">链接地址<input aria-label="外部链接地址" readOnly value={address} onFocus={event => event.currentTarget.select()} className={`${catalogInput} mt-2 font-mono-code`} /></label><button className={`${catalogButton} mt-4`} onClick={onClose}>返回浏览</button></WorkspaceDialog>;
+  return <WorkspaceDialog title="外部链接" compact onClose={onClose}><p className="text-sm leading-7 text-[#bdc7b7]">此链接不会自动打开。可复制地址后自行访问。</p><label className="mt-4 block text-xs text-[#8e9988]">链接地址<input aria-label="外部链接地址" readOnly value={address} onFocus={event => event.currentTarget.select()} className={`${catalogInput} mt-2 font-mono-code`} /></label><button className={`${catalogButton} mt-4`} onClick={onClose}>返回浏览</button></WorkspaceDialog>;
 }

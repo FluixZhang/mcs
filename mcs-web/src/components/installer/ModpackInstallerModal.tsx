@@ -404,12 +404,12 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
 
   return (
     <div role="dialog" aria-modal="true" aria-label="新建服务端" className="fixed inset-0 z-50 bg-[#1b2019] text-[#e8ece1] flex flex-col w-full h-[100dvh] overflow-hidden" data-testid="installer-wizard">
-      <header className="shrink-0 bg-[#151913] border-b-2 border-black">
-        <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-4 flex items-center justify-between gap-4">
+      <header className="shrink-0 bg-[#1a1e18] border-b-2 border-black">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3.5 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><div><h2 className="font-pixel text-sm text-[#e5c158]">新建服务端</h2><p className="text-xs text-[#8e9988] mt-1">挑选整合包，确认版本信息</p></div></div>
-          <div className="flex items-center gap-1">
-            <button type="button" aria-label="最小化安装向导" title="最小化" onClick={handleMinimize} className="p-2 flex items-center gap-1.5 text-xs hover:bg-[#2e352b] border border-transparent hover:border-black"><Minus size={18} /><span className="hidden sm:inline">最小化</span></button>
-            <button type="button" aria-label={installId && !completedInstance ? '后台运行安装' : '取消并关闭安装向导'} disabled={submitting} onClick={handleClose} className="p-2 hover:bg-[#2e352b] border border-transparent hover:border-black">{installId && !completedInstance ? <Minus size={20} /> : <X size={20} />}</button>
+          <div className="flex items-center gap-1.5">
+            <button type="button" aria-label="最小化安装向导" title="最小化" onClick={handleMinimize} className="mc-btn mc-btn-gray !p-1.5 flex items-center gap-1.5 text-xs"><Minus size={16} /><span className="hidden sm:inline">最小化</span></button>
+            <button type="button" aria-label={installId && !completedInstance ? '后台运行安装' : '取消并关闭安装向导'} disabled={submitting} onClick={handleClose} className="mc-btn mc-btn-gray !p-1.5">{installId && !completedInstance ? <Minus size={18} /> : <X size={18} />}</button>
           </div>
         </div>
         <nav aria-label="安装步骤" className="border-t border-[#293125]">
@@ -479,7 +479,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
         </div>
       </main>
 
-      <footer className="shrink-0 bg-[#141912] border-t-2 border-black">
+      <footer className="shrink-0 bg-[#171a15] border-t-2 border-black">
         <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 sm:py-4 flex flex-wrap items-center gap-3 sm:gap-5">
           {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} disabled={submitting} className="text-xs text-[#a4ad9f] hover:text-white flex items-center gap-1.5 py-2"><ArrowLeft size={15} /><span>上一步</span></button>}
           {isPack && pack && step === 'SELECT' ? <div className="flex items-center gap-3 flex-1 min-w-0 basis-full sm:basis-auto order-first sm:order-none">

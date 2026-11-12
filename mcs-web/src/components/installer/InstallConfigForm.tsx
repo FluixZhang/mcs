@@ -196,26 +196,26 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
         <form onSubmit={handleSubmit} className="border-2 border-black bg-[#1b2118] p-5 sm:p-7 space-y-5" data-testid="import-confirm-form">
           <div className="grid sm:grid-cols-2 gap-5">
             <label className="block">
-              <span className="block text-xs text-[#a4ad9f] mb-2">实例显示名称</span>
+              <span className="mc-form-label mb-2">实例显示名称</span>
               <input
                 type="text"
                 data-testid="instance-name-input"
                 value={name}
                 maxLength={200}
                 onChange={(event) => { setName(event.target.value); setNameError(''); }}
-                className="w-full bg-[#12170f] border-2 border-[#46543b] px-3 py-2.5 text-sm text-[#e8ece1] focus:outline-none focus:border-[#87cf69]"
+                className="mc-input w-full py-2 px-3 !text-sm"
               />
               {nameError && <span role="alert" className="block text-xs text-[#ff9e88] mt-2">{nameError}</span>}
             </label>
             <label className="block">
-              <span className="block text-xs text-[#a4ad9f] mb-2">实例 ID</span>
+              <span className="mc-form-label mb-2">实例 ID</span>
               <input
                 type="text"
                 data-testid="instance-id-input"
                 value={instanceId}
                 maxLength={64}
                 onChange={(event) => { setInstanceId(event.target.value); setIdError(''); }}
-                className="w-full bg-[#12170f] border-2 border-[#46543b] px-3 py-2.5 text-sm text-[#e8ece1] font-mono-code focus:outline-none focus:border-[#87cf69]"
+                className="mc-input w-full py-2 px-3 !text-sm font-mono-code"
               />
               {idError ? (
                 <span role="alert" className="block text-xs text-[#ff9e88] mt-2">{idError}</span>
