@@ -18,6 +18,8 @@ pub mod auth;
 pub mod api;
 pub mod api_imports;
 pub mod api_modpack;
+pub mod catalog;
+pub mod api_catalog;
 pub mod api_ops;
 pub mod api_bridge;
 pub mod api_metrics;

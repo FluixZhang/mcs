@@ -13,6 +13,7 @@
 | [jvm-management-design.md](jvm-management-design.md) | JVM 运行时管理、多版本探测、版本推荐匹配与环境抽象设计 |
 | [jvm-parameters.md](jvm-parameters.md) | JVM 参数实际管理接口、来源/锁定/内存控件、安全探测与精确 Java 主版本修复 |
 | [mod-platform-policy.md](mod-platform-policy.md) | 独立同步与诊断、精确平台事实、确认停用与必需依赖保护 |
+| [mod-catalog-design.md](mod-catalog-design.md) | 模组只读浏览：CF/MR 搜索条件、平台差异、扩展筛选与 API 边界 |
 | [instance-deletion.md](instance-deletion.md) | 完整删除实例目录、失败保护、重试和安全边界 |
 | [modpack-install-design.md](modpack-install-design.md) | 整合包与服务端安装引擎详细设计 (Vanilla/Paper/NeoForge/Staging沙箱) |
 | [modpack-fetcher-cache-design.md](modpack-fetcher-cache-design.md) | ModpackFetcher 缓存层架构设计 (L1 TTL元数据 + L2 磁盘CAS内容寻址 + SingleFlight) |

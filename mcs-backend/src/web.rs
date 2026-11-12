@@ -11,6 +11,7 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .route("/api/health", get(health_handler))
         .merge(mcs_backend::api::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_modpack::router(mcs_backend::api_modpack::ModpackApiState::default()))
+        .merge(mcs_backend::api_catalog::router(app.config_store(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_imports::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_ops::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_metrics::router(app.clone(), authenticator.clone(), origin.clone()))
@@ -66,6 +67,44 @@ async fn static_or_spa_handler(uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn catalog_routes_are_authenticated_in_real_web_router() {
+        use mcs_backend::{application::{ApplicationConfig, SqliteStore}, auth::{Actor, AuthError}};
+        use tower::ServiceExt;
+        struct Deny;
+        #[async_trait::async_trait]
+        impl Authenticator for Deny {
+            async fn authenticate(&self, _: &str) -> Result<Actor, AuthError> {
+                Err(AuthError::Unauthorized)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let config = ApplicationConfig {
+            database_path: temp.path().join("state/test.sqlite"),
+            instances_root: temp.path().join("instances"),
+            java_roots: vec![temp.path().join("java")],
+        };
+        std::fs::create_dir_all(&config.instances_root).unwrap();
+        std::fs::create_dir_all(&config.java_roots[0]).unwrap();
+        let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        let app = Application::initialize(config, store).await.unwrap();
+        let routes = router(app.clone(), Arc::new(Deny), "http://localhost:3000".into());
+        for path in [
+            "/api/catalog/mods/capabilities?provider=modrinth",
+            "/api/catalog/mods/filters?provider=curseforge",
+            "/api/catalog/mods/search?provider=modrinth",
+            "/api/catalog/mods/modrinth/abcd",
+            "/api/catalog/mods/modrinth/abcd/versions",
+            "/api/catalog/mods/modrinth/abcd/versions/xyz",
+            "/api/catalog/assets/abcd",
+        ] {
+            let response = routes.clone().oneshot(axum::http::Request::builder()
+                .uri(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        app.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn health_uses_package_metadata() {
         let Json(health) = health_handler().await;

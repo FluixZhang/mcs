@@ -23,6 +23,7 @@ import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
 import { ModsPanel } from './components/workspace/ModsPanel';
 import { JvmParametersPanel } from './components/workspace/JvmParametersPanel';
 import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
+import { ModCatalogDialog } from './components/catalog/ModCatalogDialog';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
 
@@ -62,6 +63,7 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   // Default collapsed: the drawer is opened on demand from the header 任务 button.
   const [isTaskDrawerOpen, setIsTaskDrawerOpen] = useState(false);
+  const [isModCatalogOpen, setIsModCatalogOpen] = useState(false);
   const [activeView, setActiveView] = useState<'workspace' | 'admin'>('workspace');
   const [detailModpack, setDetailModpack] = useState<(ModpackItem & { raw_id: string }) | null>(null);
   // Log id to focus in the 日志 tab when jumping from an event (e.g. a crash).
@@ -359,6 +361,10 @@ export default function App() {
         <div className="flex items-center gap-3">
           <div className="h-6 w-[2px] bg-[#3b4238]" />
 
+          <button type="button" onClick={() => setIsModCatalogOpen(true)} className="mc-panel-sub px-2.5 py-1.5 border-2 border-black flex items-center gap-1.5 text-[10px] font-pixel text-[#a4ad9f] hover:text-white hover:border-[#55ff55] transition-colors">
+            <Package size={13} /> 浏览平台模组
+          </button>
+
           {/* 任务面板切换 */}
           <button
             type="button"
@@ -537,6 +543,8 @@ export default function App() {
           <span className="font-pixel text-xs text-[#f1f3ec]">{toast}</span>
         </div>
       )}
+
+      {isModCatalogOpen && <ModCatalogDialog onClose={() => setIsModCatalogOpen(false)} />}
 
       {/* 整合包详情（只读浏览，不触发安装） */}
       <ModpackDetailModal

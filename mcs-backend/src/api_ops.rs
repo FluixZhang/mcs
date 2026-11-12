@@ -1068,6 +1068,11 @@ mod tests {
             vec![
                 "cache_enabled",
                 "cache_max_size_gb",
+                "catalog_dictionary_cache_ttl_secs",
+                "catalog_http_concurrency",
+                "catalog_request_timeout_secs",
+                "catalog_retry_count",
+                "catalog_search_cache_ttl_secs",
                 "curseforge_api_key",
                 "curseforge_base_url",
                 "delivery_strategy",

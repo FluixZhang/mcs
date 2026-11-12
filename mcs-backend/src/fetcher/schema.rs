@@ -156,6 +156,7 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
             },
         ];
         fields.extend(crate::mod_enrichment::settings::schema());
+        fields.extend(crate::catalog::schema());
         fields
     }
 }
