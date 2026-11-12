@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   Info,
   History,
   Home,
   ListChecks,
   Package,
+  Folder,
   Settings,
   ShieldCheck,
   Terminal,
@@ -20,7 +21,7 @@ import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { ConsolePanel } from './components/workspace/ConsolePanel';
 import { EventsPanel } from './components/workspace/EventsPanel';
 import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
-import { ModsWorkspace } from './components/workspace/files/ModsWorkspace';
+import { ModsPanel } from './components/workspace/ModsPanel';
 import type { LeaveGuard } from './components/workspace/files/FileManager';
 import { JvmParametersPanel } from './components/workspace/JvmParametersPanel';
 import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
@@ -28,6 +29,7 @@ import { ModCatalogDialog } from './components/catalog/ModCatalogDialog';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
 
+const FileManager = lazy(() => import('./components/workspace/files/FileManager').then(module => ({ default: module.FileManager })));
 const TOAST_DURATION_MS = 3000;
 
 const WORKSPACE_TABS = [
@@ -36,6 +38,7 @@ const WORKSPACE_TABS = [
   { id: 'service-config', label: '服务配置', icon: Settings },
   { id: 'jvm', label: '启动参数', icon: ListChecks },
   { id: 'mods', label: '模组管理', icon: Package },
+  { id: 'files', label: '实例文件', icon: Folder },
   { id: 'events', label: '日志与事件', icon: History },
 ] as const;
 type WorkspaceTab = (typeof WORKSPACE_TABS)[number]['id'];
@@ -477,7 +480,13 @@ export default function App() {
                   )}
 
                   {activeTab === 'mods' && (
-                    <ModsWorkspace key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard} />
+                    <ModsPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} />
+                  )}
+
+                  {activeTab === 'files' && (
+                    <Suspense fallback={<p className="text-sm text-[#8e9988]">加载文件管理器…</p>}>
+                      <FileManager key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard} />
+                    </Suspense>
                   )}
 
                   {activeTab === 'console' && (

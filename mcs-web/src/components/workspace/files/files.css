@@ -1,10 +1,7 @@
-.files-tabs { display:flex; gap:4px; margin-bottom:12px; border-bottom:2px solid #11150f; }
-.files-tabs button { display:flex; align-items:center; gap:7px; padding:10px 16px; font-size:12px; color:#a4ad9f; border-bottom:2px solid transparent; }
-.files-tabs button.active { color:#a5db83; background:#252e20; border-bottom-color:#71a64f; }
 .instance-files { color:#d4ddce; font-size:12px; min-width:0; }
-.instance-files button, .files-tabs button { cursor:pointer; }
+.instance-files button { cursor:pointer; }
 .instance-files button:disabled { cursor:not-allowed; opacity:.45; }
-.instance-files button:focus-visible, .instance-files input:focus-visible, .instance-files select:focus-visible, .instance-files textarea:focus-visible, .files-tabs button:focus-visible { outline:2px solid #8dbf68; outline-offset:2px; }
+.instance-files button:focus-visible, .instance-files input:focus-visible, .instance-files select:focus-visible, .instance-files textarea:focus-visible { outline:2px solid #8dbf68; outline-offset:2px; }
 .instance-files input:not([type=checkbox]):not([type=file]), .instance-files select { min-width:0; background:#171d15; border:1px solid #45513e; border-radius:0; padding:6px 8px; color:#d4ddce; }
 .instance-files input[type=checkbox] { accent-color:#71a64f; vertical-align:middle; }
 .instance-files label { display:inline-flex; gap:6px; align-items:center; }
