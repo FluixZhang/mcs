@@ -1,9 +1,75 @@
 use crate::fetcher::types::*;
 use crate::modpack::*;
 
+mod acquisition;
+pub(crate) use acquisition::Policy as ExactFilePolicy;
+
+fn exact_file_url(version: &serde_json::Value, sha1: &str, expected_size: u64) -> Result<String, FetcherError> {
+    let files = version.get("files").and_then(|v| v.as_array())
+        .ok_or_else(|| FetcherError::CacheError("Modrinth 返回的版本对象缺少 files 数组".into()))?;
+    for file in files {
+        let file_sha1 = file.get("hashes").and_then(|h| h.get("sha1")).and_then(|v| v.as_str());
+        let size = file.get("size").and_then(|v| v.as_u64());
+        if file_sha1.is_some_and(|h| h.eq_ignore_ascii_case(sha1)) && size == Some(expected_size) {
+            let Some(url) = file.get("url").and_then(|v| v.as_str()) else { continue };
+            if !url.starts_with("https://cdn.modrinth.com/") {
+                return Err(FetcherError::CacheError("拒绝非官方 cdn.modrinth.com 下载地址".into()));
+            }
+            return Ok(url.to_owned());
+        }
+    }
+    Err(FetcherError::CacheError("Modrinth 文件对象中的 SHA-1 或大小与整合包要求不符".into()))
+}
+
+fn verify_exact_bytes(bytes: &[u8], sha1: &str, expected_size: u64) -> Result<(), FetcherError> {
+    use sha1::{Digest, Sha1};
+    if bytes.len() as u64 != expected_size {
+        return Err(FetcherError::ChecksumMismatch { expected: format!("{expected_size} 字节"), actual: format!("{} 字节", bytes.len()) });
+    }
+    let actual = format!("{:x}", Sha1::digest(bytes));
+    if !actual.eq_ignore_ascii_case(sha1) {
+        return Err(FetcherError::ChecksumMismatch { expected: sha1.to_ascii_lowercase(), actual });
+    }
+    Ok(())
+}
 pub struct ModrinthArtifactFetcher;
 
 impl ModrinthArtifactFetcher {
+    pub async fn fetch_exact_file(
+        client: &reqwest::Client,
+        base_url: &str,
+        user_agent: &str,
+        sha1: &str,
+        expected_size: u64,
+        max_file_bytes: u64,
+        max_metadata_bytes: u64,
+        progress: Option<AcquisitionProgress>,
+    ) -> Result<Option<FetchedModrinthFile>, FetcherError> {
+        Self::fetch_exact_file_with_policy(client, base_url, user_agent, sha1, expected_size, max_file_bytes, max_metadata_bytes, progress, ExactFilePolicy::default()).await
+    }
+
+    pub(crate) async fn fetch_exact_file_with_policy(
+        client: &reqwest::Client, base_url: &str, user_agent: &str, sha1: &str,
+        expected_size: u64, max_file_bytes: u64, max_metadata_bytes: u64,
+        progress: Option<AcquisitionProgress>, policy: ExactFilePolicy,
+    ) -> Result<Option<FetchedModrinthFile>, FetcherError> {
+        if sha1.len() != 40 || !sha1.bytes().all(|c| c.is_ascii_hexdigit()) || expected_size == 0 || expected_size > max_file_bytes {
+            return Err(FetcherError::CacheError("缺少有效的 SHA-1 或文件大小超限，无法安全同步".into()));
+        }
+        let url = format!("{}/version_file/{}?algorithm=sha1", base_url.trim_end_matches('/'), sha1.to_ascii_lowercase());
+        let Some(version) = acquisition::metadata(client, &url, user_agent, max_metadata_bytes, policy, &progress).await? else { return Ok(None) };
+        let file_url = exact_file_url(&version, sha1, expected_size)?;
+        let project_id = version.get("project_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| FetcherError::CacheError("Modrinth 文件缺少项目关联".into()))?;
+        let version_id = version.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| FetcherError::CacheError("Modrinth 文件缺少版本关联".into()))?;
+        if let Some(log) = &progress { log(format!("Modrinth 已匹配准确文件（{expected_size} 字节），开始下载")); }
+        let bytes = acquisition::download(client, &file_url, user_agent, sha1, expected_size, policy, &progress).await?;
+        Ok(Some(FetchedModrinthFile { bytes, identity: ModrinthFileIdentity {
+            project_id: project_id.into(), version_id: version_id.into(), sha1: sha1.to_ascii_lowercase(), size: expected_size,
+            environment: version.pointer("/minecraft_mod/environment").and_then(|v| v.as_str()).or_else(|| version.get("environment").and_then(|v| v.as_str())).map(str::to_string),
+        } }))
+    }
+
+
     pub async fn search(
         client: &reqwest::Client,
         base_url: &str,
@@ -441,6 +507,25 @@ mod tests {
     }
 
     #[test]
+    fn exact_byte_validation_accepts_only_original_hash_and_size() {
+        let hash = "fc19318dd13128ce14344d066510a982269c241b"; // SHA-1("good")
+        assert!(verify_exact_bytes(b"good", hash, 4).is_ok());
+        assert!(matches!(verify_exact_bytes(b"evil", hash, 4), Err(FetcherError::ChecksumMismatch { .. })));
+        assert!(matches!(verify_exact_bytes(b"good!", hash, 4), Err(FetcherError::ChecksumMismatch { .. })));
+    }
+
+    #[test]
+    fn exact_candidate_requires_original_hash_size_and_official_cdn() {
+        let hash = "fc19318dd13128ce14344d066510a982269c241b";
+        let mut version = serde_json::json!({"files":[{"hashes":{"sha1": hash}, "size":4, "url":"https://cdn.modrinth.com/data/test.jar"}]});
+        assert!(exact_file_url(&version, hash, 4).is_ok());
+        assert!(exact_file_url(&version, hash, 5).is_err());
+        assert!(exact_file_url(&version, "0000000000000000000000000000000000000000", 4).is_err());
+        version["files"][0]["url"] = serde_json::json!("https://cdn.modrinth.com.evil.test/test.jar");
+        assert!(exact_file_url(&version, hash, 4).is_err());
+    }
+
+    #[test]
     fn version_without_primary_flag_falls_back_to_first_file() {
         let v = serde_json::json!({
             "id": "v1", "name": "1.0", "version_number": "1.0", "version_type": "release",
@@ -456,5 +541,28 @@ mod tests {
         assert_eq!(summary.resources[0].role, VersionResourceRole::Default);
         assert_eq!(summary.resources[1].role, VersionResourceRole::Additional);
         assert_eq!(summary.primary_file.filename, "a.mrpack");
+    }
+    #[tokio::test]
+    async fn fetch_exact_file_returns_none_for_missing_hash() {
+        let app = axum::Router::new()
+            .route("/version_file/e7208cf7fbd8ff97c20446be454f17e7c4177812", axum::routing::get(
+                || async {
+                    axum::Json(serde_json::json!({
+                        "files": [{
+                            "hashes": {"sha1": "e7208cf7fbd8ff97c20446be454f17e7c4177812"},
+                            "url": "https://cdn.modrinth.com/data/fixture.jar",
+                            "size": 4u64
+                        }]
+                    }))
+                }
+            ))
+            .route("/version_file/badhash", axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let client = reqwest::Client::new();
+        let not_found = ModrinthArtifactFetcher::fetch_exact_file(&client, &base, "test", "0000000000000000000000000000000000000000", 4, 128 * 1024 * 1024, 1024 * 1024, None).await.unwrap();
+        assert!(not_found.is_none());
+        server.abort();
     }
 }

@@ -1,3 +1,4 @@
+mod download;
 use super::defaults;
 use crate::config::traits::ConfigStore;
 use crate::fetcher::cache::{ArtifactCacheStore, DiskCasArtifactCache};
@@ -13,11 +14,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::info;
 
 /// 生产级统一外部资源与元数据拉取器 (门面模式，聚合各子 Fetcher 与 CAS 缓存)
 pub struct UnifiedArtifactFetcher {
@@ -255,6 +253,50 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         }
     }
 
+    async fn resolve_mod_platforms(
+        &self, inputs: &[crate::mod_enrichment::EnrichInput], cache_root: &Path,
+    ) -> Result<Vec<crate::mod_enrichment::Enrichment>, FetcherError> {
+        use crate::mod_enrichment::*;
+        struct Keys(Option<String>);
+        impl ApiKeyProvider for Keys { fn curseforge_api_key(&self) -> Option<String> { self.0.clone() } }
+        let mut config = EnrichmentConfig::from_env(cache_root);
+        config.enabled = true;
+        config.modrinth_base_url = self.get_config_str("modrinth_base_url", defaults::MODRINTH_BASE_URL).await;
+        config.curseforge_base_url = self.get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL).await;
+        config.user_agent = self.get_config_str("user_agent", defaults::USER_AGENT).await;
+        let service = EnrichmentService::new(config).map_err(|e| FetcherError::CacheError(e.to_string()))?
+            .with_api_keys(Arc::new(Keys(self.get_curseforge_api_key().await.ok())));
+        service.enrich_batch(inputs, EnrichOptions::default()).await.map_err(|e| FetcherError::CacheError(e.to_string()))
+    }
+
+    async fn fetch_modrinth_exact_file(
+        &self,
+        sha1: &str,
+        expected_size: u64,
+        progress: Option<AcquisitionProgress>,
+    ) -> Result<Option<FetchedModrinthFile>, FetcherError> {
+        let base_url = self.get_config_str("modrinth_base_url", defaults::MODRINTH_BASE_URL).await;
+        let user_agent = self.get_config_str("user_agent", defaults::USER_AGENT).await;
+        // Never follow a metadata/CDN redirect to an unvalidated destination.
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+            .no_proxy().connect_timeout(std::time::Duration::from_secs(30)).build()?;
+        let limits = crate::installer::file_limits::FileLimits::from_store(self.config_store.as_ref()).await;
+        let config = self.config_store.get_all("fetcher").await.unwrap_or_default();
+        let idle = config.get("download_idle_timeout_secs").and_then(|v| v.as_u64()).filter(|v| (5..=1800).contains(v)).unwrap_or(120);
+        let retries = config.get("download_retry_count").and_then(|v| v.as_u64()).filter(|v| *v <= 8).unwrap_or(3);
+        let policy = crate::fetcher::modrinth::ExactFilePolicy { idle: std::time::Duration::from_secs(idle), retries: retries as usize, ..Default::default() };
+        ModrinthArtifactFetcher::fetch_exact_file_with_policy(&client, &base_url, &user_agent, sha1, expected_size, limits.manual_file, limits.metadata, progress, policy).await
+    }
+
+    async fn resolve_curseforge_projects(
+        &self,
+        project_ids: &[u64],
+    ) -> Result<Vec<CurseForgeProjectMeta>, FetcherError> {
+        let base_url = self.get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL).await;
+        let api_key = self.get_curseforge_api_key().await?;
+        CurseForgeArtifactFetcher::batch_get_projects(&self.client, &base_url, &api_key, project_ids).await
+    }
+
     async fn resolve_curseforge_files(
         &self,
         file_ids: &[u64],
@@ -295,106 +337,14 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         dest_path: &Path,
         progress_callback: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
     ) -> Result<PathBuf, FetcherError> {
-        let strategy = self.get_delivery_strategy().await;
+        self.fetch_artifact_with_options(url, expected_hash, original_name, dest_path, progress_callback, ArtifactDownloadOptions::default()).await
+    }
 
-        // 1. 若配置了哈希，优先检查 CAS 缓存池
-        if let (Some((algo, hash)), Some(ref cache)) = (expected_hash, &self.cache_store) {
-            let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
-            if let Ok(Some(cached_path)) = cache.get(&key).await {
-                info!("CAS Cache HIT for {} ({})", original_name, key);
-                DiskCasArtifactCache::deliver_file(&cached_path, dest_path, strategy).await?;
-                return Ok(dest_path.to_path_buf());
-            }
-        }
-
-        // 2. 缓存未命中：发起真实下载至临时文件
-        info!("CAS Cache MISS: downloading {} from {}", original_name, url);
-        let temp_file = dest_path.with_extension("download.tmp");
-        if let Some(parent) = temp_file.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let res = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| FetcherError::HttpError {
-                url: url.to_string(),
-                message: e.to_string(),
-            })?;
-
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            return Err(FetcherError::HttpStatusError {
-                url: url.to_string(),
-                status,
-                body,
-            });
-        }
-
-        let total_size = res.content_length().unwrap_or(0);
-        let mut downloaded_bytes: u64 = 0;
-
-        let mut file = File::create(&temp_file)?;
-        let mut stream = res.bytes_stream();
-
-        let mut sha256_hasher = Sha256::new();
-        let mut sha1_hasher = sha1::Sha1::new();
-
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| FetcherError::HttpError {
-                url: url.to_string(),
-                message: e.to_string(),
-            })?;
-
-            sha256_hasher.update(&chunk);
-            sha1_hasher.update(&chunk);
-            file.write_all(&chunk)?;
-
-            downloaded_bytes += chunk.len() as u64;
-            if let Some(ref cb) = progress_callback {
-                cb(downloaded_bytes, total_size);
-            }
-        }
-        file.flush()?;
-        drop(file);
-
-        // 3. 校验哈希
-        if let Some((algo, expected)) = expected_hash {
-            let actual = match algo.to_lowercase().as_str() {
-                "sha256" => hex::encode(sha256_hasher.finalize()),
-                "sha1" => hex::encode(sha1_hasher.finalize()),
-                other => {
-                    let _ = tokio::fs::remove_file(&temp_file).await;
-                    return Err(FetcherError::CacheError(format!(
-                        "Unsupported hash algorithm: {}",
-                        other
-                    )));
-                }
-            };
-
-            if !actual.eq_ignore_ascii_case(expected) {
-                let _ = tokio::fs::remove_file(&temp_file).await;
-                return Err(FetcherError::ChecksumMismatch {
-                    expected: expected.to_string(),
-                    actual,
-                });
-            }
-        }
-
-        // 4. 若开启了缓存，原子入库
-        if let (Some((algo, hash)), Some(ref cache)) = (expected_hash, &self.cache_store) {
-            let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
-            let cached_path = cache.put(&key, &temp_file, original_name).await?;
-            DiskCasArtifactCache::deliver_file(&cached_path, dest_path, strategy).await?;
-        } else {
-            // 没有配置缓存直接改名交付
-            tokio::fs::rename(&temp_file, dest_path).await?;
-        }
-
-        Ok(dest_path.to_path_buf())
+    async fn fetch_artifact_with_options(
+        &self, url: &str, expected_hash: Option<(&str, &str)>, original_name: &str,
+        dest_path: &Path, progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>, options: ArtifactDownloadOptions,
+    ) -> Result<PathBuf, FetcherError> {
+        self.download_artifact(url, expected_hash, original_name, dest_path, progress, options).await
     }
 
     async fn is_cached(&self, algo: &str, hash: &str) -> bool {
@@ -410,11 +360,6 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
     }
 }
 
-mod hex {
-    pub fn encode<T: AsRef<[u8]>>(data: T) -> String {
-        data.as_ref().iter().map(|b| format!("{:02x}", b)).collect()
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

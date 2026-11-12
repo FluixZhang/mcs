@@ -61,11 +61,13 @@ const ACTOR: &str = "user:stage1-admin";
 // Never invoke a system JVM or download a Minecraft jar. -version is deliberately
 // on stderr, as with Java. Fixture files select a natural crash or a bad probe.
 const JAVA: &str = r##"#!/bin/sh
-if [ "$1" = '-version' ]; then
+for arg in "$@"; do
+if [ "$arg" = '-version' ]; then
   if [ -f "$(dirname "$0")/invalid" ]; then echo 'not a JVM' >&2; exit 1; fi
   echo 'openjdk version "17.0.12"' >&2
   exit 0
 fi
+done
 echo "$$" > fixture.pid
 if [ -f crash ]; then echo 'fixture crash' >&2; exit 7; fi
 while IFS= read -r line; do
@@ -103,6 +105,36 @@ async fn serve(router: Router) -> (String, JoinHandle<()>, tokio::sync::oneshot:
             .unwrap();
     });
     (url, task, shutdown)
+}
+
+#[tokio::test]
+async fn pack_icons_are_local_authenticated_persistent_and_deleted_with_the_instance() {
+    let fixture = Fixture::new(); let h = fixture.open().await;
+    h.register(fixture.registration("pack-icon")).await;
+    let mut stored = h.store.get_instance("pack-icon").await.unwrap();
+    stored.metadata.modpack_info = Some(serde_json::from_value(json!({"provider":"modrinth","project_id":"pack","project_name":"Pack","version_id":"v1","version_name":"1","icon_url":"https://127.0.0.1/never-fetch","file_hashes":{}})).unwrap());
+    h.store.save_instance(stored).await.unwrap();
+    let directory = fixture.config.instances_root.join("pack-icon");
+    let bytes = b"\x89PNG\r\n\x1a\nfixture image";
+    fs::write(directory.join("icon.png"), bytes).unwrap();
+    let path = "/api/instances/pack-icon/icon";
+    assert_eq!(h.raw(Method::GET, path).send().await.unwrap().status(), 401);
+    let response = h.request(Method::GET, path).send().await.unwrap();
+    assert_eq!(response.status(), 200); assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(response.headers()["cache-control"], "private, no-cache");
+    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+    assert!(directory.join(".mcs/pack-icon").is_file()); fs::remove_file(directory.join("icon.png")).unwrap();
+    assert_eq!(h.request(Method::GET, path).send().await.unwrap().bytes().await.unwrap().as_ref(), bytes);
+    let response = h.request(Method::GET, path).header("If-None-Match", &etag).send().await.unwrap();
+    assert_eq!(response.status(), 304); assert!(response.bytes().await.unwrap().is_empty());
+    assert_eq!(h.detail("pack-icon").await["metadata"]["modpack_info"]["icon_url"], path);
+    assert_eq!(h.store.get_instance("pack-icon").await.unwrap().metadata.modpack_info.unwrap().icon_url.as_deref(), Some("https://127.0.0.1/never-fetch"));
+    assert_eq!(h.request(Method::DELETE, "/api/instances/pack-icon").send().await.unwrap().status(), 204);
+    assert!(!directory.exists());
+    assert_eq!(h.request(Method::GET, path).header("If-None-Match", &etag).send().await.unwrap().status(), 404);
+    h.close().await;
 }
 
 struct Fixture {
@@ -292,6 +324,35 @@ async fn check(request: RequestBuilder, expected: u16) -> Value {
     assert_eq!(status.as_u16(), expected, "response: {text}");
     serde_json::from_str(&text).expect("API must return JSON")
 }
+#[tokio::test]
+async fn launch_parameter_http_contract_is_authenticated_durable_and_never_starts_game() {
+    let fixture = Fixture::new();
+    let harness = fixture.open().await;
+    harness.register(fixture.registration("jvm-ui")).await;
+    let path = "/api/instances/jvm-ui/launch-parameters";
+    check(harness.raw(Method::GET, path), 401).await;
+    let before = harness.json(Method::GET, path, None, 200).await;
+    let input = json!({"revision": before["revision"], "xms":"2048MB", "xmx":"4GB", "flags":["-XX:+UseG1GC"]});
+    check(harness.raw(Method::PUT, path).header("Cookie", "auth_session=admin").json(&input), 403).await;
+    let saved = harness.json(Method::PUT, path, Some(input.clone()), 200).await;
+    assert_eq!(saved["xms"], "2048M"); assert_eq!(saved["xmx"], "4G");
+    harness.json(Method::PUT, path, Some(input), 409).await;
+    harness.json(Method::PUT, path, Some(json!({"revision":saved["revision"],"xms":"2GB","xmx":"4GB","flags":["-javaagent:evil.jar"]})), 400).await;
+    harness.json(Method::PUT, path, Some(json!({"revision":saved["revision"],"xms":"2GB","xmx":"4GB","flags":[],"java_path":"/bin/sh"})), 400).await;
+    let dir = fixture.config.instances_root.join("jvm-ui");
+    fs::write(dir.join("user_jvm_args.txt"), "# pack\n-Xms4G\n-Xmx8G\n-XX:+UseG1GC\n").unwrap();
+    let imported = harness.json(Method::POST, &format!("{path}/import"), Some(json!({"revision":saved["revision"]})), 200).await;
+    assert!(imported["rows"].as_array().unwrap().iter().any(|row| row["value"] == "-Xmx8G" && row["line"] == 3 && row["file"] == "user_jvm_args.txt" && row["editable"] == false));
+    assert!(!dir.join("fixture.pid").exists(), "only the version branch of the fixture may run");
+    assert!(harness.runs("jvm-ui").await.as_array().unwrap().is_empty());
+    harness.close().await;
+    let reopened = fixture.open().await;
+    let durable = reopened.json(Method::GET, path, None, 200).await;
+    assert_eq!(durable["revision"], imported["revision"]);
+    assert_eq!(durable["xmx"], "8G");
+    reopened.close().await;
+}
+
 fn assert_reaped(pid: u32) {
     assert!(
         !Path::new(&format!("/proc/{pid}")).exists(),
@@ -686,7 +747,7 @@ async fn delete_route_removes_records_and_honors_delete_files() {
     // Unknown instance -> 404 before any ownership change.
     check(h.request(Method::DELETE, "/api/instances/ghost"), 404).await;
 
-    // delete_files defaults to false: the record goes, the files stay.
+    // A bare DELETE removes the dedicated tree as well as the record.
     let response = h
         .request(Method::DELETE, "/api/instances/doomed")
         .send()
@@ -694,7 +755,7 @@ async fn delete_route_removes_records_and_honors_delete_files() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 204);
     assert!(response.text().await.unwrap().is_empty());
-    assert!(dir.is_dir());
+    assert!(!dir.exists());
     check(h.request(Method::GET, "/api/instances/doomed"), 404).await;
     // A second delete is 404, never a fabricated success.
     check(h.request(Method::DELETE, "/api/instances/doomed"), 404).await;
@@ -718,6 +779,8 @@ async fn delete_route_removes_records_and_honors_delete_files() {
         400,
     )
     .await;
+    assert!(fixture.config.instances_root.join("bad-flag").is_dir());
+    h.json(Method::DELETE, "/api/instances/bad-flag?delete_files=false", None, 400).await;
     assert!(fixture.config.instances_root.join("bad-flag").is_dir());
     h.close().await;
 }

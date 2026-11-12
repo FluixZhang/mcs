@@ -1,0 +1,610 @@
+use super::*;
+use crate::mod_enrichment::{HttpTransport, HttpResponse, TransportError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
+use std::time::Duration;
+
+struct Transport {
+    requests: AtomicUsize,
+    fail_cf: AtomicBool,
+    slow: AtomicBool,
+    began: Semaphore,
+    release: Semaphore,
+}
+
+impl Transport {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { requests: AtomicUsize::new(0), fail_cf: AtomicBool::new(false), slow: AtomicBool::new(false), began: Semaphore::new(0), release: Semaphore::new(0) })
+    }
+}
+
+#[async_trait]
+impl HttpTransport for Transport {
+    async fn post_json(&self, url: &str, _headers: &[(String, String)], _body: &Value) -> Result<HttpResponse, TransportError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.began.add_permits(1);
+        if self.slow.load(Ordering::SeqCst) { self.release.acquire().await.unwrap().forget(); }
+        let is_cf = url.ends_with("/fingerprints/432");
+        Ok(HttpResponse { status: if is_cf && self.fail_cf.load(Ordering::SeqCst) { 503 } else { 200 }, headers: Vec::new(),
+            body: serde_json::to_vec(&if is_cf { json!({"data":{"exactMatches":[]}}) } else { json!({}) }).unwrap() })
+    }
+    async fn get(&self, _url: &str, _headers: &[(String, String)], _cap: u64) -> Result<HttpResponse, TransportError> {
+        Err(TransportError::Network("unexpected detail or dependency request".into()))
+    }
+}
+
+async fn fixture() -> (String, Arc<Application>, tempfile::TempDir, Arc<Transport>, ModsContext) {
+    let (url, app, _store, temp) = crate::api_mods::tests::http_fixture().await;
+    app.config_store().set("fetcher", "curseforge_api_key", crate::config::ConfigValue::String("test-key-not-a-production-secret".into())).await.unwrap();
+    let ctx = load_context(&app, "inst").await.unwrap();
+    let native = &app.mod_operations().native;
+    let old = native.cache(&ctx, true).await.unwrap().unwrap();
+    let mut config = EnrichmentConfig::new(old.directory.path());
+    config.cache_dir = old.directory.path().join("provider-cache");
+    config.assets_dir = old.directory.path().join("assets");
+    config.max_retries = 0;
+    let transport = Transport::new();
+    let enrichment = Arc::new(EnrichmentService::new(config).unwrap().with_transport(transport.clone()).with_api_keys(old.keys.clone()));
+    native.handles.lock().await.insert("inst".into(), Arc::new(Cache { scanner: old.scanner.clone(), enrichment, keys: old.keys.clone(), directory: old.directory.clone() }));
+    (url, app, temp, transport, ctx)
+}
+
+async fn idle(app: &Arc<Application>) {
+    tokio::time::timeout(Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.expect("operation must finish");
+}
+
+async fn info(base: &str) -> Value {
+    reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/information")).header("Cookie", "auth_session=test").send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn real_adapter_checks_each_hash_without_requerying_unchanged_files() {
+    let (base, app, _temp, transport, ctx) = fixture().await;
+    let before = physical_names(&ctx.mods_dir()).unwrap();
+    assert_eq!(info(&base).await["mods"], json!([]));
+    assert_eq!(transport.requests.load(Ordering::SeqCst), 0, "listing cannot perform metadata network I/O");
+    app.request_mod_operation("inst", Kind::Sync, "test").await.unwrap();
+    idle(&app).await;
+    let ops = app.mod_operations();
+    assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().status, Status::Succeeded);
+    assert_eq!(transport.requests.load(Ordering::SeqCst), 6, "three physical files, both providers each");
+    let body = info(&base).await;
+    assert_eq!(body["counts"]["synced"], 3);
+    assert_eq!(body["counts"]["pending"], 0);
+    assert!(body["diagnostic"].is_null());
+    assert!(body["mods"].as_array().unwrap().iter().all(|row| row["diagnosis"].is_null()));
+    let rows = ops.native.records(&ctx).await.unwrap();
+    assert!(rows.iter().all(|row| row.metadata.server_dependencies.is_none()));
+    assert_eq!(physical_names(&ctx.mods_dir()).unwrap(), before, "sync must not toggle mods");
+    app.request_mod_operation("inst", Kind::Sync, "test").await.unwrap();
+    idle(&app).await;
+    assert_eq!(transport.requests.load(Ordering::SeqCst), 6);
+    assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().hashed, 3);
+    let row = rows.iter().find(|row| row.file == "plain.jar").unwrap();
+    let path = ctx.mods_dir().join(&row.file);
+    let mut changed = std::fs::read(&path).unwrap();
+    changed.extend_from_slice(b"changed archive comment");
+    std::fs::write(path, changed).unwrap();
+    assert_eq!(info(&base).await["counts"]["pending"], 1);
+    assert_eq!(transport.requests.load(Ordering::SeqCst), 6);
+    app.request_mod_operation("inst", Kind::Sync, "test").await.unwrap();
+    idle(&app).await;
+    assert_eq!(transport.requests.load(Ordering::SeqCst), 8, "only the changed hash needs both provider lookups");
+    assert_eq!(info(&base).await["counts"]["pending"], 0);
+}
+
+#[tokio::test]
+async fn provider_failure_remains_pending_and_stops_dependent_diagnosis() {
+    let (base, app, _temp, transport, ctx) = fixture().await;
+    transport.fail_cf.store(true, Ordering::SeqCst);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap();
+    idle(&app).await;
+    let ops = app.mod_operations();
+    let sync = ops.tasks.current("inst", Kind::Sync).unwrap();
+    assert_eq!(sync.status, Status::Failed);
+    assert_eq!(sync.failed, 3);
+    assert_eq!(ops.tasks.current("inst", Kind::Diagnose).unwrap().status, Status::Failed);
+    assert_eq!(info(&base).await["counts"]["pending"], 3);
+    assert!(!ctx.dir.join(".mcs/mod-diagnostics/latest.json").exists());
+    transport.fail_cf.store(false, Ordering::SeqCst);
+    app.request_mod_operation("inst", Kind::Sync, "retry").await.unwrap();
+    idle(&app).await;
+    assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().status, Status::Succeeded);
+    assert_eq!(info(&base).await["counts"]["pending"], 0);
+}
+
+// Gate the actual Native.save_task spawn_blocking closure, not its async
+// caller. This models an unabortable filesystem write without timing sleeps.
+pub(super) struct ProgressWriteGate {
+    armed: AtomicBool,
+    began: Semaphore,
+    released: std::sync::Mutex<bool>,
+    release: std::sync::Condvar,
+    pub(super) writes: std::sync::Mutex<Vec<(String, Status)>>,
+}
+impl ProgressWriteGate {
+    pub(super) fn before_write(&self, view: &View) {
+        if view.active() && view.phase == "syncing" && view.completed > 0 && self.armed.swap(false, Ordering::SeqCst) {
+            self.began.add_permits(1);
+            let mut released = self.released.lock().unwrap();
+            while !*released { released = self.release.wait(released).unwrap(); }
+        }
+    }
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.release.notify_all();
+    }
+}
+
+#[tokio::test]
+async fn cancellation_drains_native_blocking_progress_before_terminal_and_lease_release() {
+    let (_base, app, _temp, _transport, ctx) = fixture().await;
+    let ops = app.mod_operations();
+    let gate = Arc::new(ProgressWriteGate {
+        armed: AtomicBool::new(true), began: Semaphore::new(0),
+        released: std::sync::Mutex::new(false), release: std::sync::Condvar::new(),
+        writes: std::sync::Mutex::new(Vec::new()),
+    });
+    // Ensure even a failed assertion releases the runtime's blocking worker.
+    struct Release(Arc<ProgressWriteGate>);
+    impl Drop for Release { fn drop(&mut self) { self.0.release(); } }
+    let _release = Release(gate.clone());
+    *ops.native.progress_write_gate.lock().unwrap() = Some(gate.clone());
+    let task = app.request_mod_operation("inst", Kind::Sync, "drain-test").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), gate.began.acquire()).await.unwrap().unwrap().forget();
+    ops.tasks.cancel("inst", &task.id).unwrap();
+    // The old abort path returned and wrote terminal state while this exact
+    // progress write was still paused. Await terminal to distinguish the paths.
+    assert!(tokio::time::timeout(Duration::from_millis(50), ops.tasks.wait_idle()).await.is_err(),
+        "accepted cancel must wait for the already-started blocking write");
+    let current = ops.tasks.current("inst", Kind::Sync).unwrap();
+    assert!(current.active());
+    assert!(current.cancel_requested);
+    assert!(current.finished_ms.is_none());
+    assert!(ops.tasks.busy("inst"), "write lease must stay held while progress IO drains");
+    assert_eq!(app.request_mod_operation("inst", Kind::Sync, "retry-too-early").await.unwrap().id, task.id);
+    let pinned = app.pin_mod_write_instance("inst").await.unwrap();
+    assert!(app.mod_metadata_write("inst", &pinned, |_| async { Ok(()) }).await.is_err(),
+        "clear/mutation admission must remain blocked until journal IO finishes");
+    gate.release();
+    idle(&app).await;
+    assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().status, Status::Cancelled);
+    assert!(!ops.tasks.busy("inst"));
+    let path = ctx.dir.join(".mcs/mod-operations/latest-sync.json");
+    let saved: View = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.id, task.id);
+    assert_eq!(saved.status, Status::Cancelled);
+    let writes = gate.writes.lock().unwrap().clone();
+    let terminal = writes.iter().position(|(id, status)| id == &task.id && *status == Status::Cancelled).unwrap();
+    assert!(writes[terminal..].iter().all(|(_, status)| !status.active()), "no late progress may overwrite terminal");
+    let next = app.request_mod_operation("inst", Kind::Sync, "after-drain").await.unwrap();
+    assert_ne!(next.id, task.id);
+    idle(&app).await;
+    let saved: View = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.id, next.id, "old progress must never overwrite a subsequent operation");
+    assert_eq!(saved.status, Status::Succeeded);
+    let writes = gate.writes.lock().unwrap();
+    let first_next = writes.iter().position(|(id, _)| id == &next.id).unwrap();
+    assert!(writes[first_next..].iter().all(|(id, _)| id == &next.id));
+}
+
+#[tokio::test]
+async fn cancelling_network_work_does_not_publish_a_successful_cache() {
+    let (_base, app, _temp, transport, ctx) = fixture().await;
+    transport.slow.store(true, Ordering::SeqCst);
+    let requested = app.request_mod_operation("inst", Kind::Sync, "test").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), transport.began.acquire()).await.unwrap().unwrap().forget();
+    let ops = app.mod_operations();
+    assert!(app.syncing_mod_info("inst"));
+    ops.tasks.cancel("inst", &requested.id).unwrap();
+    idle(&app).await;
+    assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().status, Status::Cancelled);
+    assert!(!app.syncing_mod_info("inst"));
+    assert!(ops.native.records(&ctx).await.unwrap().is_empty());
+    assert!(!ctx.dir.join(".mcs/mod-metadata/revision.json").exists());
+    assert_eq!(physical_names(&ctx.mods_dir()).unwrap().len(), 3);
+}
+
+fn add_jar(ctx: &ModsContext, name: &str, descriptor: &[u8], icon: Option<&[u8]>) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(ctx.mods_dir().join(name)).unwrap());
+    zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(descriptor).unwrap();
+    if let Some(icon) = icon { zip.start_file("icon.png", zip::write::SimpleFileOptions::default()).unwrap(); zip.write_all(icon).unwrap(); }
+    zip.finish().unwrap();
+}
+async fn post(base: &str, path: &str, value: Value) -> reqwest::Response {
+    reqwest::Client::new().post(format!("{base}/api/instances/inst/mods{path}")).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&value).send().await.unwrap()
+}
+
+#[tokio::test]
+async fn bulk_disable_requires_current_diagnosis_and_records_single_and_batch_logs() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let ops = app.mod_operations();
+    let diagnostic = ops.tasks.current("inst", Kind::Diagnose).unwrap();
+    assert_eq!(diagnostic.status, Status::Succeeded, "{diagnostic:?}");
+    assert_eq!(ops.native.diagnostic(&ctx).await.unwrap().unwrap()["candidates"], json!(["client-extra.jar"]));
+    assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    let preview = preview_body(&base).await;
+    let response = post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+    assert!(ctx.mods_dir().join("client-extra.jar.disabled").exists());
+    assert!(ctx.mods_dir().join("client.jar.client-only-disabled").exists());
+    assert!(ctx.mods_dir().join(BRIDGE_COMPANION).exists());
+    assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none());
+    assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(post(&base, "/client-extra.jar.disabled/enable", json!({"force":false})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(post(&base, "/client-extra.jar.disabled/enable", json!({"force":true})).await.status(), reqwest::StatusCode::OK);
+    assert!(ctx.mods_dir().join("client-extra.jar").exists());
+    let events = app.events("inst", 100).await.unwrap();
+    assert_eq!(events.iter().filter(|event| event.kind == "mod_disable_clients").count(), 1);
+    assert_eq!(events.iter().filter(|event| event.kind == "mod_enable").count(), 1);
+    for event in events.iter().filter(|event| matches!(event.kind.as_str(), "mod_disable_clients" | "mod_enable")) {
+        assert_eq!(event.details["log_kind"], "scan");
+        let text = std::fs::read_to_string(ctx.dir.join(".mcs/scan-logs").join(format!("{}.log", event.log_id.as_ref().unwrap()))).unwrap();
+        assert!(text.contains("操作完成")); assert!(text.contains("client-extra.jar"));
+    }
+}
+
+#[tokio::test]
+async fn changed_files_invalidate_diagnosis_before_any_bulk_mutation() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let preview = preview_body(&base).await;
+    let path = ctx.mods_dir().join("client-extra.jar");
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"changed").unwrap();
+    assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert!(path.exists()); assert!(!ctx.mods_dir().join("client-extra.jar.disabled").exists());
+}
+
+#[tokio::test]
+async fn metadata_icons_are_instance_scoped_and_authenticated() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    let png = b"\x89PNG\r\n\x1a\nfixture-icon";
+    add_jar(&ctx, "iconic.jar", br#"{"schemaVersion":1,"id":"iconic","version":"1","icon":"icon.png"}"#, Some(png));
+    app.request_mod_operation("inst", Kind::Sync, "test").await.unwrap(); idle(&app).await;
+    let body = info(&base).await;
+    let url = body["mods"].as_array().unwrap().iter().find(|row| row["file"] == "iconic.jar").unwrap()["icon_url"].as_str().unwrap();
+    assert!(url.starts_with("/api/instances/inst/mod-assets/"));
+    let client = reqwest::Client::new();
+    assert_eq!(client.get(format!("{base}{url}")).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+    let response = client.get(format!("{base}{url}")).header("Cookie", "auth_session=test").send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert!(response.headers()["cache-control"].to_str().unwrap().starts_with("private"));
+    assert_eq!(response.bytes().await.unwrap().as_ref(), png);
+}
+
+#[test]
+fn clear_serializes_get_cache_initialization_until_cleanup_finishes() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+        .max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (_base, app, _temp, _transport, ctx) = fixture().await;
+        let ops = app.mod_operations();
+        let old = ops.native.cache(&ctx, false).await.unwrap().unwrap();
+        // Occupy the only blocking worker, pausing clear after eviction but
+        // before its filesystem removal. GET initialization must wait too.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, began) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        began.await.unwrap();
+        let clear_ops = ops.clone();
+        let clear_ctx = ctx.clone();
+        let clear = tokio::spawn(async move { clear_ops.native.clear(&clear_ctx).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if ops.native.handles.try_lock().is_err() { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("clear must retain the cache lock while cleanup is queued");
+        assert!(tokio::time::timeout(Duration::from_millis(30), ops.native.cache(&ctx, false)).await.is_err());
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        clear.await.unwrap().unwrap();
+        assert!(ops.native.cache(&ctx, false).await.unwrap().is_none());
+        let fresh = ops.native.cache(&ctx, true).await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        assert!(ctx.dir.join(".mcs/mod-metadata/index.sqlite3").is_file());
+        assert!(fresh.scanner.list_files(&ctx.id).await.unwrap().is_empty());
+    });
+}
+
+#[tokio::test]
+async fn information_rejects_same_size_in_place_changes_with_restored_mtime() {
+    use std::io::{Seek, SeekFrom, Write};
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap();
+    idle(&app).await;
+    let ops = app.mod_operations();
+    assert!(ops.native.diagnostic(&ctx).await.unwrap().is_some());
+    let path = ctx.mods_dir().join("plain.jar");
+    let before = std::fs::metadata(&path).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"different").unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap())).unwrap();
+    file.sync_all().unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(before.ino(), after.ino());
+        assert_ne!((before.ctime(), before.ctime_nsec()), (after.ctime(), after.ctime_nsec()));
+    }
+    assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none());
+    let body = info(&base).await;
+    assert_eq!(body["counts"]["pending"], 1);
+    assert!(!body["mods"].as_array().unwrap().iter().any(|row| row["file"] == "plain.jar"));
+}
+
+async fn preview_response(base: &str) -> reqwest::Response {
+    reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/disable-clients/preview")).header("Cookie", "auth_session=test").send().await.unwrap()
+}
+async fn preview_body(base: &str) -> Value {
+    let response = preview_response(base).await;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn preview_is_read_only_and_report_inventory_and_plan_changes_expire_confirmation() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    assert_eq!(preview_response(&base).await.status(), reqwest::StatusCode::CONFLICT);
+    assert!(!ctx.dir.join(".mcs/mod-diagnostics").exists());
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let before = physical_names(&ctx.mods_dir()).unwrap();
+    let report_path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
+    let bytes = std::fs::read(&report_path).unwrap();
+    let events = app.events("inst", 100).await.unwrap().len();
+    app.mod_operations().native.handles.lock().await.remove("inst");
+    let first = preview_body(&base).await;
+    assert!(app.mod_operations().native.handles.lock().await.is_empty(), "cold preview must not open/recover the SQLite scanner");
+    assert_eq!(first, preview_body(&base).await);
+    assert_eq!(std::fs::read(&report_path).unwrap(), bytes);
+    assert_eq!(app.events("inst", 100).await.unwrap().len(), events);
+    assert_eq!(physical_names(&ctx.mods_dir()).unwrap(), before);
+    assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    let mut report: Value = serde_json::from_slice(&bytes).unwrap();
+    report["operation_id"] = json!("different-report");
+    std::fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":first["confirmation_token"]})).await.status(), reqwest::StatusCode::CONFLICT);
+    let second = preview_body(&base).await;
+    report["disable_graph"][0]["dependencies"] = json!([{ "dependency":"clientextra", "providers":["client-extra.jar"] }]);
+    std::fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":second["confirmation_token"]})).await.status(), reqwest::StatusCode::CONFLICT);
+    std::fs::write(&report_path, &bytes).unwrap();
+    // Entire inventory, including disabled non-candidates, is bound.
+    add_jar(&ctx, "unrelated.jar.disabled", br#"{"schemaVersion":1,"id":"other","version":"1"}"#, None);
+    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":first["confirmation_token"]})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert!(ctx.mods_dir().join("client-extra.jar").exists());
+}
+
+#[tokio::test]
+async fn bulk_cascades_mandatory_recursively_but_not_optional_or_alternative_providers() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    // Client-only descriptor is not server loadable, so existing required_by
+    // policy does not retain it. Every server root must instead be previewed.
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client","provides":["shared"]}"#, None);
+    add_jar(&ctx, "dependent.jar", br#"{"schemaVersion":1,"id":"dependent","version":"1","depends":{"clientextra":"*"}}"#, None);
+    add_jar(&ctx, "recursive.jar", br#"{"schemaVersion":1,"id":"recursive","version":"1","depends":{"dependent":"*"}}"#, None);
+    add_jar(&ctx, "optional.jar", br#"{"schemaVersion":1,"id":"optional","version":"1","recommends":{"clientextra":"*"}}"#, None);
+    add_jar(&ctx, "alternate.jar", br#"{"schemaVersion":1,"id":"alternate","version":"1","provides":["shared"]}"#, None);
+    add_jar(&ctx, "survivor.jar", br#"{"schemaVersion":1,"id":"survivor","version":"1","depends":{"shared":"*"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let preview = preview_body(&base).await;
+    assert_eq!(preview["candidate_count"], 1); assert_eq!(preview["cascade_count"], 2);
+    let files: Vec<_> = preview["files"].as_array().unwrap().iter().map(|r| r["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["client-extra.jar", "dependent.jar", "recursive.jar"]);
+    assert_eq!(preview["files"][1]["causes"], json!([{"file":"client-extra.jar","dependency":"clientextra"}]));
+    let response = post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+    for file in files { assert!(ctx.mods_dir().join(format!("{file}.disabled")).exists()); }
+    for file in ["optional.jar", "alternate.jar", "survivor.jar", BRIDGE_COMPANION] { assert!(ctx.mods_dir().join(file).exists()); }
+    let events = app.events("inst", 100).await.unwrap();
+    let event = events.iter().find(|e| e.kind == "mod_disable_clients").unwrap();
+    assert_eq!(event.details["actual_cascade_count"], 2);
+    assert_eq!(event.details["plan"]["cascade_count"], 2);
+}
+
+#[tokio::test]
+async fn bridge_in_reverse_dependency_chain_refuses_entire_batch() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    add_jar(&ctx, BRIDGE_COMPANION, br#"{"schemaVersion":1,"id":"mcsbridge","version":"1","depends":{"clientextra":"*"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let response = preview_response(&base).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":"anything"})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert!(ctx.mods_dir().join("client-extra.jar").exists()); assert!(ctx.mods_dir().join(BRIDGE_COMPANION).exists());
+}
+
+#[tokio::test]
+async fn selected_java_probe_diagnoses_environment_versions_without_game() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    let java = app.get("inst").await.unwrap().metadata.launch_spec.java_path;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&java, "#!/bin/sh\n[ \"$1\" = '-Xmx64M' ] && [ \"$2\" = '-version' ] || exit 97\necho 'openjdk version \"21.0.6\"' >&2\n").unwrap();
+    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o700)).unwrap();
+    add_jar(&ctx, "environment.jar", br#"{"schemaVersion":1,"id":"environment","version":"1","depends":{"java":">=17","minecraft":">=1.20","fabricloader":">=0.15"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let body = info(&base).await;
+    let row = body["mods"].as_array().unwrap().iter().find(|r| r["file"] == "environment.jar").unwrap();
+    let java_dep = row["dependencies"].as_array().unwrap().iter().find(|d| d["mod_id"] == "java").unwrap();
+    assert_eq!(java_dep["status"], "satisfied"); assert_eq!(java_dep["provider_version"], "21.0.6");
+    std::fs::write(&java, "#!/bin/sh\nexit 1\n").unwrap();
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let body = info(&base).await;
+    let row = body["mods"].as_array().unwrap().iter().find(|r| r["file"] == "environment.jar").unwrap();
+    assert_eq!(row["dependencies"].as_array().unwrap().iter().find(|d| d["mod_id"] == "java").unwrap()["status"], "unknown");
+}
+
+#[tokio::test]
+async fn reverse_dependency_cycle_terminates_and_is_deterministic() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    add_jar(&ctx, "cycle-a.jar", br#"{"schemaVersion":1,"id":"cyclea","version":"1","depends":{"clientextra":"*","cycleb":"*"}}"#, None);
+    add_jar(&ctx, "cycle-b.jar", br#"{"schemaVersion":1,"id":"cycleb","version":"1","depends":{"cyclea":"*"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let preview = preview_body(&base).await;
+    assert_eq!(preview["cascade_count"], 2); assert_eq!(preview, preview_body(&base).await);
+    let response = post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    for file in ["client-extra.jar", "cycle-a.jar", "cycle-b.jar"] { assert!(ctx.mods_dir().join(format!("{file}.disabled")).exists()); }
+}
+
+#[tokio::test]
+async fn unknown_provider_version_refuses_preview_and_generation_change_expires_token() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"unparseable","environment":"client"}"#, None);
+    add_jar(&ctx, "consumer.jar", br#"{"schemaVersion":1,"id":"consumer","version":"1","depends":{"clientextra":">=1"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let response = preview_response(&base).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = response.json().await.unwrap();
+    assert!(body["message"].as_str().unwrap().contains("不确定"), "{body}");
+    assert!(ctx.mods_dir().join("client-extra.jar").exists());
+    std::fs::remove_file(ctx.mods_dir().join("consumer.jar")).unwrap();
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let preview = preview_body(&base).await;
+    let path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
+    let mut report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    report["instance_generation"]["inode"] = json!(0);
+    std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert!(ctx.mods_dir().join("client-extra.jar").exists());
+}
+
+#[test]
+fn environment_providers_do_not_invent_foreign_loader_or_unknown_java() {
+    let versions = InstanceVersions { mc_version:"1.20.1", loader:Some(ModLoaderType::Fabric), loader_version:Some("0.16.10"), java_version:Some("21.0.6") };
+    for (id, range) in [("java", ">=17"), ("minecraft", ">=1.20"), ("fabricloader", ">=0.15")] {
+        assert!(resolve_builtin(id, id, Some(range), &versions).unwrap().satisfied);
+    }
+    assert_eq!(resolve_builtin("java", "java", Some(">=22"), &versions).unwrap().status, "version_mismatch");
+    assert_eq!(resolve_builtin("forge", "forge", Some("*"), &versions).unwrap().status, "missing");
+    let unknown = InstanceVersions { java_version:None, loader_version:None, ..versions };
+    assert_eq!(resolve_builtin("java", "java", Some("*"), &unknown).unwrap().status, "unknown");
+    assert_eq!(resolve_builtin("fabricloader", "fabricloader", Some(">=0.15"), &unknown).unwrap().status, "unknown");
+}
+
+async fn single_mutation(base: &str, file: &str, action: &str, force: bool) -> reqwest::Response {
+    let mut url = reqwest::Url::parse(base).unwrap();
+    {
+        let mut segments = url.path_segments_mut().unwrap();
+        segments.extend(["api", "instances", "inst", "mods", file]);
+        if action != "delete" { segments.push(action); }
+    }
+    let client = reqwest::Client::new();
+    let request = if action == "delete" { client.delete(url) } else { client.post(url).json(&json!({"force":force})) };
+    request.header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap()
+}
+
+#[tokio::test]
+async fn single_mutations_round_trip_index_state_and_invalidate_diagnosis() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let before = app.mod_operations().native.records(&ctx).await.unwrap().into_iter().find(|r| r.file == "plain.jar").unwrap();
+    assert!(app.mod_operations().native.diagnostic(&ctx).await.unwrap().is_some());
+    assert_eq!(single_mutation(&base, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::OK);
+    assert!(!ctx.mods_dir().join("plain.jar").exists());
+    assert!(ctx.mods_dir().join("plain.jar.disabled").exists());
+    assert!(app.mod_operations().native.diagnostic(&ctx).await.unwrap().is_none());
+    let state = load_state(&ctx.dir);
+    let record = state.get("plain.jar.disabled").unwrap();
+    assert_eq!(record.by, "user"); assert_eq!(record.reason, "user");
+    assert!(record.detail.is_some()); assert!(record.at_ms.is_some());
+    let disabled = app.mod_operations().native.records(&ctx).await.unwrap().into_iter().find(|r| r.file == "plain.jar.disabled").unwrap();
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.hashes.sha512, before.hashes.sha512);
+    assert_eq!(disabled.metadata, before.metadata);
+    assert_eq!(serde_json::to_value(&disabled.enrichment).unwrap(), serde_json::to_value(&before.enrichment).unwrap());
+    assert_eq!(single_mutation(&base, "plain.jar.disabled", "enable", false).await.status(), reqwest::StatusCode::OK);
+    assert!(ctx.mods_dir().join("plain.jar").exists());
+    assert!(!load_state(&ctx.dir).contains_key("plain.jar.disabled"));
+    let enabled = app.mod_operations().native.records(&ctx).await.unwrap().into_iter().find(|r| r.file == "plain.jar").unwrap();
+    assert!(enabled.enabled); assert_eq!(enabled.hashes.sha512, before.hashes.sha512);
+    assert_eq!(single_mutation(&base, "plain.jar", "delete", false).await.status(), reqwest::StatusCode::OK);
+    assert!(!ctx.mods_dir().join("plain.jar").exists());
+}
+
+#[tokio::test]
+async fn incompatible_diagnosis_requires_explicit_force_on_current_handler() {
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "newmod.jar.disabled", br#"{"schemaVersion":1,"id":"newmod","version":"1","depends":{"minecraft":">=99.0"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
+    let response = single_mutation(&base, "newmod.jar.disabled", "enable", false).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"], "force_required");
+    assert!(ctx.mods_dir().join("newmod.jar.disabled").exists());
+    assert_eq!(single_mutation(&base, "newmod.jar.disabled", "enable", true).await.status(), reqwest::StatusCode::OK);
+    assert!(ctx.mods_dir().join("newmod.jar").exists());
+}
+
+#[tokio::test]
+async fn every_single_write_obeys_lifecycle_and_recovery_gate() {
+    let (base, app, store, _temp) = crate::api_mods::tests::http_fixture().await;
+    let ctx = load_context(&app, "inst").await.unwrap();
+    for (state, recovery) in [(InstanceState::Starting, false), (InstanceState::Running, false), (InstanceState::Stopping, false), (InstanceState::Crashed, true)] {
+        let mut stored = store.get_instance("inst").await.unwrap();
+        stored.metadata.state = state; stored.recovery_required = recovery;
+        store.save_instance(stored).await.unwrap();
+        for action in ["enable", "disable", "delete"] {
+            let response = single_mutation(&base, "plain.jar", action, true).await;
+            assert_eq!(response.status(), reqwest::StatusCode::CONFLICT, "{state:?} {action}");
+            assert_eq!(response.json::<Value>().await.unwrap()["error"], "state_conflict");
+        }
+        assert!(ctx.mods_dir().join("plain.jar").exists());
+    }
+    for state in [InstanceState::Stopped, InstanceState::Crashed] {
+        let mut stored = store.get_instance("inst").await.unwrap();
+        stored.metadata.state = state; stored.metadata.pid = None; stored.recovery_required = false;
+        store.save_instance(stored).await.unwrap();
+        assert_eq!(single_mutation(&base, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::OK);
+        assert_eq!(single_mutation(&base, "plain.jar.disabled", "enable", false).await.status(), reqwest::StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn current_mutations_protect_bridge_paths_symlinks_and_existing_targets() {
+    let (base, app, _store, _temp) = crate::api_mods::tests::http_fixture().await;
+    let ctx = load_context(&app, "inst").await.unwrap();
+    let bridge_bytes = std::fs::read(ctx.mods_dir().join(BRIDGE_COMPANION)).unwrap();
+    for action in ["enable", "disable", "delete"] {
+        let response = single_mutation(&base, BRIDGE_COMPANION, action, true).await;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"], "bridge_protected");
+        for file in ["../outside.jar", "sub/evil.jar", "/abs.jar", "a.txt"] {
+            assert!(single_mutation(&base, file, action, true).await.status().is_client_error(), "{file} {action}");
+        }
+    }
+    assert_eq!(std::fs::read(ctx.mods_dir().join(BRIDGE_COMPANION)).unwrap(), bridge_bytes);
+    let original = std::fs::read(ctx.mods_dir().join("plain.jar")).unwrap();
+    std::fs::write(ctx.mods_dir().join("plain.jar.disabled"), b"existing target").unwrap();
+    assert_eq!(single_mutation(&base, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(ctx.mods_dir().join("plain.jar.disabled")).unwrap(), b"existing target");
+    assert_eq!(std::fs::read(ctx.mods_dir().join("plain.jar")).unwrap(), original);
+    #[cfg(unix)] {
+        let outside = ctx.dir.join("outside.jar"); std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, ctx.mods_dir().join("evil.jar")).unwrap();
+        for action in ["enable", "disable", "delete"] {
+            assert!(single_mutation(&base, "evil.jar", action, true).await.status().is_client_error());
+        }
+        assert_eq!(std::fs::read(outside).unwrap(), b"outside");
+        assert!(std::fs::symlink_metadata(ctx.mods_dir().join("evil.jar")).unwrap().file_type().is_symlink());
+    }
+}

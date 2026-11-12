@@ -91,23 +91,50 @@ async fn get_bridge(
     Ok(Json(state.app.bridge_status(&id).await.map_err(from_app_error)?))
 }
 
+#[derive(serde::Deserialize, Default)]
+struct PostBridgeBody {
+    #[serde(default)]
+    artifact_id: Option<String>,
+}
+
 async fn post_bridge(
     State(state): State<Arc<BridgeState>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<BridgeInstallReceipt>, ApiError> {
-    match state.app.install_bridge(&id).await {
+    let parsed: PostBridgeBody = if body.is_empty() {
+        PostBridgeBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| ApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_request",
+            message: "Invalid JSON body".into(),
+        })?
+    };
+    let artifact_id = parsed
+        .artifact_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let install_result = match artifact_id {
+        Some(chosen) => state.app.install_bridge_artifact(&id, chosen).await,
+        None => state.app.install_bridge(&id).await,
+    };
+    match install_result {
         Ok(receipt) => Ok(Json(receipt)),
         // An incompatible instance is reported with the status view's reason
         // rather than the opaque install error. Other failures keep their own
         // status (409/404/503) and are never rewritten as a 422.
         Err(error @ AppError::Invalid(_)) => {
-            if let Ok(view) = state.app.bridge_status(&id).await {
-                if !view.compatible {
-                    return Err(ApiError {
-                        status: StatusCode::UNPROCESSABLE_ENTITY,
-                        code: "incompatible_bridge",
-                        message: view.reason.unwrap_or_else(|| error.to_string()),
-                    });
+            if artifact_id.is_none() {
+                if let Ok(view) = state.app.bridge_status(&id).await {
+                    if !view.compatible {
+                        return Err(ApiError {
+                            status: StatusCode::UNPROCESSABLE_ENTITY,
+                            code: "incompatible_bridge",
+                            message: view.reason.unwrap_or_else(|| error.to_string()),
+                        });
+                    }
                 }
             }
             Err(from_app_error(error))

@@ -9,8 +9,8 @@ import {
   Loader2,
   RefreshCw,
   ScrollText,
-  X,
 } from 'lucide-react';
+import { WorkspaceDialog } from './WorkspaceDialog';
 
 /** One run-log entry from `GET /api/instances/:id/logs`. */
 export interface LogRun {
@@ -34,7 +34,7 @@ interface LogsPanelProps {
 /** Formats a millisecond timestamp as `YYYY-MM-DD HH:mm:ss`; passes through if invalid. */
 function formatStartTime(ms: number): string {
   const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return String(ms);
+  if (Number.isNaN(date.getTime())) return '时间未知';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
     date.getHours(),
@@ -74,12 +74,12 @@ function normalizeRun(raw: unknown): LogRun | null {
   const record = raw as Record<string, unknown>;
   const id = typeof record.id === 'string' ? record.id : record.id != null ? String(record.id) : '';
   if (!id) return null;
-  const started = typeof record.started_at_ms === 'number' ? record.started_at_ms : Number(record.started_at_ms);
-  const size = typeof record.size_bytes === 'number' ? record.size_bytes : Number(record.size_bytes);
+  const started = record.started_at_ms == null || record.started_at_ms === '' ? NaN : Number(record.started_at_ms);
+  const size = record.size_bytes == null || record.size_bytes === '' ? NaN : Number(record.size_bytes);
   return {
     id,
-    started_at_ms: Number.isFinite(started) ? started : 0,
-    size_bytes: Number.isFinite(size) ? size : 0,
+    started_at_ms: Number.isFinite(started) ? started : NaN,
+    size_bytes: Number.isFinite(size) ? size : NaN,
     current: record.current === true,
   };
 }
@@ -108,7 +108,6 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   const [viewNonce, setViewNonce] = useState(0);
 
   const viewerEndRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
 
   const refreshList = useCallback(() => setListNonce((n) => n + 1), []);
   const refreshView = useCallback(() => setViewNonce((n) => n + 1), []);
@@ -144,9 +143,8 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
         }
         const data = await res.json().catch(() => null);
         if (cancelled) return;
-        const rows = Array.isArray((data as { logs?: unknown })?.logs)
-          ? ((data as { logs: unknown[] }).logs)
-          : [];
+        const rows = (data as { logs?: unknown })?.logs;
+        if (!Array.isArray(rows)) throw new Error('日志列表格式无法识别，请重试');
         setRuns(rows.map(normalizeRun).filter((run): run is LogRun => run !== null));
         const ret = (data as { retention?: unknown })?.retention;
         setRetention(typeof ret === 'number' && Number.isFinite(ret) ? ret : null);
@@ -208,7 +206,8 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
         const data = await res.json().catch(() => null);
         if (cancelled) return;
         const rawLines = (data as { lines?: unknown })?.lines;
-        setLines(Array.isArray(rawLines) ? rawLines.map((line) => String(line)) : []);
+        if (!Array.isArray(rawLines)) throw new Error('日志内容格式无法识别，请重试');
+        setLines(rawLines.map((line) => String(line)));
         setTruncated((data as { truncated?: unknown })?.truncated === true);
       } catch (err) {
         if (cancelled) return;
@@ -228,41 +227,17 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
     viewerEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [lines, viewNonce]);
 
-  // Modal behaviour: focus the dialog on open, close on Escape, lock background
-  // scrolling so it cannot bleed through, and restore focus to the opener on
-  // close. Keyed on open/closed only, so switching runs keeps focus inside.
   const viewerOpen = selectedId !== null;
-  useEffect(() => {
-    if (!viewerOpen) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    dialogRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeViewer();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = previousOverflow;
-      if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
-        previouslyFocused.focus();
-      }
-    };
-  }, [viewerOpen, closeViewer]);
 
   const selectedRun = runs?.find((run) => run.id === selectedId) ?? null;
 
   return (
     <div className="flex flex-col gap-4" data-testid="logs-panel">
-      <div className="mc-panel p-4 sm:p-5">
+      <div className="mc-panel-sub p-4 sm:p-5">
         <div className="flex items-center justify-between gap-2 flex-wrap mb-4">
           <div className="flex items-center gap-2">
             <ScrollText size={16} className="text-[#8fdf76]" />
-            <h2 className="font-pixel text-sm text-[#e5c158]">日志</h2>
+            <h3 className="font-pixel text-xs text-[#e5c158]">运行日志</h3>
             {runs && (
               <span className="text-[9px] font-pixel bg-[#121411] text-[#717d6b] px-1.5 py-0.5 border border-black">
                 {runs.length} 次运行
@@ -351,27 +326,12 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
 
       {/* Modal log viewer */}
       {viewerOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-0 sm:p-4"
-          onClick={closeViewer}
-        >
-          <div
-            ref={dialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="log-viewer-title"
-            tabIndex={-1}
-            data-testid="log-viewer"
-            onClick={(event) => event.stopPropagation()}
-            className="mc-panel flex h-[100dvh] max-h-[100dvh] w-full max-w-[min(96vw,1500px)] flex-col border-4 border-black bg-[#242823] text-[#e8ece1] shadow-2xl outline-none sm:h-auto sm:max-h-[calc(100dvh-2rem)]"
-          >
+        <WorkspaceDialog title="运行日志" wide onClose={closeViewer}>
+          <div data-testid="log-viewer" className="flex h-[70dvh] min-h-0 flex-col border-2 border-black bg-[#242823]">
             <div className="bg-[#1b1e19] px-3 py-2 border-b-2 border-black flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <FileClock size={14} className="text-[#55ff55] shrink-0" />
                 <div className="min-w-0">
-                  <h2 id="log-viewer-title" className="font-pixel text-[11px] text-[#f0f3eb]">
-                    运行日志
-                  </h2>
                   <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-code text-[#8e9988] mt-0.5">
                     {selectedRun ? (
                       <>
@@ -407,20 +367,12 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                   {viewLoading ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
                   刷新
                 </button>
-                <button
-                  type="button"
-                  onClick={closeViewer}
-                  aria-label="关闭日志"
-                  className="p-1.5 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors"
-                >
-                  <X size={15} />
-                </button>
               </div>
             </div>
 
             {truncated && (
               <div className="shrink-0 px-3 py-1.5 bg-[#2a2410] border-b-2 border-black text-[10px] font-mono-code text-[#e5c158]">
-                （日志已截断，仅显示末尾）
+                日志已截断，仅显示末尾内容
               </div>
             )}
 
@@ -453,7 +405,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
               </div>
             )}
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
     </div>
   );

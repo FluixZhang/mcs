@@ -41,6 +41,14 @@ pub struct PaperServerMeta {
     pub size_bytes: u64,
 }
 
+/// Project identity returned by the CurseForge mods API (not inferred from a filename).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurseForgeProjectMeta {
+    pub id: u64,
+    pub slug: String,
+    pub name: String,
+}
+
 /// CurseForge 文件元数据
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurseForgeFileMeta {
@@ -60,6 +68,34 @@ pub struct CurseForgeFileMeta {
     pub download_count: u64,
     #[serde(default)]
     pub release_type: u32,
+}
+
+/// Bounded acquisition progress messages, forwarded to the owning task journal.
+pub type AcquisitionProgress = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ArtifactDownloadOptions {
+    pub max_bytes: u64,
+    pub cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub log: Option<AcquisitionProgress>,
+}
+impl Default for ArtifactDownloadOptions {
+    fn default() -> Self { Self { max_bytes: u64::MAX, cancelled: None, log: None } }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ModrinthFileIdentity {
+    pub project_id: String,
+    pub version_id: String,
+    pub sha1: String,
+    pub size: u64,
+    #[serde(default)]
+    pub environment: Option<String>,
+}
+#[derive(Debug, Clone)]
+pub struct FetchedModrinthFile {
+    pub bytes: Vec<u8>,
+    pub identity: ModrinthFileIdentity,
 }
 
 /// Fetcher 模块统一错误定义

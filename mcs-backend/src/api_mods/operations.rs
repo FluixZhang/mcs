@@ -1,0 +1,515 @@
+//! Production adapter for the explicit sync -> diagnose workflow.
+use super::*;
+pub(super) mod mutations;
+use crate::mod_operations::{self, Backend, Context, Kind, Status, View};
+use crate::mod_operations::storage::Directory;
+use crate::mod_scanner::{EnrichmentInput, EnrichmentOutput, ModEnrichment};
+use crate::mod_enrichment::{ApiKeyProvider, EnvApiKeyProvider};
+use serde_json::Value;
+use std::sync::{Weak, RwLock};
+use tokio::sync::Mutex;
+
+const TASK_CAP: usize = 128 * 1024;
+const REPORT_CAP: usize = 16 * 1024 * 1024;
+
+pub(crate) struct Operations {
+    pub tasks: Arc<mod_operations::Service>,
+    pub(super) native: Arc<Native>,
+}
+
+impl Operations {
+    pub fn new(app: Weak<Application>) -> Arc<Self> {
+        let native = Arc::new(Native {
+            app, handles: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            progress_write_gate: std::sync::Mutex::new(None),
+        });
+        Arc::new(Self { tasks: mod_operations::Service::new(native.clone()), native })
+    }
+    pub(crate) async fn forget_instance(&self, id: &str) {
+        self.tasks.forget(id);
+        self.native.handles.lock().await.remove(id);
+    }
+}
+
+struct Keys(RwLock<Option<String>>);
+impl ApiKeyProvider for Keys {
+    fn curseforge_api_key(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(|error| error.into_inner()).clone().or_else(|| EnvApiKeyProvider.curseforge_api_key())
+    }
+}
+
+pub(super) struct Cache {
+    pub scanner: Arc<ModScanner>,
+    pub enrichment: Arc<EnrichmentService>,
+    keys: Arc<Keys>,
+    directory: Arc<Directory>,
+}
+
+pub(super) struct Native {
+    app: Weak<Application>,
+    handles: Mutex<HashMap<String, Arc<Cache>>>,
+    #[cfg(test)]
+    progress_write_gate: std::sync::Mutex<Option<Arc<tests::ProgressWriteGate>>>,
+}
+
+impl Native {
+    fn app(&self) -> Result<Arc<Application>, String> { self.app.upgrade().ok_or_else(|| "服务正在关闭".into()) }
+
+    pub async fn cache(&self, ctx: &ModsContext, create: bool) -> Result<Option<Arc<Cache>>, String> {
+        let mut handles = self.handles.lock().await;
+        if let Some(cache) = handles.get(&ctx.id) { return Ok(Some(cache.clone())); }
+        let dir = ctx.dir.clone();
+        let id = ctx.id.clone();
+        let prepared = tokio::task::spawn_blocking(move || -> Result<Option<Directory>, String> {
+            let Some(directory) = Directory::instance(&dir, "mod-metadata", create).map_err(|e| e.to_string())? else { return Ok(None); };
+            let owner = directory.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?;
+            if let Some(owner) = owner {
+                if owner["instance_id"] != id || owner["schema"] != 1 { return Err("模组信息来源不匹配，请先清空模组信息".into()); }
+            } else {
+                if !create { return Ok(None); }
+                if directory.path().join("index.sqlite3").exists() { return Err("模组信息来源不明，请先清空模组信息".into()); }
+                directory.write("owner.json", &json!({"instance_id":id,"schema":1}), 4096).map_err(|e| e.to_string())?;
+            }
+            if !create && !directory.path().join("index.sqlite3").exists() { return Ok(None); }
+            for file in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm", "index.sqlite3-journal"] {
+                directory.check_regular_if_present(file).map_err(|e| e.to_string())?;
+            }
+            Ok(Some(directory))
+        }).await.map_err(|e| e.to_string())??;
+        let Some(directory) = prepared else { return Ok(None); };
+        let app = self.app()?;
+        let mut config = ScannerConfig::from_database_path(&app.config().database_path);
+        config.db_path = directory.path().join("index.sqlite3");
+        config.asset_root = directory.path().join("assets");
+        let mut enrich_config = EnrichmentConfig::from_env(directory.path());
+        enrich_config.apply_store(app.config_store().as_ref()).await;
+        enrich_config.assets_dir = config.asset_root.clone();
+        enrich_config.cache_dir = directory.path().join("provider-cache");
+        let keys = Arc::new(Keys(RwLock::new(None)));
+        let enrichment = Arc::new(EnrichmentService::new(enrich_config).map_err(|e| e.to_string())?.with_api_keys(keys.clone()));
+        let scanner = ModScanner::open(config);
+        scanner.recover_interrupted().await.map_err(|e| e.to_string())?;
+        let cache = Arc::new(Cache { scanner, enrichment, keys, directory: Arc::new(directory) });
+        handles.insert(ctx.id.clone(), cache.clone());
+        Ok(Some(cache))
+    }
+
+    pub async fn records(&self, ctx: &ModsContext) -> Result<Vec<CachedFile>, String> {
+        match self.cache(ctx, false).await? {
+            Some(cache) => cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn clear(&self, ctx: &ModsContext) -> Result<(), String> {
+        // Serialize eviction and filesystem cleanup with every cache initializer,
+        // including GETs, so none can reinstall a handle to the removed tree.
+        let mut handles = self.handles.lock().await;
+        handles.remove(&ctx.id);
+        let root = ctx.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            Directory::clear(&root, "mod-metadata")?;
+            Directory::clear(&root, "mod-diagnostics")
+        }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        drop(handles);
+        Ok(())
+    }
+
+    async fn save_task(&self, view: &View) -> Result<(), String> {
+        let app = self.app()?;
+        let root = app.get(&view.instance_id).await.map_err(|e| e.to_string())?.metadata.instance_dir;
+        let view = view.clone();
+        #[cfg(test)]
+        let progress_gate = self.progress_write_gate.lock().unwrap().clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            #[cfg(test)]
+            if let Some(gate) = &progress_gate { gate.before_write(&view); }
+            let dir = Directory::instance(&root, "mod-operations", true).map_err(|e| e.to_string())?.ok_or("操作目录不可用")?;
+            dir.write(&format!("{}.json", view.id), &view, TASK_CAP).map_err(|e| e.to_string())?;
+            let latest = match view.kind { Kind::Sync => "latest-sync.json", Kind::Diagnose => "latest-diagnose.json" };
+            dir.write(latest, &view, TASK_CAP).map_err(|e| e.to_string())?;
+            if !view.active() { dir.prune_operations(50, &format!("{}.json", view.id)).map_err(|e| e.to_string())?; }
+            #[cfg(test)]
+            if let Some(gate) = &progress_gate { gate.writes.lock().unwrap().push((view.id.clone(), view.status)); }
+            Ok(())
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn last_task(&self, ctx: &ModsContext, kind: Kind) -> Result<Option<View>, String> {
+        let root = ctx.dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<View>, String> {
+            let Some(dir) = Directory::instance(&root, "mod-operations", false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let name = match kind { Kind::Sync => "latest-sync.json", Kind::Diagnose => "latest-diagnose.json" };
+            let mut view: Option<View> = dir.read(name, TASK_CAP as u64).map_err(|e| e.to_string())?;
+            // No live slot owns a record loaded through this method after a
+            // restart. Never present an orphaned 'running' record as success.
+            if let Some(task) = view.as_mut().filter(|task| task.active()) {
+                task.status = Status::Interrupted;
+                task.phase = "finished".into();
+                task.error = Some("服务重启，任务已中断；请重新同步".into());
+            }
+            Ok(view)
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn diagnostic(&self, ctx: &ModsContext) -> Result<Option<Value>, String> {
+        let Some(cache) = self.cache(ctx, false).await? else { return Ok(None); };
+        let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?;
+        let root = ctx.dir.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
+            let Some(dir) = Directory::instance(&root, "mod-diagnostics", false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let report: Option<Value> = dir.read("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?;
+            Ok(report.filter(|report| &report["revision"] == revision.as_ref().map(|r| &r["id"]).unwrap_or(&Value::Null)))
+        }).await.map_err(|e| e.to_string())??;
+        // Metadata and report must also still describe the physical directory.
+        if result.is_some() {
+            let empty = cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?.is_empty() && physical_names(&ctx.mods_dir())?.is_empty();
+            if !empty && cache.scanner.stale(&ctx.id, &ctx.mods_dir()).await.map_err(|e| e.to_string())?.stale { return Ok(None); }
+        }
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl Backend for Native {
+    async fn begin(&self, task: &View) -> Result<(), String> {
+        self.save_task(task).await?;
+        let app = self.app()?;
+        let title = match task.kind { Kind::Sync => "同步模组信息", Kind::Diagnose => "模组诊断" };
+        app.begin_scan_log(&task.instance_id, &task.id, &format!("{title}\n")).await.map_err(|e| e.to_string())?;
+        app.record_mod_event(&task.instance_id,
+            match task.kind { Kind::Sync => "mod_sync", Kind::Diagnose => "mod_diagnose" },
+            title, Some(task.id.clone()), json!({"log_kind":"scan","operation_id":task.id,"source":task.source,"depends_on":task.depends_on}))
+            .await.map_err(|e| e.to_string())
+    }
+
+    async fn progress(&self, task: &View, line: &str) -> Result<(), String> {
+        self.app()?.append_scan_log(&task.instance_id, &task.id, &[line.into()]).await.map_err(|e| e.to_string())?;
+        self.save_task(task).await
+    }
+
+    async fn finish(&self, task: &View) -> Result<(), String> {
+        self.save_task(task).await?;
+        let label = match task.status { Status::Succeeded => "操作完成", Status::Cancelled => "操作已取消", _ => "操作失败" };
+        let line = match task.error.as_deref() { Some(error) => format!("{label}：{error}"), None => label.into() };
+        self.app()?.finish_scan_log(&task.instance_id, &task.id, &[line]).await.map_err(|e| e.to_string())
+    }
+
+    async fn sync(&self, context: &Context) -> Result<(), String> {
+        let app = self.app()?;
+        let ctx = load_context(&app, &context.view().instance_id).await.map_err(|_| "无法读取实例状态".to_string())?;
+        let cache = self.cache(&ctx, true).await?.ok_or("模组信息目录不可用")?;
+        let key = app.config_store().get("fetcher", "curseforge_api_key").await.ok().and_then(|v| v.as_str().filter(|v| !v.trim().is_empty()).map(str::to_owned));
+        *cache.keys.0.write().unwrap_or_else(|e| e.into_inner()) = key;
+        let mods = ctx.mods_dir();
+        let total = tokio::task::spawn_blocking(move || physical_names(&mods)).await.map_err(|e| e.to_string())??.len();
+        context.report("开始核对模组文件", |view| { view.phase = "hashing".into(); view.total = total; }).await?;
+        let scanner = cache.scanner.clone()
+            .with_enrichment(Arc::new(TaskEnrichment { native: cache.enrichment.clone(), context: context.clone() }))
+            .with_journal(Arc::new(TaskJournal(context.clone())));
+        if ctx.mods_dir().exists() {
+            scanner.scan_now(ScanRequest { loader: ctx.loader, instance_id: ctx.id.clone(), mods_dir: ctx.mods_dir(), instance_dir: ctx.dir.clone(), mode: ScanMode::Sync, trigger: ScanTrigger::Manual })
+                .await.map_err(|e| e.to_string())?;
+        } else {
+            // Vanilla/empty instances legitimately have no mods directory. Do
+            // not create one, fabricate files or weaken scanner I/O failures.
+            let _publication = context.publication()?;
+            for row in scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())? {
+                scanner.note_delete(&ctx.id, &row.file).await.map_err(|e| e.to_string())?;
+            }
+        }
+        context.checkpoint()?;
+        let files = scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?;
+        let actual = physical_names(&ctx.mods_dir())?;
+        if actual.len() != files.len() || files.iter().any(|row| !actual.contains(&row.file)) {
+            return Err("模组目录在同步期间变化，请重试".into());
+        }
+        let failed = files.iter().filter(|file| file.enrichment.fetch_error.is_some() || file.enrichment.checked_ms.is_none()).count();
+        context.report("模组文件核对完成", |view| { view.completed = total; view.failed = failed; }).await?;
+        if failed != 0 { return Err(format!("{failed} 个模组的信息未能完整同步，请查看逐项日志并重试")); }
+        context.checkpoint()?;
+        let _publication = context.publication()?;
+        cache.directory.write("revision.json", &json!({"id":context.view().id}), 4096).map_err(|e| e.to_string())
+    }
+
+    async fn diagnose(&self, context: &Context) -> Result<(), String> {
+        let app = self.app()?;
+        let ctx = load_context(&app, &context.view().instance_id).await.map_err(|_| "无法读取实例状态".to_string())?;
+        let cache = self.cache(&ctx, false).await?.ok_or("请先同步模组信息")?;
+        let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or("同步快照不存在")?;
+        let rows = cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?;
+        let mut ctx = ctx;
+        // Probe only the instance-selected runtime, never launch the game. A
+        // failed probe remains unknown rather than trusting script contents.
+        use crate::jvm::traits::JvmProbe;
+        let selected = app.get(&ctx.id).await.map_err(|e| e.to_string())?.metadata.launch_spec.java_path;
+        let probe = crate::jvm::probe::SystemProcessProbe::new();
+        ctx.java_version = tokio::select! {
+            biased;
+            _ = context.cancelled() => return Err("诊断已取消".into()),
+            result = probe.probe(&selected) => result.ok().map(|runtime| runtime.full_version),
+        };
+        let mut records = cached_to_records(&ctx, rows, None);
+        let total = records.len();
+        context.report("开始模组诊断", |view| { view.phase = "diagnosing".into(); view.total = total; }).await?;
+        for (index, record) in records.iter_mut().enumerate() {
+            context.checkpoint()?;
+            let path = record.path.clone();
+            let loader = ctx.loader;
+            let expected = record.hashes.sha512.clone();
+            let (metadata, provided) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                if hash_file(&path).map_err(|e| e.to_string())?.sha512 != expected { return Err("模组文件已变化，请重新同步".into()); }
+                let metadata = modmeta::read_mod_metadata_for_loader(&path, loader);
+                let provided = metadata.server_provided.clone().unwrap_or_default();
+                Ok((metadata, provided))
+            }).await.map_err(|e| e.to_string())??;
+            record.metadata = metadata;
+            record.provided = provided;
+            let file = record.file.clone();
+            context.report(&format!("已读取 {file:?}"), |view| { view.current_file = Some(file.clone()); view.completed = index + 1; }).await?;
+        }
+        context.checkpoint()?;
+        let result = build_entries(&ctx, &records, &load_state(&ctx.dir));
+        let candidates: Vec<_> = result.entries.iter().filter(|row| row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge).map(|row| row.file.clone()).collect();
+        context.report(&format!("诊断结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖", candidates.len(), result.counts.missing_deps), |_| {}).await?;
+        for row in &result.entries {
+            if row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge {
+                context.report(&format!("仅客户端：{:?}", row.file), |_| {}).await?;
+            } else if !row.metadata_assessment.required_by.is_empty() {
+                context.report(&format!("依赖保留：{:?}", row.file), |_| {}).await?;
+            }
+            if let Some(issue) = records.iter().find(|record| record.file == row.file).and_then(|record| record.metadata.server_fact_issues.first()) {
+                context.report(&format!("依赖读取未完成 {:?}：{issue}", row.file), |_| {}).await?;
+            }
+        }
+        let hashes: Vec<_> = records.iter().map(|row| json!({"file":row.file,"sha512":row.hashes.sha512})).collect();
+        let expected: Vec<_> = records.iter().map(|row| (row.file.clone(), row.hashes.sha512.clone())).collect();
+        let mods = ctx.mods_dir();
+        tokio::task::spawn_blocking(move || verify_inventory(&mods, &expected)).await.map_err(|e| e.to_string())??;
+        context.checkpoint()?;
+        let graph = mutations::diagnostic_graph(&ctx, &records)?;
+        let report = json!({"schema":1,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"instance_generation":mutations::generation(&ctx)?});
+        let root = ctx.dir.clone();
+        let write_context = context.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            write_context.checkpoint()?;
+            let _publication = write_context.publication()?;
+            Directory::instance(&root, "mod-diagnostics", true).map_err(|e| e.to_string())?.ok_or("诊断目录不可用")?
+                .write("latest.json", &report, REPORT_CAP).map_err(|e| e.to_string())
+        }).await.map_err(|e| e.to_string())?
+    }
+}
+
+fn physical_names(mods: &FsPath) -> Result<Vec<String>, String> {
+    if !mods.exists() { return Ok(Vec::new()); }
+    let _directory = crate::instance::manager::open_directory_nofollow(mods).map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(mods).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+        if split_state(&name).is_some() {
+            if !entry.file_type().map_err(|e| e.to_string())?.is_file() { return Err(format!("模组清单包含非普通文件：{name:?}")); }
+            sanitize_file(&name).map_err(|_| "模组文件名不合法".to_string())?; names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub(super) fn verify_inventory(mods: &FsPath, expected: &[(String, String)]) -> Result<(), String> {
+    let actual = physical_names(mods)?;
+    let mut names: Vec<_> = expected.iter().map(|(name, _)| name.clone()).collect();
+    names.sort();
+    if actual != names { return Err("模组目录已变化，请重新同步并诊断".into()); }
+    for (name, expected) in expected {
+        sanitize_file(name).map_err(|_| "模组文件名不合法".to_string())?;
+        if hash_file(&mods.join(name)).map_err(|e| e.to_string())?.sha512 != *expected { return Err(format!("{name:?} 已变化，请重新同步并诊断")); }
+    }
+    Ok(())
+}
+
+struct TaskJournal(Context);
+#[async_trait]
+impl ScanJournal for TaskJournal {
+    async fn enriched(&self, _instance: &str, file: &str, error: Option<&str>) -> Result<(), String> {
+        let line = match error { Some(error) => format!("同步失败 {file:?}：{error}"), None => format!("已同步 {file:?}") };
+        self.0.report(&line, |view| {
+            view.phase = "syncing".into();
+            view.current_file = Some(file.into());
+            view.completed += 1;
+            if error.is_some() { view.failed += 1; }
+        }).await
+    }
+    fn cancelled(&self) -> bool { self.0.is_cancelled() }
+    fn publication(&self) -> Result<Box<dyn Send>, String> { self.0.publication().map(|guard| Box::new(guard) as Box<dyn Send>) }
+    async fn record(&self, _event: ScanEvent) -> Result<(), String> { Ok(()) }
+    async fn begin_log(&self, _instance: &str, _id: &str, _header: &str) -> Result<(), String> { self.0.checkpoint() }
+    async fn append_log(&self, _instance: &str, _id: &str, lines: &[String]) -> Result<(), String> { self.0.report(&lines.join("\n"), |_| {}).await }
+    // The coordinator, not the internal cache scanner, publishes terminal logs.
+    async fn finish_log(&self, _instance: &str, _id: &str, _lines: &[String]) -> Result<(), String> { Ok(()) }
+    async fn progress(&self, _instance: &str, file: &str, phase: &str) -> Result<(), String> {
+        self.0.report(&format!("核对 {file:?}"), |view| {
+            view.phase = phase.into();
+            view.current_file = Some(file.into());
+            if phase == "hashing" { view.hashed += 1; }
+        }).await
+    }
+}
+
+struct TaskEnrichment { native: Arc<EnrichmentService>, context: Context }
+#[async_trait]
+impl ModEnrichment for TaskEnrichment {
+    fn file_concurrency(&self) -> usize { self.native.file_concurrency() }
+    async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+        self.context.checkpoint()?;
+        // No Context.report in this cancellable network future. The scanner
+        // awaits all journal writes itself, before draining on cancellation.
+        tokio::select! {
+            biased;
+            _ = self.context.cancelled() => Err("操作已取消".into()),
+            result = self.native.enrich_file(input) => result,
+        }
+    }
+    async fn enrich_files(&self, inputs: Vec<EnrichmentInput>) -> Vec<Result<EnrichmentOutput, String>> {
+        self.native.enrich_files(inputs).await
+    }
+}
+
+fn api_error(message: String) -> ApiError { ApiError::Mods(ModsError::Io(message)) }
+
+pub(super) async fn sync(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<(StatusCode, Json<View>), ApiError> {
+    Ok((StatusCode::ACCEPTED, Json(state.app.request_mod_operation(&id, Kind::Sync, "manual").await?)))
+}
+
+pub(super) async fn diagnose(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<(StatusCode, Json<View>), ApiError> {
+    Ok((StatusCode::ACCEPTED, Json(state.app.request_mod_operation(&id, Kind::Diagnose, "manual").await?)))
+}
+
+pub(super) async fn status(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let ctx = load_context(&state.app, &id).await?;
+    let ops = state.app.mod_operations();
+    let sync = match ops.tasks.current(&id, Kind::Sync) { Some(view) => Some(view), None => ops.native.last_task(&ctx, Kind::Sync).await.map_err(api_error)? };
+    let diagnosis = match ops.tasks.current(&id, Kind::Diagnose) { Some(view) => Some(view), None => ops.native.last_task(&ctx, Kind::Diagnose).await.map_err(api_error)? };
+    Ok(Json(json!({"sync":sync,"diagnosis":diagnosis,"syncing_mod_info":ops.tasks.is_syncing(&id)})))
+}
+
+pub(super) async fn report(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let ctx = load_context(&state.app, &id).await?;
+    let report = state.app.mod_operations().native.diagnostic(&ctx).await.map_err(api_error)?;
+    Ok(Json(json!({"report":report})))
+}
+
+pub(super) async fn cancel(State(state): State<Arc<ModsState>>, Path((id, operation)): Path<(String, String)>) -> Result<Json<View>, ApiError> {
+    load_context(&state.app, &id).await?;
+    state.app.mod_operations().tasks.cancel(&id, &operation).map(Json)
+        .map_err(|message| ApiError::App(AppError::Conflict(message)))
+}
+
+pub(super) async fn clear(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    // Keep the lifecycle lease and cleanup alive if the HTTP caller leaves.
+    tokio::spawn(async move {
+        let pinned = state.app.pin_mod_write_instance(&id).await?;
+        let ops = state.app.mod_operations();
+        state.app.mod_metadata_write(&id, &pinned, |instance| async {
+            let ctx = context_from_instance(instance);
+            let operation = crate::mod_operations::operation_id("modclear");
+            state.app.begin_scan_log(&id, &operation, "清空模组信息\n").await?;
+            state.app.record_mod_event(&id, "mod_metadata_clear", "清空模组信息", Some(operation.clone()), json!({"log_kind":"scan"})).await?;
+            let result = ops.native.clear(&ctx).await;
+            let footer = match &result { Ok(()) => "已清空模组信息及诊断，模组文件未改动".to_string(), Err(error) => format!("清空未完成：{error}") };
+            state.app.finish_scan_log(&id, &operation, &[footer]).await?;
+            result.map_err(AppError::Invalid)?;
+            Ok(Json(json!({"cleared":true,"log_id":operation})))
+        }).await.map_err(ApiError::App)
+    }).await.map_err(|_| ApiError::App(AppError::Unavailable))?
+}
+
+pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let ctx = load_context(&state.app, &id).await?;
+    let ops = state.app.mod_operations();
+    let rows = ops.native.records(&ctx).await.map_err(api_error)?;
+    let diagnostic = ops.native.diagnostic(&ctx).await.map_err(api_error)?;
+    let dir = ctx.mods_dir();
+    let names = tokio::task::spawn_blocking(move || physical_names(&dir)).await
+        .map_err(|error| api_error(error.to_string()))?.map_err(api_error)?;
+    let mut mods = Vec::new();
+    for row in rows {
+        if !names.contains(&row.file) || row.enrichment.checked_ms.is_none() || row.enrichment.fetch_error.is_some() { continue; }
+        let path = ctx.mods_dir().join(&row.file);
+        let stat = match std::fs::symlink_metadata(&path) { Ok(stat) if stat.is_file() && !stat.file_type().is_symlink() => stat, _ => continue };
+        let mtime_ns = stat.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos().min(i64::MAX as u128) as i64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ctime_ns = stat.ctime().saturating_mul(1_000_000_000).saturating_add(stat.ctime_nsec());
+            if row.inode.is_some_and(|inode| inode != stat.ino()) || row.ctime_ns != Some(ctime_ns) { continue; }
+        }
+        if stat.len() != row.size || mtime_ns != Some(row.mtime_ns) { continue; }
+        let diagnosis = diagnostic.as_ref().and_then(|report| report["mods"].as_array()).and_then(|rows| rows.iter().find(|item| item["file"] == row.file)).cloned();
+        let icon_url = row.enrichment.icon_asset_key.as_ref().map(|key| format!("/api/instances/{}/mod-assets/{key}", ctx.id));
+        let meta = &row.metadata;
+        let mut facts: Vec<_> = row.enrichment.file_metadata.iter().filter_map(|matched| crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size).map(|facts| (matched, facts))).collect();
+        facts.sort_by_key(|(matched, _)| if matched.provider == EnrichProvider::Modrinth { 0 } else { 1 });
+        let environment = facts.iter().find_map(|(_, facts)| facts.environment.clone()).or_else(|| meta.environment.map(|env| match env { ModEnvironment::Client => "client".into(), ModEnvironment::Server => "server".into(), ModEnvironment::Both => "both".into() }));
+        mods.push(json!({
+            "file":row.file,"name":row.enrichment.title.as_ref().or(meta.name.as_ref()),"mod_id":meta.mod_id,"version":meta.version,
+            "authors":meta.authors,"description":row.enrichment.summary.as_ref().or(meta.description.as_ref()),"enabled":row.enabled,
+            "disabled_by":if row.enabled { None } else { Some(if row.platform { "platform" } else { "user" }) },
+            "disabled_reason":if row.enabled { None } else { Some(if row.platform { "platform" } else { "user" }) },
+            "environment":environment,"size":row.size,"hashes":row.hashes,"sha256":row.hashes.sha256,
+            "is_bridge":row.is_bridge,"toggleable":ctx.writable() && !row.is_bridge,"deletable":ctx.writable() && !row.is_bridge,
+            "icon_url":icon_url,"platforms":row.enrichment.platforms,"preferred_provider":row.enrichment.preferred_provider,
+            "provider_title":row.enrichment.title,"provider_summary":row.enrichment.summary,"provider_author":row.enrichment.author,
+            "provider_url":row.enrichment.provider_url,"provider":row.enrichment.provider,"provider_mod_id":row.enrichment.provider_mod_id,
+            "provider_file_id":row.enrichment.provider_file_id,"mc_range":meta.mc_range,"loader_range":meta.loader_range,
+            "parse_error":meta.parse_error,"synced_ms":row.enrichment.checked_ms,"diagnosis":diagnosis,
+            "metadata_assessment":diagnosis.as_ref().and_then(|value| value.get("metadata_assessment")),
+            "dependencies":diagnosis.as_ref().and_then(|value| value.get("dependencies")).cloned().unwrap_or(json!([])),
+            "compatible":diagnosis.as_ref().and_then(|value| value.get("compatible")),
+        }));
+    }
+    let pending = names.len().saturating_sub(mods.len());
+    Ok(Json(json!({"instance_id":id,"mods":mods,"mods_dir_exists":ctx.mods_dir().is_dir(),"counts":{"total":names.len(),"pending":pending,"synced":mods.len(),"enabled":names.iter().filter(|name| name.ends_with(".jar")).count(),"disabled_user":names.iter().filter(|name| name.ends_with(".jar.disabled")).count(),"disabled_platform":names.iter().filter(|name| name.ends_with(".jar.client-only-disabled")).count()},"diagnostic":diagnostic,"syncing_mod_info":ops.tasks.is_syncing(&id)})))
+}
+
+pub(super) async fn asset(State(state): State<Arc<ModsState>>, Path((id, key)): Path<(String, String)>) -> Result<Response, ApiError> {
+    let ctx = load_context(&state.app, &id).await?;
+    let cache = state.app.mod_operations().native.cache(&ctx, false).await.map_err(api_error)?.ok_or(ApiError::Mods(ModsError::NotFound))?;
+    let Some((mime, bytes)) = cache.scanner.get_asset(&key).await? else { return Err(ApiError::Mods(ModsError::NotFound)); };
+    let etag = format!("\"{key}\"");
+    Ok((StatusCode::OK, [
+        (header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))),
+        (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")),
+        (header::ETAG, HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\""))),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+    ], Body::from(bytes)).into_response())
+}
+
+pub(super) async fn description(State(state): State<Arc<ModsState>>, Path((id, file)): Path<(String, String)>, Query(query): Query<DescriptionQuery>) -> Result<Json<crate::mod_enrichment::ModDescription>, ApiError> {
+    let ctx = load_context(&state.app, &id).await?;
+    sanitize_file(&file)?;
+    let ops = state.app.mod_operations();
+    let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?.ok_or(ApiError::Mods(ModsError::NotAssociated))?;
+    let rows = cache.scanner.list_files(&id).await?;
+    let row = rows.into_iter().find(|row| row.file == file).ok_or(ApiError::Mods(ModsError::NotFound))?;
+    let path = resolve_mod_file(&ctx, &file)?;
+    let actual = tokio::task::spawn_blocking(move || hash_file(&path)).await.map_err(|error| api_error(error.to_string()))?.map_err(|error| api_error(error.to_string()))?;
+    if actual.sha512 != row.hashes.sha512 { return Err(ApiError::Mods(ModsError::Invalid("文件已变化，请先同步模组信息".into()))); }
+    let wanted = query.provider.as_deref().or(row.enrichment.preferred_provider.as_deref()).unwrap_or("modrinth");
+    let provider = match wanted { "modrinth" => EnrichProvider::Modrinth, "curseforge" => EnrichProvider::CurseForge, _ => return Err(ApiError::Mods(ModsError::Invalid("平台不受支持".into()))) };
+    let association = row.enrichment.file_metadata.iter().find(|matched| matched.provider == provider && crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size).is_some()).ok_or(ApiError::Mods(ModsError::NotAssociated))?;
+    Ok(Json(cache.enrichment.fetch_description(provider, &association.project_id).await.map_err(|error| ApiError::Mods(ModsError::Enrichment(error)))?))
+}
+pub(super) async fn one(State(state): State<Arc<ModsState>>, Path((id, file)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
+    let Json(body) = information(State(state), Path(id)).await?;
+    body["mods"].as_array().and_then(|rows| rows.iter().find(|row| row["file"] == file)).cloned().map(Json).ok_or(ApiError::Mods(ModsError::NotFound))
+}
+
+pub(super) async fn retired() -> (StatusCode, Json<Value>) {
+    (StatusCode::GONE, Json(json!({"message":"请使用模组信息同步或独立诊断"})))
+}
+
+
+#[cfg(test)]
+mod tests;

@@ -132,12 +132,24 @@ impl Coordinator {
                     );
                 }
             };
-            let resolved = remote::download(
+            let cancel_task = self.clone();
+            let cancel_id = id.to_string();
+            let log_task = self.clone();
+            let log_id = id.to_string();
+            let options = crate::fetcher::types::ArtifactDownloadOptions {
+                max_bytes: *budget,
+                cancelled: Some(Arc::new(move || cancel_task.cancelled(&cancel_id))),
+                log: Some(Arc::new(move |message| {
+                    let _ = log_task.mutate(&log_id, |r| super::push_log(r, "download", "info", &message));
+                })),
+            };
+            let resolved = remote::download_with_options(
                 &self.http,
                 self.fetcher.as_ref(),
                 request,
                 &archive_path,
                 *budget,
+                options,
                 on_progress,
             )
             .await?;
@@ -338,11 +350,13 @@ impl Coordinator {
                     "Downloading the preferred server pack to replace the uploaded bytes",
                 )?;
                 let temp = self.dir(id).join("server-archive.zip");
-                remote::download_extra(
+                let extra_budget = self.archive_budget().await.ok_or("导入缓存配额不足，请清理已完成任务")?;
+                remote::download_extra_with_fetcher(
                     &self.http,
+                    self.fetcher.as_ref(),
                     &url,
                     &temp,
-                    remote::MAX_REMOTE_ARCHIVE,
+                    extra_budget,
                     installed_sha1.as_deref(),
                 )
                 .await?;
@@ -434,7 +448,7 @@ impl Coordinator {
     async fn read_client_manifest(&self, id: &str, url: &str, budget: u64) -> Result<Parsed, String> {
         let temp = self.dir(id).join("client-manifest.zip");
         let temp_inspection = self.dir(id).join("client-inspection");
-        remote::download_extra(&self.http, url, &temp, budget, None).await?;
+        remote::download_extra_with_fetcher(&self.http, self.fetcher.as_ref(), url, &temp, budget, None).await?;
         let extract_archive = temp.clone();
         let extract_dest = temp_inspection.clone();
         let parsed = tokio::task::spawn_blocking(move || {
@@ -689,7 +703,19 @@ impl Coordinator {
         };
         let result = service.install_with_progress(install_request, None, Some(progress_tx)).await;
         let _ = logger.await;
-        let result = result.map_err(|error| format!("Installation failed: {error}"))?;
+        let result = result.map_err(|error| {
+            if let crate::installer::InstallerError::ManualModsRequired(mods) = &error {
+                let _ = self.mutate(install_id, |record| {
+                    if record.snapshot["status"] == "cancelled" { return; }
+                    record.snapshot["status"] = json!("blocked");
+                    record.snapshot["stage"] = json!("awaiting_restricted_mods");
+                    record.snapshot["manual_mods"] = json!(mods);
+                    record.snapshot["blocker"] = json!({"reason": "awaiting_restricted_mods", "message": "需要人工介入：请下载并上传以下模组，全部校验通过后继续安装。"});
+                    super::push_log(record, "awaiting_restricted_mods", "warn", "需要人工介入：部分模组限制第三方下载，已保留任务，等待上传指定版本。");
+                });
+            }
+            format!("Installation failed: {error}")
+        })?;
 
         let stored = self
             .register_durably(install_id, &request.name, &request.instance_id, &target_dir, result)
@@ -719,7 +745,7 @@ impl Coordinator {
             self.config_store.clone(),
             jvm,
             self.fetcher.clone(),
-            self.staging_root.join(install_id),
+            self.dir(install_id).join("installer"),
         )
     }
 
@@ -735,7 +761,10 @@ impl Coordinator {
         result: crate::installer::InstallResult,
     ) -> Result<StoredInstance, String> {
         self.log(install_id, "register", 88.0, "Registering the instance durably")?;
-        match self.app.register_install_result(name.to_string(), result).await {
+        let text = self.jobs.lock().ok().and_then(|jobs| jobs.get(install_id).map(|record| {
+            record.snapshot["logs"].as_array().map(|logs| logs.iter().map(|entry| format!("[{}] {}", entry["stage"].as_str().unwrap_or("install"), entry["message"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+        })).unwrap_or_default();
+        match self.app.register_install_result_logged(name.to_string(), result, Some(text)).await {
             Ok(stored) => Ok(stored),
             Err(error) => match self.app.get(instance_id).await {
                 Ok(_) => Err(format!(
@@ -984,6 +1013,15 @@ async fn forward_progress(
     let mut pending: HashMap<String, InstallProgressEvent> = HashMap::new();
     while let Some(event) = rx.recv().await {
         let stage = event.stage.clone();
+        // Installer messages and file completions are durable audit records, not
+        // high-frequency progress samples. Never coalesce them away (including
+        // download failures, installer exit diagnostics and final summaries).
+        if event.message.is_some() || event.is_done {
+            pending.remove(&stage);
+            last_flush.insert(stage, Instant::now());
+            log_progress(&coordinator, &install_id, &event);
+            continue;
+        }
         let due = last_flush
             .get(&stage)
             .map(|instant| instant.elapsed() >= PROGRESS_FLUSH)
@@ -1064,7 +1102,7 @@ impl JvmRuleEngine for OfficialJavaRuleEngine {
     }
 }
 
-async fn resolve_java_major(
+pub(super) async fn resolve_java_major(
     http: &reqwest::Client,
     manifest_url: &str,
     mc_version: &str,

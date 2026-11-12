@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { formatInstanceError } from '../../utils/instance-errors';
 import { AlertTriangle, Terminal } from 'lucide-react';
 
 export interface ConsoleLog {
@@ -12,7 +13,8 @@ interface ConsolePanelProps {
   /** Selected instance id; changing it restarts the console feed. */
   instanceId: string;
   instanceName: string;
-  serverState: 'RUNNING' | 'STOPPED' | 'STARTING';
+  serverState: 'RUNNING' | 'STOPPED' | 'STARTING' | 'STOPPING' | 'CRASHED';
+  onOpenLog?: (logId: string) => void;
   /** Whether the console tab is currently visible; streaming stops when false. */
   isActive: boolean;
 }
@@ -23,9 +25,9 @@ const POLL_INTERVAL_MS = 2000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 
 type StreamMessage =
-  | { type: 'snapshot'; lines?: string[]; state?: string }
+  | { type: 'snapshot'; lines?: string[]; state?: string; log_id?: string | null; last_error?: string | null }
   | { type: 'lines'; lines?: string[] }
-  | { type: 'state'; state?: string };
+  | { type: 'state'; state?: string; log_id?: string | null; last_error?: string | null };
 
 /** One `GET .../console/complete` candidate; `[start,end)` is a buffer range. */
 interface CompletionSuggestion {
@@ -94,6 +96,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
   instanceName,
   serverState,
   isActive,
+  onOpenLog,
 }) => {
   const logEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -108,6 +111,8 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
   const [consoleInput, setConsoleInput] = useState('');
   const [running, setRunning] = useState(serverState === 'RUNNING');
   const [error, setError] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [logId, setLogId] = useState<string | null>(null);
   // Completion status: `true` once the backend reported 409 (no mc-bridge);
   // cached so Tab never re-hits the endpoint for every keystroke.
   const [completionUnsupported, setCompletionUnsupported] = useState(false);
@@ -137,19 +142,16 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
     setRunning(serverState === 'RUNNING');
   }, [serverState]);
 
-  // The console is the surface for the *current* run only. Whenever the
-  // instance is not running (stopped/crashed/starting/stopping) drop any lines
-  // from the previous run so stale output never lingers on screen. History
-  // stays available through the 日志 / 事件 tabs.
-  useEffect(() => {
-    if (!running) setLogs([]);
-  }, [running]);
+  // A finished run stays visible until a new run snapshot replaces it.
+  // Process exit must not erase the evidence needed to diagnose the failure.
 
   // Reset the console whenever a different instance is selected.
   useEffect(() => {
     setLogs([]);
     setConsoleInput('');
     setError(null);
+    setLastError(null);
+    setLogId(null);
     setCompletion(null);
     nextIdRef.current = 1;
   }, [instanceId]);
@@ -189,6 +191,8 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         if (cancelled) return;
         replaceLogs(Array.isArray(data?.lines) ? data.lines : []);
         if (typeof data?.state === 'string') setRunning(data.state === 'running');
+        setLastError(formatInstanceError(data?.last_error));
+        setLogId(typeof data?.log_id === 'string' ? data.log_id : null);
       } catch {
         /* transient network error: keep the lines we already have */
       }
@@ -235,15 +239,16 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         }
         if (msg.type === 'snapshot') {
           replaceLogs(Array.isArray(msg.lines) ? msg.lines : []);
+          setLastError(formatInstanceError(msg.last_error));
+          setLogId(msg.log_id ?? null);
           if (typeof msg.state === 'string') setRunning(msg.state === 'running');
         } else if (msg.type === 'lines') {
           if (Array.isArray(msg.lines)) appendLogs(msg.lines);
         } else if (msg.type === 'state') {
           if (typeof msg.state === 'string') {
             setRunning(msg.state === 'running');
-            // A stopped/crashed state frame ends the current run: clear at once
-            // so the last run's output cannot linger.
-            if (msg.state !== 'running') setLogs([]);
+            setLastError(formatInstanceError(msg.last_error));
+            if (msg.log_id !== undefined) setLogId(msg.log_id);
           }
         }
       };
@@ -475,7 +480,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
           <Terminal size={14} className="text-[#55ff55]" />
           <span className="font-pixel text-[11px] text-[#f0f3eb]">{instanceName} - LOGS</span>
           <span className="text-[10px] bg-[#121411] text-[#6eb553] px-1.5 py-0.5 border border-[#2b3327] font-mono-code">
-            {running ? '进程在线 (Connected)' : '待命模式 (Standby)'}
+            {running ? '进程在线 · 不代表游戏已就绪' : serverState === 'CRASHED' ? '进程异常退出 · 日志已保留' : '进程离线 · 保留最近一次日志'}
           </span>
         </div>
         <button
@@ -487,6 +492,15 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         </button>
       </div>
 
+      {!running && (
+        <div className={`px-3 py-2 border-b border-black text-[11px] font-mono-code ${lastError ? 'bg-[#2a1212] text-[#ffb0b0]' : 'bg-[#1b1e19] text-[#b9c2b4]'}`}>
+          <div>{lastError || (serverState === 'CRASHED' ? '服务端进程异常退出，请查看下方保留的输出。' : '当前没有可接收指令的进程；下方为最近一次运行日志。')}</div>
+          <div className="mt-1 flex items-center gap-3 text-[10px]">
+            <span>{logId ? `运行日志：${logId}` : '尚无运行日志'}</span>
+            {logId && onOpenLog && <button type="button" className="underline hover:text-white" onClick={() => onOpenLog(logId)}>查看该次完整日志</button>}
+          </div>
+        </div>
+      )}
       <div className="flex-1 min-h-0 bg-[#0c0e0b] p-3 font-mono-code text-[12px] overflow-y-auto mc-scrollbar flex flex-col gap-1 leading-relaxed border-b-2 border-black select-text">
         {logs.length > 0 ? (
           logs.map((log) => {

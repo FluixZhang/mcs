@@ -5,31 +5,15 @@
 //! `X-MCS-Request: 1` CSRF pair. The supervisor writes one log file per
 //! supervised run to `<instance_dir>/logs/runs/<log_id>.log` (see
 //! `instance::manager`), so a restart never mixes two runs in one file. The
-//! console is the surface for the *current* run: it tails the live run's log
-//! while the instance owns an active run (`Starting` or `Running`) and is empty
-//! otherwise. Retained run logs
-//! are never deleted here; history stays on disk and remains browsable through
-//! the 日志 / 事件 tabs.
+//! console tails the current run while the process is alive and retains its
+//! last output after stop/crash, including after a page reload. A new run gets
+//! its own log id and replaces the console snapshot (never mixes histories).
 //!
-//! This module only ever opens a run log through the shared, pinned,
-//! `O_NOFOLLOW` reader in [`crate::api_logs`], which rejects symlinks, hard
-//! links and non-regular files, so it can never be redirected outside the
-//! instance directory. A missing log is a normal "no output yet" state, not an
-//! error.
-//!
-//! * `GET  /api/instances/:id/console?tail=N` — last `N` lines of the current
-//!   run (default 500, clamped 1..=5000), `truncated` true when earlier lines
-//!   were dropped. Empty `lines` whenever the instance owns no current run.
-//! * `POST /api/instances/:id/console` — write one command line to the running
-//!   child's stdin; a single leading `/` is stripped so a user-typed `/say hi`
-//!   reaches the bare console as `say hi`. 409 when there is no running stdin.
-//! * `GET  /api/instances/:id/console/complete?buffer=&cursor=` — tab completion
-//!   via the connected mc-bridge runtime; 409 when no bridge is connected.
-//! * `GET  /api/instances/:id/console/stream` — WebSocket snapshot plus a live
-//!   tail, polled every 500 ms with byte-offset tracking that resets on
-//!   rotation/truncation and a `state` frame when the process stops. When a new
-//!   run starts, the stream switches to the new file and resends a snapshot;
-//!   when the run ends it stops tailing and clears the client.
+//! Safe readers pin paths with O_NOFOLLOW and reject symlinks/hard links.
+//! `GET /api/instances/:id/console?tail=N` returns bounded lines, state,
+//! log_id and last_error. Commands still require a running owned process;
+//! Tab completion requires a connected bridge. WebSocket snapshots/state
+//! frames carry the same log identity and exit reason, with incremental lines.
 use crate::application::{AppError, Application};
 use crate::auth::{self, Authenticator};
 use crate::instance::InstanceState;
@@ -84,6 +68,8 @@ struct ConsoleView {
     state: &'static str,
     lines: Vec<String>,
     truncated: bool,
+    log_id: Option<String>,
+    last_error: Option<String>,
 }
 
 /// `POST /api/instances/:id/console` response.
@@ -130,25 +116,13 @@ struct CommandInput {
     command: String,
 }
 
-/// Whether the instance owns a live run whose process log the console tails.
-///
-/// The manager tracks the current run from spawn until the child exits; the API
-/// layer observes the same interval through the reconciled instance state,
-/// which the manager sets to `Starting` when it spawns the child and to
-/// `Running` once the child is up (it clears the run when the child exits).
-/// Both states therefore own a live console surface. The whole server boot —
-/// loader download, mod loading, world generation and any early startup crash —
-/// happens while the instance is `Starting`, so the console must tail then too.
-/// A stopped or crashed instance owns no current run; its retained log stays on
-/// disk and remains browsable under the 日志 tab.
+/// Starting/Running own an active process. Read-only log access is independent
+/// of liveness so stopped/crashed instances retain their diagnostic output.
 fn has_current_run(state: InstanceState) -> bool {
     matches!(state, InstanceState::Starting | InstanceState::Running)
 }
 
-/// The console's view of an instance: any instance that owns a live run is
-/// "running" for console purposes (including `Starting`, so the boot output is
-/// shown and the client keeps it on screen), a crashed instance is "crashed",
-/// and everything else is `stopped` and owns no live console surface.
+/// Process state for console controls; history remains readable in all states.
 fn console_state(state: InstanceState) -> &'static str {
     match state {
         InstanceState::Starting | InstanceState::Running => "running",
@@ -343,10 +317,8 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// `GET /api/instances/:id/console`: last `tail` lines of the current run's
-/// log while the instance owns a live run (`Starting` or `Running`), and an
-/// empty body otherwise. 404 only for an unknown instance; a missing log is an
-/// empty, successful body. Retained run logs are never deleted or unlinked here.
+/// Tail the most recent run, whether active or finished. Unknown instance = 404;
+/// a missing log yields an empty successful response.
 async fn get_console(
     State(state): State<Arc<ConsoleState>>,
     Path(id): Path<String>,
@@ -354,28 +326,22 @@ async fn get_console(
 ) -> Result<Json<ConsoleView>, ApiError> {
     let instance = state.app.get(&id).await?;
     let tail = query.tail.unwrap_or(DEFAULT_TAIL).clamp(1, MAX_TAIL);
-    // The console only ever shows the *current* run. A stopped or crashed
-    // instance owns no live run, so its lines are empty even though the last
-    // run's log is still on disk and remains browsable through the 日志 tab.
-    // A `Starting` instance already owns its run, so its boot output is tailed.
-    let read = if has_current_run(instance.metadata.state) {
-        match crate::api_logs::latest_run_log_id(&instance.metadata.instance_dir) {
-            Some(log_id) => read_tail(&instance.metadata.instance_dir, &log_id, tail).map_err(
-                |error| {
-                    tracing::error!(%error, "Console log tail failed");
-                    ApiError::App(AppError::Unavailable)
-                },
-            )?,
-            None => TailRead::default(),
-        }
-    } else {
-        TailRead::default()
+    // Preserve the last run after exit; a fresh run gets a separate log id.
+    let log_id = crate::api_logs::latest_run_log_id(&instance.metadata.instance_dir);
+    let read = match log_id.as_deref() {
+        Some(log_id) => read_tail(&instance.metadata.instance_dir, log_id, tail).map_err(|error| {
+            tracing::error!(%error, "Console log tail failed");
+            ApiError::App(AppError::Unavailable)
+        })?,
+        None => TailRead::default(),
     };
     Ok(Json(ConsoleView {
         instance_id: instance.metadata.id,
         state: console_state(instance.metadata.state),
         lines: read.lines,
         truncated: read.truncated,
+        log_id,
+        last_error: instance.last_error,
     }))
 }
 
@@ -451,26 +417,19 @@ async fn stream_console(mut socket: WebSocket, app: Arc<Application>, id: String
     let directory = instance.metadata.instance_dir.clone();
     let mut current_state = console_state(instance.metadata.state);
     let mut current_active = has_current_run(instance.metadata.state);
-    // The console tails only the current run. A stopped or crashed instance
-    // owns no live run, so the stream starts empty and tails nothing until a
-    // run starts again; a `Starting` instance already owns its run.
-    let mut current_log = if has_current_run(instance.metadata.state) {
-        crate::api_logs::latest_run_log_id(&directory)
-    } else {
-        None
-    };
+    let mut current_log = crate::api_logs::latest_run_log_id(&directory);
+    let mut current_error = instance.last_error.clone();
 
     // The snapshot also fixes the stream's starting offset so only lines
     // appended after connect are pushed as `lines` frames.
     let (lines, mut tracker) = run_log_snapshot(&directory, current_log.as_deref());
-    let snapshot = json!({"type": "snapshot", "lines": lines, "state": current_state});
+    let snapshot = json!({"type": "snapshot", "lines": lines, "state": current_state, "log_id": current_log, "last_error": current_error});
     if socket.send(Message::Text(snapshot.to_string())).await.is_err() {
         return;
     }
-    // When no run is active, follow the empty snapshot with an explicit state
-    // frame so a client that only watches `state` learns it immediately.
+    // An inactive process still exposes its last run and exit reason.
     if !has_current_run(instance.metadata.state) {
-        let frame = json!({"type": "state", "state": current_state}).to_string();
+        let frame = json!({"type": "state", "state": current_state, "log_id": current_log, "last_error": current_error}).to_string();
         if socket.send(Message::Text(frame)).await.is_err() {
             return;
         }
@@ -486,16 +445,17 @@ async fn stream_console(mut socket: WebSocket, app: Arc<Application>, id: String
             },
             _ = ticker.tick() => {
                 let mut outbox: Vec<Message> = Vec::new();
-                let (state, active) = match app.get(&id).await {
+                let (state, active, last_error) = match app.get(&id).await {
                     Ok(instance) => (
                         console_state(instance.metadata.state),
                         has_current_run(instance.metadata.state),
+                        instance.last_error,
                     ),
-                    Err(AppError::NotFound) => ("stopped", false),
-                    Err(_) => (current_state, current_active),
+                    Err(AppError::NotFound) => break,
+                    Err(_) => (current_state, current_active, current_error.clone()),
                 };
                 current_active = active;
-                if active {
+                if active || current_log.is_some() {
                     // A new run gets a new file: switch and resend a fresh snapshot.
                     let latest = crate::api_logs::latest_run_log_id(&directory);
                     if latest != current_log {
@@ -503,7 +463,7 @@ async fn stream_console(mut socket: WebSocket, app: Arc<Application>, id: String
                         let (lines, fresh) = run_log_snapshot(&directory, current_log.as_deref());
                         tracker = fresh;
                         outbox.push(Message::Text(json!({
-                            "type": "snapshot", "lines": lines, "state": state,
+                            "type": "snapshot", "lines": lines, "state": state, "log_id": current_log, "last_error": last_error,
                         }).to_string()));
                     } else if let Some(log_id) = current_log.as_deref() {
                         let new_lines = tracker.poll(&directory, log_id).unwrap_or_default();
@@ -513,19 +473,12 @@ async fn stream_console(mut socket: WebSocket, app: Arc<Application>, id: String
                             ));
                         }
                     }
-                } else if current_log.is_some() {
-                    // The run ended while streaming: stop tailing the finished
-                    // file and clear the client so no stale output lingers.
-                    current_log = None;
-                    tracker = LogTracker::new(0, None);
-                    outbox.push(Message::Text(
-                        json!({"type": "lines", "lines": []}).to_string(),
-                    ));
                 }
-                if state != current_state {
+                if state != current_state || last_error != current_error {
                     current_state = state;
+                    current_error = last_error;
                     outbox.push(Message::Text(
-                        json!({"type": "state", "state": state}).to_string(),
+                        json!({"type": "state", "state": state, "log_id": current_log, "last_error": current_error}).to_string(),
                     ));
                 }
                 for message in outbox {
@@ -686,14 +639,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopped_instance_yields_empty_lines_regardless_of_retained_history() {
+    async fn new_run_replaces_previous_history_without_mixing_output() {
+        let (app, store, temp) = application_with_instances_and_store().await;
+        let dir = temp.path().canonicalize().unwrap().join("instances/srv");
+        seed_log(&dir, "old-crash-trace\n");
+        std::fs::write(dir.join("logs/runs/1700000000001.log"), "new-startup-output\n").unwrap();
+        set_state(&store, "srv", InstanceState::Running).await;
+        let Json(view) = get_console(State(state(app)), Path("srv".into()), Query(TailQuery { tail: None })).await.unwrap();
+        assert_eq!(view.log_id.as_deref(), Some("1700000000001"));
+        assert_eq!(view.lines, vec!["new-startup-output"]);
+    }
+
+    #[tokio::test]
+    async fn stopped_instance_preserves_latest_run_tail() {
         let (app, temp) = application_with_instances().await;
         let srv_dir = temp.path().canonicalize().unwrap().join("instances/srv");
         let contents: String = (1..=10).map(|n| format!("line-{n}\n")).collect();
         seed_log(&srv_dir, &contents);
 
-        // The last run's log is on disk, but a stopped instance has no current
-        // run, so the console is empty (history lives under the 日志 tab).
+        // A stopped process keeps the latest run visible, explicitly tagged by id.
         let Json(view) = get_console(
             State(state(app.clone())),
             Path("srv".into()),
@@ -703,10 +667,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&view).unwrap(),
-            r#"{"instance_id":"srv","state":"stopped","lines":[],"truncated":false}"#
+            r#"{"instance_id":"srv","state":"stopped","lines":["line-8","line-9","line-10"],"truncated":true,"log_id":"1700000000000","last_error":null}"#
         );
 
-        // Default tail and clamping do not change the empty result.
+        // Default tail returns all retained lines; zero clamps to the last line.
         let Json(defaulted) = get_console(
             State(state(app.clone())),
             Path("srv".into()),
@@ -714,7 +678,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(defaulted.lines.is_empty());
+        assert_eq!(defaulted.lines.len(), 10);
         assert!(!defaulted.truncated);
 
         let Json(clamped) = get_console(
@@ -724,8 +688,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(clamped.lines.is_empty());
-        assert!(!clamped.truncated);
+        assert_eq!(clamped.lines, vec!["line-10".to_string()]);
+        assert!(clamped.truncated);
     }
 
     #[tokio::test]
@@ -745,7 +709,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&view).unwrap(),
-            r#"{"instance_id":"srv","state":"running","lines":["line-8","line-9","line-10"],"truncated":true}"#
+            r#"{"instance_id":"srv","state":"running","lines":["line-8","line-9","line-10"],"truncated":true,"log_id":"1700000000000","last_error":null}"#
         );
 
         let Json(all) = get_console(
@@ -773,10 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn starting_instance_tails_the_current_run_log() {
-        // Regression: the whole server boot (Fabric/Forge/NeoForge download,
-        // mod loading, world generation, and any early startup crash) happens
-        // while the instance is `Starting`, not `Running`. The console must
-        // therefore tail the current run's log during startup too.
+        // Retain support for transitional instances reported by older services.
         let (app, store, temp) = application_with_instances_and_store().await;
         let srv_dir = temp.path().canonicalize().unwrap().join("instances/srv");
         let contents: String = (1..=10).map(|n| format!("line-{n}\n")).collect();
@@ -792,7 +753,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&view).unwrap(),
-            r#"{"instance_id":"srv","state":"running","lines":["line-8","line-9","line-10"],"truncated":true}"#
+            r#"{"instance_id":"srv","state":"running","lines":["line-8","line-9","line-10"],"truncated":true,"log_id":"1700000000000","last_error":null}"#
         );
 
         let Json(all) = get_console(
@@ -809,13 +770,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crashed_instance_yields_empty_lines() {
-        // A crashed instance has no current run (the child already exited), so
-        // the console is empty even though the crash trace stays on disk.
+    async fn crashed_instance_preserves_trace_and_last_error() {
+        // A crash must preserve the diagnostic output, including after reload.
         let (app, store, temp) = application_with_instances_and_store().await;
         let srv_dir = temp.path().canonicalize().unwrap().join("instances/srv");
         seed_log(&srv_dir, "boom\n");
         set_state(&store, "srv", InstanceState::Crashed).await;
+        let mut row = store.get_instance("srv").await.unwrap();
+        row.last_error = Some("服务端进程异常退出（退出码 23）".into());
+        store.save_instance(row).await.unwrap();
 
         let Json(view) = get_console(
             State(state(app)),
@@ -826,12 +789,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&view).unwrap(),
-            r#"{"instance_id":"srv","state":"crashed","lines":[],"truncated":false}"#
+            r#"{"instance_id":"srv","state":"crashed","lines":["boom"],"truncated":false,"log_id":"1700000000000","last_error":"服务端进程异常退出（退出码 23）"}"#
         );
     }
 
     #[tokio::test]
-    async fn stopping_clears_the_console_but_preserves_the_run_log_files() {
+    async fn stopping_preserves_console_output_and_run_log_files() {
         let (app, store, temp) = application_with_instances_and_store().await;
         let srv_dir = temp.path().canonicalize().unwrap().join("instances/srv");
         let contents: String = (1..=5).map(|n| format!("line-{n}\n")).collect();
@@ -861,7 +824,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&stopped).unwrap(),
-            r#"{"instance_id":"srv","state":"stopped","lines":[],"truncated":false}"#
+            r#"{"instance_id":"srv","state":"stopped","lines":["line-1","line-2","line-3","line-4","line-5"],"truncated":false,"log_id":"1700000000000","last_error":null}"#
         );
         // History is preserved on disk: the console never deletes a run log.
         assert!(
@@ -883,7 +846,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&view).unwrap(),
-            r#"{"instance_id":"empty","state":"stopped","lines":[],"truncated":false}"#
+            r#"{"instance_id":"empty","state":"stopped","lines":[],"truncated":false,"log_id":null,"last_error":null}"#
         );
     }
 
@@ -1267,8 +1230,10 @@ mod tests {
             serde_json::json!({
                 "instance_id": "srv",
                 "state": "stopped",
-                "lines": [],
-                "truncated": false,
+                "lines": ["world"],
+                "truncated": true,
+                "log_id": SEEDED_LOG_ID,
+                "last_error": null,
             })
         );
 

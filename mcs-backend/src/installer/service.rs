@@ -224,8 +224,16 @@ impl InstallService {
             }
             Err(e) => {
                 let mut record = initial_record;
-                record.overall_status = JobStatus::Failed;
-                record.error_summary = Some(e.to_string());
+                if let InstallerError::ManualModsRequired(mods) = &e {
+                    record.overall_status = JobStatus::Blocked;
+                    record.active_blocker = Some(BlockerDetail::AwaitingRestrictedMods {
+                        missing_mods: mods.iter().filter(|m| !m.uploaded).map(|m| m.filename.clone()).collect(),
+                    });
+                    record.current_node = "awaiting_restricted_mods".into();
+                } else {
+                    record.overall_status = JobStatus::Failed;
+                    record.error_summary = Some(e.to_string());
+                }
                 record.updated_at = chrono_like_now();
                 self.store.save_job(&record).await?;
                 info!("Installation job {} failed: {}", job_id, e);

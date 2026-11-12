@@ -43,6 +43,9 @@ export interface TaskRecord {
   loader?: string | null;
   loader_version?: string | null;
   pack_version?: string;
+  manual_mods?: import('./ManualModsPanel').ManualMod[];
+  blocker?: { reason?: string; message?: string };
+  modrinth_sync?: { running?: boolean; completed?: number; total?: number };
 }
 
 export interface TasksResponse {

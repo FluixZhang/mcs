@@ -172,6 +172,7 @@ pub struct Application {
     gate: Mutex<()>,
     active: Mutex<HashMap<String, RunRecord>>,
     pending: Mutex<HashMap<String, PendingCommit>>,
+    mod_operations: std::sync::OnceLock<Arc<crate::api_mods::operations::Operations>>,
     closing: AtomicBool,
     _supervisor_lock: File,
     _instance_root_lock: File,
@@ -228,7 +229,7 @@ impl Application {
             }
             manager.restore_instance(instance.metadata).await?;
         }
-        Ok(Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), closing: AtomicBool::new(false), _supervisor_lock: lock, _instance_root_lock: root_lock }))
+        Ok(Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), closing: AtomicBool::new(false), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock }))
     }
 
     pub fn spawn_reconciler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -257,6 +258,79 @@ impl Application {
     /// here and the fetcher/installer read from the very same instance, so an
     /// accepted edit is observed at runtime without a restart.
     pub fn config_store(&self) -> Arc<dyn ConfigStore> { self.config_store.clone() }
+
+    pub(crate) fn mod_operations(self: &Arc<Self>) -> Arc<crate::api_mods::operations::Operations> {
+        self.mod_operations.get_or_init(|| crate::api_mods::operations::Operations::new(Arc::downgrade(self))).clone()
+    }
+
+    pub fn syncing_mod_info(&self, id: &str) -> bool {
+        self.mod_operations.get().is_some_and(|ops| ops.tasks.is_syncing(id))
+    }
+
+    pub(crate) async fn request_mod_operation(self: &Arc<Self>, id: &str, kind: crate::mod_operations::Kind, source: &str) -> Result<crate::mod_operations::View, AppError> {
+        let _guard = self.gate.lock().await;
+        self.writable()?;
+        let instance = self.store.get_instance(id).await?;
+        if instance.last_error.as_deref().is_some_and(|error| error.starts_with("delete_pending:")) {
+            return Err(AppError::Conflict("实例正在删除".into()));
+        }
+        let operations = self.mod_operations();
+        match kind {
+            crate::mod_operations::Kind::Sync => operations.tasks.sync(id, source),
+            crate::mod_operations::Kind::Diagnose => operations.tasks.diagnose(id, source),
+        }.map_err(AppError::Conflict)
+    }
+
+    /// Pin the request's instance incarnation while registration/deletion is
+    /// excluded. Keeping this FD alive prevents inode reuse after deletion.
+    pub(crate) async fn pin_mod_write_instance(&self, id: &str) -> Result<File, AppError> {
+        let _guard = self.gate.lock().await;
+        self.writable()?;
+        let instance = self.store.get_instance(id).await?;
+        crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir)
+            .map_err(|_| AppError::Conflict("实例目录不可用，请刷新后重试".into()))
+    }
+
+    fn check_mod_write_instance(instance: &StoredInstance, pinned: &File) -> Result<(), AppError> {
+        use std::os::unix::fs::MetadataExt;
+        let changed = || AppError::Conflict("实例已删除或重建，请刷新后重试".into());
+        let current = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(|_| changed())?;
+        let expected = pinned.metadata().map_err(|_| changed())?;
+        let actual = current.metadata().map_err(|_| changed())?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) { return Err(changed()); }
+        Ok(())
+    }
+
+    /// Local metadata clear/mutation only; no network work may hold this gate.
+    /// Validate the pinned incarnation before exposing the lock-local snapshot.
+    pub(crate) async fn mod_metadata_write<T, F: std::future::Future<Output = Result<T, AppError>>>(&self, id: &str, pinned: &File, work: impl FnOnce(StoredInstance) -> F) -> Result<T, AppError> {
+        let _guard = self.gate.lock().await;
+        self.writable()?;
+        let instance = self.store.get_instance(id).await?;
+        Self::check_mod_write_instance(&instance, pinned)?;
+        if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
+            return Err(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into()));
+        }
+        work(instance).await
+    }
+
+    pub(crate) async fn mod_files_write<T, E: From<AppError>, F: std::future::Future<Output = Result<T, E>>>(&self, id: &str, pinned: &File, work: impl FnOnce(StoredInstance) -> F) -> Result<T, E> {
+        let _guard = self.gate.lock().await;
+        self.writable().map_err(E::from)?;
+        self.reconcile().await.map_err(E::from)?;
+        let instance = self.store.get_instance(id).await.map_err(|error| E::from(AppError::from(error)))?;
+        Self::check_mod_write_instance(&instance, pinned).map_err(E::from)?;
+        if instance.recovery_required {
+            return Err(E::from(AppError::Conflict("实例进程归属未知，请先确认实例已停止并完成恢复".into())));
+        }
+        if !matches!(instance.metadata.state, InstanceState::Stopped | InstanceState::Crashed) {
+            return Err(E::from(AppError::Conflict("实例正在运行中或切换状态，请先停止实例".into())));
+        }
+        if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
+            return Err(E::from(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into())));
+        }
+        work(instance).await
+    }
 
     /// Suggest an editable ID, not a reservation. The installer must exclusively
     /// create its destination; registration rechecks collisions under the gate.
@@ -287,6 +361,10 @@ impl Application {
     /// Internal installer handoff, deliberately not a deserializable public
     /// LaunchSpec registration API. Never starts a process.
     pub async fn register_install_result(&self, name: String, result: crate::installer::InstallResult) -> Result<StoredInstance, AppError> {
+        self.register_install_result_logged(name, result, None).await
+    }
+
+    pub(crate) async fn register_install_result_logged(&self, name: String, result: crate::installer::InstallResult, installation_log: Option<String>) -> Result<StoredInstance, AppError> {
         // Provenance is captured before the installer result is consumed by the
         // metadata builder; it feeds the `install` timeline event below.
         let provenance = result.receipt.modpack_origin.clone();
@@ -303,10 +381,20 @@ impl Application {
         if let Err(error) = self.install_bridge(&instance.metadata.id).await {
             tracing::warn!(%error, instance = %instance.metadata.id, "Best-effort bridge installation failed; registration preserved");
         }
-        let details = match &provenance {
+        let mut details = match &provenance {
             Some(origin) => json!({"provider": origin.provider, "project_id": origin.project_id}),
             None => json!({}),
         };
+        if let Some(text) = installation_log {
+            let log_id = crate::mod_operations::operation_id("install");
+            self.begin_scan_log(&instance.metadata.id, &log_id, "安装任务留存的最近进度记录\n").await?;
+            let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+            self.append_scan_log(&instance.metadata.id, &log_id, &lines).await?;
+            self.finish_scan_log(&instance.metadata.id, &log_id, &["安装文件校验及实例注册已完成；未启动游戏进程".into()]).await?;
+            details["log_kind"] = json!("scan");
+            self.record_mod_event(&instance.metadata.id, "install", format!("已安装实例 {}", instance.metadata.name), Some(log_id), details).await?;
+            return Ok(instance);
+        }
         self.record_event(
             &instance.metadata.id,
             "install",
@@ -339,12 +427,37 @@ impl Application {
                 return Err(AppError::Conflict("Instance directory overlaps an existing registration".into()));
             }
         }
-        let instance = StoredInstance { metadata, last_error: None, recovery_required: false };
+        let mut instance = StoredInstance { metadata, last_error: None, recovery_required: false };
         self.store.insert_instance(instance.clone()).await?;
         // The process cannot start until the durable insert succeeds. Restoration
         // failure is fatal to this registration, never permission to spawn.
         self.manager.restore_instance(instance.metadata.clone()).await?;
+        crate::instance::pack_icon::project(&mut instance.metadata);
         Ok(instance)
+    }
+
+    pub async fn pack_icon(&self, id: &str) -> Result<Option<crate::mod_enrichment::AssetBytes>, AppError> {
+        let (directory, source) = {
+            let _guard = self.gate.lock().await;
+            let instance = self.store.get_instance(id).await?;
+            if instance.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:")) { return Err(AppError::NotFound) }
+            let root = self.config.instances_root.canonicalize().map_err(|_| AppError::Unavailable)?;
+            let directory = instance.metadata.instance_dir.canonicalize().map_err(|_| AppError::NotFound)?;
+            if directory == root || !directory.starts_with(root) || directory != instance.metadata.instance_dir { return Err(AppError::NotFound) }
+            if let Some(icon) = crate::instance::pack_icon::ensure(&directory, None).await.map_err(|_| AppError::NotFound)? { return Ok(Some(icon)) }
+            let source = instance.metadata.modpack_info.as_ref().filter(|o| !o.disabled).and_then(|o| o.icon_url.clone());
+            (directory, source)
+        };
+        // Never hold the lifecycle gate over a CDN request. Recheck registration
+        // before persisting, so deletion cannot race a lazy icon write.
+        let scratch = self.config.instances_root.parent().unwrap_or(&self.config.instances_root);
+        let Some(icon) = crate::instance::pack_icon::download(scratch, source.as_deref()).await else { return Ok(None) };
+        let _guard = self.gate.lock().await;
+        let current = self.store.get_instance(id).await?;
+        if current.metadata.instance_dir != directory || current.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:"))
+            || current.metadata.modpack_info.as_ref().filter(|o| !o.disabled).and_then(|o| o.icon_url.as_deref()) != source.as_deref() { return Err(AppError::NotFound) }
+        crate::instance::pack_icon::save(&directory, &icon).map_err(|_| AppError::NotFound)?;
+        Ok(Some(icon))
     }
 
     pub async fn list(&self) -> Result<Vec<StoredInstance>, AppError> {
@@ -356,6 +469,7 @@ impl Application {
         // the startup loop or by the next lifecycle write.
         for instance in &mut instances {
             normalize_synthetic_origin(&mut instance.metadata);
+            crate::instance::pack_icon::project(&mut instance.metadata);
         }
         Ok(instances)
     }
@@ -364,6 +478,7 @@ impl Application {
         self.reconcile().await?;
         let mut instance = self.store.get_instance(id).await?;
         normalize_synthetic_origin(&mut instance.metadata);
+        crate::instance::pack_icon::project(&mut instance.metadata);
         Ok(instance)
     }
 
@@ -466,6 +581,19 @@ impl Application {
     /// in-memory `ManagedBridge` binding that `prepare_bridge` needs to bind the
     /// IPC runtime at launch (and that is otherwise lost on a supervisor restart).
     async fn ensure_bridge_locked(&self, id: &str) -> Result<(), AppError> {
+        if let Some(inst) = self.manager.get_instance(id).await {
+            let disabled_marker = inst.instance_dir.join(".mcs/bridge-disabled");
+            if disabled_marker.exists() {
+                return Ok(());
+            }
+            if let Ok(Some(receipt)) = self.bridge_artifacts.inspect_installed(&inst) {
+                let _ = self
+                    .manager
+                    .install_bridge_selected(id, self.bridge_artifacts.clone(), &receipt.artifact_id)
+                    .await;
+                return Ok(());
+            }
+        }
         let target = match self.manager.resolve_bridge_target(id).await {
             Ok(target) => target,
             Err(_) => return Ok(()),
@@ -498,12 +626,46 @@ impl Application {
             .install_bridge(id, self.bridge_artifacts.clone(), &manifest.artifact_id, target)
             .await
             .map_err(bridge_instance_error)?;
+        if let Some(inst) = self.manager.get_instance(id).await {
+            let _ = std::fs::remove_file(inst.instance_dir.join(".mcs/bridge-disabled"));
+        }
         self.record_event(
             id,
             "bridge_install",
             "已安装 Bridge",
             None,
             json!({"artifact_id": receipt.artifact_id.clone(), "bridge_version": receipt.bridge_version.clone()}),
+        )
+        .await;
+        Ok(receipt)
+    }
+
+    /// Manually install (or replace) the managed bridge using a caller-selected `artifact_id`.
+    pub async fn install_bridge_artifact(
+        &self,
+        id: &str,
+        artifact_id: &str,
+    ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
+        let _guard = self.gate.lock().await;
+        self.writable()?;
+        self.reconcile().await?;
+        if !crate::bridge::artifact::safe_artifact_id(artifact_id) {
+            return Err(AppError::Invalid("Invalid bridge artifact ID".into()));
+        }
+        let receipt = self
+            .manager
+            .install_bridge_selected(id, self.bridge_artifacts.clone(), artifact_id)
+            .await
+            .map_err(bridge_instance_error)?;
+        if let Some(inst) = self.manager.get_instance(id).await {
+            let _ = std::fs::remove_file(inst.instance_dir.join(".mcs/bridge-disabled"));
+        }
+        self.record_event(
+            id,
+            "bridge_install",
+            "已安装 Bridge",
+            None,
+            json!({"artifact_id": receipt.artifact_id.clone(), "bridge_version": receipt.bridge_version.clone(), "manual": true}),
         )
         .await;
         Ok(receipt)
@@ -516,9 +678,29 @@ impl Application {
         self.writable()?;
         self.reconcile().await?;
         // Capture the binding before removal so the event can name what was removed.
-        let installation = self.manager.bridge_installation(id).await.map_err(bridge_instance_error)?;
-        let removed = self.manager.uninstall_bridge(id).await.map_err(bridge_instance_error)?;
+        let mut installation = self.manager.bridge_installation(id).await.map_err(bridge_instance_error)?;
+        if installation.is_none() {
+            if let Some(inst) = self.manager.get_instance(id).await {
+                if let Ok(Some(receipt)) = self.bridge_artifacts.inspect_installed(&inst) {
+                    installation = Some(crate::instance::BridgeInstallationStatus {
+                        artifact_id: receipt.artifact_id,
+                        bridge_version: receipt.bridge_version,
+                        enabled: true,
+                    });
+                }
+            }
+        }
+        let removed = self
+            .manager
+            .uninstall_bridge_with_store(id, &self.bridge_artifacts)
+            .await
+            .map_err(bridge_instance_error)?;
         if removed {
+            if let Some(inst) = self.manager.get_instance(id).await {
+                let mcs_dir = inst.instance_dir.join(".mcs");
+                let _ = std::fs::create_dir_all(&mcs_dir);
+                let _ = std::fs::write(mcs_dir.join("bridge-disabled"), b"1\n");
+            }
             let details = match &installation {
                 Some(status) => json!({"artifact_id": status.artifact_id, "bridge_version": status.bridge_version}),
                 None => json!({}),
@@ -533,7 +715,18 @@ impl Application {
     /// `compatible`/`reason` come from resolving the target and selecting an
     /// artifact; an incompatible instance reports why instead of an error.
     pub async fn bridge_status(&self, id: &str) -> Result<BridgeStatusView, AppError> {
-        let installation = self.manager.bridge_installation(id).await.map_err(bridge_instance_error)?;
+        let mut installation = self.manager.bridge_installation(id).await.map_err(bridge_instance_error)?;
+        if installation.is_none() {
+            if let Some(inst) = self.manager.get_instance(id).await {
+                if let Ok(Some(receipt)) = self.bridge_artifacts.inspect_installed(&inst) {
+                    installation = Some(crate::instance::BridgeInstallationStatus {
+                        artifact_id: receipt.artifact_id,
+                        bridge_version: receipt.bridge_version,
+                        enabled: true,
+                    });
+                }
+            }
+        }
         let (compatible, reason) = match self.manager.resolve_bridge_target(id).await {
             Ok(target) => match self.bridge_artifacts.select_preferred(&target) {
                 Ok(_) => (true, None),
@@ -601,13 +794,27 @@ impl Application {
         log_id: Option<String>,
         details: serde_json::Value,
     ) {
+        let message = message.into();
+        let mut log_id = log_id;
+        let mut details = details;
+        if log_id.is_none() && matches!(kind, "bridge_install" | "bridge_replace" | "bridge_uninstall") {
+            let id = crate::mod_operations::operation_id("bridge");
+            let audit = async {
+                self.begin_scan_log(instance_id, &id, "Bridge 操作记录\n").await?;
+                self.finish_scan_log(instance_id, &id, &[message.clone(), "操作完成".into()]).await
+            }.await;
+            match audit {
+                Ok(()) => { log_id = Some(id); details["log_kind"] = json!("scan"); }
+                Err(error) => tracing::warn!(%error, %instance_id, "Bridge operation log could not be persisted"),
+            }
+        }
         let event = InstanceEvent {
             id: 0,
             instance_id: instance_id.to_owned(),
             kind: kind.to_owned(),
             created_at: now(),
             log_id,
-            message: message.into(),
+            message,
             details,
         };
         if let Err(error) = self.store.append_event(event).await {
@@ -770,6 +977,7 @@ impl Application {
         self.writable()?;
         self.reconcile().await?;
         let mut instance = self.store.get_instance(id).await?;
+        if instance.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:")) { return Err(AppError::Conflict("删除尚未完成，禁止恢复启动；请重试删除实例".into())) }
         if instance.metadata.state != InstanceState::Crashed { return Err(AppError::Conflict("Only crashed instances may be recovered".into())); }
         self.validate_paths(&instance).await?;
         self.inspector.ensure_stopped(&instance.metadata.instance_dir)?;
@@ -789,81 +997,140 @@ impl Application {
         Ok(instance)
     }
 
-    /// Delete one instance. Deletion is refused while the instance is not
-    /// terminal or a child is still owned, so a running server is never silently
-    /// orphaned. The order is deliberate: release ownership, remove the durable
-    /// record, then optionally remove the directory. A partial file failure
-    /// therefore never leaves the store pointing at a tree it no longer owns.
-    pub async fn delete(&self, id: &str, delete_files: bool) -> Result<(), AppError> {
+    pub async fn apply_recommended_java(&self, id: &str, revision: &str, java: &Path, major: u32, mc_version: &str) -> Result<crate::instance::jvm_parameters::ParameterView, AppError> {
+        use crate::jvm::{JvmProbe, SystemProcessProbe};
+        let _guard = self.gate.lock().await;
+        self.writable()?; self.reconcile().await?;
+        let mut instance = self.store.get_instance(id).await?;
+        if instance.recovery_required || instance.metadata.pid.is_some() || !matches!(instance.metadata.state, InstanceState::Stopped | InstanceState::Crashed) { return Err(AppError::Conflict("请先停止实例并处理恢复状态".into())) }
+        if revision != crate::instance::jvm_parameters::revision(&instance.metadata.launch_spec) || instance.metadata.mc_version != mc_version { return Err(AppError::Conflict("实例配置已改变，请刷新后重试".into())) }
+        let old_java = instance.metadata.launch_spec.java_path.clone();
+        instance.metadata.launch_spec.java_path = java.to_path_buf();
+        self.validate_paths(&instance).await?;
+        self.inspector.ensure_stopped(&instance.metadata.instance_dir)?;
+        let runtime = SystemProcessProbe::new().probe(java).await.map_err(|e| AppError::Invalid(e.to_string()))?;
+        if runtime.major_version != major { return Err(AppError::Invalid(format!("推荐 Java {major}，实际探测为 Java {}", runtime.major_version))) }
+        instance.metadata = self.manager.apply_managed_java(id, runtime.java_path.clone()).await?;
+        instance.metadata.updated_at = now();
+        self.pending.lock().await.insert(id.into(), PendingCommit { instance: instance.clone(), run: None });
+        self.flush_pending().await?;
+        self.record_event(id, "java_runtime", "已切换到推荐的 Java 主版本（未启动游戏）", None, json!({"major": major, "old_java": old_java, "java": runtime.java_path})).await;
+        Ok(crate::instance::jvm_parameters::view(&instance.metadata))
+    }
+
+    pub async fn launch_parameters(&self, id: &str) -> Result<crate::instance::jvm_parameters::ParameterView, AppError> {
+        let instance = self.get(id).await?;
+        let mut view = crate::instance::jvm_parameters::view(&instance.metadata);
+        view.editable &= !instance.recovery_required;
+        Ok(view)
+    }
+
+    pub async fn update_launch_parameters(&self, id: &str, change: crate::instance::jvm_parameters::ParameterChange) -> Result<crate::instance::jvm_parameters::ParameterView, AppError> {
+        use crate::instance::jvm_parameters as parameters;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
-        // 404 for an unknown instance before any ownership change.
-        let instance = self.store.get_instance(id).await?;
-        if matches!(
-            instance.metadata.state,
-            InstanceState::Starting | InstanceState::Running | InstanceState::Stopping
-        ) {
-            return Err(AppError::Conflict(
-                "Instance must be stopped or crashed before deletion".into(),
-            ));
+        let mut instance = self.store.get_instance(id).await?;
+        if instance.recovery_required || instance.metadata.pid.is_some() || !matches!(instance.metadata.state, InstanceState::Stopped | InstanceState::Crashed) {
+            return Err(AppError::Conflict("请先停止实例；中断恢复状态不可编辑 JVM 参数".into()));
         }
-        // Stop owning first. A crashed instance is deletable only once its child
-        // is fully reaped; the manager reuses the acknowledge_crash ownership
-        // checks. A manager that already forgot the instance is already released.
-        match self.manager.remove_instance(id).await {
-            Ok(()) | Err(InstanceError::NotFound(_)) => {}
-            // A live/unreaped child is a state conflict, not a client error.
-            Err(InstanceError::LaunchFailed(message)) => return Err(AppError::Conflict(message)),
-            Err(error) => return Err(error.into()),
+        self.validate_paths(&instance).await?;
+        self.inspector.ensure_stopped(&instance.metadata.instance_dir)?;
+        let previous = parameters::read_manifest(&instance.metadata.instance_dir);
+        let (spec, options, manifest) = match change {
+            parameters::ParameterChange::Edit(input) => {
+                if input.revision != parameters::revision(&instance.metadata.launch_spec) { return Err(AppError::Conflict("启动参数已改变，请刷新后重试".into())) }
+                let (spec, options, manifest) = parameters::prepare_update(&instance.metadata.launch_spec, &input, &previous).map_err(AppError::Invalid)?;
+                (spec, Some(options), manifest)
+            }
+            parameters::ParameterChange::Import { revision } => {
+                if revision != parameters::revision(&instance.metadata.launch_spec) { return Err(AppError::Conflict("启动参数已改变，请刷新后重试".into())) }
+                let (spec, manifest) = parameters::plan_pack_arguments(&instance.metadata.instance_dir, &instance.metadata.launch_spec)
+                    .map_err(|e| AppError::Invalid(e.to_string()))?.ok_or_else(|| AppError::Invalid("未找到 user_jvm_args.txt".into()))?;
+                let options = super::registration::structured_options(&spec);
+                (spec, options, manifest)
+            }
+        };
+        let end = parameters::entrypoint(&spec.jvm_args).ok_or_else(|| AppError::Invalid("启动入口不可识别".into()))?;
+        let flags: Vec<_> = spec.jvm_args[..end].iter().filter(|s| !s.starts_with("-Xms") && !s.starts_with("-Xmx")).cloned().collect();
+        parameters::validate_with_java(&spec.java_path, &flags).await.map_err(AppError::Invalid)?;
+        // Write provenance through pinned directory descriptors. On any failure
+        // launch configuration remains unchanged, and mismatching old provenance
+        // is ignored by the view rather than falsely attached to a new value.
+        parameters::save_manifest(&instance.metadata.instance_dir, &manifest).await.map_err(|_| AppError::Unavailable)?;
+        instance.metadata = self.manager.apply_managed_jvm_parameters(id, spec, options).await?;
+        instance.metadata.updated_at = now();
+        self.pending.lock().await.insert(id.into(), PendingCommit { instance: instance.clone(), run: None });
+        self.flush_pending().await?;
+        self.record_event(id, "jvm_config", "已校验并保存 JVM 启动参数（未启动游戏）", None, json!({"count":instance.metadata.launch_spec.jvm_args.len()})).await;
+        Ok(parameters::view(&instance.metadata))
+    }
+
+    /// Delete the entire dedicated tree and only then remove the durable record.
+    /// A persisted intent blocks starts/recovery after a partial failure or crash;
+    /// retrying DELETE can finish it, even if the tree is already absent.
+    pub async fn delete(&self, id: &str, delete_files: bool) -> Result<(), AppError> {
+        let _guard = self.gate.lock().await;
+        self.writable()?; self.reconcile().await?;
+        if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
+            return Err(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into()));
         }
-        // Remove the durable record (and its runs/events). Only after this
-        // succeeds is any file ever touched, so a failed file removal cannot
-        // resurrect a record whose tree was deleted.
-        if !self.store.delete_instance(id).await? {
-            return Err(AppError::NotFound);
+        let mut instance = self.store.get_instance(id).await?;
+        if !delete_files { return Err(AppError::Invalid("删除实例必须同时删除专属数据目录；不再支持仅移除记录".into())) }
+        let deleting = instance.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:"));
+        if instance.metadata.pid.is_some() || !matches!(instance.metadata.state, InstanceState::Stopped | InstanceState::Crashed) || (instance.recovery_required && !deleting) {
+            return Err(AppError::Conflict("删除前必须停止实例并确认中断恢复状态".into()));
         }
-        if delete_files {
-            self.remove_instance_directory(&instance).await?;
+        self.inspector.ensure_stopped(&instance.metadata.instance_dir)?;
+        match self.manager.check_removable(id).await {
+            Ok(()) | Err(InstanceError::NotFound(_)) => (),
+            Err(error) => return Err(AppError::Conflict(error.to_string())),
         }
+        let target = self.deletion_target(&instance).await?;
+        instance.recovery_required = true;
+        instance.last_error = Some("delete_pending: 实例目录删除尚未完成；禁止启动，请重试删除。".into());
+        self.store.save_instance(instance.clone()).await?;
+        if let Some(target) = target {
+            // Unix remove_dir_all uses descriptor-relative traversal and does not
+            // follow internal symlinks. Large trees must not block Tokio workers.
+            let result = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(target)).await.map_err(|_| AppError::Unavailable)?;
+            if let Err(error) = result {
+                tracing::error!(%error, instance = id, "Instance directory deletion incomplete; durable intent retained");
+                self.record_event(id, "delete_failed", "实例目录删除未完成，记录已保留且禁止启动；请处理权限/占用后重试删除", None, json!({})).await;
+                return Err(AppError::Conflict("实例目录未能完全删除。记录已保留且禁止启动，请检查文件权限/占用后重试删除；部分文件可能已经删除。".into()));
+            }
+        }
+        match self.manager.remove_instance(id).await { Ok(()) | Err(InstanceError::NotFound(_)) => (), Err(error) => return Err(error.into()) }
+        if !self.store.delete_instance(id).await? { return Err(AppError::NotFound) }
+        if let Some(operations) = self.mod_operations.get() { operations.forget_instance(id).await; }
         Ok(())
     }
 
-    /// Remove exactly one instance directory. The durable record has already been
-    /// deleted; a filesystem failure is reported but never restores it. The path
-    /// must be a real directory strictly inside the configured instances root,
-    /// so a symlinked or out-of-root path is refused and the instances root
-    /// itself is never removed.
-    async fn remove_instance_directory(&self, instance: &StoredInstance) -> Result<(), AppError> {
-        let root = self
-            .config
-            .instances_root
-            .canonicalize()
-            .map_err(|_| AppError::Unavailable)?;
+    async fn deletion_target(&self, instance: &StoredInstance) -> Result<Option<PathBuf>, AppError> {
+        let root = self.config.instances_root.canonicalize().map_err(|_| AppError::Unavailable)?;
         let dir = &instance.metadata.instance_dir;
-        let metadata = match std::fs::symlink_metadata(dir) {
-            Ok(metadata) => metadata,
-            // Already absent: nothing left to remove.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(AppError::Invalid("Instance directory is unavailable".into())),
+        if !dir.is_absolute() || dir == &root || !dir.starts_with(&root) || dir.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+            return Err(AppError::Invalid("拒绝删除实例根目录或受管目录外的路径".into()));
+        }
+        let target = match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                // Reject symlinks in every component, not merely the final one.
+                crate::instance::manager::open_directory_nofollow(dir).map_err(|_| AppError::Invalid("实例目录路径含链接或不可访问".into()))?;
+                let target = dir.canonicalize().map_err(|_| AppError::Unavailable)?;
+                if target == root || !target.starts_with(&root) { return Err(AppError::Invalid("拒绝越界删除".into())) }
+                Some(target)
+            }
+            Ok(_) => return Err(AppError::Invalid("实例路径不是普通目录，拒绝跟随链接删除".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(AppError::Unavailable),
         };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(AppError::Invalid(
-                "Instance path is not a real directory".into(),
-            ));
+        let path = target.as_ref().unwrap_or(dir);
+        for other in self.store.list_instances().await? {
+            if other.metadata.id == instance.metadata.id { continue }
+            let other_path = other.metadata.instance_dir.canonicalize().unwrap_or(other.metadata.instance_dir);
+            if other_path.starts_with(path) || path.starts_with(&other_path) { return Err(AppError::Conflict("实例目录与另一个实例目录重叠，拒绝删除".into())) }
         }
-        let canonical = dir
-            .canonicalize()
-            .map_err(|_| AppError::Invalid("Instance directory is unavailable".into()))?;
-        if canonical == root || !canonical.starts_with(&root) {
-            return Err(AppError::Invalid(
-                "Refusing to delete a path outside the instances root".into(),
-            ));
-        }
-        std::fs::remove_dir_all(&canonical).map_err(|error| {
-            tracing::error!(%error, instance = %instance.metadata.id, "Instance file removal failed after the durable delete");
-            AppError::Unavailable
-        })
+        Ok(target)
     }
 
     async fn flush_pending(&self) -> Result<(), AppError> {
@@ -913,7 +1180,7 @@ impl Application {
                         "crash",
                         message,
                         log_id,
-                        json!({"outcome": outcome, "error": error}),
+                        json!({"outcome": outcome, "error": error, "exit_code": run.exit_code}),
                     )
                     .await;
                 }
@@ -1001,6 +1268,10 @@ impl Application {
 
     pub async fn shutdown(&self) -> Result<(), AppError> {
         self.closing.store(true, Ordering::Release);
+        if let Some(operations) = self.mod_operations.get() {
+            operations.tasks.cancel_all();
+            operations.tasks.wait_idle().await;
+        }
         let _guard = self.gate.lock().await;
         self.manager.shutdown_all().await?;
         self.reconcile().await
@@ -1287,6 +1558,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn java_repair_is_explicit_preserves_arguments_and_checks_actual_major() {
+        let (app, _temp) = application_with_bridge_instance().await;
+        let before = app.get("forge-one").await.unwrap();
+        let args = before.metadata.launch_spec.jvm_args.clone();
+        let alternate = before.metadata.launch_spec.java_path.with_file_name("alternate-java");
+        std::fs::copy(&before.metadata.launch_spec.java_path, &alternate).unwrap();
+        let revision = crate::instance::jvm_parameters::revision(&before.metadata.launch_spec);
+        assert!(app.apply_recommended_java("forge-one", &revision, &alternate, 21, "1.20.1").await.is_err());
+        assert_eq!(app.get("forge-one").await.unwrap().metadata.launch_spec.java_path, before.metadata.launch_spec.java_path);
+        let saved = app.apply_recommended_java("forge-one", &revision, &alternate, 17, "1.20.1").await.unwrap();
+        assert_eq!(saved.java_path, alternate.to_string_lossy());
+        assert_eq!(app.store.get_instance("forge-one").await.unwrap().metadata.launch_spec.jvm_args, args);
+        assert!(matches!(app.apply_recommended_java("forge-one", &revision, &alternate, 17, "1.20.1").await, Err(AppError::Conflict(_))));
+        assert!(app.runs("forge-one").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn jvm_parameter_updates_are_guarded_durable_and_preserve_managed_tail() {
+        use crate::instance::jvm_parameters::{ParameterChange, ParameterUpdate};
+        let (app, _temp) = application_with_bridge_instance().await;
+        let before = app.launch_parameters("forge-one").await.unwrap();
+        let input = ParameterUpdate { revision: before.revision.clone(), xms: "2048MB".into(), xmx: "4GB".into(), flags: vec!["-XX:+UseG1GC".into()] };
+        let saved = app.update_launch_parameters("forge-one", ParameterChange::Edit(input.clone())).await.unwrap();
+        assert_eq!(saved.xms.as_deref(), Some("2048M"));
+        assert_eq!(saved.xmx.as_deref(), Some("4G"));
+        assert!(saved.rows.iter().any(|r| r.value == "nogui" && !r.editable));
+        assert!(saved.rows.iter().any(|r| r.value == "-Xmx4G" && !r.editable && r.source == "user"));
+        let stored = app.store.get_instance("forge-one").await.unwrap();
+        assert_eq!(stored.metadata.launch_spec.jvm_args, ["-Xms2048M", "-Xmx4G", "-XX:+UseG1GC", "-jar", "server.jar", "nogui"]);
+        assert!(matches!(app.update_launch_parameters("forge-one", ParameterChange::Edit(input)).await, Err(AppError::Conflict(_))));
+        let mut invalid = ParameterUpdate { revision: saved.revision.clone(), xms: "2G".into(), xmx: "4G".into(), flags: vec!["-Xmx999G".into()] };
+        assert!(matches!(app.update_launch_parameters("forge-one", ParameterChange::Edit(invalid.clone())).await, Err(AppError::Invalid(_))));
+        invalid.flags = vec!["-javaagent:evil.jar".into()];
+        assert!(app.update_launch_parameters("forge-one", ParameterChange::Edit(invalid)).await.is_err());
+        assert_eq!(app.launch_parameters("forge-one").await.unwrap().revision, saved.revision);
+        let manifest = crate::instance::jvm_parameters::read_manifest(&stored.metadata.instance_dir);
+        assert!(manifest.entries.iter().any(|e| e.value == "-Xmx4G"));
+        assert!(app.runs("forge-one").await.unwrap().is_empty(), "validation never launches a game run");
+    }
+
+    #[tokio::test]
+    async fn jvm_parameter_import_has_file_line_provenance_and_running_is_read_only() {
+        use crate::instance::jvm_parameters::ParameterChange;
+        let (app, _temp) = application_with_bridge_instance().await;
+        let row = app.store.get_instance("forge-one").await.unwrap();
+        std::fs::write(row.metadata.instance_dir.join("user_jvm_args.txt"), "# ATM style\n-Xms4G\n-Xmx8G\n-XX:+UseG1GC\n").unwrap();
+        let view = app.launch_parameters("forge-one").await.unwrap();
+        let saved = app.update_launch_parameters("forge-one", ParameterChange::Import { revision: view.revision }).await.unwrap();
+        assert!(saved.rows.iter().any(|r| r.value == "-Xmx8G" && r.file.as_deref() == Some("user_jvm_args.txt") && r.line == Some(3)));
+        let mut row = app.store.get_instance("forge-one").await.unwrap();
+        row.metadata.state = InstanceState::Running; row.metadata.pid = Some(4242);
+        app.store.save_instance(row).await.unwrap();
+        assert!(!app.launch_parameters("forge-one").await.unwrap().editable);
+        assert!(matches!(app.update_launch_parameters("forge-one", ParameterChange::Import { revision: saved.revision }).await, Err(AppError::Conflict(_))));
+    }
+
+    #[tokio::test]
     async fn bridge_status_reports_incompatible_with_reason_when_no_artifact_matches() {
         let (app, _temp) = application_with_bridge_instance().await;
         let view = app.bridge_status("forge-one").await.unwrap();
@@ -1346,7 +1674,7 @@ mod tests {
     /// A mock JVM: answers `-version`, crashes when a `crash` file is present,
     /// and exits cleanly when it reads `stop` on stdin.
     const LIFECYCLE_JAVA: &str = r##"#!/bin/sh
-if [ "$1" = '-version' ]; then echo 'openjdk version "17.0.12"' >&2; exit 0; fi
+for arg in "$@"; do if [ "$arg" = '-version' ]; then echo 'openjdk version "17.0.12"' >&2; exit 0; fi; done
 if [ -f crash ]; then echo 'fixture crash' >&2; exit 7; fi
 while IFS= read -r line; do
   if [ "$line" = stop ]; then exit 0; fi
@@ -1614,23 +1942,24 @@ exit 7
     }
 
     #[tokio::test]
-    async fn delete_removes_record_and_history_and_keeps_files_by_default() {
+    async fn delete_removes_record_history_and_full_data_tree() {
         let (app, _temp) = application_with_bridge_instance().await;
         let dir = app.config.instances_root.join("forge-one");
         seed_history(&app, "forge-one").await;
         assert_eq!(app.store.list_runs("forge-one", 10).await.unwrap().len(), 1);
         assert_eq!(app.store.list_events("forge-one", 10).await.unwrap().len(), 1);
 
-        // delete_files defaults to false at the API layer; here it is explicit.
-        app.delete("forge-one", false).await.unwrap();
+        assert!(matches!(app.delete("forge-one", false).await, Err(AppError::Invalid(_))));
+        assert!(dir.exists());
+        app.delete("forge-one", true).await.unwrap();
         assert!(matches!(
             app.store.get_instance("forge-one").await,
             Err(StoreError::NotFound(_))
         ));
         assert!(app.store.list_runs("forge-one", 10).await.unwrap().is_empty());
         assert!(app.store.list_events("forge-one", 10).await.unwrap().is_empty());
-        // The world directory is intentionally preserved.
-        assert!(dir.is_dir());
+        // Success means the entire data directory is gone, not just its record.
+        assert!(!dir.exists());
         // A second delete is a 404, never a fabricated success.
         assert!(matches!(
             app.delete("forge-one", false).await,
@@ -1640,6 +1969,67 @@ exit 7
             app.delete("ghost", false).await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn delete_includes_hidden_nested_files_but_does_not_follow_links() {
+        let (app, temp) = application_with_bridge_instance().await;
+        let dir = app.config.instances_root.join("forge-one");
+        std::fs::create_dir_all(dir.join("world/region/nested")).unwrap();
+        std::fs::write(dir.join("world/region/nested/r.mca"), "world").unwrap();
+        std::fs::create_dir_all(dir.join(".mcs/cache")).unwrap();
+        std::fs::write(dir.join(".mcs/cache/.hidden"), "hidden").unwrap();
+        let outside = temp.path().join("must-survive");
+        std::fs::create_dir(&outside).unwrap(); std::fs::write(outside.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("outside-link")).unwrap();
+        app.delete("forge-one", true).await.unwrap();
+        assert!(!dir.exists()); assert!(outside.join("keep").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_delete_keeps_durable_intent_blocks_start_and_is_retryable_after_restart() {
+        let (app, _temp) = application_with_bridge_instance().await;
+        let dir = app.config.instances_root.join("forge-one");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = app.delete("forge-one", true).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        let pending = app.store.get_instance("forge-one").await.unwrap();
+        assert!(pending.recovery_required); assert!(pending.last_error.unwrap().starts_with("delete_pending:"));
+        assert!(app.start("forge-one", "test-admin").await.is_err()); assert!(app.recover("forge-one").await.is_err());
+        let config = app.config.clone(); let store = app.store.clone();
+        app.shutdown().await.unwrap(); drop(app);
+        // Other parallel process-probe fixtures may briefly inherit a lock FD
+        // between fork and exec. Keep restart verification bounded, not flaky.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let reopened = loop {
+            match Application::initialize_with_inspector(config.clone(), store.clone(), Arc::new(NoopInspector)).await {
+                Ok(app) => break app,
+                Err(AppError::Conflict(message)) if message.starts_with("Another supervisor owns") && tokio::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                Err(error) => panic!("restart failed: {error}"),
+            }
+        };
+        assert!(reopened.start("forge-one", "test-admin").await.is_err());
+        reopened.delete("forge-one", true).await.unwrap(); assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_root_symlink_and_overlapping_registered_trees() {
+        let (app, _temp) = application_with_bridge_instance().await;
+        let dir = app.config.instances_root.join("forge-one");
+        let java = app.config.java_roots[0].join("java");
+        let nested = dir.join("nested-instance"); std::fs::create_dir(&nested).unwrap();
+        app.store.insert_instance(StoredInstance { metadata: metadata("nested", &nested, &java), last_error: None, recovery_required: false }).await.unwrap();
+        assert!(matches!(app.delete("forge-one", true).await, Err(AppError::Conflict(_))));
+        assert!(dir.join("server.jar").exists());
+        let root = app.config.instances_root.clone();
+        app.store.insert_instance(StoredInstance { metadata: metadata("root-ref", &root, &java), last_error: None, recovery_required: false }).await.unwrap();
+        assert!(matches!(app.delete("root-ref", true).await, Err(AppError::Invalid(_))));
+        let link_target = root.parent().unwrap().join("unregistered-target"); std::fs::create_dir(&link_target).unwrap();
+        let linked = root.join("linked"); std::os::unix::fs::symlink(&link_target, &linked).unwrap();
+        app.store.insert_instance(StoredInstance { metadata: metadata("link-ref", &linked, &java), last_error: None, recovery_required: false }).await.unwrap();
+        assert!(matches!(app.delete("link-ref", true).await, Err(AppError::Invalid(_))));
+        assert!(dir.join("server.jar").exists());
     }
 
     #[tokio::test]
@@ -1690,17 +2080,13 @@ exit 7
             .await
             .unwrap();
 
-        // The durable delete succeeds, but file removal refuses an out-of-root
-        // path, so the caller sees the error and the tree is never touched.
+        // Path checks precede both file deletion and durable record removal.
         assert!(matches!(
             app.delete("outside-inst", true).await,
             Err(AppError::Invalid(_))
         ));
         assert!(outside.join("world.dat").is_file());
-        assert!(matches!(
-            app.store.get_instance("outside-inst").await,
-            Err(StoreError::NotFound(_))
-        ));
+        assert!(app.store.get_instance("outside-inst").await.is_ok());
     }
 
     fn synthetic_vanilla_origin() -> crate::instance::ModpackOriginInfo {
@@ -2090,5 +2476,45 @@ exit 7
             Err(AppError::Conflict(_)) => {}
             other => panic!("expected Conflict for a dead child, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn mod_writes_reject_deleted_and_recreated_id_at_same_path_and_timestamp() {
+        let (app, _temp) = lifecycle_application().await;
+        let pinned = app.pin_mod_write_instance("life").await.unwrap();
+        let guard = app.gate.lock().await;
+        let old = app.store.get_instance("life").await.unwrap();
+        let metadata_write = app.mod_metadata_write("life", &pinned, |_| async {
+            panic!("stale metadata write must not execute");
+            #[allow(unreachable_code)] Ok(())
+        });
+        let files_write = app.mod_files_write("life", &pinned, |_| async {
+            panic!("stale file write must not execute");
+            #[allow(unreachable_code)] Ok::<(), AppError>(())
+        });
+        tokio::pin!(metadata_write, files_write);
+        assert!(futures_util::poll!(&mut metadata_write).is_pending());
+        assert!(futures_util::poll!(&mut files_write).is_pending());
+        // Model deletion/registration under the lifecycle gate. The complete
+        // registration metadata (including timestamps and path) is identical.
+        app.manager.remove_instance("life").await.unwrap();
+        assert!(app.store.delete_instance("life").await.unwrap());
+        std::fs::remove_dir_all(&old.metadata.instance_dir).unwrap();
+        std::fs::create_dir_all(old.metadata.instance_dir.join("mods")).unwrap();
+        let sentinel = old.metadata.instance_dir.join("mods/new-instance.jar");
+        std::fs::write(&sentinel, b"new incarnation").unwrap();
+        app.store.insert_instance(old.clone()).await.unwrap();
+        app.manager.restore_instance(old.metadata.clone()).await.unwrap();
+        drop(guard);
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), &mut metadata_write).await.unwrap(), Err(AppError::Conflict(_))));
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), &mut files_write).await.unwrap(), Err(AppError::Conflict(_))));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"new incarnation");
+        let fresh = app.pin_mod_write_instance("life").await.unwrap();
+        assert_eq!(app.mod_metadata_write("life", &fresh, |current| async move {
+            Ok(current.metadata.instance_dir)
+        }).await.unwrap(), old.metadata.instance_dir);
+        assert_eq!(app.mod_files_write("life", &fresh, |current| async move {
+            Ok::<_, AppError>(current.metadata.instance_dir)
+        }).await.unwrap(), old.metadata.instance_dir);
     }
 }

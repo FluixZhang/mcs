@@ -993,7 +993,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                     </div>
                     <div className="px-3 py-3">
                       <p className="text-[10px] font-mono-code leading-relaxed text-[#8e9988] mb-2">
-                        以下配置项存在于文件中，但平台未收录其说明与校验规则，无法在此安全编辑；请切换到「原始文件」标签页直接修改。
+                        这些选项暂不支持表单编辑，请切换到「原始文件」。
                       </p>
                       <div className="flex flex-wrap gap-1.5">
                         {data.unknown_keys.map((key) => (

@@ -47,6 +47,8 @@ export interface InstanceSelectItem {
   mc_version: string;
   /** Upper-case state, e.g. "RUNNING" / "STOPPED". */
   state: string;
+  syncing_mod_info?: boolean;
+  recovery_required?: boolean;
   pid?: number | null;
   modpack_info?: ModpackOriginInfo | null;
   launch_spec?: LaunchSpec | null;

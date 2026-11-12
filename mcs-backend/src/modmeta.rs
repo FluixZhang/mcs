@@ -79,12 +79,24 @@ pub struct ProvidedId {
 /// them; a missing value is surfaced as `None`/`null`, never invented.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ModMetadata {
+    /// Actual selected descriptor; old cache rows without provenance are unknown.
+    #[serde(default)]
+    pub descriptor: Option<String>,
     pub mod_id: Option<String>,
     pub name: Option<String>,
     pub version: Option<String>,
     pub authors: Vec<String>,
     pub description: Option<String>,
     pub environment: Option<ModEnvironment>,
+    /// Server-visible declarations, including bounded declared jar-in-jar mods.
+    #[serde(default)]
+    pub server_dependencies: Option<Vec<ModDependencyRef>>,
+    #[serde(default)]
+    pub server_provided: Option<Vec<ProvidedId>>,
+    #[serde(default)]
+    pub server_facts_complete: bool,
+    #[serde(default)]
+    pub server_fact_issues: Vec<String>,
     pub depends: Vec<ModDependencyRef>,
     pub recommends: Vec<ModDependencyRef>,
     pub breaks: Vec<ModDependencyRef>,
@@ -97,28 +109,79 @@ pub struct ModMetadata {
     pub parse_error: Option<String>,
 }
 
+mod server_facts;
 /// Read metadata from a jar on disk. Never panics and never returns an error:
 /// an unreadable jar yields a defaulted value with `parse_error` set.
 pub fn read_mod_metadata(jar_path: &Path) -> ModMetadata {
+    read_mod_metadata_for_loader(jar_path, None)
+}
+
+/// Read only the selected descriptor. Server dependency traversal belongs to
+/// explicit diagnostics, not metadata synchronisation.
+pub fn read_mod_info_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
     let file = match std::fs::File::open(jar_path) {
         Ok(file) => file,
         Err(error) => return fallback(jar_path, format!("无法打开模组文件: {error}")),
     };
     match zip::ZipArchive::new(file) {
-        Ok(mut archive) => parse_archive(&mut archive, jar_path),
+        Ok(mut archive) => parse_archive(&mut archive, jar_path, loader),
         Err(error) => fallback(jar_path, format!("无法读取 Jar 归档: {error}")),
     }
 }
 
-fn parse_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, jar_path: &Path) -> ModMetadata {
-    if let Some(bytes) = read_bounded_entry(archive, "fabric.mod.json") {
-        return match parse_fabric_mod_json(&bytes) {
-            Some(value) => parse_fabric(&value, archive),
-            None => fallback(jar_path, "fabric.mod.json 无法解析".into()),
-        };
+pub fn read_mod_metadata_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
+    let file = match std::fs::File::open(jar_path) {
+        Ok(file) => file,
+        Err(error) => return fallback(jar_path, format!("无法打开模组文件: {error}")),
+    };
+    match zip::ZipArchive::new(file) {
+        Ok(mut archive) => {
+            let mut metadata = parse_archive(&mut archive, jar_path, loader);
+            if loader.is_some() {
+                let facts = server_facts::collect(&mut archive, &metadata, loader);
+                metadata.server_dependencies = Some(facts.dependencies);
+                metadata.server_provided = Some(facts.provided);
+                metadata.server_facts_complete = facts.complete;
+                metadata.server_fact_issues = facts.issues;
+            }
+            metadata
+        },
+        Err(error) => fallback(jar_path, format!("无法读取 Jar 归档: {error}")),
     }
+}
 
-    for meta in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+/// A jar can contain stale descriptors for another loader (for example the
+/// NeoForge Illager Warship jar bundles an old Fabric 1.20 descriptor).
+pub(crate) fn metadata_entries(loader: Option<crate::modpack::ModLoaderType>) -> [&'static str; 3] {
+    use crate::modpack::ModLoaderType::*;
+    match loader {
+        Some(NeoForge) => ["META-INF/neoforge.mods.toml", "META-INF/mods.toml", "fabric.mod.json"],
+        Some(Forge) => ["META-INF/mods.toml", "META-INF/neoforge.mods.toml", "fabric.mod.json"],
+        _ => ["fabric.mod.json", "META-INF/mods.toml", "META-INF/neoforge.mods.toml"],
+    }
+}
+
+/// A fallback descriptor for a different loader is display data, not authority.
+pub fn descriptor_matches_loader(meta: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>) -> bool {
+    use crate::modpack::ModLoaderType::*;
+    if meta.parse_error.is_some() || meta.mod_id.is_none() { return false }
+    matches!((loader, meta.descriptor.as_deref()),
+        (Some(Fabric), Some("fabric.mod.json")) |
+        (Some(Forge), Some("META-INF/mods.toml" | "mcmod.info")) |
+        (Some(NeoForge), Some("META-INF/neoforge.mods.toml" | "META-INF/mods.toml")))
+}
+
+fn parse_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
+    for meta in metadata_entries(loader) {
+        if meta == "fabric.mod.json" {
+            if let Some(bytes) = read_bounded_entry(archive, meta) {
+                return match parse_fabric_mod_json(&bytes) {
+                    Some(value) => parse_fabric(&value, archive),
+                    None => fallback(jar_path, "fabric.mod.json 无法解析".into()),
+                };
+            }
+            continue;
+        }
         if let Some(bytes) = read_bounded_entry(archive, meta) {
             let text = match std::str::from_utf8(&bytes) {
                 Ok(text) => text,
@@ -128,7 +191,9 @@ fn parse_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, jar_path: &Pa
                 Ok(value) => value,
                 Err(error) => return fallback(jar_path, format!("{meta} 解析失败: {error}")),
             };
-            return parse_forge(&value, archive);
+            let mut parsed = parse_forge(&value, archive);
+            parsed.descriptor = Some(meta.into());
+            return parsed;
         }
     }
 
@@ -183,10 +248,11 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
     let environment = value
         .get("environment")
         .and_then(serde_json::Value::as_str)
-        .map(|env| match env.to_ascii_lowercase().as_str() {
-            "client" => ModEnvironment::Client,
-            "server" => ModEnvironment::Server,
-            _ => ModEnvironment::Both,
+        .and_then(|env| match env {
+            "client" => Some(ModEnvironment::Client),
+            "server" => Some(ModEnvironment::Server),
+            "*" => Some(ModEnvironment::Both),
+            _ => None,
         });
 
     let depends = fabric_dependency_map(value.get("depends"));
@@ -217,12 +283,14 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
         .and_then(|dep| dep.version_range.clone());
 
     ModMetadata {
+        descriptor: Some("fabric.mod.json".into()),
         mod_id,
         name,
         version,
         authors,
         description,
         environment,
+        server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
         depends,
         recommends,
         breaks,
@@ -230,7 +298,7 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
         nested_jars,
         mc_range,
         loader_range,
-        parse_error: None,
+        parse_error: (value.get("environment").is_some() && environment.is_none()).then(|| "fabric.mod.json 的 environment 无效".into()),
     }
 }
 
@@ -384,12 +452,14 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
     }
 
     ModMetadata {
+        descriptor: None, // The archive reader records Forge vs NeoForge.
         mod_id,
         name,
         version,
         authors,
         description,
         environment: Some(environment),
+        server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
         depends,
         recommends,
         breaks,
@@ -464,11 +534,14 @@ fn forge_dependencies(value: &toml::Value) -> ForgeDeps {
     let Some(table) = value.get("dependencies").and_then(toml::Value::as_table) else {
         return (depends, recommends, breaks, mc_range, loader_range);
     };
-    for entries in table.values() {
+    for (owner, entries) in table {
+        if value.get("mods").and_then(toml::Value::as_array).is_some_and(|mods| mods.iter().any(|m| forge_environment(std::slice::from_ref(m)) != ModEnvironment::Client) && mods.iter().any(|m| m.get("modId").and_then(toml::Value::as_str) == Some(owner.as_str()) && forge_environment(std::slice::from_ref(m)) == ModEnvironment::Client)) { continue }
         let Some(entries) = entries.as_array() else {
             continue;
         };
         for dep in entries {
+            // This manager diagnoses dedicated servers, not client-only deps.
+            if dep.get("side").and_then(toml::Value::as_str).is_some_and(|side| side.eq_ignore_ascii_case("CLIENT")) { continue }
             let Some(mod_id) = dep.get("modId").and_then(toml::Value::as_str) else {
                 continue;
             };
@@ -573,12 +646,14 @@ fn parse_mcmod_info(value: &serde_json::Value) -> ModMetadata {
         .unwrap_or_default();
 
     ModMetadata {
+        descriptor: Some("mcmod.info".into()),
         mod_id,
         name,
         version,
         authors,
         description,
         environment: None,
+        server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
         depends,
         recommends: Vec::new(),
         breaks: Vec::new(),
@@ -599,13 +674,17 @@ fn parse_mcmod_info(value: &serde_json::Value) -> ModMetadata {
 /// mod's id and version. Used to satisfy dependencies without inventing a
 /// provider.
 ///
-/// This mirrors the installer's `read_mod_jar_facts` id collection: Fabric API
+/// Explicit diagnostics must include nested provider ids: Fabric API
 /// ships 50+ API modules as nested jars and `provides` `fabric`, so following
 /// them is what stops ordinary mods from looking dependency-less. Crucially,
 /// the identity of a nested provider is the nested mod's own id (e.g. the
 /// `coroutil` bundle ships `fabric-api`, so `fabric` is served by `fabric-api`,
 /// never by `coroutil`).
 pub fn read_mod_provided_ids_detailed(jar_path: &Path) -> Vec<ProvidedId> {
+    read_mod_provided_ids_for_loader(jar_path, None)
+}
+
+pub fn read_mod_provided_ids_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> Vec<ProvidedId> {
     let fallback = jar_stem(jar_path);
     let Ok(file) = std::fs::File::open(jar_path) else {
         return Vec::new();
@@ -615,6 +694,16 @@ pub fn read_mod_provided_ids_detailed(jar_path: &Path) -> Vec<ProvidedId> {
     };
     let mut ids = Vec::new();
 
+    for meta in metadata_entries(loader).into_iter().take_while(|m| *m != "fabric.mod.json") {
+        if let Some(bytes) = read_bounded_entry(&mut archive, meta) {
+            if let Some(value) = std::str::from_utf8(&bytes).ok().and_then(|s| toml::from_str::<toml::Value>(s).ok()) {
+                ids.extend(forge_provided(&value, 0));
+                collect_nested_forge_provided(&mut archive, &mut ids);
+                dedup_provided(&mut ids);
+            }
+            return ids;
+        }
+    }
     if let Some(bytes) = read_bounded_entry(&mut archive, "fabric.mod.json") {
         if let Some(value) = parse_fabric_mod_json(&bytes) {
             collect_fabric_provided(&value, 0, fallback.as_deref(), &mut ids);

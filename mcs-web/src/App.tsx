@@ -1,16 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Activity,
-  AlertTriangle,
-  Archive,
-  CheckCircle2,
-  Database,
-  FolderTree,
+  Info,
   History,
   Home,
   ListChecks,
   Package,
-  ScrollText,
   Settings,
   ShieldCheck,
   Terminal,
@@ -25,73 +19,24 @@ import { SystemAdminPage } from './components/admin/SystemAdminPage';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { ConsolePanel } from './components/workspace/ConsolePanel';
 import { EventsPanel } from './components/workspace/EventsPanel';
-import { LogsPanel } from './components/workspace/LogsPanel';
 import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
 import { ModsPanel } from './components/workspace/ModsPanel';
-import { PlaceholderPanel } from './components/workspace/PlaceholderPanel';
+import { JvmParametersPanel } from './components/workspace/JvmParametersPanel';
+import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
 
 const TOAST_DURATION_MS = 3000;
 
-type WorkspaceTab =
-  | 'home'
-  | 'console'
-  | 'world'
-  | 'backup'
-  | 'service-config'
-  | 'modpack'
-  | 'mods'
-  | 'files'
-  | 'monitor'
-  | 'events'
-  | 'logs';
-
-interface WorkspaceTabDef {
-  id: WorkspaceTab;
-  label: string;
-  icon: typeof Home;
-  implemented: boolean;
-}
-
-const WORKSPACE_TABS: WorkspaceTabDef[] = [
-  { id: 'home', label: '首页', icon: Home, implemented: true },
-  { id: 'console', label: '控制台', icon: Terminal, implemented: true },
-  { id: 'world', label: '世界与数据', icon: Database, implemented: false },
-  { id: 'backup', label: '快照备份', icon: Archive, implemented: false },
-  { id: 'service-config', label: '服务配置', icon: Settings, implemented: true },
-  { id: 'modpack', label: '整合包管理', icon: Package, implemented: false },
-  { id: 'mods', label: '模组管理', icon: Package, implemented: true },
-  { id: 'files', label: '文件管理', icon: FolderTree, implemented: false },
-  { id: 'monitor', label: '监控', icon: Activity, implemented: false },
-  { id: 'events', label: '事件', icon: History, implemented: true },
-  { id: 'logs', label: '日志', icon: ScrollText, implemented: true },
-];
-
-const PLACEHOLDER_REGIONS: Record<string, string[]> = {
-  world: ['世界存档', '玩家数据', '维度数据', '数据包'],
-  backup: ['备份列表', '自动备份策略', '恢复点'],
-  modpack: ['已安装整合包', '模组列表', '更新检查', '依赖树'],
-  files: ['目录浏览', '文件编辑器', '上传 / 下载'],
-  monitor: ['TPS 与性能', '玩家在线', 'JVM 指标', '网络流量'],
-};
-
-const PLACEHOLDER_SUBTITLE: Record<string, string> = {};
-
-/**
- * The installer modal is owned by another agent and is being extended with
- * `onMinimize` / `onSessionChange`. App keeps it always mounted and controls
- * visibility via `isOpen`. The cast lets App adopt the agreed props before the
- * other agent lands them; the extra props are simply ignored until then.
- */
-interface InstallerModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-  onMinimize: () => void;
-  onInstanceCreated: (instance: { id: string; name: string; loader: string; mc_version: string }) => void;
-  onSessionChange: (session: InstallerSession | null) => void;
-}
-const InstallerModal = ModpackInstallerModal as unknown as React.FC<InstallerModalProps>;
+const WORKSPACE_TABS = [
+  { id: 'home', label: '首页', icon: Home },
+  { id: 'console', label: '控制台', icon: Terminal },
+  { id: 'service-config', label: '服务配置', icon: Settings },
+  { id: 'jvm', label: '启动参数', icon: ListChecks },
+  { id: 'mods', label: '模组管理', icon: Package },
+  { id: 'events', label: '日志与事件', icon: History },
+] as const;
+type WorkspaceTab = (typeof WORKSPACE_TABS)[number]['id'];
 
 /**
  * Instance row as stored in App state. Extends the shared select item with the
@@ -175,6 +120,8 @@ export default function App() {
             mc_version: String(meta.mc_version ?? ''),
             state: String(meta.state ?? 'stopped').toUpperCase(),
             pid: meta.pid ?? null,
+            syncing_mod_info: item?.syncing_mod_info === true,
+            recovery_required: item?.recovery_required === true,
             modpack_info: meta.modpack_info ?? null,
             launch_spec: meta.launch_spec ?? null,
             last_error:
@@ -251,7 +198,7 @@ export default function App() {
       return;
     }
     setServerState(toServerState(currentInstance.state));
-  }, [currentInstance?.id, currentInstance?.state]);
+  }, [currentInstance]);
 
   // 切换实例
   const handleSelectInstance = (id: string) => {
@@ -274,16 +221,13 @@ export default function App() {
         credentials: 'include',
       });
       if (res.ok) {
-        setServerState('RUNNING');
-        showToastMsg('服务器实例成功启动！');
+        showToastMsg('启动请求已受理，正在刷新实例状态。');
       } else {
         const err = await res.json().catch(() => ({}));
-        setServerState('STOPPED');
         showToastMsg(`启动失败: ${err.message || '预检或状态冲突'}`);
       }
     } catch (e: any) {
-      setServerState('STOPPED');
-      showToastMsg(`网络异常: ${e.message}`);
+      showToastMsg(`启动结果尚未确认，请查看实例状态或日志：${e.message}`);
     }
     refreshInstances();
   };
@@ -313,7 +257,7 @@ export default function App() {
         return;
       }
     } catch (e: any) {
-      showToastMsg(`网络异常: ${e.message}`);
+      showToastMsg(`恢复结果尚未确认，请查看实例状态后重试：${e.message}`);
       refreshInstances();
       return;
     }
@@ -331,7 +275,7 @@ export default function App() {
       setDialogInfo({
         open: true,
         title: '确认崩溃并重启？',
-        desc: '该实例处于崩溃状态。此操作会先调用恢复接口，明确确认崩溃进程已经停止（若进程仍在运行，服务端会拒绝），然后再重新启动实例。',
+        desc: '将先确认崩溃进程已停止，再重新启动实例。若进程仍在运行，将拒绝重启。',
         onConfirm: () => {
           void recoverAndStartInstance();
         },
@@ -344,7 +288,7 @@ export default function App() {
   // 真实停止实例
   const handleStopServer = async () => {
     if (!selectedInstanceId) return;
-    showToastMsg('正在安全断开与保存世界数据...');
+    showToastMsg('正在发送停服请求…');
 
     try {
       const res = await fetch(`/api/instances/${selectedInstanceId}/stop`, {
@@ -356,15 +300,15 @@ export default function App() {
         credentials: 'include',
       });
       if (res.ok) {
-        setServerState('STOPPED');
-        showToastMsg('服务器已优雅停服并安全持久化。');
+        showToastMsg('停服请求已受理，正在刷新实例状态。');
         refreshInstances();
       } else {
         const err = await res.json().catch(() => ({}));
         showToastMsg(`停服响应: ${err.message || '操作未执行'}`);
       }
     } catch (e: any) {
-      showToastMsg(`网络异常: ${e.message}`);
+      showToastMsg(`停服结果尚未确认，请查看实例状态或日志：${e.message}`);
+      void refreshInstances();
     }
   };
 
@@ -379,8 +323,6 @@ export default function App() {
     },
     [refreshInstances],
   );
-
-  const activeTabDef = WORKSPACE_TABS.find((tab) => tab.id === activeTab) ?? WORKSPACE_TABS[0];
 
   return (
     <div className="h-screen overflow-hidden bg-[#121411] text-[#e8ece1] flex flex-col">
@@ -467,11 +409,6 @@ export default function App() {
                   >
                     <Icon size={14} className={isActive ? 'text-[#e5c158]' : 'text-[#7d8679]'} />
                     <span>{tab.label}</span>
-                    {!tab.implemented && (
-                      <span className="text-[9px] bg-[#121411] text-[#717d6b] px-1 py-0.5 border border-black">
-                        待接入
-                      </span>
-                    )}
                   </button>
                 );
               })}
@@ -495,24 +432,17 @@ export default function App() {
                       onStart={handleStartServer}
                       onStop={handleStopServer}
                       onOpenModpackDetail={setDetailModpack}
+                      onOpenLogs={() => { setFocusedLogId(null); setActiveTab('events'); }}
+                      onManageJvm={() => setActiveTab('jvm')}
+                      onManageMods={() => setActiveTab('mods')}
                       showToast={showToastMsg}
                       onInstanceDeleted={handleInstanceDeleted}
                     />
                   )}
+                  {activeTab === 'jvm' && <JvmParametersPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onSaved={() => { void refreshInstances(); }} />}
 
                   {activeTab === 'events' && (
                     <EventsPanel
-                      instanceId={currentInstance.id}
-                      serverState={serverState}
-                      onOpenLog={(logId) => {
-                        setFocusedLogId(logId);
-                        setActiveTab('logs');
-                      }}
-                    />
-                  )}
-
-                  {activeTab === 'logs' && (
-                    <LogsPanel
                       instanceId={currentInstance.id}
                       serverState={serverState}
                       focusedLogId={focusedLogId}
@@ -525,27 +455,19 @@ export default function App() {
                   )}
 
                   {activeTab === 'mods' && (
-                    <ModsPanel instanceId={currentInstance.id} serverState={serverState} />
+                    <ModsPanel instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} />
                   )}
 
                   {activeTab === 'console' && (
                     <ConsolePanel
                       instanceId={currentInstance.id}
                       instanceName={currentInstance.name}
-                      serverState={
-                        serverState === 'RUNNING' || serverState === 'STARTING' ? serverState : 'STOPPED'
-                      }
+                      serverState={serverState}
+                      onOpenLog={(logId) => { setFocusedLogId(logId); setActiveTab('events'); }}
                       isActive={activeTab === 'console'}
                     />
                   )}
 
-                  {!activeTabDef.implemented && (
-                    <PlaceholderPanel
-                      title={activeTabDef.label}
-                      subtitle={PLACEHOLDER_SUBTITLE[activeTabDef.id]}
-                      regions={PLACEHOLDER_REGIONS[activeTabDef.id] ?? []}
-                    />
-                  )}
                 </div>
               </main>
 
@@ -589,14 +511,9 @@ export default function App() {
 
       {/* 确认执行对话框 */}
       {dialogInfo && dialogInfo.open && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="mc-panel bg-[#242823] p-5 max-w-md w-full border-4 border-black text-[#e8ece1]">
-            <div className="flex items-center gap-2 text-[#e5c158] font-pixel text-sm mb-2">
-              <AlertTriangle size={18} />
-              <span>{dialogInfo.title}</span>
-            </div>
-            <p className="text-xs text-[#b8c2b3] font-mono-code leading-relaxed mb-4">{dialogInfo.desc}</p>
-            <div className="flex justify-end gap-2 mt-2">
+        <WorkspaceDialog title={dialogInfo.title} onClose={() => setDialogInfo(null)}>
+            <p className="text-sm text-[#bdc7b7] leading-7">{dialogInfo.desc}</p>
+            <div className="mt-5 flex flex-wrap justify-end gap-3">
               <button onClick={() => setDialogInfo(null)} className="mc-btn mc-btn-gray py-2 px-4 text-xs">
                 取消
               </button>
@@ -610,14 +527,13 @@ export default function App() {
                 确认执行
               </button>
             </div>
-          </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {/* MC 风格 Toast 浮窗 */}
       {toast && (
-        <div className="fixed bottom-12 right-6 z-50 mc-panel bg-[#1d2b1a] border-2 border-[#55ff55] p-3 flex items-center gap-2.5 shadow-2xl">
-          <CheckCircle2 size={16} className="text-[#55ff55]" />
+        <div role="status" className="fixed bottom-12 right-6 z-50 mc-panel bg-[#242823] border-2 border-black p-3 flex items-center gap-2.5 shadow-2xl">
+          <Info size={16} className="shrink-0 text-[#e5c158]" />
           <span className="font-pixel text-xs text-[#f1f3ec]">{toast}</span>
         </div>
       )}
@@ -628,11 +544,10 @@ export default function App() {
         selectedVersion={undefined}
         isOpen={!!detailModpack}
         onClose={() => setDetailModpack(null)}
-        onSelectAndInstall={() => setDetailModpack(null)}
       />
 
       {/* 整合包与通用服务端安装向导弹窗：始终挂载，用 isOpen 控制可见性 */}
-      <InstallerModal
+      <ModpackInstallerModal
         isOpen={isInstallerModalOpen}
         onClose={() => setIsInstallerModalOpen(false)}
         onMinimize={() => setIsInstallerModalOpen(false)}

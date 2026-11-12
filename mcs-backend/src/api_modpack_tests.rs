@@ -4,9 +4,30 @@ use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+// These are API contract tests, not a CurseForge availability/credential test.
+// Use a local upstream and a dummy key so a developer without production secrets
+// can still verify the real HTTP adapter, filters and response mapping.
+async fn curseforge_fixture(uri: axum::http::Uri, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>) -> axum::Json<Value> {
+    let path = uri.path();
+    let project = json!({"id":832629,"name":"ATM9 fixture","slug":"atm9-fixture","summary":"Local contract fixture","downloadCount":9000,"authors":[{"name":"Fixture"}],"categories":[],"latestFilesIndexes":[{"gameVersion":"1.20.1","modLoader":1}]});
+    let body = if path.ends_with("/search") {
+        assert_eq!(query.get("gameId").map(String::as_str), Some("432"));
+        assert_eq!(query.get("classId").map(String::as_str), Some("4471"));
+        assert_eq!(query.get("sortOrder").map(String::as_str), Some("desc"));
+        if query.get("gameVersion").map(String::as_str) == Some("1.20.1") { assert_eq!(query.get("modLoaderType").map(String::as_str), Some("1")); }
+        if query.get("searchFilter").map(String::as_str) == Some("Better MC") { assert_eq!(query.get("modLoaderType").map(String::as_str), Some("6")); }
+        let mut second = project.clone(); second["id"] = json!(123456); second["downloadCount"] = json!(8000);
+        json!({"data":[project,second],"pagination":{"totalCount":2,"index":0,"resultCount":2,"pageSize":5}})
+    } else if path.ends_with("/changelog") || path.ends_with("/description") { json!({"data":"<p>Local fixture content</p>"}) }
+    else if path.ends_with("/files") { json!({"data":[{"id":100,"modId":832629,"displayName":"Fixture release","fileName":"fixture.zip","releaseType":1,"fileDate":"2024-01-01T00:00:00Z","gameVersions":["1.20.1","Forge"],"downloadUrl":"https://edge.forgecdn.net/files/0/100/fixture.zip","serverPackFileId":101}]}) }
+    else { json!({"data":project}) };
+    axum::Json(body)
+}
+
 struct TestServer {
     pub base_url: String,
     _shutdown: oneshot::Sender<()>,
+    _upstream_shutdown: oneshot::Sender<()>,
 }
 
 impl TestServer {
@@ -14,7 +35,18 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let base_url = format!("http://{}", addr);
-        let app = router(ModpackApiState::default());
+        use crate::config::{ConfigStore, ConfigValue, ConfigurableComponent};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+        let (upstream_tx, upstream_rx) = oneshot::channel();
+        tokio::spawn(async move { axum::serve(upstream, Router::new().fallback(get(curseforge_fixture))).with_graceful_shutdown(async { let _ = upstream_rx.await; }).await.unwrap(); });
+        let config = Arc::new(InMemoryConfigStore::new());
+        config.register_schema("fetcher", crate::fetcher::ArtifactFetcherConfigDef.config_schema()).await.unwrap();
+        config.set("fetcher", "curseforge_base_url", ConfigValue::String(upstream_url)).await.unwrap();
+        let secrets = Arc::new(crate::secret::EnvSecretStore::new());
+        secrets.set_override("curseforge_api_key", "local-fixture-not-a-production-credential");
+        let state = ModpackApiState { fetcher: Arc::new(UnifiedArtifactFetcher::with_secret_store(config, None, secrets)), ..Default::default() };
+        let app = router(state);
 
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -29,6 +61,7 @@ impl TestServer {
         Self {
             base_url,
             _shutdown: tx,
+            _upstream_shutdown: upstream_tx,
         }
     }
 }
@@ -148,7 +181,7 @@ async fn test_modrinth_search_all_conditions_and_sorting() {
         .await
         .unwrap();
     let json_p1: Value = resp_p1.json().await.unwrap();
-    let id_1 = json_p1["hits"][0]["id"].as_str().unwrap();
+    let _id_1 = json_p1["hits"][0]["id"].as_str().unwrap();
 
     let resp_p2 = client
         .get(format!("{}/api/modpacks/search?provider=modrinth&query=Cobblemon&offset=1&limit=2", server.base_url))

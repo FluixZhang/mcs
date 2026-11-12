@@ -8,7 +8,7 @@ interface ModpackDetailModalProps {
   isOpen: boolean;
   selectedVersion?: any;
   onClose: () => void;
-  onSelectAndInstall: (modpack: ModpackItem, version?: any) => void;
+  onSelectAndInstall?: (modpack: ModpackItem, version?: any) => void;
 }
 
 type Tab = 'desc' | 'versions' | 'dependencies';
@@ -75,7 +75,7 @@ const VERSION_CHANNELS: Record<string, VersionChannelStyle> = {
 // Read the real release channel from platform metadata; never assume Release.
 const versionChannel = (version: any): VersionChannelStyle => {
   const raw = String(version?.channel ?? version?.release_type ?? version?.releaseType ?? version?.version_type ?? version?.versionType ?? '').toLowerCase();
-  return VERSION_CHANNELS[raw] ?? VERSION_CHANNELS.release;
+  return VERSION_CHANNELS[raw] ?? { letter: '?', label: '未提供', className: 'border-[#46543b] bg-[#1a1e18] text-[#8e9988]' };
 };
 type ResourceRoleStyle = { label: string; className: string };
 const RESOURCE_ROLES: Record<string, ResourceRoleStyle> = {
@@ -243,7 +243,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
       <div role="dialog" aria-modal="true" aria-labelledby="modpack-detail-title" className="mc-panel flex h-[100dvh] max-h-[100dvh] w-full max-w-[1440px] flex-col border-4 border-black bg-[#242823] text-[#e8ece1] shadow-2xl sm:h-[calc(100dvh-2rem)]">
         <header className="flex shrink-0 items-center justify-between gap-4 border-b-2 border-black bg-[#1a1e18] px-4 py-3 sm:px-6">
           <span className="font-pixel text-xs text-[#e5c158]">整合包详情</span>
-          <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="border border-transparent p-2 text-[#96a090] hover:border-black hover:bg-[#2e352b] hover:text-white"><X size={18} /></button>
+          <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="mc-btn mc-btn-gray shrink-0 !p-2"><X size={18} /></button>
         </header>
         <div className="mc-scrollbar min-h-0 flex-1 overflow-y-auto">
           <section className="border-b-2 border-black bg-[#1d231b] px-5 py-6 sm:px-8 sm:py-8">
@@ -269,8 +269,8 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                 <div className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">Minecraft</dt><dd className="break-words text-right">{gameVersions(selectedVer)}</dd></div>
                 <div className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">加载器</dt><dd className="text-right">{loaderTypes(selectedVer)}</dd></div>
               </dl>
-              <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="mc-btn mc-btn-green mt-6 w-full px-4 py-3 text-sm">使用此版本</button>
-              <button type="button" onClick={onClose} className="mt-3 w-full py-2 text-xs text-[#9aa68f] hover:text-white">返回列表</button>
+              {onSelectAndInstall && <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="mc-btn mc-btn-green mt-6 w-full px-4 py-3 text-sm">使用此版本</button>}
+              <button type="button" onClick={onClose} className="mc-btn mc-btn-gray mt-3 w-full !py-2 !text-xs">{onSelectAndInstall ? '返回列表' : '关闭详情'}</button>
             </aside>
             <main className="min-w-0">
               <div role="tablist" aria-label="整合包内容" className="mb-6 flex gap-1 border-b-2 border-black">
@@ -282,7 +282,6 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                   detailData?.description_markdown ? <div className={proseClass} dangerouslySetInnerHTML={{ __html: modpack.provider === 'modrinth' ? renderMarkdownToHtml(detailData.description_markdown) : sanitizeHtmlLinks(detailData.description_markdown) }} /> : <p className="py-12 text-[#8e9988]">该整合包暂未提供详细介绍。</p>
                 ) : activeTab === 'versions' ? (
                   <div className="space-y-4">
-                    <p className="text-xs text-[#8e9988]">选择一个版本，或展开查看它的更新日志。</p>
                     {selectableVersions.map((ver) => {
                       const id = versionId(ver);
                       const selected = selectedVer && versionId(selectedVer) === id;
@@ -321,7 +320,6 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                 ) : (
                   <div>
                     <h3 className="mb-2 text-base text-[#d2ddca]">包含模组{depsVersionId === versionId(selectedVer) && ` · ${dependencies.length}`}</h3>
-                    <p className="mb-6 text-xs leading-6 text-[#8e9988]">根据所选版本的实际整合包清单读取。</p>
                     <div className="mb-5 space-y-3">
                       <label htmlFor="included-mods-search" className="block text-xs text-[#a4b298]">搜索名称或作者</label>
                       <div className="flex gap-2">
@@ -333,7 +331,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                     {loadingDeps ? (
                       <div role="status" className="flex items-center gap-3 py-10 text-[#a4b298]"><RefreshCw size={20} className="shrink-0 animate-spin" />正在读取模组清单，首次加载可能需要一些时间…</div>
                     ) : metadataError ? (
-                      <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-[#edb49a]"><p>无法读取该版本模组清单：{metadataError}</p><button type="button" onClick={() => setRetryDeps((n) => n + 1)} className="mt-3 underline">重试</button></div>
+                      <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-[#edb49a]"><p>无法读取该版本模组清单：{metadataError}</p><button type="button" onClick={() => setRetryDeps((n) => n + 1)} className="mc-btn mc-btn-gray mt-3 !px-3 !py-2 !text-xs">重试</button></div>
                     ) : !selectedVer ? <p className="py-8 text-[#8e9988]">请先选择整合包版本。</p> : filteredMods.length ? (
                       <div data-testid="included-mods">
                         <div data-testid="included-mods-grid" className="grid gap-2 sm:grid-cols-2">

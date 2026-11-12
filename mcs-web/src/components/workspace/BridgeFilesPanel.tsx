@@ -216,10 +216,6 @@ export function BridgeFilesSection() {
               <h2 id="bridge-files-title" className="font-pixel text-xs text-[#e5c158]">
                 Bridge 文件管理
               </h2>
-              <p className="mt-1 text-[10px] font-mono-code text-[#8e9988] leading-relaxed">
-                这里列出的是已导入服务端 bridge 仓库（CAS）的桥接模组构建（.jar 及其清单）。
-                删除只会阻止之后的安装；已安装实例中的副本不会被改动。
-              </p>
             </div>
           </div>
         </div>

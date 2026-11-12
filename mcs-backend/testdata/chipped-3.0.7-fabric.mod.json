@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"chipped","version":"3.0.7","name":"Chipped","environment":"*","entrypoints":{"main":["earth.terrarium.chipped.fabric.ChippedFabric"],"client":["earth.terrarium.chipped.client.fabric.ChippedClientFabric"]},"depends":{"fabric-api":"*","minecraft":">=1.20.1","resourcefullib":">=2.1.20","athena":">=3.1.1"}}

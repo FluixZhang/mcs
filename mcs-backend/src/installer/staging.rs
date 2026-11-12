@@ -261,6 +261,26 @@ pub(crate) fn validate_version(value: &str) -> Result<(), InstallerError> {
 // * Lookup precedence is exact hash first (`ModProviderHints::lookup` refuses to
 //   guess when two exact hashes disagree).
 
+/// Drop only package-supplied MCS control state in a private, unregistered
+/// staging tree. Call before generating JVM settings, local artwork and fresh
+/// download provenance; never call this on an existing registered instance.
+pub async fn discard_pack_control_state(instance_dir: &Path) -> Result<(), InstallerError> {
+    let root = instance_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let root = crate::instance::manager::open_directory_nofollow(&root)?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd())).join(".mcs");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => std::fs::remove_dir_all(path)?,
+            Ok(_) => std::fs::remove_file(path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        root.sync_all()
+    }).await.map_err(|error| InstallerError::ExecutionFailed(error.to_string()))??;
+    Ok(())
+}
+
 /// Internal per-instance metadata directory (kept in sync with `api_mods`).
 /// The installer shares it but only ever writes [`MOD_PROVIDER_HINTS_FILE`].
 pub const MCS_META_DIR: &str = ".mcs";
@@ -339,6 +359,26 @@ impl ModProviderHints {
             _ => None,
         }
     }
+    /// Preserve the original preferred lookup and expose additional exact-hash
+    /// associations without replacing the provider that installed the file.
+    pub fn lookup_all(&self, sha1: &str, sha512: &str) -> Vec<&ProviderHint> {
+        let mut out: Vec<_> = self.lookup(sha1, sha512).into_iter().collect();
+        for provider in [PROVIDER_CURSEFORGE, PROVIDER_MODRINTH] {
+            for (kind, hash) in [("sha1", sha1), ("sha512", sha512)] {
+                if !valid_provider_hash(kind, hash) { continue }
+                let key = format!("{provider}:{}", provider_hint_key(kind, hash));
+                if let Some(hint) = self.hints.get(&key) {
+                    let agrees = [("sha1", sha1), ("sha512", sha512)].iter().all(|(k, h)| {
+                        h.is_empty() || hint.expected.get(*k).map(|v| v.eq_ignore_ascii_case(h)).unwrap_or(true)
+                    });
+                    if agrees && !out.iter().any(|h| h.provider == hint.provider && h.project_id == hint.project_id) {
+                        out.push(hint);
+                    }
+                }
+            }
+        }
+        out
+    }
 
     /// Filename-based fallback for a disabled file: accepts either the logical
     /// path or the on-disk name with a known disable suffix, and resolves it
@@ -407,7 +447,10 @@ impl ProviderHintCollector {
         if self.hints.len() >= MAX_PROVIDER_HINT_ENTRIES {
             return None;
         }
-        let key = provider_hint_key(&kind, &hash);
+        let base_key = provider_hint_key(&kind, &hash);
+        let key = if self.hints.get(&base_key).is_some_and(|h| h.provider != provider) {
+            format!("{provider}:{base_key}")
+        } else { base_key };
         let expected = sanitized_expected_hashes(declared, &kind, &hash);
         let filename = rel_path.rsplit('/').next().map(str::to_string);
         let hint = ProviderHint {
@@ -422,7 +465,7 @@ impl ProviderHintCollector {
         // First writer wins for a given hash: a later record can never overwrite
         // provenance that was already verified for that exact content hash.
         self.hints.entry(key.clone()).or_insert(hint);
-        self.by_path.insert(rel_path.to_string(), key.clone());
+        self.by_path.entry(rel_path.to_string()).or_insert(key.clone());
         Some(key)
     }
 
@@ -741,28 +784,6 @@ pub(crate) enum ModClientOnlyReason {
     ForgeSideClient,
 }
 
-impl ModClientOnlyReason {
-    fn describe(self) -> &'static str {
-        match self {
-            ModClientOnlyReason::FabricEnvironmentClient => {
-                "fabric.mod.json declares environment=\"client\""
-            }
-            ModClientOnlyReason::FabricClientOnlyEntrypoints => {
-                "fabric.mod.json declares only client entrypoints (no main/server initializer) and loads client-only classes"
-            }
-            ModClientOnlyReason::FabricServerEntrypointUsesClientClasses => {
-                "the main/server entrypoint is also the client entrypoint and loads client-only classes"
-            }
-            ModClientOnlyReason::FabricHeadlessGui => {
-                "fabric.mod.json declares no entrypoints and the jar references AWT/Swing (headless GUI)"
-            }
-            ModClientOnlyReason::ForgeSideClient => {
-                "mods.toml declares side=\"CLIENT\" (or clientSideOnly=true) for every mod"
-            }
-        }
-    }
-}
-
 /// Inspect a mod jar (bounded read, zip, no extraction to disk) and report why it
 /// declares itself client-only.
 ///
@@ -772,9 +793,18 @@ impl ModClientOnlyReason {
 /// `clientSideOnly = true`. Unknown or unreadable jars return `None`: we never guess and
 /// never drop a mod we cannot classify.
 pub(crate) fn classify_client_only_mod(jar_path: &Path) -> Option<ModClientOnlyReason> {
+    classify_client_only_mod_for_loader(jar_path, None)
+}
+
+pub(crate) fn classify_client_only_mod_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> Option<ModClientOnlyReason> {
     let file = std::fs::File::open(jar_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
 
+    for meta in crate::modmeta::metadata_entries(loader).into_iter().take_while(|m| *m != "fabric.mod.json") {
+        if let Some(bytes) = read_bounded_entry(&mut archive, meta) {
+            return std::str::from_utf8(&bytes).ok().filter(|text| forge_declares_all_client_only(text)).map(|_| ModClientOnlyReason::ForgeSideClient);
+        }
+    }
     if let Some(bytes) = read_bounded_entry(&mut archive, "fabric.mod.json") {
         // Fabric metadata is authoritative when present. Parsing is lenient because the
         // loader accepts `fabric.mod.json` files serde_json rejects (raw control
@@ -1019,342 +1049,6 @@ fn forge_declares_all_client_only(text: &str) -> bool {
                 .map(|s| s.eq_ignore_ascii_case("client"))
                 .unwrap_or(false)
     })
-}
-
-/// Neutralize client-only mod jars under a top-level `mods/` directory for a SERVER
-/// install.
-///
-/// Called after the pipeline has materialized `mods/` (index downloads + overrides for
-/// Modrinth, extracted server pack / manifest downloads for CurseForge). Each top-level
-/// `*.jar` is classified by reading only its embedded metadata; unreadable/unknown jars
-/// are left untouched. A client-only jar is renamed to `<name>.jar.client-only-disabled`
-/// (never deleted) so the loader no longer loads it, and every action is logged at WARN
-/// and surfaced on progress.
-///
-/// Returns the WARN messages for the disabled mods so callers can add them to the
-/// install warnings.
-pub(crate) async fn disable_client_only_mods(
-    mods_dir: &Path,
-    log: &(dyn Fn(&str, LogLevel, &str) + Send + Sync),
-) -> Result<Vec<String>, InstallerError> {
-    if !mods_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut disabled = Vec::new();
-    let mut read_dir = tokio::fs::read_dir(mods_dir).await?;
-    while let Some(entry) = read_dir.next_entry().await? {
-        // Top level only: ignore subdirectories and symlinks.
-        if !entry.file_type().await?.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.to_ascii_lowercase().ends_with(".jar") {
-            continue;
-        }
-        let path = entry.path();
-        let classify_path = path.clone();
-        let reason = tokio::task::spawn_blocking(move || classify_client_only_mod(&classify_path))
-            .await
-            .unwrap_or(None);
-        let Some(reason) = reason else { continue };
-        let disabled_name = format!("{}{}", name, CLIENT_ONLY_SIDECAR_SUFFIX);
-        tokio::fs::rename(&path, mods_dir.join(&disabled_name)).await?;
-        let message = format!(
-            "Client-only mod '{}' cannot run on a dedicated server ({}); disabled it by renaming to '{}'. The file was kept on disk.",
-            name,
-            reason.describe(),
-            disabled_name
-        );
-        log("mods", LogLevel::WARN, &message);
-        disabled.push(message);
-    }
-    Ok(disabled)
-}
-
-/// Loader-provided built-in ids that are never shipped as a mod jar. A dependency on
-/// one of these is always satisfied and must never cause pruning when absent.
-///
-/// Note: `fabric-api` is deliberately NOT here. It is an ordinary mod that is usually
-/// shipped alongside the pack, so it is treated like any other id and only prunes when
-/// it is genuinely absent.
-const BUILTIN_MOD_IDS: &[&str] = &["minecraft", "fabricloader", "java", "forge", "neoforge"];
-
-/// The declared identity and hard dependencies read from a single mod jar.
-#[derive(Debug, Clone, Default)]
-struct ModJarFacts {
-    /// Every mod id the jar provides: its own id, Fabric `provides`, every Forge
-    /// `[[mods]]` modId, and the ids declared by jar-in-jar (JiJ) bundles.
-    ids: Vec<String>,
-    /// Every REQUIRED dependency id the jar declares (Fabric `depends` keys, or
-    /// Forge/NeoForge `[[dependencies.<modid>]]` entries that are mandatory).
-    required: Vec<String>,
-}
-
-/// Read the declared mod ids and required dependency ids from a jar using the same
-/// bounded metadata reader as the client-only classifier: no extraction to disk and no
-/// read beyond [`MAX_MOD_METADATA_BYTES`]. Returns `None` when the jar or its metadata
-/// cannot be read, so the caller keeps the jar untouched (never guess).
-///
-/// Provided ids include the jar's own id, every id in Fabric `provides`, and the ids of
-/// jar-in-jar (JiJ) bundles (`fabric.mod.json` `jars`, or Forge/NeoForge
-/// `META-INF/jarjar/metadata.json`). This is essential, not an optimization: Fabric API
-/// ships 50+ API modules as nested jars and `provides` `fabric`, so without following
-/// them dozens of ordinary mods would look like they have unsatisfied hard dependencies
-/// and be wrongly disabled.
-fn read_mod_jar_facts(jar_path: &Path) -> Option<ModJarFacts> {
-    let file = std::fs::File::open(jar_path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
-    read_facts_from_archive(&mut archive)
-}
-
-fn read_facts_from_archive<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-) -> Option<ModJarFacts> {
-    if let Some(bytes) = read_bounded_entry(archive, "fabric.mod.json") {
-        let value = parse_fabric_mod_json(&bytes)?;
-        let mut ids = Vec::new();
-        collect_fabric_ids(&value, &mut ids);
-        // `depends` is a map of required mod id -> version requirement; only the keys
-        // matter here. `recommends`/`suggests`/`breaks`/`conflicts` are not hard deps.
-        let required = value
-            .get("depends")
-            .and_then(|v| v.as_object())
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        // Fabric jar-in-jar bundles.
-        if let Some(jars) = value.get("jars").and_then(|v| v.as_array()) {
-            for nested in jars {
-                if let Some(path) = nested.get("file").and_then(|v| v.as_str()) {
-                    collect_nested_fabric_ids(archive, path, &mut ids);
-                }
-            }
-        }
-        return Some(ModJarFacts { ids, required });
-    }
-
-    for meta in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
-        if let Some(bytes) = read_bounded_entry(archive, meta) {
-            let text = std::str::from_utf8(&bytes).ok()?;
-            let mut facts = parse_forge_mod_facts(text);
-            // Forge/NeoForge jar-in-jar bundles.
-            collect_nested_forge_ids(archive, &mut facts.ids);
-            return Some(facts);
-        }
-    }
-
-    // No recognized metadata: an unknown id with no declared dependencies. Kept.
-    Some(ModJarFacts::default())
-}
-
-/// Append a Fabric metadata block's `id` and every `provides` entry.
-fn collect_fabric_ids(value: &serde_json::Value, ids: &mut Vec<String>) {
-    if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
-        ids.push(id.to_string());
-    }
-    if let Some(provides) = value.get("provides").and_then(|v| v.as_array()) {
-        for provided in provides {
-            if let Some(provided) = provided.as_str() {
-                ids.push(provided.to_string());
-            }
-        }
-    }
-}
-
-/// Read a nested Fabric jar listed under `jars[].file` and append its provided ids.
-fn collect_nested_fabric_ids<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    nested_path: &str,
-    ids: &mut Vec<String>,
-) {
-    let Some(bytes) = read_bounded_entry(archive, nested_path) else { return };
-    let Ok(mut inner) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { return };
-    let Some(meta) = read_bounded_entry(&mut inner, "fabric.mod.json") else { return };
-    let Some(value) = parse_fabric_mod_json(&meta) else { return };
-    collect_fabric_ids(&value, ids);
-}
-
-/// Read Forge/NeoForge `META-INF/jarjar/metadata.json` nested jars and append the
-/// `modId`s each declares.
-fn collect_nested_forge_ids<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    ids: &mut Vec<String>,
-) {
-    let Some(bytes) = read_bounded_entry(archive, "META-INF/jarjar/metadata.json") else { return };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
-    let Some(jars) = value.get("jars").and_then(|v| v.as_array()) else { return };
-    for nested in jars {
-        let Some(path) = nested.get("path").and_then(|v| v.as_str()) else { continue };
-        let Some(bytes) = read_bounded_entry(archive, path) else { continue };
-        let Ok(mut inner) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { continue };
-        for meta in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
-            if let Some(bytes) = read_bounded_entry(&mut inner, meta) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    ids.extend(forge_declared_ids(text));
-                }
-            }
-        }
-    }
-}
-
-/// Extract the declared `modId`s from a Forge/NeoForge `mods.toml`.
-fn forge_declared_ids(text: &str) -> Vec<String> {
-    match toml::from_str::<toml::Value>(text) {
-        Ok(value) => forge_ids_from_value(&value),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn forge_ids_from_value(value: &toml::Value) -> Vec<String> {
-    value
-        .get("mods")
-        .and_then(|v| v.as_array())
-        .map(|mods| {
-            mods.iter()
-                .filter_map(|m| m.get("modId").and_then(|v| v.as_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Parse Forge/NeoForge `mods.toml` into provided ids and required dependencies.
-///
-/// A dependency is required when `mandatory = true` (Forge) or, for NeoForge's newer
-/// schema, `type = "required"`. Everything else (optional/unsupported) is ignored.
-/// An unparseable file yields empty facts so the jar is kept rather than guessed at.
-fn parse_forge_mod_facts(text: &str) -> ModJarFacts {
-    let value: toml::Value = match toml::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return ModJarFacts::default(),
-    };
-    let ids = forge_ids_from_value(&value);
-
-    let mut required = Vec::new();
-    if let Some(dependencies) = value.get("dependencies").and_then(|v| v.as_table()) {
-        for entries in dependencies.values() {
-            let Some(entries) = entries.as_array() else { continue };
-            for dep in entries {
-                let mandatory = dep.get("mandatory").and_then(|v| v.as_bool()).unwrap_or(false)
-                    || dep
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .map(|t| t.eq_ignore_ascii_case("required"))
-                        .unwrap_or(false);
-                if mandatory {
-                    if let Some(id) = dep.get("modId").and_then(|v| v.as_str()) {
-                        required.push(id.to_string());
-                    }
-                }
-            }
-        }
-    }
-    ModJarFacts { ids, required }
-}
-
-/// Transitive hard-dependency prune for a SERVER install.
-///
-/// Run immediately after [`disable_client_only_mods`] (and thus after overrides and
-/// index downloads have materialized `mods/`, before loader setup). Many packs ship mods
-/// that declare `environment: "*"` yet HARD-depend on a client-only mod that the server
-/// filter just disabled; Fabric/Forge then refuse to start with a hard-dependency error.
-///
-/// The pass builds a mod-id -> enabled-jar map from the top-level `mods/*.jar`, then
-/// disables (renames to `<name>.jar.client-only-disabled`, never deleting) every enabled
-/// jar whose REQUIRED dependency is provided by no enabled jar. It iterates to a fixed
-/// point, because disabling a mod can orphan the mods that depended on it.
-///
-/// Safety rules, matching the client-only filter:
-/// * an unreadable jar has an unknown id: it is kept and never causes pruning;
-/// * a jar is disabled only when a dependency is genuinely absent;
-/// * loader built-ins ([`BUILTIN_MOD_IDS`]) never cause pruning;
-/// * nothing is ever deleted.
-///
-/// Returns the WARN messages in disable order so callers can surface them as warnings.
-pub(crate) async fn prune_mods_missing_hard_dependencies(
-    mods_dir: &Path,
-    log: &(dyn Fn(&str, LogLevel, &str) + Send + Sync),
-) -> Result<Vec<String>, InstallerError> {
-    if !mods_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-
-    // Snapshot the enabled top-level jars. Client-only jars were already renamed to
-    // `*.client-only-disabled`, so they are naturally absent from this set and a
-    // dependency on one of them is correctly seen as missing.
-    let mut enabled: Vec<(String, PathBuf)> = Vec::new();
-    let mut read_dir = tokio::fs::read_dir(mods_dir).await?;
-    while let Some(entry) = read_dir.next_entry().await? {
-        if !entry.file_type().await?.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.to_ascii_lowercase().ends_with(".jar") {
-            continue;
-        }
-        enabled.push((name, entry.path()));
-    }
-    // Deterministic disable order regardless of directory iteration order.
-    enabled.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut disabled = Vec::new();
-    let mut disabled_names = std::collections::HashSet::<String>::new();
-
-    loop {
-        // Read facts for the currently enabled jars (bounded, blocking, no extraction).
-        let mut facts: Vec<(String, PathBuf, ModJarFacts)> = Vec::new();
-        for (name, path) in &enabled {
-            if disabled_names.contains(name) {
-                continue;
-            }
-            let probe = path.clone();
-            let read = tokio::task::spawn_blocking(move || read_mod_jar_facts(&probe))
-                .await
-                .unwrap_or(None);
-            // Unreadable jars are omitted entirely: kept, providing nothing, requiring
-            // nothing, so they can never be pruned nor satisfy someone else's dependency.
-            if let Some(parsed) = read {
-                facts.push((name.clone(), path.clone(), parsed));
-            }
-        }
-
-        // Ids provided by the enabled, readable jars.
-        let provided: std::collections::HashSet<&str> = facts
-            .iter()
-            .flat_map(|(_, _, f)| f.ids.iter().map(String::as_str))
-            .collect();
-
-        // Decide the next batch against this snapshot, so a mod whose dependency is
-        // about to be disabled is disabled on the NEXT iteration (fixed point).
-        let mut newly_disabled: Vec<(String, String)> = Vec::new();
-        for (name, _, facts) in &facts {
-            let mut missing: Option<&str> = None;
-            for dep in &facts.required {
-                if BUILTIN_MOD_IDS.contains(&dep.as_str()) || provided.contains(dep.as_str()) {
-                    continue;
-                }
-                missing = Some(dep.as_str());
-                break;
-            }
-            if let Some(dep) = missing {
-                newly_disabled.push((name.clone(), dep.to_string()));
-            }
-        }
-        if newly_disabled.is_empty() {
-            break;
-        }
-
-        for (name, missing_dep) in newly_disabled {
-            let disabled_name = format!("{}{}", name, CLIENT_ONLY_SIDECAR_SUFFIX);
-            tokio::fs::rename(mods_dir.join(&name), mods_dir.join(&disabled_name)).await?;
-            let message = format!(
-                "Mod '{}' has an unsatisfied hard dependency on '{}' (no enabled mod provides it; it may have been disabled as client-only or was not shipped in the server pack); disabled it by renaming to '{}'. The file was kept on disk.",
-                name, missing_dep, disabled_name
-            );
-            log("mods", LogLevel::WARN, &message);
-            disabled.push(message);
-            disabled_names.insert(name);
-        }
-    }
-    Ok(disabled)
 }
 
 /// Trusted declared metadata for a server archive, sourced from a paired client
@@ -1788,6 +1482,27 @@ mod tests {
         assert!(!mod_jar_is_client_only(&mixed));
     }
 
+    #[tokio::test]
+    async fn hybrid_neoforge_jar_does_not_require_stale_fabric_metadata() {
+        use crate::modpack::ModLoaderType;
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        let jar = mods.join("illagerwarship.jar");
+        write_jar(&jar, &[
+            ("fabric.mod.json", br#"{"id":"illagerwarship","version":"1.0.0","environment":"*","depends":{"fabric":"*","minecraft":"~1.20"}}"#),
+            ("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\"\n[[mods]]\nmodId=\"illagerwarship\"\nversion=\"1.0.1\"\n[[dependencies.illagerwarship]]\nmodId=\"neoforge\"\ntype=\"required\"\nversionRange=\"[21.1.92,)\"\nside=\"BOTH\"\n[[dependencies.illagerwarship]]\nmodId=\"minecraft\"\ntype=\"required\"\nversionRange=\"[1.21.1]\"\nside=\"BOTH\"\n"),
+        ]);
+        let loader = Some(ModLoaderType::NeoForge);
+        assert!(classify_client_only_mod_for_loader(&jar, loader).is_none());
+        let metadata = crate::modmeta::read_mod_metadata_for_loader(&jar, loader);
+        assert_eq!(metadata.version.as_deref(), Some("1.0.1"));
+        assert!(!metadata.depends.iter().any(|d| d.mod_id == "fabric"));
+        assert!(jar.exists());
+        let fabric_metadata = crate::modmeta::read_mod_metadata_for_loader(&jar, Some(ModLoaderType::Fabric));
+        assert_eq!(fabric_metadata.version.as_deref(), Some("1.0.0"));
+    }
+
     #[test]
     fn unknown_or_unreadable_jar_is_kept() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1802,42 +1517,7 @@ mod tests {
         assert!(!mod_jar_is_client_only(&tmp.path().join("missing.jar")));
     }
 
-    #[tokio::test]
-    async fn disable_client_only_mods_renames_but_never_deletes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        write_jar(&mods.join("client.jar"), &[("fabric.mod.json", br#"{"environment":"client"}"#)]);
-        write_jar(&mods.join("keep.jar"), &[("fabric.mod.json", br#"{"environment":"*"}"#)]);
-        std::fs::write(mods.join("notes.txt"), b"not a jar").unwrap();
-        std::fs::create_dir_all(mods.join("subdir")).unwrap();
-
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink = captured.clone();
-        let log = move |_stage: &str, level: LogLevel, msg: &str| {
-            assert_eq!(level, LogLevel::WARN);
-            sink.lock().unwrap().push(msg.to_string());
-        };
-        let disabled = disable_client_only_mods(&mods, &log).await.unwrap();
-        assert_eq!(disabled.len(), 1);
-
-        assert!(!mods.join("client.jar").exists());
-        assert!(mods.join("client.jar.client-only-disabled").exists());
-        assert!(mods.join("keep.jar").exists());
-        assert!(mods.join("notes.txt").exists());
-        assert!(mods.join("subdir").is_dir());
-
-        let logged = captured.lock().unwrap().clone();
-        assert_eq!(logged.len(), 1);
-        assert!(
-            logged[0].contains("client.jar") && logged[0].contains("client-only-disabled"),
-            "{}",
-            logged[0]
-        );
-    }
-
-    // ---- Transitive hard-dependency prune tests ----
-
+    // Metadata fixtures remain independent from installation file mutations.
     /// Fabric `fabric.mod.json` with an id, environment and a `depends` map.
     fn fabric_meta(id: &str, environment: &str, depends: &[&str]) -> Vec<u8> {
         let deps: Vec<String> = depends.iter().map(|d| format!("\"{}\":\"*\"", d)).collect();
@@ -1848,33 +1528,6 @@ mod tests {
             deps.join(",")
         )
         .into_bytes()
-    }
-
-    /// Forge `mods.toml` with a side and explicit `mandatory` dependencies.
-    fn forge_toml(mod_id: &str, side: &str, deps: &[(&str, bool)]) -> Vec<u8> {
-        let mut s = format!(
-            "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\n[[mods]]\nmodId=\"{}\"\nversion=\"1.0\"\nside=\"{}\"\n",
-            mod_id, side
-        );
-        for (dep, mandatory) in deps {
-            s.push_str(&format!(
-                "[[dependencies.{}]]\nmodId=\"{}\"\nmandatory={}\nversionRange=\"[0,)\"\n",
-                mod_id, dep, mandatory
-            ));
-        }
-        s.into_bytes()
-    }
-
-    /// NeoForge `neoforge.mods.toml` using the newer `type = "..."` dependency schema.
-    fn neoforge_toml(mod_id: &str, deps: &[(&str, &str)]) -> Vec<u8> {
-        let mut s = format!("modLoader=\"javafml\"\n[[mods]]\nmodId=\"{}\"\nversion=\"1.0\"\n", mod_id);
-        for (dep, kind) in deps {
-            s.push_str(&format!(
-                "[[dependencies.{}]]\nmodId=\"{}\"\ntype=\"{}\"\n",
-                mod_id, dep, kind
-            ));
-        }
-        s.into_bytes()
     }
 
     /// A Fabric mod that provides extra ids via `provides` and/or bundles nested jars.
@@ -1906,89 +1559,9 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
-    fn collect_log() -> (
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        impl Fn(&str, LogLevel, &str) + Send + Sync,
-    ) {
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink = captured.clone();
-        let log = move |_stage: &str, level: LogLevel, msg: &str| {
-            assert_eq!(level, LogLevel::WARN);
-            sink.lock().unwrap().push(msg.to_string());
-        };
-        (captured, log)
-    }
-
-    /// The verified BMC2 failure shape: a `"*"` mod (B) hard-depends on a mod (C) that
-    /// the client-only filter just disabled, and A hard-depends on B. Pruning must reach
-    /// the fixed point, disabling B and then A, while a satisfied mod is kept.
-    #[tokio::test]
-    async fn transitive_prune_disables_dependents_of_disabled_client_mods() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let c = fabric_meta("c", "client", &[]);
-        let b = fabric_meta("b", "*", &["c"]);
-        let a = fabric_meta("a", "*", &["b"]);
-        let keep = fabric_meta("keep", "*", &["present"]);
-        let present = fabric_meta("present", "*", &[]);
-        write_jar(&mods.join("c-client.jar"), &[("fabric.mod.json", c.as_slice())]);
-        write_jar(&mods.join("b-middle.jar"), &[("fabric.mod.json", b.as_slice())]);
-        write_jar(&mods.join("a-top.jar"), &[("fabric.mod.json", a.as_slice())]);
-        write_jar(&mods.join("keep.jar"), &[("fabric.mod.json", keep.as_slice())]);
-        write_jar(&mods.join("present.jar"), &[("fabric.mod.json", present.as_slice())]);
-
-        let (logged, log) = collect_log();
-        let client = disable_client_only_mods(&mods, &log).await.unwrap();
-        assert_eq!(client.len(), 1);
-
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert_eq!(pruned.len(), 2, "{pruned:?}");
-        // Fixed point: B (depends on the disabled C) is disabled first, then A (depends
-        // on B) on the next iteration. Deterministic, sorted by jar name.
-        assert!(pruned[0].contains("b-middle.jar") && pruned[0].contains("'c'"), "{}", pruned[0]);
-        assert!(pruned[1].contains("a-top.jar") && pruned[1].contains("'b'"), "{}", pruned[1]);
-
-        assert!(!mods.join("c-client.jar").exists());
-        assert!(mods.join("c-client.jar.client-only-disabled").exists());
-        assert!(mods.join("b-middle.jar.client-only-disabled").exists());
-        assert!(mods.join("a-top.jar.client-only-disabled").exists());
-        assert!(mods.join("keep.jar").exists());
-        assert!(mods.join("present.jar").exists());
-
-        let logged = logged.lock().unwrap().clone();
-        assert_eq!(logged.len(), 3, "{logged:?}");
-        assert!(logged[0].contains("c-client.jar"));
-        assert!(logged[1].contains("b-middle.jar"));
-        assert!(logged[2].contains("a-top.jar"));
-    }
-
-    /// A mod whose dependencies are all present, and one that only names loader
-    /// built-ins, must never be disabled.
-    #[tokio::test]
-    async fn prune_keeps_satisfied_and_builtin_only_dependencies() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let present = fabric_meta("present", "*", &[]);
-        let dependent = fabric_meta("dependent", "*", &["present", "minecraft", "fabricloader", "java"]);
-        let builtins = fabric_meta("builtins", "*", &["minecraft", "fabricloader", "java", "forge", "neoforge"]);
-        write_jar(&mods.join("present.jar"), &[("fabric.mod.json", present.as_slice())]);
-        write_jar(&mods.join("dependent.jar"), &[("fabric.mod.json", dependent.as_slice())]);
-        write_jar(&mods.join("builtins.jar"), &[("fabric.mod.json", builtins.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert!(pruned.is_empty(), "{pruned:?}");
-        assert!(mods.join("dependent.jar").exists());
-        assert!(mods.join("builtins.jar").exists());
-    }
-
-    /// Provided ids come from Fabric `provides` and from jar-in-jar (JiJ) bundles, so a
-    /// mod depending on either is kept. This is exactly how Fabric API satisfies `fabric`
-    /// and its `fabric-api-*` module ids.
-    #[tokio::test]
-    async fn prune_counts_provides_and_nested_jars_as_providers() {
+    /// Declared aliases and nested jars remain available to explicit diagnostics.
+    #[test]
+    fn metadata_counts_provides_and_nested_jars_as_providers() {
         let tmp = tempfile::tempdir().unwrap();
         let mods = tmp.path().join("mods");
         std::fs::create_dir_all(&mods).unwrap();
@@ -2010,76 +1583,11 @@ mod tests {
         write_jar(&mods.join("dep-provides.jar"), &[("fabric.mod.json", dep_provides.as_slice())]);
         write_jar(&mods.join("dep-nested.jar"), &[("fabric.mod.json", dep_nested.as_slice())]);
 
-        let (_logged, log) = collect_log();
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert!(pruned.is_empty(), "{pruned:?}");
+        let ids = crate::modmeta::read_mod_provided_ids(&mods.join("bundle.jar"));
+        assert!(ids.iter().any(|provided| provided == "fabric"));
+        assert!(ids.iter().any(|provided| provided == "fabric-api-base"));
         assert!(mods.join("dep-provides.jar").exists());
         assert!(mods.join("dep-nested.jar").exists());
-    }
-
-    /// An unreadable jar has an unknown id: it is kept and never pruned, even while a
-    /// genuinely unsatisfied neighbour is disabled around it.
-    #[tokio::test]
-    async fn prune_keeps_unreadable_jars() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        std::fs::write(mods.join("junk.jar"), b"not a zip at all").unwrap();
-        let needs_ghost = fabric_meta("needs-ghost", "*", &["ghost"]);
-        write_jar(&mods.join("needs-ghost.jar"), &[("fabric.mod.json", needs_ghost.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert_eq!(pruned.len(), 1, "{pruned:?}");
-        assert!(pruned[0].contains("needs-ghost.jar") && pruned[0].contains("'ghost'"));
-        assert!(mods.join("junk.jar").exists());
-        assert!(!mods.join("junk.jar.client-only-disabled").exists());
-        assert!(mods.join("needs-ghost.jar.client-only-disabled").exists());
-    }
-
-    /// Forge `mandatory = true` and NeoForge `type = "required"` dependencies prune an
-    /// absent id; optional/unsupported dependencies never do.
-    #[tokio::test]
-    async fn prune_handles_forge_and_neoforge_mandatory_dependencies() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let forge_req = forge_toml("forgereq", "BOTH", &[("ghost", true)]);
-        let forge_opt = forge_toml("forgeopt", "BOTH", &[("ghost", false)]);
-        let neo_req = neoforge_toml("neoreq", &[("ghost", "required")]);
-        let neo_opt = neoforge_toml("neoopt", &[("ghost", "optional")]);
-        write_jar(&mods.join("forge-required.jar"), &[("META-INF/mods.toml", forge_req.as_slice())]);
-        write_jar(&mods.join("forge-optional.jar"), &[("META-INF/mods.toml", forge_opt.as_slice())]);
-        write_jar(&mods.join("neo-required.jar"), &[("META-INF/neoforge.mods.toml", neo_req.as_slice())]);
-        write_jar(&mods.join("neo-optional.jar"), &[("META-INF/neoforge.mods.toml", neo_opt.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert_eq!(pruned.len(), 2, "{pruned:?}");
-        assert!(pruned.iter().any(|m| m.contains("forge-required.jar") && m.contains("'ghost'")));
-        assert!(pruned.iter().any(|m| m.contains("neo-required.jar") && m.contains("'ghost'")));
-        assert!(mods.join("forge-optional.jar").exists());
-        assert!(mods.join("neo-optional.jar").exists());
-    }
-
-    /// A Forge mod that HARD-depends on a Forge client-only mod is pruned after the
-    /// client-only filter disables the latter (same chain as the Fabric case).
-    #[tokio::test]
-    async fn prune_disables_forge_mod_depending_on_disabled_client_only_mod() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let c = forge_toml("c", "CLIENT", &[]);
-        let b = forge_toml("b", "BOTH", &[("c", true)]);
-        write_jar(&mods.join("c-client.jar"), &[("META-INF/mods.toml", c.as_slice())]);
-        write_jar(&mods.join("b-dependent.jar"), &[("META-INF/mods.toml", b.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        assert_eq!(disable_client_only_mods(&mods, &log).await.unwrap().len(), 1);
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert_eq!(pruned.len(), 1, "{pruned:?}");
-        assert!(pruned[0].contains("b-dependent.jar") && pruned[0].contains("'c'"));
-        assert!(mods.join("b-dependent.jar.client-only-disabled").exists());
     }
 
     // ---- Entrypoint / lenient-metadata client-only detection ----
@@ -2210,72 +1718,6 @@ mod tests {
             classify_client_only_mod(&jar),
             Some(ModClientOnlyReason::FabricEnvironmentClient)
         );
-    }
-
-    /// The prune builds its provider set with the same lenient parser, so a provider whose
-    /// metadata has a raw newline still satisfies its dependents (no false prune).
-    #[tokio::test]
-    async fn prune_reads_lenient_fabric_metadata_when_building_providers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let provider = b"{\"schemaVersion\":1,\"id\":\"provider\",\"description\":\"a\nb\"}";
-        write_jar(&mods.join("provider.jar"), &[("fabric.mod.json", provider.as_slice())]);
-        let dependent = fabric_meta("dependent", "*", &["provider"]);
-        write_jar(&mods.join("dependent.jar"), &[("fabric.mod.json", dependent.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert!(pruned.is_empty(), "{pruned:?}");
-        assert!(mods.join("dependent.jar").exists());
-    }
-
-    /// The full pipeline order: disable client-only mods first, then prune the dependents
-    /// to a fixed point, across a `mods/` directory that holds both index-downloaded and
-    /// override-provided jars (both sources land in the same directory).
-    #[tokio::test]
-    async fn disable_then_prune_covers_index_and_override_sources() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        // Index-provided client-only mod, plus a universal mod depending on it.
-        let client = fabric_meta("clientmod", "client", &[]);
-        let dependent = fabric_meta("dependent", "*", &["clientmod"]);
-        write_jar(&mods.join("index-client.jar"), &[("fabric.mod.json", client.as_slice())]);
-        write_jar(&mods.join("index-dependent.jar"), &[("fabric.mod.json", dependent.as_slice())]);
-        // Override-provided provider and its dependent (the same directory).
-        let provider = fabric_meta("provider", "*", &[]);
-        let override_dependent = fabric_meta("override-dependent", "*", &["provider"]);
-        write_jar(&mods.join("overrides-provider.jar"), &[("fabric.mod.json", provider.as_slice())]);
-        write_jar(&mods.join("overrides-dependent.jar"), &[("fabric.mod.json", override_dependent.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        assert_eq!(disable_client_only_mods(&mods, &log).await.unwrap().len(), 1);
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert_eq!(pruned.len(), 1, "{pruned:?}");
-        assert!(pruned[0].contains("index-dependent.jar"));
-        assert!(
-            mods.join("overrides-dependent.jar").exists(),
-            "override-provided mods must be covered by the prune"
-        );
-        assert!(mods.join("overrides-provider.jar").exists());
-    }
-
-    /// A hard dependency that is simply absent from the pack (never installed) disables the
-    /// dependent and the reason names the missing dependency.
-    #[tokio::test]
-    async fn prune_disables_mod_whose_dependency_is_absent_from_the_pack() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let needs_absent = fabric_meta("needs-absent", "*", &["not-in-the-pack"]);
-        write_jar(&mods.join("needs-absent.jar"), &[("fabric.mod.json", needs_absent.as_slice())]);
-
-        let (_logged, log) = collect_log();
-        let pruned = prune_mods_missing_hard_dependencies(&mods, &log).await.unwrap();
-        assert_eq!(pruned.len(), 1, "{pruned:?}");
-        assert!(pruned[0].contains("needs-absent.jar") && pruned[0].contains("'not-in-the-pack'"));
-        assert!(mods.join("needs-absent.jar.client-only-disabled").exists());
     }
 
     #[tokio::test]
@@ -2488,4 +1930,19 @@ server-port=25566\n";
         let err = write_mod_provider_hints(&instance, &hints).await.unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
     }
+    #[tokio::test]
+    async fn private_staging_discards_supplied_control_state_without_touching_jars() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("mods")).unwrap();
+        std::fs::create_dir_all(root.path().join(".mcs/mod-metadata")).unwrap();
+        std::fs::create_dir_all(root.path().join(".mcs/mod-diagnostics")).unwrap();
+        std::fs::write(root.path().join("mods/client.jar"), b"keep enabled").unwrap();
+        std::fs::write(root.path().join(".mcs/mod-metadata/forged.json"), b"{}").unwrap();
+        std::fs::write(root.path().join(".mcs/mod-diagnostics/latest.json"), b"{}").unwrap();
+        discard_pack_control_state(root.path()).await.unwrap();
+        assert!(!root.path().join(".mcs").exists());
+        assert_eq!(std::fs::read(root.path().join("mods/client.jar")).unwrap(), b"keep enabled");
+        assert!(!root.path().join("mods/client.jar.disabled").exists());
+    }
+
 }

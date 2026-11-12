@@ -4,6 +4,8 @@ pub mod store;
 pub mod traits;
 pub mod types;
 pub mod schema;
+pub mod file_limits;
+pub(crate) mod provenance;
 pub mod paper;
 pub mod vanilla;
 
@@ -644,7 +646,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
                 "files": [
                     {"projectID": 100, "fileID": 2001, "required": true},
                     {"projectID": 101, "fileID": 2002, "required": true},
-                    {"projectID": 102, "fileID": 2003, "required": true}
+                    {"projectID": 102, "fileID": 2003, "required": false}
                 ],
                 "overrides": "overrides"
             }"#;
@@ -653,6 +655,8 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
             zip.add_directory("overrides/", options).unwrap();
             zip.start_file("overrides/config/test.toml", options).unwrap();
             zip.write_all(b"# Override Config\nkey = \"value\"\n").unwrap();
+            zip.start_file("libraries/net/minecraftforge/forge/47.2.0/unix_args.txt", options).unwrap();
+            zip.write_all(b"-cp fixture\n").unwrap();
             zip.finish().unwrap();
         }
 
@@ -812,7 +816,7 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
     }
 
     #[tokio::test]
-    async fn test_modrinth_pipeline_end_to_end_with_env_server_filter() {
+    async fn test_modrinth_pipeline_end_to_end_keeps_client_files_without_metadata_analysis() {
         let temp_root = tempdir().unwrap();
         let staging_root = temp_root.path().join("staging");
         let target_dir = temp_root.path().join("instances/mr_test_inst");
@@ -1025,22 +1029,24 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)"#
         assert!(target_dir.join("config/server.properties").exists(), "Overrides config must be applied");
         assert!(target_dir.join("eula.txt").exists(), "eula.txt must exist");
 
-        // 3. 验证 env.server 过滤机制：
-        // server-mod.jar 必须存在于 mods/ 目录
+        // Installation keeps declared client files; only explicit post-install
+        // diagnostics may decide whether the user should disable them.
         assert!(target_dir.join("mods/server-mod.jar").exists(), "Server mod must be downloaded");
-        // client-only-mod.jar 必须被正确跳过，严禁存在于服务端中
-        assert!(!target_dir.join("mods/client-only-mod.jar").exists(), "Client-only mod must be filtered out");
+        assert!(target_dir.join("mods/client-only-mod.jar").exists(), "Client mod must be kept until explicit diagnosis/action");
+        assert!(!target_dir.join("mods/client-only-mod.jar.client-only-disabled").exists());
+        assert!(!target_dir.join(".mcs/mod-metadata").exists());
+        assert!(!target_dir.join(".mcs/mod-diagnostics").exists());
 
         // 4. 验证 ModpackOriginInfo 溯源信息
         let origin = result.receipt.modpack_origin.expect("Must have modpack origin info");
         assert_eq!(origin.provider, ModpackProvider::Modrinth);
         assert_eq!(origin.project_name, "Server Optimization Pack");
         assert_eq!(origin.version_id, "v1.0.0");
-        assert_eq!(origin.icon_url.as_deref(), Some("https://cdn.modrinth/icon.png"));
+        assert!(origin.icon_url.is_none(), "unavailable artwork must not fall back to an external rendering URL");
 
         // 5. 验证事件流采集
         let events = collector.await.unwrap();
         assert!(events.iter().any(|e| e.resource_name.contains("server-mod.jar")), "Must emit event for server-mod.jar");
-        assert!(!events.iter().any(|e| e.resource_name.contains("client-only-mod.jar")), "Must not emit event for filtered mod");
+        assert!(events.iter().any(|e| e.resource_name.contains("client-only-mod.jar")), "Every declared file must have download progress");
     }
 }

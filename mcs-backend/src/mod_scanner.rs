@@ -49,7 +49,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 /// Bump to invalidate every cached parse. Rows with an older version are treated
 /// as changed and re-parsed on the next scan.
-pub const PARSER_VERSION: i64 = 1;
+pub const PARSER_VERSION: i64 = 5;
 const DB_SCHEMA_VERSION: i64 = 1;
 const DEFAULT_PARSE_CONCURRENCY: usize = 4;
 const DEFAULT_GLOBAL_CONCURRENCY: usize = 2;
@@ -183,6 +183,8 @@ pub struct PlatformAssociation {
 #[serde(default)]
 pub struct Enrichment {
     pub platforms: Vec<PlatformAssociation>,
+    /// Preserve each provider's file/version facts independently of display preference.
+    pub file_metadata: Vec<crate::mod_enrichment::ProviderMatch>,
     pub preferred_provider: Option<String>,
     pub provider: Option<String>,
     pub provider_mod_id: Option<String>,
@@ -249,10 +251,14 @@ pub struct EnrichmentOutput {
     pub icon: Option<AssetInput>,
 }
 
-/// The enrichment boundary. Implemented by `mod_enrichment`; a no-op default
+/// The cancellable network enrichment boundary. Implementations must not write
+/// operation journals here: progress/log IO is owned and drained by ScanJournal
+/// on the coordinator, outside the cancellable network future. A no-op default
 /// keeps the scanner fully functional (and network-free) on its own.
 #[async_trait]
 pub trait ModEnrichment: Send + Sync {
+    /// Independent files in flight; each file may query both platforms at once.
+    fn file_concurrency(&self) -> usize { 4 }
     async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String>;
     async fn enrich_files(
         &self,
@@ -285,7 +291,15 @@ impl ModEnrichment for NoEnrichment {
 /// degraded build with no `Application`).
 #[async_trait]
 pub trait ScanJournal: Send + Sync {
+    fn cancelled(&self) -> bool { false }
+    fn publication(&self) -> Result<Box<dyn Send>, String> { Ok(Box::new(())) }
     async fn record(&self, event: ScanEvent) -> Result<(), String>;
+    /// A bounded per-file observation, independent of legacy scan summaries.
+    async fn progress(&self, _instance_id: &str, _file: &str, _phase: &str) -> Result<(), String> { Ok(()) }
+    /// Completion observation is awaited outside cancellable network workers.
+    async fn enriched(&self, instance_id: &str, file: &str, _error: Option<&str>) -> Result<(), String> {
+        self.progress(instance_id, file, "enriching").await
+    }
     async fn begin_log(&self, instance_id: &str, scan_id: &str, header: &str)
         -> Result<(), String>;
     async fn append_log(&self, instance_id: &str, scan_id: &str, lines: &[String])
@@ -348,6 +362,8 @@ pub struct ScanEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanMode {
+    /// Verify every actual hash, reusing metadata only for unchanged content.
+    Sync,
     Full,
     Incremental,
 }
@@ -355,6 +371,7 @@ pub enum ScanMode {
 impl ScanMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            ScanMode::Sync => "sync",
             ScanMode::Full => "full",
             ScanMode::Incremental => "incremental",
         }
@@ -386,6 +403,7 @@ impl ScanTrigger {
 /// registered loader versions so the scanner never re-reads instance metadata.
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
+    pub loader: Option<crate::modpack::ModLoaderType>,
     pub instance_id: String,
     pub mods_dir: PathBuf,
     pub instance_dir: PathBuf,
@@ -395,6 +413,7 @@ pub struct ScanRequest {
 
 #[derive(Debug, Clone)]
 pub struct RefreshRequest {
+    pub loader: Option<crate::modpack::ModLoaderType>,
     pub instance_id: String,
     pub mods_dir: PathBuf,
     pub instance_dir: PathBuf,
@@ -1254,6 +1273,57 @@ impl ModScanner {
         Ok(())
     }
 
+    // A checkpoint is only reusable file information, not a successful scan:
+    // do not advance instance generation/revision, finish the run, or GC rows.
+    async fn checkpoint_sync_file(&self, instance_id: &str, item: &Prepared) -> Result<(), ScanError> {
+        let PreparedKind::Reuse { hashes, metadata, provided, enrichment, .. } = &item.kind else { return Ok(()) };
+        if !hashes.is_valid() || enrichment.checked_ms.is_none() || enrichment.fetch_error.is_some() {
+            return Ok(());
+        }
+        let instance_id = instance_id.to_owned();
+        let disk = item.disk.clone();
+        let hashes = hashes.clone();
+        let metadata_json = serde_json::to_string(metadata).map_err(|error| ScanError::Db(error.to_string()))?;
+        let provided_json = serde_json::to_string(provided).map_err(|error| ScanError::Db(error.to_string()))?;
+        let enrichment_json = serde_json::to_string(enrichment).map_err(|error| ScanError::Db(error.to_string()))?;
+        let journal = self.journal.clone();
+        self.with_conn(move |conn| {
+            // Serialize cancellation acceptance with this short transaction only;
+            // never hold the publication guard across provider/icon IO.
+            let _publication = journal.publication().map_err(ScanError::Db)?;
+            if journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
+            if read_stat(&disk.path).ok().as_ref() != Some(&disk.stat) {
+                return Err(ScanError::Invalid("文件在同步期间变化，信息未保存".into()));
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_ms();
+            tx.execute(
+                "INSERT INTO mod_file (instance_id, path, enabled_name, dir_state, size, mtime_ns, ctime_ns, inode,
+                        sha1, sha256, sha512, murmur2, metadata_json, provided_json, enrichment_json,
+                        is_bridge, parser_version, first_seen_ms, last_seen_ms, last_generation, missing_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18, 0, NULL)
+                 ON CONFLICT(instance_id, path) DO UPDATE SET
+                    enabled_name = excluded.enabled_name, dir_state = excluded.dir_state,
+                    size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, inode = excluded.inode,
+                    sha1 = excluded.sha1, sha256 = excluded.sha256, sha512 = excluded.sha512, murmur2 = excluded.murmur2,
+                    metadata_json = excluded.metadata_json, provided_json = excluded.provided_json,
+                    enrichment_json = excluded.enrichment_json, is_bridge = excluded.is_bridge,
+                    parser_version = excluded.parser_version, last_seen_ms = excluded.last_seen_ms, missing_ms = NULL",
+                params![instance_id, disk.file, disk.enabled_name, dir_state_str(disk.state),
+                    disk.stat.size as i64, disk.stat.mtime_ns, disk.stat.ctime_ns, disk.stat.inode.map(|v| v as i64),
+                    hashes.sha1, hashes.sha256, hashes.sha512, hashes.murmur2 as i64,
+                    metadata_json, provided_json, enrichment_json, (disk.enabled_name == BRIDGE_COMPANION) as i64,
+                    PARSER_VERSION, now],
+            )?;
+            if journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
+            if read_stat(&disk.path).ok().as_ref() != Some(&disk.stat) {
+                return Err(ScanError::Invalid("文件在同步期间变化，信息未保存".into()));
+            }
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
     // -- scan pipeline ------------------------------------------------------
 
     async fn run_scan(self: &Arc<Self>, req: ScanRequest, run_id: String) -> Result<ScanSummary, ScanError> {
@@ -1287,12 +1357,11 @@ impl ModScanner {
                 let old = job.old_same_path.clone();
                 tokio::task::spawn_blocking(move || inspect_file(&path, force, old))
             });
-            let results = futures_util::stream::iter(jobs)
-                .buffer_unordered(concurrency)
-                .collect::<Vec<_>>()
-                .await;
-            for result in results {
+            let mut results = futures_util::stream::iter(jobs)
+                .buffer_unordered(concurrency);
+            while let Some(result) = results.next().await {
                 let result = result.map_err(|error| ScanError::Io(error.to_string()))?;
+                self.journal.progress(&req.instance_id, &result.disk.file, "hashing").await.map_err(ScanError::Db)?;
                 plan.hashed.push(result);
             }
         }
@@ -1354,7 +1423,7 @@ impl ModScanner {
                                 provided: old.provided.clone(),
                                 enrichment: old.enrichment.clone(),
                                 moved_from: Some(old.file.clone()),
-                                enrich_needed: false,
+                                enrich_needed: req.mode == ScanMode::Sync && (old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some()),
                             },
                             log: format!("{}: 由 {} 移动而来（内容未变）", hashed.disk.file, old.file),
                         });
@@ -1373,13 +1442,17 @@ impl ModScanner {
         if !parse_jobs.is_empty() {
             let concurrency = self.config.parse_concurrency.max(1);
             let config_enrich = self.config.enrich_enabled;
+            let loader = req.loader;
+            let info_only = req.mode == ScanMode::Sync;
             let jobs = parse_jobs.into_iter().map(|job| {
                 let path = job.disk.path.clone();
                 let hashes = job.hashes.clone();
                 tokio::task::spawn_blocking(move || {
                     let before = read_stat(&path).ok();
-                    let metadata = modmeta::read_mod_metadata(&path);
-                    let provided = modmeta::read_mod_provided_ids_detailed(&path);
+                    let metadata = if info_only { modmeta::read_mod_info_for_loader(&path, loader) }
+                        else { modmeta::read_mod_metadata_for_loader(&path, loader) };
+                    let provided = if info_only { Vec::new() }
+                        else { modmeta::read_mod_provided_ids_for_loader(&path, loader) };
                     let after = read_stat(&path).ok();
                     let stable = before.as_ref() == Some(&job.disk.stat) && before == after;
                     (job, hashes, metadata, provided, stable)
@@ -1447,9 +1520,14 @@ impl ModScanner {
         let mut batch_indices = Vec::new();
         let mut batch_inputs = Vec::new();
         for (idx, item) in all.iter_mut().enumerate() {
+            // An unstable read has no verified current identity. In particular,
+            // never checkpoint old hashes paired with its new filesystem stat.
+            if req.mode == ScanMode::Sync && matches!(&item.kind, PreparedKind::Touch { update_stat: false }) {
+                continue;
+            }
             if let PreparedKind::Touch { .. } = &item.kind {
                 if let Some(old) = cached.iter().find(|old| old.file == item.disk.file) {
-                    if self.config.enrich_enabled {
+                    if self.config.enrich_enabled && (req.mode != ScanMode::Sync || old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some()) {
                         item.kind = PreparedKind::Reuse {
                             hashes: old.hashes.clone(),
                             metadata: old.metadata.clone(),
@@ -1480,13 +1558,61 @@ impl ModScanner {
                         mod_id_hint: metadata.mod_id.clone(),
                         version_hint: metadata.version.clone(),
                         platform_hint: platform_hint(hints.as_ref(), hashes),
-                        force: force_all,
+                        force: force_all || req.mode == ScanMode::Sync,
                     });
                 }
             }
         }
-        if !batch_inputs.is_empty() {
-            let batch_outputs = self.enrichment.enrich_files(batch_inputs).await;
+        // Only network enrichment runs in workers. Journal IO belongs to this
+        // coordinator and is always fully awaited (spawn_blocking cannot be
+        // stopped by aborting its async waiter). On every exit, cooperatively
+        // cancel network futures and drain all workers before releasing the run.
+        let (stop, cancelled) = tokio::sync::watch::channel(false);
+        let mut completed = tokio::task::JoinSet::new();
+        let spawn_file = |tasks: &mut tokio::task::JoinSet<_>, idx, input| {
+            let enrichment = self.enrichment.clone();
+            let mut cancelled = cancelled.clone();
+            tasks.spawn(async move {
+                let output = tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Err("模组信息同步已取消".into()),
+                    output = enrichment.enrich_file(input) => output,
+                };
+                (vec![idx], vec![output])
+            });
+        };
+        let mut pending = batch_indices.into_iter().zip(batch_inputs);
+        let enrichment_result: Result<(), ScanError> = async {
+        if req.mode == ScanMode::Sync {
+            for (idx, input) in pending.by_ref().take(self.enrichment.file_concurrency().clamp(2, 8)) {
+                self.journal.progress(&req.instance_id, &input.file, "syncing").await.map_err(ScanError::Db)?;
+                if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
+                spawn_file(&mut completed, idx, input);
+            }
+        } else {
+            let (indices, inputs): (Vec<_>, Vec<_>) = pending.by_ref().unzip();
+            let enrichment = self.enrichment.clone();
+            let mut cancelled = cancelled.clone();
+            completed.spawn(async move {
+                let outputs = tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Vec::new(),
+                    outputs = enrichment.enrich_files(inputs) => outputs,
+                };
+                (indices, outputs)
+            });
+        }
+        loop {
+            if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
+            let next = tokio::select! {
+                next = completed.join_next() => next,
+                // Journals expose a synchronous cancellation flag, not a Notify.
+                // Poll it while IO/backoff is pending, without a lifecycle lock.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+            };
+            let Some(next) = next else { break };
+            if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
+            let (batch_indices, batch_outputs) = next.map_err(|error| ScanError::Invalid(format!("模组信息同步任务失败: {error}")))?;
             for (idx, outcome) in batch_indices.into_iter().zip(batch_outputs.into_iter()) {
                 let Some(item) = all.get_mut(idx) else { continue };
                 let PreparedKind::Reuse { enrichment, .. } = &mut item.kind else { continue };
@@ -1527,9 +1653,27 @@ impl ModScanner {
                         plan.counts.enriched += 1;
                     }
                 }
+                if req.mode == ScanMode::Sync {
+                    let error = enrichment.fetch_error.clone();
+                    self.checkpoint_sync_file(&req.instance_id, item).await?;
+                    self.journal.enriched(&req.instance_id, &item.disk.file, error.as_deref()).await.map_err(ScanError::Db)?;
+                }
+            }
+            if req.mode == ScanMode::Sync && !self.journal.cancelled() {
+                if let Some((idx, input)) = pending.next() {
+                    self.journal.progress(&req.instance_id, &input.file, "syncing").await.map_err(ScanError::Db)?;
+                    if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
+                    spawn_file(&mut completed, idx, input);
+                }
             }
         }
+        Ok(())
+        }.await;
+        stop.send_replace(true);
+        while completed.join_next().await.is_some() {}
+        enrichment_result?;
         for item in all.iter_mut().take(parsed_count) {
+            if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
             let PreparedKind::Reuse { enrichment, .. } = &mut item.kind else { continue };
             if enrichment.icon_asset_key.is_none() {
                 let jar_path = item.disk.path.clone();
@@ -1537,6 +1681,7 @@ impl ModScanner {
                 if let Ok(Some((bytes, mime))) =
                     tokio::task::spawn_blocking(move || extract_embedded_icon(&jar_path, limit)).await
                 {
+                    if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
                     if let Ok(key) = self.store_asset(bytes, mime.to_string(), None).await {
                         enrichment.icon_asset_key = Some(key);
                         plan.counts.assets += 1;
@@ -1558,6 +1703,7 @@ impl ModScanner {
             }
             Ok(())
         }).await.map_err(|error| ScanError::Io(error.to_string()))??;
+        let _publication = self.journal.publication().map_err(ScanError::Db)?;
         // Publish atomically.
         let mut counts_snapshot = plan.counts.clone();
         let mut counts = plan.counts;
@@ -1580,8 +1726,10 @@ impl ModScanner {
         let finished_ms = now_ms();
         let run_id_for_db = run_id.clone();
         let log_id_for_db = log_id.clone();
+        let journal = self.journal.clone();
         let missing = self
             .with_conn(move |conn| {
+                if journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let now = now_ms();
                 for item in &all {
@@ -1698,6 +1846,7 @@ impl ModScanner {
                 if updated != 1 {
                     return Err(ScanError::Db(format!("scan run {run_id_for_db} vanished before publish")));
                 }
+                if journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
                 tx.commit()?;
                 Ok(missing)
             })
@@ -1731,11 +1880,12 @@ impl ModScanner {
 
         let outcome = tokio::task::spawn_blocking({
             let path = path.clone();
+            let loader = req.loader;
             move || -> Result<(ModHashes, ModMetadata, Vec<ProvidedId>, bool, RawStat), ScanError> {
                 let before = read_stat(&path).map_err(|error| ScanError::Io(error.to_string()))?;
                 let hashes = hash_file(&path).map_err(|error| ScanError::Io(error.to_string()))?;
-                let metadata = modmeta::read_mod_metadata(&path);
-                let provided = modmeta::read_mod_provided_ids_detailed(&path);
+                let metadata = modmeta::read_mod_metadata_for_loader(&path, loader);
+                let provided = modmeta::read_mod_provided_ids_for_loader(&path, loader);
                 let after = read_stat(&path).map_err(|error| ScanError::Io(error.to_string()))?;
                 let stable = before == after;
                 Ok((hashes, metadata, provided, stable, after))
@@ -1972,7 +2122,7 @@ fn platform_hint(hints: Option<&crate::installer::staging::ModProviderHints>, ha
 }
 
 fn refresh_scan_request(req: &RefreshRequest) -> ScanRequest {
-    ScanRequest { instance_id: req.instance_id.clone(), mods_dir: req.mods_dir.clone(), instance_dir: req.instance_dir.clone(),
+    ScanRequest { loader: req.loader, instance_id: req.instance_id.clone(), mods_dir: req.mods_dir.clone(), instance_dir: req.instance_dir.clone(),
         mode: ScanMode::Incremental, trigger: ScanTrigger::Refresh }
 }
 
@@ -2185,7 +2335,7 @@ fn plan_scan(
 
     for disk in entries {
         let old_same_path = by_path.get(disk.file.as_str()).map(|file| (*file).clone());
-        if mode == ScanMode::Full {
+        if matches!(mode, ScanMode::Full | ScanMode::Sync) {
             plan.inspect.push(InspectJob {
                 disk,
                 old_same_path,
@@ -2649,6 +2799,7 @@ mod tests {
 
         fn request(&self, mode: ScanMode) -> ScanRequest {
             ScanRequest {
+                loader: None,
                 instance_id: "inst".into(),
                 mods_dir: self.mods.clone(),
                 instance_dir: self.instance.clone(),
@@ -2670,6 +2821,344 @@ mod tests {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         let modified = SystemTime::now() + std::time::Duration::from_millis(delta_ms);
         file.set_modified(modified).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_always_checks_hashes_but_reuses_successful_information() {
+        struct CountEnrichment(AtomicU64);
+        #[async_trait]
+        impl ModEnrichment for CountEnrichment {
+            async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert!(input.force, "new or failed sync information bypasses provider TTL caches");
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        let counter = Arc::new(CountEnrichment(AtomicU64::new(0)));
+        harness.scanner = harness.scanner.with_enrichment(counter.clone());
+        write_jar(&harness.mods, "one.jar", &[("fabric.mod.json", &fabric("one", "1.0"))]);
+        let first = harness.scan(ScanMode::Sync).await;
+        assert_eq!(first.counts.hashed, 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        let second = harness.scan(ScanMode::Sync).await;
+        assert_eq!(second.counts.hashed, 1, "unchanged stat must not bypass actual hashing");
+        assert_eq!(second.counts.parsed, 0);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "unchanged verified information must not be fetched again");
+        write_jar(&harness.mods, "one.jar", &[("fabric.mod.json", &fabric("one", "2.0"))]);
+        harness.scan(ScanMode::Sync).await;
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        assert_eq!(harness.files().await[0].metadata.version.as_deref(), Some("2.0"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_sync_keeps_only_completed_information_for_retry() {
+        struct CancelJournal(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl ScanJournal for CancelJournal {
+            fn cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
+            fn publication(&self) -> Result<Box<dyn Send>, String> {
+                if self.cancelled() { Err("cancelled".into()) } else { Ok(Box::new(())) }
+            }
+            async fn record(&self, _: ScanEvent) -> Result<(), String> { Ok(()) }
+            async fn begin_log(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+            async fn append_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+            async fn finish_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+        }
+        struct BlockingEnrichment {
+            calls: Mutex<Vec<String>>,
+            blocked: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl ModEnrichment for BlockingEnrichment {
+            async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                assert!(input.force);
+                let count = {
+                    let mut calls = self.calls.lock().unwrap();
+                    calls.push(input.file);
+                    calls.len()
+                };
+                if count == 2 {
+                    self.blocked.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        let journal = Arc::new(CancelJournal(std::sync::atomic::AtomicBool::new(false)));
+        let provider = Arc::new(BlockingEnrichment { calls: Mutex::new(Vec::new()),
+            blocked: tokio::sync::Notify::new(), release: tokio::sync::Notify::new() });
+        harness.scanner = harness.scanner.with_enrichment(provider.clone()).with_journal(journal.clone());
+        for name in ["one.jar", "two.jar"] {
+            write_jar(&harness.mods, name, &[("fabric.mod.json", &fabric(name, "1"))]);
+        }
+        let scanner = harness.scanner.clone();
+        let request = harness.request(ScanMode::Sync);
+        let scan = tokio::spawn(async move { scanner.scan_now(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), provider.blocked.notified()).await.unwrap();
+        // The second request now starts concurrently; wait for the independent
+        // first completion to be checkpointed, rather than relying on serial IO.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while harness.files().await.is_empty() { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        let files = harness.files().await;
+        assert_eq!(files.len(), 1, "first file is durable before the second lookup completes");
+        assert_eq!(files[0].file, provider.calls.lock().unwrap()[0]);
+        assert!(files[0].enrichment.checked_ms.is_some());
+        // Per-file persistence must not publish a scan generation/revision.
+        let states = harness.scanner.with_conn(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM instance_scan_state", [], |row| row.get::<_, i64>(0))?)
+        }).await.unwrap();
+        assert_eq!(states, 0);
+        journal.0.store(true, Ordering::SeqCst);
+        provider.release.notify_one(); // a later successful response must not be published
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), scan).await.unwrap().unwrap().is_err());
+        assert_eq!(harness.files().await.len(), 1);
+        journal.0.store(false, Ordering::SeqCst);
+        let retry = harness.scan(ScanMode::Sync).await;
+        assert_eq!(retry.counts.hashed, 2, "retry must hash both actual files again");
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], calls[2], "only the unfinished file is queried again");
+        assert_ne!(calls[0], calls[2]);
+        assert_eq!(harness.files().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_journal_error_cooperatively_cancels_and_drains_other_network_workers() {
+        struct FailingJournal;
+        #[async_trait]
+        impl ScanJournal for FailingJournal {
+            async fn enriched(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> { Err("journal write failed".into()) }
+            async fn record(&self, _: ScanEvent) -> Result<(), String> { Ok(()) }
+            async fn begin_log(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+            async fn append_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+            async fn finish_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+        }
+        struct Network {
+            both_started: tokio::sync::Barrier,
+            active: AtomicU64,
+        }
+        struct Active<'a>(&'a AtomicU64);
+        impl Drop for Active<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
+        #[async_trait]
+        impl ModEnrichment for Network {
+            async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                self.active.fetch_add(1, Ordering::SeqCst);
+                let _active = Active(&self.active);
+                self.both_started.wait().await;
+                if input.file == "two.jar" { std::future::pending::<()>().await; }
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        let network = Arc::new(Network { both_started: tokio::sync::Barrier::new(2), active: AtomicU64::new(0) });
+        harness.scanner = harness.scanner.with_enrichment(network.clone()).with_journal(Arc::new(FailingJournal));
+        for name in ["one.jar", "two.jar"] { write_jar(&harness.mods, name, &[("fabric.mod.json", &fabric(name, "1"))]); }
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), harness.scanner.scan_now(harness.request(ScanMode::Sync))).await
+            .expect("journal error must cancel sibling network IO without a release").unwrap_err();
+        assert!(error.to_string().contains("journal write failed"));
+        assert_eq!(network.active.load(Ordering::SeqCst), 0, "all workers must drain before the error escapes");
+    }
+
+    #[tokio::test]
+    async fn sync_advances_sibling_adapter_while_reporting_a_completed_file() {
+        // Native TaskEnrichment reports through the same async journal as the
+        // scanner. Reproduce a sibling holding it across an awaited log write.
+        // A buffer_unordered parent that stops polling siblings to report its
+        // first result deadlocks here; independent bounded tasks must progress.
+        struct SharedJournal {
+            log: tokio::sync::Mutex<()>,
+            sibling_started: tokio::sync::Notify,
+            checkpoint_reporting: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl ScanJournal for SharedJournal {
+            async fn progress(&self, _: &str, _: &str, phase: &str) -> Result<(), String> {
+                if phase == "enriching" {
+                    self.checkpoint_reporting.notify_one();
+                    let _log = self.log.lock().await;
+                }
+                Ok(())
+            }
+            async fn record(&self, _: ScanEvent) -> Result<(), String> { Ok(()) }
+            async fn begin_log(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+            async fn append_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+            async fn finish_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+        }
+        struct ReportingAdapter(Arc<SharedJournal>);
+        #[async_trait]
+        impl ModEnrichment for ReportingAdapter {
+            async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                if input.file == "one.jar" {
+                    self.0.sibling_started.notified().await;
+                } else {
+                    let _log = self.0.log.lock().await;
+                    self.0.sibling_started.notify_one();
+                    self.0.checkpoint_reporting.notified().await;
+                }
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        let journal = Arc::new(SharedJournal { log: tokio::sync::Mutex::new(()), sibling_started: tokio::sync::Notify::new(), checkpoint_reporting: tokio::sync::Notify::new() });
+        harness.scanner = harness.scanner.with_enrichment(Arc::new(ReportingAdapter(journal.clone()))).with_journal(journal);
+        for name in ["one.jar", "two.jar"] { write_jar(&harness.mods, name, &[("fabric.mod.json", &fabric(name, "1"))]); }
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(2), harness.scan(ScanMode::Sync)).await
+            .expect("sibling log IO must keep advancing during per-file checkpoint reporting");
+        assert_eq!(summary.counts.enriched, 2);
+        assert_eq!(harness.files().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_file_fanout_checkpoints_out_of_order_and_cancels_pending_io() {
+        use std::sync::atomic::AtomicUsize;
+        struct ProgressJournal {
+            cancelled: std::sync::atomic::AtomicBool,
+            completed: AtomicUsize,
+        }
+        #[async_trait]
+        impl ScanJournal for ProgressJournal {
+            fn cancelled(&self) -> bool { self.cancelled.load(Ordering::SeqCst) }
+            fn publication(&self) -> Result<Box<dyn Send>, String> {
+                if self.cancelled() { Err("cancelled".into()) } else { Ok(Box::new(())) }
+            }
+            async fn progress(&self, _: &str, _: &str, phase: &str) -> Result<(), String> {
+                if phase == "enriching" { self.completed.fetch_add(1, Ordering::SeqCst); }
+                Ok(())
+            }
+            async fn record(&self, _: ScanEvent) -> Result<(), String> { Ok(()) }
+            async fn begin_log(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+            async fn append_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+            async fn finish_log(&self, _: &str, _: &str, _: &[String]) -> Result<(), String> { Ok(()) }
+        }
+        struct GateProvider {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            calls: Mutex<Vec<String>>,
+            started: tokio::sync::Notify,
+            // Every file has its own release gate to prove out-of-order writes.
+            gates: Vec<tokio::sync::Semaphore>,
+        }
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
+        #[async_trait]
+        impl ModEnrichment for GateProvider {
+            async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _active = Active(&self.active);
+                self.peak.fetch_max(active, Ordering::SeqCst);
+                self.calls.lock().unwrap().push(input.file.clone());
+                self.started.notify_one();
+                let i: usize = input.file.trim_end_matches(".jar").parse().unwrap();
+                self.gates[i].acquire().await.unwrap().forget();
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        let journal = Arc::new(ProgressJournal { cancelled: std::sync::atomic::AtomicBool::new(false), completed: AtomicUsize::new(0) });
+        let provider = Arc::new(GateProvider { active: AtomicUsize::new(0), peak: AtomicUsize::new(0), calls: Mutex::new(Vec::new()), started: tokio::sync::Notify::new(), gates: (0..10).map(|_| tokio::sync::Semaphore::new(0)).collect() });
+        harness.scanner = harness.scanner.with_enrichment(provider.clone()).with_journal(journal.clone());
+        for i in 0..10 { write_jar(&harness.mods, &format!("{i}.jar"), &[("fabric.mod.json", &fabric(&format!("mod{i}"), "1"))]); }
+        let started = std::time::Instant::now();
+        let scanner = harness.scanner.clone();
+        let request = harness.request(ScanMode::Sync);
+        let scan = tokio::spawn(async move { scanner.scan_now(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while provider.calls.lock().unwrap().len() < 4 { provider.started.notified().await; }
+        }).await.expect("four files must start before any completion");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 4);
+        assert_eq!(provider.calls.lock().unwrap().len(), 4, "fifth file must remain queued");
+        let released = provider.calls.lock().unwrap()[2].clone();
+        let i: usize = released.trim_end_matches(".jar").parse().unwrap();
+        provider.gates[i].add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while journal.completed.load(Ordering::SeqCst) < 1 || provider.calls.lock().unwrap().len() < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let files = harness.files().await;
+        assert_eq!(files.len(), 1, "third completion is durable while first file is blocked");
+        assert_eq!(files[0].file, released);
+        assert_eq!(provider.peak.load(Ordering::SeqCst), 4);
+        println!("10-file sync: peak=4, out-of-order checkpoint visible after {:?}", started.elapsed());
+        journal.cancelled.store(true, Ordering::SeqCst);
+        let cancelled_at = std::time::Instant::now();
+        // Do not release any gates: cancellation must interrupt network waits.
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), scan).await.unwrap().unwrap().is_err());
+        println!("pending sync IO cancelled after {:?}", cancelled_at.elapsed());
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls.lock().unwrap().len(), 5, "cancel never starts queued files");
+        assert_eq!(harness.files().await.len(), 1);
+        let states = harness.scanner.with_conn(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM instance_scan_state", [], |row| row.get::<_, i64>(0))?)
+        }).await.unwrap();
+        assert_eq!(states, 0, "partial checkpoints never publish a successful generation");
+    }
+
+    #[tokio::test]
+    async fn sync_does_not_checkpoint_information_for_a_replaced_file() {
+        struct ReplacingEnrichment(PathBuf);
+        #[async_trait]
+        impl ModEnrichment for ReplacingEnrichment {
+            async fn enrich_file(&self, _: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                write_jar(&self.0, "one.jar", &[("fabric.mod.json", &fabric("changed", "2"))]);
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        harness.scanner = harness.scanner.with_enrichment(Arc::new(ReplacingEnrichment(harness.mods.clone())));
+        write_jar(&harness.mods, "one.jar", &[("fabric.mod.json", &fabric("one", "1"))]);
+        assert!(harness.scanner.scan_now(harness.request(ScanMode::Sync)).await.is_err());
+        assert!(harness.files().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_failed_information_is_not_reused_as_success() {
+        struct FailOnce(AtomicU64);
+        #[async_trait]
+        impl ModEnrichment for FailOnce {
+            async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
+                assert!(input.force);
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 { return Err("provider unavailable".into()); }
+                Ok(EnrichmentOutput { enrichment: Enrichment { checked_ms: Some(now_ms()), ..Default::default() }, icon: None })
+            }
+        }
+        let mut harness = Harness::new();
+        let provider = Arc::new(FailOnce(AtomicU64::new(0)));
+        harness.scanner = harness.scanner.with_enrichment(provider.clone());
+        write_jar(&harness.mods, "one.jar", &[("fabric.mod.json", &fabric("one", "1"))]);
+        harness.scan(ScanMode::Sync).await;
+        assert_eq!(harness.files().await[0].enrichment.fetch_error.as_deref(), Some("provider unavailable"));
+        assert_eq!(harness.scan(ScanMode::Sync).await.counts.hashed, 1);
+        assert!(harness.files().await[0].enrichment.fetch_error.is_none());
+        harness.scan(ScanMode::Sync).await;
+        assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_descriptor_information_does_not_traverse_server_dependencies() {
+        let harness = Harness::new();
+        write_jar(&harness.mods, "nested.jar", &[("fabric.mod.json", br#"{"schemaVersion":1,"id":"nested","version":"1","jars":[{"file":"META-INF/jars/not-present.jar"}]}"#)]);
+        let mut req = harness.request(ScanMode::Sync);
+        req.loader = Some(crate::modpack::ModLoaderType::Fabric);
+        harness.scanner.scan_now(req).await.unwrap();
+        let row = &harness.files().await[0];
+        assert_eq!(row.metadata.mod_id.as_deref(), Some("nested"));
+        assert!(row.metadata.parse_error.is_none());
+        assert!(row.metadata.server_dependencies.is_none());
+        assert!(row.metadata.server_provided.is_none());
+        assert!(row.metadata.server_fact_issues.is_empty());
+        assert!(row.provided.is_empty());
+        // Explicit diagnostics still detect the missing nested archive.
+        let diagnosed = modmeta::read_mod_metadata_for_loader(&harness.mods.join("nested.jar"), Some(crate::modpack::ModLoaderType::Fabric));
+        assert!(!diagnosed.server_facts_complete);
+        assert!(!diagnosed.server_fact_issues.is_empty());
     }
 
     #[tokio::test]
@@ -2839,6 +3328,7 @@ mod tests {
         let summary = harness
             .scanner
             .refresh_now(RefreshRequest {
+                loader: None,
                 instance_id: "inst".into(),
                 mods_dir: harness.mods.clone(),
                 instance_dir: harness.instance.clone(),

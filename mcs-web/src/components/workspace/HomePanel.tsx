@@ -54,6 +54,9 @@ interface UpdateNotice {
 interface HomePanelProps {
   instance: InstanceSelectItem;
   serverState: ServerState;
+  onOpenLogs?: () => void;
+  onManageJvm?: () => void;
+  onManageMods?: () => void;
   onStart: () => void;
   onStop: () => void;
   onOpenModpackDetail: (modpack: ModpackItem & { raw_id: string }) => void;
@@ -158,6 +161,58 @@ function normalizeBridgeStatus(raw: unknown): BridgeStatus | null {
     compatible: record.compatible === true,
     reason: asString(record.reason),
   };
+}
+
+interface BridgeArtifactItem {
+  artifact_id: string;
+  bridge_version: string;
+  protocol: number;
+  loader: string;
+  mc_versions: string[];
+  loader_versions: string[];
+  java_major: number;
+  sha256: string;
+  size: number;
+  file: string;
+}
+
+function normalizeBridgeArtifact(raw: unknown): BridgeArtifactItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const artifact_id = typeof r.artifact_id === 'string' ? r.artifact_id.trim() : '';
+  const bridge_version = typeof r.bridge_version === 'string' ? r.bridge_version.trim() : '';
+  const loader = typeof r.loader === 'string' ? r.loader.trim().toLowerCase() : '';
+  if (!artifact_id || !bridge_version || !loader) return null;
+  const asStrArray = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : [];
+  return {
+    artifact_id,
+    bridge_version,
+    protocol: typeof r.protocol === 'number' ? r.protocol : 1,
+    loader,
+    mc_versions: asStrArray(r.mc_versions),
+    loader_versions: asStrArray(r.loader_versions),
+    java_major: typeof r.java_major === 'number' ? r.java_major : 17,
+    sha256: typeof r.sha256 === 'string' ? r.sha256 : '',
+    size: typeof r.size === 'number' ? r.size : 0,
+    file: typeof r.file === 'string' ? r.file : '',
+  };
+}
+
+function formatBridgeReason(
+  reason: string | null | undefined,
+  loaderSlug: string,
+  loaderVersion: string | null | undefined,
+): string {
+  if (!loaderVersion || !loaderVersion.trim()) {
+    const loaderName = loaderSlug ? loaderSlug.toUpperCase() : '模组';
+    return `当前实例未记录 ${loaderName} 加载器具体版本号，无法自动匹配桥接模组（可手动选择下方可用桥接版本安装）`;
+  }
+  if (!reason) return '未找到自动匹配的桥接构建';
+  if (reason.includes('Managed bridge operation failed')) {
+    return '未能自动识别加载器版本或运行环境，可手动选择可用桥接版本安装';
+  }
+  return reason;
 }
 
 /** Formats a byte count as MB/GB; returns null when the value is unusable. */
@@ -358,6 +413,9 @@ const DimensionStats: React.FC<{ dimension: MetricsDimension }> = ({ dimension }
 export const HomePanel: React.FC<HomePanelProps> = ({
   instance,
   serverState,
+  onOpenLogs,
+  onManageJvm,
+  onManageMods,
   onStart,
   onStop,
   onOpenModpackDetail,
@@ -373,14 +431,20 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   // Read-only launch-parameters dialog. Never edits; only previews real data.
   const [launchDialogOpen, setLaunchDialogOpen] = useState(false);
-  // Delete-instance confirmation dialog state. Record-only deletion is the
-  // default; wiping the instance directory must be opted into explicitly.
+  // Delete-instance confirmation dialog state.
+  // Deletion includes the full instance tree; the dialog explicitly warns about data loss.
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-  const [deleteFiles, setDeleteFiles] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [deleting, setDeleting] = useState(false);
   const launchButtonRef = useRef<HTMLButtonElement | null>(null);
   const launchDialogRef = useRef<HTMLDivElement | null>(null);
+  const [bridgeDialogOpen, setBridgeDialogOpen] = useState(false);
+  const [bridgeArtifacts, setBridgeArtifacts] = useState<BridgeArtifactItem[]>([]);
+  const [bridgeArtifactsLoading, setBridgeArtifactsLoading] = useState(false);
+  const [bridgeArtifactsError, setBridgeArtifactsError] = useState('');
+  const [bridgeShowAllLoaders, setBridgeShowAllLoaders] = useState(false);
+  const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
+  const [bridgeActionError, setBridgeActionError] = useState('');
 
   const info = instance.modpack_info ?? null;
   const isModpack = isRealModpack(info);
@@ -515,7 +579,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   // Reset the delete dialog whenever the instance changes.
   useEffect(() => {
     setDeleteDialogOpen(false);
-    setDeleteFiles(false);
     setDeleteError('');
     setDeleting(false);
   }, [instance.id]);
@@ -536,6 +599,121 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       cancelled = true;
     };
   }, [fetchBridgeStatus, serverState]);
+  const loadBridgeArtifacts = useCallback(async () => {
+    setBridgeArtifactsLoading(true);
+    setBridgeArtifactsError('');
+    try {
+      const response = await fetch('/api/bridge/artifacts', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        credentials: 'include',
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = await response.json().catch(() => null);
+      const rawList =
+        body && typeof body === 'object' && Array.isArray((body as { artifacts?: unknown }).artifacts)
+          ? ((body as { artifacts: unknown[] }).artifacts)
+          : [];
+      setBridgeArtifacts(
+        rawList.map(normalizeBridgeArtifact).filter((x): x is BridgeArtifactItem => x !== null),
+      );
+    } catch (err) {
+      setBridgeArtifactsError(err instanceof Error ? err.message : '加载桥接工件列表失败');
+    } finally {
+      setBridgeArtifactsLoading(false);
+    }
+  }, []);
+
+  const openBridgeSelector = useCallback(() => {
+    setBridgeActionError('');
+    setBridgeShowAllLoaders(false);
+    setBridgeDialogOpen(true);
+    void loadBridgeArtifacts();
+  }, [loadBridgeArtifacts]);
+
+  const installBridgeArtifact = useCallback(
+    async (artifactId?: string) => {
+      if (deleteBlocked || bridgeBusy) return;
+      setBridgeBusy(artifactId || 'auto');
+      setBridgeActionError('');
+      try {
+        const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/bridge`, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            Origin: window.location.origin,
+            'X-MCS-Request': '1',
+          },
+          credentials: 'include',
+          body: artifactId ? JSON.stringify({ artifact_id: artifactId }) : JSON.stringify({}),
+        });
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          const msg =
+            body && typeof body === 'object' && typeof (body as { message?: unknown }).message === 'string'
+              ? (body as { message: string }).message
+              : `安装失败 (HTTP ${response.status})`;
+          throw new Error(msg);
+        }
+        const status = await fetchBridgeStatus();
+        setBridgeStatus(status);
+        setBridgeDialogOpen(false);
+        const installedId =
+          (body && typeof body === 'object' && typeof (body as { artifact_id?: unknown }).artifact_id === 'string'
+            ? (body as { artifact_id: string }).artifact_id
+            : status.artifact_id) || artifactId || 'Bridge';
+        showToast(`已安装桥接模组：${installedId}`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '安装桥接模组失败';
+        setBridgeActionError(message);
+        showToast(`桥接安装失败：${message}`);
+      } finally {
+        setBridgeBusy(null);
+      }
+    },
+    [bridgeBusy, deleteBlocked, fetchBridgeStatus, instance.id, showToast],
+  );
+
+  const uninstallBridge = useCallback(async () => {
+    if (deleteBlocked || bridgeBusy) return;
+    setBridgeBusy('uninstall');
+    setBridgeActionError('');
+    try {
+      const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/bridge`, {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Origin: window.location.origin,
+          'X-MCS-Request': '1',
+        },
+        credentials: 'include',
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        const msg =
+          body && typeof body === 'object' && typeof (body as { message?: unknown }).message === 'string'
+            ? (body as { message: string }).message
+            : `卸载失败 (HTTP ${response.status})`;
+        throw new Error(msg);
+      }
+      const status = await fetchBridgeStatus();
+      setBridgeStatus(status);
+      showToast('已卸载桥接模组');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '卸载桥接模组失败';
+      setBridgeActionError(message);
+      showToast(`卸载桥接失败：${message}`);
+    } finally {
+      setBridgeBusy(null);
+    }
+  }, [bridgeBusy, deleteBlocked, fetchBridgeStatus, instance.id, showToast]);
+
+  useEffect(() => {
+    setBridgeDialogOpen(false);
+    setBridgeActionError('');
+    setBridgeBusy(null);
+  }, [instance.id]);
 
   // Close the launch-params dialog when the selected instance changes.
   useEffect(() => {
@@ -593,7 +771,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     setDeleteError('');
     try {
       const response = await fetch(
-        `/api/instances/${encodeURIComponent(instance.id)}?delete_files=${deleteFiles ? 'true' : 'false'}`,
+        `/api/instances/${encodeURIComponent(instance.id)}`,
         {
           method: 'DELETE',
           headers: {
@@ -605,7 +783,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       );
       if (response.status === 204) {
         setDeleteDialogOpen(false);
-        showToast(deleteFiles ? '实例及实例目录已删除' : '实例记录已删除（磁盘文件已保留）');
+        showToast('实例及其完整数据目录已删除');
         onInstanceDeleted?.(instance.id);
         return;
       }
@@ -624,7 +802,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     } finally {
       setDeleting(false);
     }
-  }, [deleteBlocked, deleteFiles, deleting, instance.id, onInstanceDeleted, showToast]);
+  }, [deleteBlocked, deleting, instance.id, onInstanceDeleted, showToast]);
 
   const bridge = metrics?.bridge ?? null;
   const telemetry = metrics?.telemetry ?? null;
@@ -707,6 +885,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="font-pixel text-sm text-[#e5c158] break-words">{instance.name}</h2>
+              {instance.syncing_mod_info && <button type="button" onClick={onManageMods} className="inline-flex items-center gap-1.5 rounded border border-[#49693a] bg-[#1a2b13] px-2 py-1 text-[10px] text-[#a6d58a]"><Loader2 size={12} className="animate-spin" />正在同步模组信息</button>}
               {isModpack && providerSlug && (
                 <span className="text-[9px] font-pixel border border-[#3b4238] bg-[#121411] px-1.5 py-0.5 text-[#8fdf76]">
                   {providerLabel(info?.provider)}
@@ -831,10 +1010,9 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               <button
                 type="button"
                 ref={launchButtonRef}
-                onClick={() => setLaunchDialogOpen(true)}
+                onClick={() => onManageJvm ? onManageJvm() : setLaunchDialogOpen(true)}
                 title="启动参数"
-                aria-label="查看启动参数"
-                aria-haspopup="dialog"
+                aria-label="管理启动参数"
                 className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5"
               >
                 <SlidersHorizontal size={12} />
@@ -851,7 +1029,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                   type="button"
                   onClick={() => {
                     setDeleteError('');
-                    setDeleteFiles(false);
                     setDeleteDialogOpen(true);
                   }}
                   disabled={deleteBlocked}
@@ -870,6 +1047,8 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                   <div className="font-bold text-[#ff6b6b]">实例已崩溃</div>
                   <div className="mt-0.5 break-words">
                     {lastError ? lastError : '服务端进程异常退出。请确认崩溃进程已停止后重新启动。'}
+                    <div className="mt-1 text-[#d2b4a9]">控制台已保留退出前的输出；不能仅凭 ERROR 字样或退出信号推断根因。</div>
+                    {onOpenLogs && <button type="button" onClick={onOpenLogs} className="mt-1 underline hover:text-white">查看运行日志与异常堆栈</button>}
                   </div>
                 </div>
               </div>
@@ -920,20 +1099,75 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       {!isVanilla && (
         <section className="mc-panel p-4 sm:p-5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <Activity size={14} className="text-[#8fdf76]" />
               <span className="font-pixel text-[10px] text-[#cdd6c6]">核心指标</span>
+              {running && metrics && (
+                <span
+                  className={`text-[9px] font-pixel border px-1.5 py-0.5 flex items-center gap-1 ${bridgeBadge.className}`}
+                >
+                  {bridge?.connected ? <Wifi size={10} /> : <WifiOff size={10} />}
+                  {bridgeBadge.label}
+                </span>
+              )}
             </div>
-            {running && metrics && (
-              <span
-                className={`text-[9px] font-pixel border px-1.5 py-0.5 flex items-center gap-1 ${bridgeBadge.className}`}
+
+            {/* Bridge status & quick actions bar when installed */}
+            {running && !isVanilla && bridgeStatus?.installed && (!bridgeConnected || bridge?.stale) && (
+              <div className="mb-2 border border-[#3b4238] bg-[#171c14] px-3 py-2 text-[11px] text-[#e5c158]">等待 Bridge 连接… 可在控制台查看加载进度。</div>
+            )}
+            {bridgeStatus?.installed && (
+              <div
+                data-testid="bridge-installed-bar"
+                className="flex flex-wrap items-center gap-2 border border-[#2b4228] bg-[#141a12] px-2.5 py-1.5 text-[10px] font-mono-code"
               >
-                {bridge?.connected ? <Wifi size={10} /> : <WifiOff size={10} />}
-                {bridgeBadge.label}
-              </span>
+                <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 font-pixel text-[8px] text-[#55ff55]">
+                  桥接已安装
+                </span>
+                <span className="text-[#e2e8dd] font-bold">
+                  {bridgeStatus.artifact_id || 'mcs-bridge-companion'}
+                </span>
+                {bridgeStatus.bridge_version && (
+                  <span className="text-[#8fdf76]">v{bridgeStatus.bridge_version}</span>
+                )}
+                {bridgeStatus.compatible === false && (
+                  <span
+                    className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[9px] text-[#e5c158]"
+                    title="该桥接版本为手动指定安装"
+                  >
+                    手动指定
+                  </span>
+                )}
+                <div className="flex items-center gap-1.5 ml-1">
+                  <button
+                    type="button"
+                    data-testid="bridge-replace-open-btn"
+                    onClick={openBridgeSelector}
+                    disabled={deleteBlocked || bridgeBusy !== null}
+                    title={deleteBlocked ? '请先停止实例后再更换桥接模组' : '手动更换其它桥接模组版本'}
+                    className="mc-btn mc-btn-gray text-[10px] py-1 px-2 flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <RefreshCw size={11} /> 更换
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bridge-uninstall-btn"
+                    onClick={() => void uninstallBridge()}
+                    disabled={deleteBlocked || bridgeBusy !== null}
+                    title={deleteBlocked ? '请先停止实例后再卸载桥接模组' : '从实例卸载桥接模组'}
+                    className="mc-btn mc-btn-red text-[10px] py-1 px-2 flex items-center gap-1 disabled:opacity-50"
+                  >
+                    {bridgeBusy === 'uninstall' ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <Trash2 size={11} />
+                    )}
+                    卸载
+                  </button>
+                </div>
+              </div>
             )}
           </div>
-
           {!running ? (
             <div className="mt-4 text-[11px] font-mono-code text-[#8e9988]">实例未运行，运行后显示实时指标</div>
           ) : metricsError ? (
@@ -1073,20 +1307,318 @@ export const HomePanel: React.FC<HomePanelProps> = ({
         </section>
       )}
 
-      {/* Compact warning: only when the instance genuinely cannot run the bridge. */}
-      {bridgeStatus?.compatible === false && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border border-[#5a4a1a] bg-[#1d1a0f] px-3 py-2 text-[11px] font-mono-code text-[#e5c158]">
-          <AlertTriangle size={14} className="shrink-0 text-[#e5c158]" />
-          <span className="font-bold shrink-0">桥接模组不可用</span>
-          {bridgeStatus.reason && (
-            <span className="text-[#a4ad9f] min-w-0 break-words">· {bridgeStatus.reason}</span>
+      {/* Bridge warning / uninstalled action banner on modded instances */}
+      {!isVanilla && bridgeStatus && !bridgeStatus.installed && (
+        <div
+          data-testid="bridge-warning-banner"
+          className="mc-panel border-2 border-[#6e561c] bg-[#1d190e] p-3.5 sm:p-4 text-[11px] font-mono-code text-[#e5c158]"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle size={16} className="shrink-0 text-[#e5c158] mt-0.5" />
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-pixel text-[10px] text-[#e5c158]">
+                    {bridgeStatus.compatible ? '桥接模组未安装' : '桥接模组不可用'}
+                  </span>
+                  {!instance.loader_version && (
+                    <span className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[9px] text-[#f0d47a]">
+                      缺少 {loaderSlug.toUpperCase()} 版本信息
+                    </span>
+                  )}
+                </div>
+                <div className="text-[#d7dfd1] break-words">
+                  {bridgeStatus.compatible
+                    ? '当前实例尚未安装桥接模组，可一键自动安装或手动选择版本。'
+                    : formatBridgeReason(bridgeStatus.reason, loaderSlug, instance.loader_version)}
+                </div>
+                <div className="text-[10px] text-[#9aa594]">
+                  未安装桥接时无法获取实时 TPS / MSPT / 在线玩家 / JVM 内存 / 维度指标，控制台 Tab 补全也不可用。
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {bridgeStatus.compatible && (
+                <button
+                  type="button"
+                  data-testid="bridge-auto-install-btn"
+                  onClick={() => void installBridgeArtifact()}
+                  disabled={deleteBlocked || bridgeBusy !== null}
+                  title={deleteBlocked ? '请先停止实例后再安装桥接模组' : '自动匹配并安装推荐桥接版本'}
+                  className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {bridgeBusy === 'auto' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                  自动安装推荐版本
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="bridge-select-open-btn"
+                onClick={openBridgeSelector}
+                disabled={deleteBlocked || bridgeBusy !== null}
+                title={deleteBlocked ? '请先停止实例后再安装桥接模组' : '手动选择一个可用的桥接工件安装'}
+                className="mc-btn mc-btn-green text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Package size={12} /> 手动选择桥接
+              </button>
+            </div>
+          </div>
+          {bridgeActionError && (
+            <div className="mt-2.5 border border-[#5c1f1f] bg-[#2a1212] px-2.5 py-1.5 text-[10px] text-[#ffb0b0]">
+              {bridgeActionError}
+            </div>
           )}
-          <span className="text-[#a4ad9f]">
-            · 无法获取 TPS / 在线玩家 / JVM 内存等运行指标，控制台 Tab 补全也不可用
-          </span>
         </div>
       )}
 
+      {/* 手动选择 / 更换桥接模组对话框 */}
+      {bridgeDialogOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto mc-scrollbar"
+          onClick={() => setBridgeDialogOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="选择桥接模组"
+            data-testid="bridge-selector-dialog"
+            onClick={(event) => event.stopPropagation()}
+            className="mc-panel w-full max-w-3xl max-h-[86vh] flex flex-col bg-[#20241e] border-4 border-black text-[#e8ece1]"
+          >
+            <div className="bg-[#151813] px-5 py-3.5 border-b-2 border-black flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Package size={16} className="shrink-0 text-[#8fdf76]" />
+                <div className="min-w-0">
+                  <div className="font-pixel text-xs text-[#e5c158]">
+                    {bridgeStatus?.installed ? '更换或卸载桥接模组' : '手动选择桥接模组'}
+                  </div>
+                  <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
+                    为实例选择兼容的 MCS Bridge 工件（写入 mods/mcs-bridge-companion.jar）
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBridgeDialogOpen(false)}
+                aria-label="关闭桥接选择"
+                className="p-1.5 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto mc-scrollbar space-y-4 flex-1">
+              {/* Instance environment summary */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono-code">
+                <div className="border border-black bg-[#151813] px-3 py-2">
+                  <div className="text-[9px] text-[#717d6b]">当前实例</div>
+                  <div className="font-bold text-[#e2e8dd] truncate" title={instance.name}>
+                    {instance.name}
+                  </div>
+                </div>
+                <div className="border border-black bg-[#151813] px-3 py-2">
+                  <div className="text-[9px] text-[#717d6b]">Minecraft</div>
+                  <div className="font-bold text-[#e2e8dd]">{instance.mc_version || '—'}</div>
+                </div>
+                <div className="border border-black bg-[#151813] px-3 py-2">
+                  <div className="text-[9px] text-[#717d6b]">模组加载器</div>
+                  <div className="font-bold text-[#e5c158] flex items-center gap-1.5 flex-wrap">
+                    <span>{loader || 'Vanilla'}</span>
+                    {!instance.loader_version && !isVanilla && (
+                      <span className="text-[9px] text-[#f0b0b0] font-normal">(未记录版本)</span>
+                    )}
+                  </div>
+                </div>
+                <div className="border border-black bg-[#151813] px-3 py-2">
+                  <div className="text-[9px] text-[#717d6b]">当前桥接状态</div>
+                  <div className="font-bold text-[#8fdf76] truncate">
+                    {bridgeStatus?.installed
+                      ? `${bridgeStatus.artifact_id} (v${bridgeStatus.bridge_version})`
+                      : '未安装'}
+                  </div>
+                </div>
+              </div>
+
+              {bridgeActionError && (
+                <div className="border-2 border-[#5c1f1f] bg-[#2a1212] px-3 py-2 text-[11px] font-mono-code text-[#ffb0b0] flex items-center gap-2">
+                  <AlertCircle size={14} className="text-[#ff6b6b] shrink-0" />
+                  <span>{bridgeActionError}</span>
+                </div>
+              )}
+
+              {/* Filter header */}
+              {(() => {
+                const matchingArtifacts = bridgeArtifacts.filter((a) => a.loader === loaderSlug);
+                const visibleArtifacts = bridgeShowAllLoaders ? bridgeArtifacts : matchingArtifacts;
+                return (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2c3329] pb-2.5 text-[11px] font-mono-code">
+                      <div className="text-[#cdd6c6]">
+                        可用桥接工件（匹配 <span className="text-[#e5c158] font-bold">{loaderSlug.toUpperCase()}</span> 加载器共{' '}
+                        <span className="text-[#8fdf76] font-bold">{matchingArtifacts.length}</span> 个）
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {bridgeArtifacts.length > matchingArtifacts.length && (
+                          <button
+                            type="button"
+                            onClick={() => setBridgeShowAllLoaders((v) => !v)}
+                            className="mc-btn mc-btn-gray text-[10px] py-1 px-2.5"
+                          >
+                            {bridgeShowAllLoaders
+                              ? `仅看 ${loaderSlug.toUpperCase()} (${matchingArtifacts.length})`
+                              : `显示全部加载器 (${bridgeArtifacts.length})`}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void loadBridgeArtifacts()}
+                          disabled={bridgeArtifactsLoading}
+                          className="mc-btn mc-btn-gray text-[10px] py-1 px-2.5 flex items-center gap-1"
+                        >
+                          <RefreshCw size={11} className={bridgeArtifactsLoading ? 'animate-spin' : ''} /> 刷新列表
+                        </button>
+                      </div>
+                    </div>
+
+                    {bridgeArtifactsLoading ? (
+                      <div className="py-10 flex items-center justify-center gap-2 text-xs font-mono-code text-[#8e9988]">
+                        <Loader2 size={15} className="animate-spin text-[#8fdf76]" /> 正在加载可用桥接工件…
+                      </div>
+                    ) : bridgeArtifactsError ? (
+                      <div className="border-2 border-[#5c1f1f] bg-[#2a1212] p-3 text-xs font-mono-code text-[#ffb0b0]">
+                        加载失败：{bridgeArtifactsError}
+                      </div>
+                    ) : visibleArtifacts.length === 0 ? (
+                      <div className="border border-black bg-[#151813] p-6 text-center text-xs font-mono-code text-[#8e9988]">
+                        当前没有适用于 {loaderSlug.toUpperCase()} 的桥接工件。
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {visibleArtifacts.map((art) => {
+                          const isCurrent =
+                            bridgeStatus?.installed && bridgeStatus.artifact_id === art.artifact_id;
+                          const sameLoader = art.loader === loaderSlug;
+                          const isInstalling = bridgeBusy === art.artifact_id;
+                          return (
+                            <div
+                              key={art.artifact_id}
+                              data-testid="bridge-artifact-option"
+                              data-artifact-id={art.artifact_id}
+                              className={`border-2 p-3.5 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-mono-code ${
+                                isCurrent
+                                  ? 'border-[#3a7a30] bg-[#162414]'
+                                  : 'border-black bg-[#161914] hover:border-[#3b4736]'
+                              }`}
+                            >
+                              <div className="min-w-0 space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-bold text-xs text-[#f0f4ea] break-all">
+                                    {art.artifact_id}
+                                  </span>
+                                  <span className="border border-[#3b4238] bg-[#10120e] px-1.5 py-0.5 text-[10px] text-[#8fdf76]">
+                                    v{art.bridge_version}
+                                  </span>
+                                  <span className="border border-[#4d4224] bg-[#231d10] px-1.5 py-0.5 font-pixel text-[8px] text-[#e5c158] uppercase">
+                                    {art.loader}
+                                  </span>
+                                  {isCurrent && (
+                                    <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 font-pixel text-[8px] text-[#55ff55]">
+                                      当前已安装
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#a4ad9f]">
+                                  <span>
+                                    支持 MC: <strong className="text-[#e2e8dd]">{art.mc_versions.join(' / ')}</strong>
+                                  </span>
+                                  <span>
+                                    加载器范围:{' '}
+                                    <strong className="text-[#e2e8dd]">{art.loader_versions.join(' / ')}</strong>
+                                  </span>
+                                  <span>
+                                    最低 Java: <strong className="text-[#8fdf76]">Java {art.java_major}+</strong>
+                                  </span>
+                                  {art.size > 0 && (
+                                    <span>大小: {(art.size / 1024).toFixed(1)} KB</span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="shrink-0 flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  data-testid="bridge-artifact-install-btn"
+                                  data-artifact-id={art.artifact_id}
+                                  disabled={!sameLoader || deleteBlocked || bridgeBusy !== null}
+                                  onClick={() => void installBridgeArtifact(art.artifact_id)}
+                                  title={
+                                    !sameLoader
+                                      ? `加载器不匹配（实例为 ${loaderSlug}，工件为 ${art.loader}）`
+                                      : deleteBlocked
+                                        ? '请先停止实例后再安装或更换桥接'
+                                        : isCurrent
+                                          ? '重新安装此桥接版本'
+                                          : '选择并安装此桥接版本'
+                                  }
+                                  className={`mc-btn text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50 ${
+                                    isCurrent ? 'mc-btn-gray' : 'mc-btn-green'
+                                  }`}
+                                >
+                                  {isInstalling ? (
+                                    <Loader2 size={12} className="animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 size={12} />
+                                  )}
+                                  {isCurrent
+                                    ? '重新安装'
+                                    : bridgeStatus?.installed
+                                      ? '更换为此版本'
+                                      : '选择并安装'}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
+            <div className="bg-[#151813] px-5 py-3 border-t-2 border-black flex items-center justify-between gap-3 shrink-0">
+              <div className="text-[10px] font-mono-code text-[#8e9988]">
+                {deleteBlocked
+                  ? '提示：实例运行中无法修改桥接模组，请先关停实例。'
+                  : '提示：安装或更换后将在下次启动实例时自动加载并建立遥测连接。'}
+              </div>
+              <div className="flex items-center gap-2">
+                {bridgeStatus?.installed && (
+                  <button
+                    type="button"
+                    data-testid="bridge-modal-uninstall-btn"
+                    onClick={() => {
+                      void uninstallBridge().then(() => setBridgeDialogOpen(false));
+                    }}
+                    disabled={deleteBlocked || bridgeBusy !== null}
+                    className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Trash2 size={12} /> 卸载当前桥接
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setBridgeDialogOpen(false)}
+                  className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {/* 启动参数（只读）对话框 */}
       {launchDialogOpen && (
         <div
@@ -1277,22 +1809,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 <span className="font-bold text-[#ff6b6b]">此操作不可撤销。</span>
               </p>
 
-              <label className="flex items-start gap-2 text-[11px] font-mono-code text-[#e2e8dd] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={deleteFiles}
-                  disabled={deleting}
-                  onChange={(event) => setDeleteFiles(event.target.checked)}
-                  className="mt-0.5 accent-[#ff6b6b]"
-                />
-                <span>同时删除实例目录及所有文件（世界数据、配置、日志）</span>
-              </label>
-
-              {!deleteFiles && (
-                <p className="text-[10px] font-mono-code text-[#8e9988] leading-relaxed">
-                  默认仅删除实例记录，磁盘上的实例目录、世界数据与日志会被保留。
-                </p>
-              )}
+              <p className="border border-[#6b2b2b] bg-[#2a1212] p-3 text-[11px] font-mono-code text-[#ffb0b0] leading-relaxed">将永久删除全部存档、模组、配置、日志及实例记录，无法撤销。请先备份。</p>
 
               {deleteError && (
                 <div className="border-2 border-[#5c1f1f] bg-[#2a1212] px-3 py-2 text-[11px] font-mono-code text-[#ffb0b0] flex items-start gap-2">

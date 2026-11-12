@@ -49,7 +49,7 @@ export const phaseLabel: Record<TaskPhase, string> = {
   succeeded: '已完成',
   failed: '失败',
   cancelled: '已取消',
-  blocked: '等待中',
+  blocked: '需要人工介入',
   unknown: '未知',
 };
 

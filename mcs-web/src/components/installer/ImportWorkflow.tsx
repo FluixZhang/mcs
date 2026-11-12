@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
-import { AlertCircle, CheckCircle2, Loader2, RefreshCw, RotateCcw, Terminal } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, PauseCircle, RefreshCw, RotateCcw, Terminal } from 'lucide-react';
 import { formatProgressDetail, type ProgressDetail } from '../tasks/TaskResultView';
+import { ManualModsPanel, type ManualMod } from '../tasks/ManualModsPanel';
 
 // ---------------------------------------------------------------------------
 // Backend import / installation contract (see /import-api-v2).
@@ -92,9 +93,11 @@ export interface InstallationSnapshot {
   logs?: ImportLogEntry[];
   result?: { instance?: InstallationInstance } & Record<string, unknown>;
   error?: string;
+  manual_mods?: ManualMod[];
+  modrinth_sync?: { running?: boolean; completed?: number; total?: number };
 }
 
-export type JobPhase = 'analyzing' | 'ready' | 'failed' | 'cancelled';
+export type JobPhase = 'analyzing' | 'ready' | 'failed' | 'cancelled' | 'blocked';
 
 /**
  * Backend job statuses are normalized so the UI tolerates the vocabulary the
@@ -111,6 +114,8 @@ export const normalizeJobPhase = (status?: string): JobPhase => {
     case 'failed':
     case 'error':
       return 'failed';
+    case 'blocked':
+      return 'blocked';
     case 'cancelled':
     case 'canceled':
       return 'cancelled';
@@ -232,7 +237,7 @@ export async function cancelImport(id: string, signal?: AbortSignal): Promise<vo
 }
 
 export async function startInstallation(
-  input: { import_id: string; name: string; instance_id: string; agree_eula?: boolean },
+  input: { import_id: string; name: string; instance_id: string; agree_eula?: boolean; sync_mod_info?: boolean },
   signal?: AbortSignal
 ): Promise<string> {
   const response = await fetch('/api/installations', {
@@ -307,7 +312,8 @@ const JobLogList: React.FC<JobLogListProps> = ({ logs }) => {
   const endRef = useRef<HTMLDivElement>(null);
   const count = logs?.length ?? 0;
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: 'end' });
+    const container = endRef.current?.parentElement;
+    if (container) container.scrollTop = container.scrollHeight;
   }, [count]);
   return (
     <div
@@ -342,6 +348,7 @@ export interface ImportJobPanelProps {
   cancelLabel?: string;
   onRetry?: () => void;
   retryLabel?: string;
+  onSnapshotUpdate?: (snapshot: InstallationSnapshot) => void;
 }
 
 /**
@@ -358,6 +365,7 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
   cancelLabel = '取消',
   onRetry,
   retryLabel = '重试',
+  onSnapshotUpdate,
 }) => {
   const phase = normalizeJobPhase(snapshot?.status);
   const logs = snapshot?.logs;
@@ -380,6 +388,8 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
   const stageText = (() => {
     if (failed) return '任务失败';
     if (ready) return '任务完成';
+    if (phase === 'blocked') return '需要人工介入：请补齐受限模组，上传进度会自动保存';
+    if (phase === 'cancelled') return '任务已取消';
     if (uploadProgress) {
       return `正在上传整合包 (${(uploadProgress.loaded / 1048576).toFixed(1)} / ${(uploadProgress.total / 1048576).toFixed(1)} MB)`;
     }
@@ -393,6 +403,10 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
           <AlertCircle size={26} className="text-[#ff6b6b]" />
         ) : ready ? (
           <CheckCircle2 size={26} className="text-[#80bf62]" />
+        ) : phase === 'blocked' ? (
+          <PauseCircle size={26} className="text-[#e5c158]" />
+        ) : phase === 'cancelled' ? (
+          <AlertCircle size={26} className="text-[#8e9988]" />
         ) : (
           <Loader2 size={26} className="animate-spin text-[#a4dd87]" />
         )}
@@ -402,6 +416,7 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
         </div>
       </div>
 
+      {snapshot && <ManualModsPanel key={snapshot.id} task={snapshot as InstallationSnapshot} onUpdate={onSnapshotUpdate} />}
       <div className="bg-[#171a15] border-2 border-black p-4 space-y-3">
         <div className="flex items-center justify-between gap-2 text-xs font-mono-code">
           <span className="min-w-0 truncate text-[#a4ad9f]">{snapshot?.stage ? `阶段：${snapshot.stage}` : '阶段：排队中'}</span>
@@ -415,7 +430,7 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
             <div className="h-full w-1/3 bg-[#55ff55] animate-pulse" />
           ) : (
             <div
-              className={`h-full transition-all duration-300 ${failed ? 'bg-[#b83737]' : 'bg-[#55ff55]'}`}
+              className={`h-full transition-all duration-300 ${failed ? 'bg-[#b83737]' : phase === 'blocked' ? 'bg-[#e5c158]' : 'bg-[#55ff55]'}`}
               style={{ width: `${failed ? 100 : percent ?? 100}%` }}
             />
           )}

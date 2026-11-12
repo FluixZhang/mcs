@@ -211,21 +211,22 @@ impl LoaderInstaller {
                             }
                             Ok(Ok(output)) => {
                                 let stderr = String::from_utf8_lossy(&output.stderr);
-                                installer_failure = Some(format!("exit status {}: {}", output.status, stderr.chars().take(MAX_INSTALLER_ERROR_CHARS).collect::<String>()));
+                                installer_failure = Some(format!("exit status {}: {}", output.status, format!("{}\n{}", String::from_utf8_lossy(&output.stdout), stderr).chars().take(MAX_INSTALLER_ERROR_CHARS).collect::<String>()));
                                 log("resolve_loader", LogLevel::WARN, &format!("Headless loader install warning: exit status {}: {}", output.status, stderr.chars().take(MAX_INSTALLER_ERROR_CHARS).collect::<String>()));
                             }
                             Ok(Err(e)) => {
                                 installer_failure = Some(format!("spawn failed: {e}"));
-                                log("resolve_loader", LogLevel::WARN, &format!("Failed to spawn headless loader installer: {}. Falling back to default jar launch.", e));
+                                log("resolve_loader", LogLevel::ERROR, &format!("Failed to spawn headless loader installer: {e}"));
                             }
                             Err(_) => {
                                 installer_failure = Some(format!("timed out after {}s", install_timeout.as_secs()));
-                                log("resolve_loader", LogLevel::WARN, &format!("Headless loader installer timed out after {}s. Skipping headless run and falling back to direct launch.", install_timeout.as_secs()));
+                                log("resolve_loader", LogLevel::ERROR, &format!("Headless loader installer timed out after {}s; installation will fail.", install_timeout.as_secs()));
                                 let _ = tokio::fs::remove_file(&installer_path).await;
                             }
                         }
                     }
                     Err(e) => {
+                        installer_failure = Some(format!("installer download failed: {e}"));
                         log(
                             "resolve_loader",
                             LogLevel::WARN,
@@ -237,18 +238,19 @@ impl LoaderInstaller {
             }
         }
 
-        let jvm_args_suffix = discover_launch_arguments(staging_dir).await;
-
-        // A loader was requested but the install produced no loader entrypoint: fail loudly
-        // rather than silently handing back a vanilla server that claims to be modded.
-        if loader_type.is_some() && jvm_args_suffix.is_empty() {
-            return Err(InstallerError::ExecutionFailed(match installer_failure {
-                Some(reason) => format!("loader installation did not produce a launch entrypoint ({reason})"),
-                None => "loader installation did not produce a launch entrypoint".to_string(),
-            }));
+        // A failed installer must never be accepted just because it left partial
+        // args files (or because discovery can fall back to the vanilla server.jar).
+        if let Some(reason) = installer_failure {
+            return Err(InstallerError::ExecutionFailed(format!(
+                "Loader installer failed; refusing to commit an incomplete installation: {reason}"
+            )));
         }
         let jvm_args_suffix = discover_launch_arguments(staging_dir).await;
-
+        if loader_type.is_some_and(|loader| !super::curseforge::launch_matches_loader(&jvm_args_suffix, loader)) {
+            return Err(InstallerError::ExecutionFailed(
+                "Loader installation did not produce a matching loader launch entrypoint (vanilla fallback rejected)".into(),
+            ));
+        }
         // Legacy Forge 1.7.10 builds (FML < 7.99.x) crash under Java 8u20+ before the
         // server starts (MinecraftForge/FML PR #501). Patch the launcher in place so a
         // freshly installed legacy instance can actually boot.
@@ -707,6 +709,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failed_installer_rejects_partial_args_and_vanilla_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        for partial_args in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("instance");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("server.jar"), b"vanilla").unwrap();
+            let java = tmp.path().join("fake-java");
+            let script = if partial_args {
+                "#!/bin/sh\nmkdir -p libraries/net/neoforged/neoforge/21.1.248\nprintf 'partial' > libraries/net/neoforged/neoforge/21.1.248/unix_args.txt\necho 'library download timed out'\nexit 1\n"
+            } else {
+                "#!/bin/sh\necho 'library download timed out'\nexit 1\n"
+            };
+            std::fs::write(&java, script).unwrap();
+            std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fetcher = crate::fetcher::MockModpackFetcher::new();
+            let err = LoaderInstaller::ensure_loader_dependencies_with_config(
+                &root, "1.21.1", "neoforge-21.1.248", &java, &fetcher,
+                std::sync::Arc::new(|_, _, _| {}), None, None,
+            ).await.err().expect("failed installer must not succeed");
+            assert!(err.to_string().contains("Loader installer failed"), "{err}");
+            assert!(err.to_string().contains("library download timed out"), "{err}");
+        }
+    }
     /// Minimal class file carrying `java/util/Collections.sort(List, Comparator)`
     /// and a trailing `invokestatic` on it, enough to exercise the patcher.
     fn legacy_class_with_buggy_sort() -> Vec<u8> {

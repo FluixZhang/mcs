@@ -295,6 +295,35 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)
     }
 
     #[tokio::test]
+    async fn atm10_auto_resolution_never_substitutes_java25_for_java21() {
+        for outcome in ["correct", "wrong_major", "missing_release"] {
+            let store = Arc::new(InMemoryJvmStore::new());
+            let existing = parse_version_output("openjdk version \"25.0.1\"\nOpenJDK 64-Bit Server VM", &PathBuf::from("/opt/java25/bin/java")).unwrap();
+            store.save(&existing).await.unwrap();
+            let probe = Arc::new(MockProbe::new());
+            let release = Arc::new(MockReleaseProvider::new());
+            let downloader = Arc::new(MockJvmDownloader::new());
+            let temp = tempdir().unwrap();
+            let arch = std::env::consts::ARCH;
+            if outcome != "missing_release" {
+                release.register_asset(JvmRemoteAsset { vendor: JvmVendor::EclipseAdoptium, major_version: 21, full_version: "21.0.5".into(), os: "linux".into(), architecture: arch.into(), download_url: "https://mock.adoptium/21.tar.gz".into(), checksum_sha256: "mock_sha256".into(), file_size: 1024 }).await;
+            }
+            let expected_bin = temp.path().join(format!("temurin-21-{arch}")).join("bin").join(if cfg!(windows) { "java.bat" } else { "java" });
+            let version = if outcome == "wrong_major" { "25.0.1" } else { "21.0.5" };
+            probe.register_mock_output(expected_bin, format!("openjdk version \"{version}\"\nOpenJDK 64-Bit Server VM")).await;
+            let manager = JvmManager::new(store.clone(), probe, Arc::new(DefaultJvmRuleEngine::new()), release, downloader, temp.path().to_path_buf());
+            let result = manager.resolve_or_ensure("1.21.1", Some(ModLoaderType::NeoForge), None).await;
+            if outcome == "correct" {
+                assert_eq!(result.unwrap().matched_jvm.major_version, 21);
+                assert_eq!(manager.resolve_or_ensure("1.21.1", Some(ModLoaderType::NeoForge), None).await.unwrap().matched_jvm.major_version, 21);
+            } else {
+                assert!(result.is_err(), "{outcome} must fail rather than reuse Java 25");
+                assert_eq!(store.list_all().await.unwrap().len(), 1, "invalid download must not be registered");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_jvm_manager_checksum_mismatch() {
         let store = Arc::new(InMemoryJvmStore::new());
         let probe = Arc::new(MockProbe::new());

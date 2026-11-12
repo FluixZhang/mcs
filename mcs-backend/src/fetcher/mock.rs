@@ -15,6 +15,9 @@ pub struct MockModpackFetcher {
     mock_vanilla: Arc<RwLock<HashMap<String, VanillaServerMeta>>>,
     mock_paper: Arc<RwLock<HashMap<String, PaperServerMeta>>>,
     mock_cf_files: Arc<RwLock<HashMap<u64, CurseForgeFileMeta>>>,
+    mock_platforms: Arc<RwLock<HashMap<String, crate::mod_enrichment::Enrichment>>>,
+    mock_exact_modrinth: Arc<RwLock<HashMap<String, FetchedModrinthFile>>>,
+    mock_artifacts: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     simulate_checksum_mismatch: Arc<RwLock<bool>>,
 }
 
@@ -26,10 +29,23 @@ impl MockModpackFetcher {
             mock_vanilla: Arc::new(RwLock::new(HashMap::new())),
             mock_paper: Arc::new(RwLock::new(HashMap::new())),
             mock_cf_files: Arc::new(RwLock::new(HashMap::new())),
+            mock_platforms: Arc::new(RwLock::new(HashMap::new())),
+            mock_exact_modrinth: Arc::new(RwLock::new(HashMap::new())),
+            mock_artifacts: Arc::new(RwLock::new(HashMap::new())),
             simulate_checksum_mismatch: Arc::new(RwLock::new(false)),
         }
     }
 
+    pub async fn register_artifact(&self, url: &str, bytes: Vec<u8>) {
+        self.mock_artifacts.write().await.insert(url.into(), bytes);
+    }
+    pub async fn register_exact_modrinth_file(&self, file: FetchedModrinthFile) {
+        self.mock_exact_modrinth.write().await.insert(file.identity.sha1.clone(), file);
+    }
+
+    pub async fn register_platform_metadata(&self, sha1: &str, metadata: crate::mod_enrichment::Enrichment) {
+        self.mock_platforms.write().await.insert(sha1.into(), metadata);
+    }
     pub async fn set_search_result(&self, res: ModpackSearchResult) {
         *self.mock_search.write().await = Some(res);
     }
@@ -57,6 +73,16 @@ impl MockModpackFetcher {
 
 #[async_trait]
 impl ArtifactFetcher for MockModpackFetcher {
+    async fn fetch_modrinth_exact_file(&self, sha1: &str, _size: u64, progress: Option<AcquisitionProgress>) -> Result<Option<FetchedModrinthFile>, FetcherError> {
+        if let Some(log) = progress { log("模拟查询/下载返回，交由原需求校验".into()); }
+        Ok(self.mock_exact_modrinth.read().await.get(sha1).cloned())
+    }
+    async fn resolve_mod_platforms(
+        &self, inputs: &[crate::mod_enrichment::EnrichInput], _cache_root: &Path,
+    ) -> Result<Vec<crate::mod_enrichment::Enrichment>, FetcherError> {
+        let metadata = self.mock_platforms.read().await;
+        Ok(inputs.iter().map(|i| metadata.get(i.hashes.sha1.as_deref().unwrap_or("")).cloned().unwrap_or_default()).collect())
+    }
     async fn resolve_vanilla_server(
         &self,
         mc_version: &str,
@@ -171,7 +197,10 @@ impl ArtifactFetcher for MockModpackFetcher {
             tokio::fs::create_dir_all(parent).await?;
         }
         let p = Path::new(url);
-        if p.exists() {
+        let bytes = self.mock_artifacts.read().await.get(url).cloned();
+        if let Some(bytes) = bytes {
+            tokio::fs::write(dest_path, bytes).await?;
+        } else if p.exists() {
             tokio::fs::copy(p, dest_path).await?;
         } else {
             tokio::fs::write(dest_path, b"mock artifact content").await?;

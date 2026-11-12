@@ -14,7 +14,7 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
     }
 
     fn config_schema(&self) -> Vec<ConfigFieldDef> {
-        vec![
+        let mut fields = vec![
             ConfigFieldDef {
                 key: "mojang_manifest_url".into(),
                 label: "Mojang Version Manifest 网址".into(),
@@ -99,6 +99,18 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
                 group: "网络传输".into(),
             },
             ConfigFieldDef {
+                key: "download_idle_timeout_secs".into(), label: "下载无数据等待上限 (秒)".into(),
+                description: "仅限制连续收不到数据的时长，不限制文件下载总时长；大整合包持续传输不会因总耗时超时。".into(),
+                field_type: ConfigFieldType::Integer { min: Some(5), max: Some(1800) },
+                default_value: ConfigValue::Integer(120), requires_restart: false, group: "网络传输".into(),
+            },
+            ConfigFieldDef {
+                key: "download_retry_count".into(), label: "下载中断自动重试次数".into(),
+                description: "网络中断、无数据超时及临时HTTP错误自动重试；支持Range时续传，最终仍校验完整哈希。".into(),
+                field_type: ConfigFieldType::Integer { min: Some(0), max: Some(8) },
+                default_value: ConfigValue::Integer(3), requires_restart: false, group: "网络传输".into(),
+            },
+            ConfigFieldDef {
                 key: "download_concurrency".into(),
                 label: "最大下载并发数".into(),
                 description: "批量补全依赖模组时的最大并发协程数量 (推荐 5 ~ 20)".into(),
@@ -142,7 +154,9 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
                 requires_restart: false,
                 group: "缓存优化".into(),
             },
-        ]
+        ];
+        fields.extend(crate::mod_enrichment::settings::schema());
+        fields
     }
 }
 

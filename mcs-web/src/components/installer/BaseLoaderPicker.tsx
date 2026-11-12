@@ -210,11 +210,7 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
             <div className="bg-[#151813] border-2 border-black p-4 text-xs text-[#a2ae9d] font-mono-code flex flex-col justify-center h-[220px]">
               <div className="text-[#55ff55] font-bold mb-1">官方正版 Mojang 原版服务端</div>
               <p className="text-[11px] leading-relaxed text-[#7e8a78]">
-                已选定 Minecraft {mcVersion}，{currentJava != null ? (
-                  <>官方元数据中指定使用 <strong>Java {currentJava}</strong> 运行，安装器将自动获取对应的 <code>server.jar</code>。</>
-                ) : (
-                  <>运行时 Java 版本由后端在安装时确定，安装器将自动获取对应的 <code>server.jar</code>。</>
-                )}
+                Minecraft {mcVersion} · {currentJava != null ? `Java ${currentJava}` : 'Java 自动选择'}
               </p>
             </div>
           ) : loadingLoader ? (

@@ -10,7 +10,10 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .route("/api/me", get(me))
         .route("/api/instances", get(list).post(register))
         .route("/api/instances/:id", get(detail).delete(delete_instance))
+        .route("/api/instances/:id/icon", get(pack_icon))
         .route("/api/instances/:id/preflight", get(preflight))
+        .route("/api/instances/:id/launch-parameters", get(launch_parameters).put(update_launch_parameters))
+        .route("/api/instances/:id/launch-parameters/import", post(import_launch_parameters))
         .route("/api/instances/:id/runs", get(runs))
         .route("/api/instances/:id/start", post(start))
         .route("/api/instances/:id/stop", post(stop))
@@ -39,41 +42,84 @@ impl IntoResponse for ApiError {
 async fn me(Extension(actor): Extension<Actor>) -> Json<serde_json::Value> {
     Json(json!({"authenticated":true,"user_id":actor.sub,"username":actor.username,"role":"admin","app":"mcs"}))
 }
-async fn list(State(app): State<Arc<Application>>) -> Result<Json<Vec<StoredInstance>>, ApiError> { Ok(Json(app.list().await?)) }
-async fn detail(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<StoredInstance>, ApiError> { Ok(Json(app.get(&id).await?)) }
+#[derive(serde::Serialize)]
+struct InstanceView {
+    #[serde(flatten)]
+    instance: StoredInstance,
+    syncing_mod_info: bool,
+}
+fn displayed(app: &Application, mut instance: StoredInstance) -> InstanceView {
+    crate::instance::pack_icon::project(&mut instance.metadata);
+    InstanceView { syncing_mod_info: app.syncing_mod_info(&instance.metadata.id), instance }
+}
+async fn list(State(app): State<Arc<Application>>) -> Result<Json<Vec<InstanceView>>, ApiError> {
+    Ok(Json(app.list().await?.into_iter().map(|instance| displayed(&app, instance)).collect()))
+}
+async fn detail(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<InstanceView>, ApiError> {
+    Ok(Json(displayed(&app, app.get(&id).await?)))
+}
+async fn pack_icon(State(app): State<Arc<Application>>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
+    let icon = app.pack_icon(&id).await?.ok_or(ApiError(AppError::NotFound))?;
+    let etag = format!("\"{}\"", icon.key);
+    if headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        return Ok((StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, etag), (axum::http::header::CACHE_CONTROL, "private, no-cache".into())]).into_response());
+    }
+    Ok(([(axum::http::header::CONTENT_TYPE, icon.mime), (axum::http::header::ETAG, etag),
+        (axum::http::header::CACHE_CONTROL, "private, no-cache".into()), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".into())], icon.bytes).into_response())
+}
 async fn runs(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<Vec<RunRecord>>, ApiError> { Ok(Json(app.runs(&id).await?)) }
 async fn preflight(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<crate::instance::preflight::PreflightReport>, ApiError> { Ok(Json(app.preflight(&id).await?)) }
+async fn launch_parameters(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<crate::instance::jvm_parameters::ParameterView>, ApiError> {
+    Ok(Json(app.launch_parameters(&id).await?))
+}
+async fn update_launch_parameters(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<crate::instance::jvm_parameters::ParameterUpdate>, JsonRejection>) -> Result<Json<crate::instance::jvm_parameters::ParameterView>, ApiError> {
+    let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
+    Ok(Json(mutation(async move { app.update_launch_parameters(&id, crate::instance::jvm_parameters::ParameterChange::Edit(input)).await }).await?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArgumentImport { revision: String }
+async fn import_launch_parameters(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<ArgumentImport>, JsonRejection>) -> Result<Json<crate::instance::jvm_parameters::ParameterView>, ApiError> {
+    let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
+    Ok(Json(mutation(async move { app.update_launch_parameters(&id, crate::instance::jvm_parameters::ParameterChange::Import { revision: input.revision }).await }).await?))
+}
 
 // Mutations continue to completion if the HTTP caller disconnects. Their owned
 // task holds the application gate through durable state changes and cleanup.
 async fn mutation<T: Send + 'static>(future: impl std::future::Future<Output=Result<T, AppError>> + Send + 'static) -> Result<T, ApiError> {
     tokio::spawn(future).await.map_err(|_| ApiError(AppError::Unavailable))?.map_err(ApiError)
 }
-async fn register(State(app): State<Arc<Application>>, payload: Result<Json<RegisterInstance>, JsonRejection>) -> Result<(StatusCode, Json<StoredInstance>), ApiError> {
+async fn register(State(app): State<Arc<Application>>, payload: Result<Json<RegisterInstance>, JsonRejection>) -> Result<(StatusCode, Json<InstanceView>), ApiError> {
     let Json(request) = payload.map_err(|error| ApiError(AppError::Invalid(error.body_text())))?;
+    let view_app = app.clone();
     let instance = mutation(async move { app.register(request).await }).await?;
-    Ok((StatusCode::CREATED, Json(instance)))
+    Ok((StatusCode::CREATED, Json(displayed(&view_app, instance))))
 }
-async fn start(State(app): State<Arc<Application>>, Path(id): Path<String>, Extension(actor): Extension<Actor>) -> Result<Json<StoredInstance>, ApiError> {
-    Ok(Json(mutation(async move { app.start(&id, &actor.sub).await }).await?))
+async fn start(State(app): State<Arc<Application>>, Path(id): Path<String>, Extension(actor): Extension<Actor>) -> Result<Json<InstanceView>, ApiError> {
+    let view_app = app.clone();
+    Ok(Json(displayed(&view_app, mutation(async move { app.start(&id, &actor.sub).await }).await?)))
 }
-async fn stop(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<StoredInstance>, ApiError> {
-    Ok(Json(mutation(async move { app.stop(&id).await }).await?))
+async fn stop(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<InstanceView>, ApiError> {
+    let view_app = app.clone();
+    Ok(Json(displayed(&view_app, mutation(async move { app.stop(&id).await }).await?)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryConfirmation { confirm_stopped: bool }
-async fn recover(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<RecoveryConfirmation>, JsonRejection>) -> Result<Json<StoredInstance>, ApiError> {
+async fn recover(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<RecoveryConfirmation>, JsonRejection>) -> Result<Json<InstanceView>, ApiError> {
     let Json(confirmation) = payload.map_err(|error| ApiError(AppError::Invalid(error.body_text())))?;
     if !confirmation.confirm_stopped { return Err(ApiError(AppError::Invalid("Explicit confirm_stopped=true is required".into()))); }
-    Ok(Json(mutation(async move { app.recover(&id).await }).await?))
+    let view_app = app.clone();
+    Ok(Json(displayed(&view_app, mutation(async move { app.recover(&id).await }).await?)))
 }
 
-/// Optional query for the delete route. `delete_files` defaults to `false`, so a
-/// bare `DELETE` preserves the instance directory (e.g. to keep the world data).
-#[derive(Deserialize, Default)]
+/// Deletion includes the dedicated directory. Explicit false is rejected rather
+/// than silently destroying files for an older record-only client.
+fn delete_files_default() -> bool { true }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeleteQuery {
-    #[serde(default)]
+    #[serde(default = "delete_files_default")]
     delete_files: bool,
 }
 /// `DELETE /api/instances/:id[?delete_files=true]`. Runs through the same

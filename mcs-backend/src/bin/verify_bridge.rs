@@ -50,7 +50,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "prepare an exact NeoForge server first"
     );
     let manager = ModpackInstanceManager::new_with_bridge_config(BridgeConfig {
-        ready_timeout: Duration::from_secs(120),
         runtime_root: root.parent().unwrap().join("ipc"),
         ..Default::default()
     });
@@ -122,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let deadline = Instant::now() + Duration::from_secs(150);
         loop {
             let meta = manager.get_instance(&id).await.ok_or("missing instance")?;
-            if meta.state == InstanceState::Running {
+            if meta.state == InstanceState::Running && manager.bridge_telemetry(&id).await?.is_some_and(|s| !s.stale) {
                 break;
             }
             if Instant::now() > deadline {
@@ -268,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.start_instance(&id).await?;
     let restart = async {
         let deadline = Instant::now() + Duration::from_secs(150);
-        while manager.get_instance(&id).await.unwrap().state != InstanceState::Running {
+        while !manager.bridge_telemetry(&id).await.ok().flatten().is_some_and(|s| !s.stale) {
             if Instant::now() > deadline {
                 return Err("restart readiness timed out");
             }

@@ -32,7 +32,6 @@ pub struct BridgeConfig {
     pub handshake_timeout: Duration,
     /// Maximum time without a complete connected frame (also bounds slow framing).
     pub frame_timeout: Duration,
-    pub ready_timeout: Duration,
     pub request_timeout: Duration,
     pub write_timeout: Duration,
     pub telemetry_stale_after: Duration,
@@ -100,7 +99,6 @@ impl Default for BridgeConfig {
                 .unwrap_or_else(|_| PathBuf::from(DEFAULT_BRIDGE_RUNTIME_ROOT)),
             handshake_timeout: Duration::from_secs(5),
             frame_timeout: Duration::from_secs(30),
-            ready_timeout: Duration::from_secs(60),
             request_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(5),
             telemetry_stale_after: Duration::from_secs(15),
@@ -244,7 +242,6 @@ impl BridgeRuntime {
             || [
                 config.handshake_timeout,
                 config.frame_timeout,
-                config.ready_timeout,
                 config.request_timeout,
                 config.write_timeout,
                 config.telemetry_stale_after,
@@ -290,7 +287,8 @@ impl BridgeRuntime {
     }
     pub async fn wait_ready(&self) -> Result<(), BridgeError> {
         let mut status = self.status.subscribe();
-        timeout(self.config.ready_timeout, async {
+        // Startup readiness has no deadline. Closing the owned runtime cancels
+        // waiters; individual handshake/command I/O stays bounded separately.
             loop {
                 let current = *status.borrow_and_update();
                 match current {
@@ -300,9 +298,6 @@ impl BridgeRuntime {
                 }
                 status.changed().await.map_err(|_| BridgeError::Closed)?;
             }
-        })
-        .await
-        .map_err(|_| BridgeError::Timeout)?
     }
     /// A timeout does not imply a command already sent to Java was cancelled.
     pub async fn command(&self, command: impl Into<String>) -> Result<CommandResult, BridgeError> {
@@ -503,11 +498,14 @@ fn validate_hello(value: Value, runtime: &ConnectionContext) -> Result<(), Bridg
     if hello.run_id != runtime.config.identity.run_id {
         return Err(BridgeError::IdentityMismatch);
     }
+    let loader_version_ok = !hello.loader_version.is_empty()
+        && (runtime.config.identity.loader_version == "*"
+            || hello.loader_version == runtime.config.identity.loader_version);
     if hello.kind != "hello"
         || hello.protocol != 1
         || hello.mc_version != runtime.config.identity.mc_version
         || hello.loader != runtime.config.identity.loader
-        || hello.loader_version != runtime.config.identity.loader_version
+        || !loader_version_ok
         || hello.bridge_version != runtime.config.identity.bridge_version
     {
         return Err(BridgeError::Protocol);
@@ -615,7 +613,6 @@ impl BridgeConfig {
         let defaults = Self::default();
         let mut fields: Vec<ConfigFieldDef> = [
             ("handshake_timeout_ms", defaults.handshake_timeout.as_millis() as i64, 1, 300000),
-            ("ready_timeout_ms", defaults.ready_timeout.as_millis() as i64, 1, 3600000),
             ("request_timeout_ms", defaults.request_timeout.as_millis() as i64, 1, 300000),
             ("write_timeout_ms", defaults.write_timeout.as_millis() as i64, 1, 300000),
             ("telemetry_stale_after_ms", defaults.telemetry_stale_after.as_millis() as i64, 1, 3600000),
@@ -705,7 +702,6 @@ impl BridgeConfig {
             runtime_root,
             handshake_timeout: duration("handshake_timeout_ms"),
             frame_timeout: duration("frame_timeout_ms"),
-            ready_timeout: duration("ready_timeout_ms"),
             request_timeout: duration("request_timeout_ms"),
             write_timeout: duration("write_timeout_ms"),
             telemetry_stale_after: duration("telemetry_stale_after_ms"),
@@ -773,7 +769,6 @@ mod tests {
                 bridge_version: "0.1.0".into(),
             },
             request_timeout: Duration::from_millis(150),
-            ready_timeout: Duration::from_millis(250),
             telemetry_stale_after: Duration::from_millis(20),
             handshake_timeout: Duration::from_millis(50),
             ..BridgeConfig::default()
@@ -944,11 +939,12 @@ mod tests {
             .unwrap(),
             Err(BridgeError::Disconnected)
         ));
-        assert!(matches!(
-            runtime.wait_ready().await,
-            Err(BridgeError::Timeout)
-        ));
+        let waiter_runtime = runtime.clone();
+        let waiter = tokio::spawn(async move { waiter_runtime.wait_ready().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiter.is_finished(), "startup waiting must not expire");
         let _peer = connect(&runtime).await;
+        waiter.await.unwrap().unwrap();
         runtime.close().await;
     }
     #[tokio::test]
@@ -982,7 +978,6 @@ mod tests {
         assert_eq!(configured.runtime_root, defaults.runtime_root);
         assert_eq!(configured.handshake_timeout, defaults.handshake_timeout);
         assert_eq!(configured.frame_timeout, defaults.frame_timeout);
-        assert_eq!(configured.ready_timeout, defaults.ready_timeout);
         assert_eq!(configured.request_timeout, defaults.request_timeout);
         assert_eq!(configured.write_timeout, defaults.write_timeout);
         assert_eq!(configured.telemetry_stale_after, defaults.telemetry_stale_after);

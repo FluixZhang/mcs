@@ -428,6 +428,112 @@ impl BridgeArtifactManager {
         }
         Ok(receipt)
     }
+    /// Install an explicitly chosen artifact by `artifact_id` when the user manually
+    /// selects or replaces the bridge from the UI (for example when `loader_version`
+    /// is missing from the modpack metadata or when overriding range matching).
+    /// Still enforces stopped state, same mod loader family, JVM bytecode major, and
+    /// full CAS / receipt integrity.
+    pub fn install_selected(
+        &self,
+        instance: &InstanceMetadata,
+        artifact_id: &str,
+        java_major: u32,
+    ) -> Result<BridgeInstallReceipt> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| invalid("manager lock poisoned"))?;
+        let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
+        stopped(instance)?;
+        let expected_loader = match instance.loader {
+            Some(ModLoaderType::NeoForge) => "neoforge",
+            Some(ModLoaderType::Forge) => "forge",
+            Some(ModLoaderType::Fabric) => "fabric",
+            _ => return Err(BridgeArtifactError::Incompatible),
+        };
+        let manifest: BridgeArtifactManifest = json(&bounded_read(
+            &self.manifest_path(artifact_id)?,
+            MAX_MANIFEST,
+        )?)?;
+        manifest.validate(self.config.max_jar_bytes)?;
+        if manifest.artifact_id != artifact_id
+            || manifest.loader != expected_loader
+            || manifest.java_major > java_major
+        {
+            return Err(BridgeArtifactError::Incompatible);
+        }
+        let bytes = bounded_read(
+            &self.object_path(&manifest.sha256),
+            self.config.max_jar_bytes,
+        )?;
+        verify(&bytes, &manifest)?;
+        if jar_identity(&bytes)?.as_deref() != Some(&manifest.bridge_version) {
+            return Err(invalid("CAS identity mismatch"));
+        }
+        let (mods, mcs) = self.instance_paths(instance)?;
+        let jar = mods.join(MANAGED_JAR);
+        let receipt_path = mcs.join(RECEIPT);
+        let old_receipt = optional_read(&receipt_path, MAX_MANIFEST)?;
+        let old_jar = optional_read(&jar, self.config.max_jar_bytes)?;
+        check_owned(instance, old_receipt.as_deref(), old_jar.as_deref())?;
+        reject_duplicates(&mods)?;
+        let receipt = BridgeInstallReceipt {
+            schema: 1,
+            instance_id: instance.id.clone(),
+            artifact_id: manifest.artifact_id,
+            bridge_version: manifest.bridge_version,
+            mod_id: BRIDGE_MOD_ID.into(),
+            protocol: 1,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            file: MANAGED_JAR.into(),
+        };
+        let encoded = serde_json::to_vec_pretty(&receipt).map_err(|e| invalid(e.to_string()))?;
+        if old_jar.as_deref() == Some(bytes.as_slice())
+            && old_receipt
+                .as_deref()
+                .map(json::<BridgeInstallReceipt>)
+                .transpose()?
+                .as_ref()
+                == Some(&receipt)
+        {
+            return Ok(receipt);
+        }
+        let staged_jar = Staged::new(&jar, &bytes, false)?;
+        let staged_receipt = Staged::new(&receipt_path, &encoded, false)?;
+        staged_jar.commit(&jar)?;
+        if let Err(error) = staged_receipt.commit(&receipt_path) {
+            return rollback(error, restore(&jar, old_jar.as_deref()));
+        }
+        Ok(receipt)
+    }
+
+    /// Read-only inspection of the on-disk `.mcs/bridge-install.json` and
+    /// `mods/mcs-bridge-companion.jar` pair so bridge installation status survives
+    /// backend restarts.
+    pub fn inspect_installed(
+        &self,
+        instance: &InstanceMetadata,
+    ) -> Result<Option<BridgeInstallReceipt>> {
+        reject_symlink_components(&instance.instance_dir)?;
+        if !instance.instance_dir.is_dir() {
+            return Ok(None);
+        }
+        let root = fs::canonicalize(&instance.instance_dir)?;
+        let jar = root.join("mods").join(MANAGED_JAR);
+        let receipt_path = root.join(".mcs").join(RECEIPT);
+        reject_symlink_components(&jar)?;
+        reject_symlink_components(&receipt_path)?;
+        let Some(receipt_bytes) = optional_read(&receipt_path, MAX_MANIFEST)? else {
+            return Ok(None);
+        };
+        let Some(jar_bytes) = optional_read(&jar, self.config.max_jar_bytes)? else {
+            return Ok(None);
+        };
+        check_owned(instance, Some(&receipt_bytes), Some(&jar_bytes))?;
+        let receipt: BridgeInstallReceipt = json(&receipt_bytes)?;
+        Ok(Some(receipt))
+    }
     /// Never remove a jar without a valid receipt and matching digest/identity.
     pub fn uninstall(&self, instance: &InstanceMetadata) -> Result<bool> {
         let _guard = self

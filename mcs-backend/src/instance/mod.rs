@@ -2,6 +2,8 @@ pub mod manager;
 pub mod types;
 pub mod vfs;
 pub mod launch_args;
+pub mod jvm_parameters;
+pub mod pack_icon;
 pub mod preflight;
 pub mod mod_manager;
 pub mod world_manager;
@@ -247,7 +249,7 @@ mod tests {
             java_path: fake_java.clone(),
             xms: "2048M".to_string(),
             xmx: "4096M".to_string(),
-            custom_flags: vec!["-XX:+UseZGC".to_string(), "-Dtest.prop=1".to_string()],
+            custom_flags: vec!["-XX:+UseZGC".to_string(), "-Dfile.encoding=UTF-8".to_string()],
             game_args: vec!["nogui".to_string()],
             env: HashMap::new(),
         };
@@ -257,7 +259,7 @@ mod tests {
 
         // 验证合成后的命令行预览
         let preview = mgr.get_command_preview("guard_inst").await.unwrap();
-        assert!(preview.contains("-Xms2048M -Xmx4096M -XX:+UseZGC -Dtest.prop=1 -jar server.jar nogui"));
+        assert!(preview.contains("-Xms2048M -Xmx4096M -XX:+UseZGC -Dfile.encoding=UTF-8 -jar server.jar nogui"));
 
         // 2. 模拟运行中状态 (Running)
         mgr.set_instance_state_for_test("guard_inst", InstanceState::Running, Some(9999)).await;

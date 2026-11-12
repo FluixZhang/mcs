@@ -166,6 +166,46 @@ pub struct JobLogEntry {
     pub message: String,
 }
 
+/// A platform-identified file that cannot be acquired automatically. Identity
+/// fields come only from the provider API, never from an uploaded filename.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualModRequirement {
+    pub project_id: u64,
+    pub file_id: u64,
+    pub name: String,
+    pub filename: String,
+    pub download_url: String,
+    pub reason: String,
+    pub sha1: Option<String>,
+    pub size: u64,
+    #[serde(default)]
+    pub uploaded: bool,
+    #[serde(default)]
+    pub modrinth_hint: Option<String>,
+}
+
+impl ManualModRequirement {
+    pub fn apply_project(&mut self, project: &crate::fetcher::types::CurseForgeProjectMeta) {
+        if project.id != self.project_id { return; }
+        self.download_url = crate::fetcher::curseforge::official_mod_download_url(&project.slug, self.file_id).unwrap_or_default();
+        if !project.name.trim().is_empty() { self.name = project.name.clone(); }
+    }
+
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), String> {
+        use sha1::{Digest, Sha1};
+        if bytes.len() as u64 != self.size {
+            return Err(format!("文件大小不匹配：要求 {} 字节，收到 {} 字节", self.size, bytes.len()));
+        }
+        let expected = self.sha1.as_deref().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("平台未提供有效的 SHA-1，无法安全校验此文件，请刷新平台信息")?;
+        let actual = format!("{:x}", Sha1::digest(bytes));
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err("SHA-1 校验不通过：请下载整合包要求的准确文件版本，而不是同名模组的其它版本".into());
+        }
+        Ok(())
+    }
+}
+
 /// 安装统一错误定义
 #[derive(Debug, thiserror::Error)]
 pub enum InstallerError {
@@ -202,6 +242,9 @@ pub enum InstallerError {
 
     #[error("Resource not found: {0}")]
     ResourceNotFound(String),
+
+    #[error("需要人工介入：请上传受限模组后继续安装")]
+    ManualModsRequired(Vec<ManualModRequirement>),
 
     #[error("Installation execution failed: {0}")]
     ExecutionFailed(String),

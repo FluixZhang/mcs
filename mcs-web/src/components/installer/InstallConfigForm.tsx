@@ -28,7 +28,7 @@ interface InstallConfirmationProps {
   baseInfo?: { name: string; mcVersion: string; loader: string; suggestedId?: string } | null;
   submitting?: boolean;
   submitError?: string | null;
-  onSubmit?: (values: { name: string; instanceId: string; agreeEula: boolean }) => void;
+  onSubmit?: (values: { name: string; instanceId: string; agreeEula: boolean; syncModInfo: boolean }) => void;
 }
 
 const providerLabel = (provider?: string): string => {
@@ -63,6 +63,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
   const [name, setName] = useState(result?.name || pack?.name || baseInfo?.name || '');
   const [instanceId, setInstanceId] = useState(result?.suggested_id || baseInfo?.suggestedId || '');
   const [agreeEula, setAgreeEula] = useState(false);
+  const [syncModInfo, setSyncModInfo] = useState(true);
   const [nameError, setNameError] = useState('');
   const [idError, setIdError] = useState('');
   const [eulaError, setEulaError] = useState('');
@@ -76,7 +77,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
   const javaMajor = typeof result?.java_major === 'number' ? result.java_major : null;
   // The base endpoint resolves the Java runtime server-side, so the wizard must
   // never surface a fabricated number for base installations.
-  const javaText = isBase ? '安装时由后端确定' : javaMajor != null ? `Java ${javaMajor}` : '未提供';
+  const javaText = isBase ? '自动选择' : javaMajor != null ? `Java ${javaMajor}` : '未提供';
   const warnings = result?.warnings?.filter(Boolean) ?? [];
   const dependencyCount = Array.isArray(result?.dependencies) ? result!.dependencies!.length : null;
   const resource = result?.resource ?? null;
@@ -103,7 +104,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
       valid = false;
     }
     if (!valid) return;
-    onSubmit?.({ name: trimmedName, instanceId: trimmedId, agreeEula });
+    onSubmit?.({ name: trimmedName, instanceId: trimmedId, agreeEula, syncModInfo: !isBase && syncModInfo });
   };
 
   const readOnlyFields: [string, React.ReactNode][] = [
@@ -120,11 +121,6 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
         <CheckCircle2 size={26} className="text-[#80bf62]" />
         <div>
           <h3 className="text-xl font-bold">信息确认</h3>
-          <p className="text-sm text-[#8e9988] mt-1">
-            {isBase
-              ? '确认实例名称与 ID 后即可开始安装，运行环境由后端确定。'
-              : '以下信息由后端解包识别，确认实例名称与 ID 后即可开始安装。'}
-          </p>
         </div>
       </div>
 
@@ -146,7 +142,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
             <span className="text-xs text-[#a4dd87]">{sourceText}{result?.format ? ` · ${result.format}` : ''}</span>
             <h4 className="text-lg sm:text-2xl font-bold mt-2 break-words">{title}</h4>
             {result?.mod_count != null && (
-              <p className="text-xs text-[#a2ae99] mt-3">后端识别到 {result.mod_count} 个模组文件{dependencyCount != null ? ` · 依赖清单 ${dependencyCount} 项` : ''}</p>
+              <p className="text-xs text-[#a2ae99] mt-3">{result.mod_count} 个模组文件{dependencyCount != null ? ` · 依赖清单 ${dependencyCount} 项` : ''}</p>
             )}
             {pack && <p className="text-xs text-[#90bc76] mt-3">查看介绍与模组清单 →</p>}
           </div>
@@ -164,12 +160,8 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
         <div className="px-5 sm:px-7 py-4 border-t border-[#323b2c] flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
           <span className="flex items-center gap-2 text-[#8e9988]">
             <Cpu size={14} className="text-[#e5c158]" />
-            {isBase ? '运行环境：' : '后端检测运行时：'}
+            Java：
             <strong className="text-[#a4dd87]">{javaText}</strong>
-          </span>
-          <span className="flex items-center gap-1.5 text-[#6f7a68]">
-            <Info size={13} />
-            {isBase ? 'Java 运行时由后端在安装时选择，不可修改' : 'Java 版本由后端只读识别，不可修改'}
           </span>
         </div>
 
@@ -216,7 +208,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
               {nameError && <span role="alert" className="block text-xs text-[#ff9e88] mt-2">{nameError}</span>}
             </label>
             <label className="block">
-              <span className="block text-xs text-[#a4ad9f] mb-2">实例 ID（后端建议，可修改）</span>
+              <span className="block text-xs text-[#a4ad9f] mb-2">实例 ID</span>
               <input
                 type="text"
                 data-testid="instance-id-input"
@@ -233,6 +225,10 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
             </label>
           </div>
 
+          {!isBase && <label className="flex items-center gap-3 cursor-pointer select-none">
+            <input type="checkbox" checked={syncModInfo} onChange={(event) => setSyncModInfo(event.target.checked)} disabled={submitting} className="h-4 w-4 accent-[#80bf62]" />
+            <span className="text-xs text-[#b8c2b3]">安装后同步模组信息</span>
+          </label>}
           <label className="flex items-start gap-3 cursor-pointer select-none">
             <input
               type="checkbox"
@@ -242,7 +238,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
               className="mt-0.5 h-4 w-4 accent-[#80bf62]"
             />
             <span className="text-xs leading-5 text-[#b8c2b3]">
-              我同意 Minecraft 最终用户许可协议 (EULA)。安装时会据此写入 eula.txt，不会代替我做出其他运行时设置。
+              我同意 Minecraft 最终用户许可协议 (EULA)。
             </span>
           </label>
           {eulaError && <span role="alert" className="block text-xs text-[#ff9e88]">{eulaError}</span>}

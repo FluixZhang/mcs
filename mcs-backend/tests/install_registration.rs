@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use mcs_backend::{
-    application::{AppError, Application, ApplicationConfig, ProcessInspector, SqliteStore},
+    application::{AppError, Application, ApplicationConfig, ApplicationStore, ProcessInspector, SqliteStore},
     installer::{
         types::{InstallReceipt, LaunchSpec},
         InstallResult,
@@ -31,7 +31,7 @@ async fn installer_handoff_is_durable_exact_stopped_and_unique() {
     };
     fs::create_dir_all(&config.java_roots[0]).unwrap();
     let java = config.java_roots[0].join("java");
-    fs::write(&java, "#!/bin/sh\nif [ \"$1\" = -version ]; then echo 'openjdk version \"17.0.12\"' >&2; exit 0; fi\necho launched > unexpected-launch\nexit 9\n").unwrap();
+    fs::write(&java, "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = -version ]; then echo 'openjdk version \"17.0.12\"' >&2; exit 0; fi; done\necho launched > unexpected-launch\nexit 9\n").unwrap();
     fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
     let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
     let app =
@@ -119,10 +119,10 @@ async fn installer_handoff_is_durable_exact_stopped_and_unique() {
             other => panic!("unexpected concurrent registration outcome: {other:?}"),
         };
         assert_eq!(instance.metadata.launch_spec, result.launch_spec);
-        assert_eq!(
-            instance.metadata.modpack_info,
-            result.receipt.modpack_origin
-        );
+        assert_eq!(store.get_instance(&id).await.unwrap().metadata.modpack_info, result.receipt.modpack_origin, "retain legacy source privately for local caching");
+        let mut displayed_origin = result.receipt.modpack_origin.clone();
+        displayed_origin.as_mut().unwrap().icon_url = Some(mcs_backend::instance::pack_icon::route(&id));
+        assert_eq!(instance.metadata.modpack_info, displayed_origin);
         assert_eq!(instance.metadata.mc_version, "1.20.1");
         assert_eq!(instance.metadata.loader, Some(ModLoaderType::Forge));
         assert_eq!(instance.metadata.state, InstanceState::Stopped);

@@ -1,3 +1,4 @@
+import { formatInstanceError } from '../../utils/instance-errors';
 import React, { useState, useRef, useEffect } from 'react';
 import { ChevronDown, PlusSquare } from 'lucide-react';
 import { isRealModpack, loaderLabel, providerLabel, type InstanceSelectItem } from '../workspace/instanceTypes';
@@ -77,7 +78,7 @@ export function stateVisual(state: string | null | undefined): StateVisual {
 export function instanceLastError(instance: unknown): string | null {
   if (!instance || typeof instance !== 'object') return null;
   const value = (instance as { last_error?: unknown }).last_error;
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+  return formatInstanceError(value);
 }
 
 interface InstanceSelectorProps {
@@ -115,6 +116,7 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
       {/* 触发下拉按钮 */}
       <button
         type="button"
+        data-testid="instance-selector-toggle"
         onClick={() => setIsOpen(!isOpen)}
         className="mc-panel-sub px-3 py-1.5 border-2 border-black flex items-center gap-2.5 hover:border-[#55ff55] transition-all cursor-pointer min-w-[300px] max-w-[460px] text-left"
       >
@@ -182,6 +184,7 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
               return (
                 <div
                   key={inst.id}
+                  data-instance-id={inst.id}
                   onClick={() => {
                     onSelect(inst.id);
                     setIsOpen(false);

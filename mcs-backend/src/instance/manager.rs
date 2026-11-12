@@ -44,6 +44,7 @@ struct ManagedBridge {
     bridge_version: String,
     target: BridgeCompatibility,
     enabled: bool,
+    manual: bool,
 }
 
 /// Read-only view of the manager's in-memory bridge binding for one instance.
@@ -65,7 +66,7 @@ fn bridge_failure(_error: impl std::fmt::Display) -> InstanceError {
 /// looks like a server error.
 pub const CONSOLE_UNAVAILABLE: &str = "Instance is not running";
 
-enum ProcessStop { Requested, ReadinessFailed }
+enum ProcessStop { Requested }
 
 struct ProcessRun {
     stop: mpsc::Sender<ProcessStop>,
@@ -190,12 +191,74 @@ impl ModpackInstanceManager {
     ) -> Result<BridgeInstallReceipt, InstanceError> {
         let lock = self.instances.write().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
-        if inst.state != InstanceState::Stopped { return Err(InstanceError::NotStopped(id.into(), inst.state)); }
-        self.validate_bridge_target(inst, &target).await?;
-        let receipt = artifacts.install(inst, artifact_id, &target).map_err(bridge_failure)?;
+        if !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed) || inst.pid.is_some() {
+            return Err(InstanceError::NotStopped(id.into(), inst.state));
+        }
+        let mut stopped_inst = inst.clone();
+        stopped_inst.state = InstanceState::Stopped;
+        self.validate_bridge_target(&stopped_inst, &target).await?;
+        let receipt = artifacts.install(&stopped_inst, artifact_id, &target).map_err(bridge_failure)?;
         self.bridge_installations.write().await.insert(id.into(), ManagedBridge {
             artifacts, artifact_id: artifact_id.into(), bridge_version: receipt.bridge_version.clone(),
-            target, enabled: true,
+            target, enabled: true, manual: false,
+        });
+        Ok(receipt)
+    }
+
+    /// Manually install (or restore) a specific `artifact_id` chosen by the user,
+    /// even when the instance has no persisted `loader_version` or its version range
+    /// did not auto-match.
+    pub async fn install_bridge_selected(
+        &self, id: &str, artifacts: Arc<BridgeArtifactManager>, artifact_id: &str,
+    ) -> Result<BridgeInstallReceipt, InstanceError> {
+        let lock = self.instances.write().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        if !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed) || inst.pid.is_some() {
+            return Err(InstanceError::NotStopped(id.into(), inst.state));
+        }
+        let mut stopped_inst = inst.clone();
+        stopped_inst.state = InstanceState::Stopped;
+        let loader = stopped_inst.loader.ok_or_else(|| bridge_failure("instance has no supported loader"))?;
+        if !matches!(
+            loader,
+            crate::modpack::ModLoaderType::NeoForge
+                | crate::modpack::ModLoaderType::Forge
+                | crate::modpack::ModLoaderType::Fabric
+        ) {
+            return Err(bridge_failure("instance loader does not support the managed bridge"));
+        }
+        if stopped_inst.mc_version.trim().is_empty() {
+            return Err(bridge_failure("instance Minecraft version is unavailable"));
+        }
+        let receipt_version = self.installed_loader_versions.read().await.get(&stopped_inst.id).cloned();
+        let metadata_version = stopped_inst.loader_version.clone();
+        let args_version = loader_version_from_args(&stopped_inst).ok().flatten();
+        let disk_version = fabric_loader_version_from_disk(&stopped_inst);
+        let loader_version = agree_loader_versions([
+            receipt_version.as_deref(),
+            metadata_version.as_deref(),
+            args_version.as_deref(),
+            disk_version.as_deref(),
+        ])
+        .unwrap_or_else(|_| "*".to_string());
+        let java_major = probe_bridge_java(&stopped_inst.launch_spec.java_path).await?;
+        let receipt = artifacts
+            .install_selected(&stopped_inst, artifact_id, java_major)
+            .map_err(bridge_failure)?;
+        let target = BridgeCompatibility {
+            mc_version: stopped_inst.mc_version.clone(),
+            loader,
+            loader_version,
+            java_major,
+            protocol: 1,
+        };
+        self.bridge_installations.write().await.insert(id.into(), ManagedBridge {
+            artifacts,
+            artifact_id: artifact_id.into(),
+            bridge_version: receipt.bridge_version.clone(),
+            target,
+            enabled: true,
+            manual: true,
         });
         Ok(receipt)
     }
@@ -203,15 +266,23 @@ impl ModpackInstanceManager {
     pub async fn enable_bridge(&self, id: &str, enabled: bool) -> Result<(), InstanceError> {
         let lock = self.instances.write().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
-        if inst.state != InstanceState::Stopped { return Err(InstanceError::NotStopped(id.into(), inst.state)); }
+        if !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed) || inst.pid.is_some() {
+            return Err(InstanceError::NotStopped(id.into(), inst.state));
+        }
+        let mut stopped_inst = inst.clone();
+        stopped_inst.state = InstanceState::Stopped;
         let mut bridges = self.bridge_installations.write().await;
         let bridge = bridges.get_mut(id).ok_or_else(|| InstanceError::LaunchFailed("No managed bridge installation".into()))?;
         // Disabling removes the managed mod, rather than leaving a loaded mod with no IPC.
         if enabled {
-            self.validate_bridge_target(inst, &bridge.target).await?;
-            let receipt = bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?;
+            self.validate_bridge_target(&stopped_inst, &bridge.target).await?;
+            let receipt = if bridge.manual {
+                bridge.artifacts.install_selected(&stopped_inst, &bridge.artifact_id, bridge.target.java_major).map_err(bridge_failure)?
+            } else {
+                bridge.artifacts.install(&stopped_inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?
+            };
             bridge.bridge_version = receipt.bridge_version;
-        } else { bridge.artifacts.uninstall(inst).map_err(bridge_failure)?; }
+        } else { bridge.artifacts.uninstall(&stopped_inst).map_err(bridge_failure)?; }
         bridge.enabled = enabled;
         Ok(())
     }
@@ -219,10 +290,30 @@ impl ModpackInstanceManager {
     pub async fn uninstall_bridge(&self, id: &str) -> Result<bool, InstanceError> {
         let lock = self.instances.write().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
-        if inst.state != InstanceState::Stopped { return Err(InstanceError::NotStopped(id.into(), inst.state)); }
+        if !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed) || inst.pid.is_some() {
+            return Err(InstanceError::NotStopped(id.into(), inst.state));
+        }
+        let mut stopped_inst = inst.clone();
+        stopped_inst.state = InstanceState::Stopped;
         let mut bridges = self.bridge_installations.write().await;
         let Some(bridge) = bridges.get(id) else { return Ok(false); };
-        let removed = bridge.artifacts.uninstall(inst).map_err(bridge_failure)?;
+        let removed = bridge.artifacts.uninstall(&stopped_inst).map_err(bridge_failure)?;
+        bridges.remove(id);
+        Ok(removed)
+    }
+
+    pub async fn uninstall_bridge_with_store(
+        &self, id: &str, artifacts: &BridgeArtifactManager,
+    ) -> Result<bool, InstanceError> {
+        let lock = self.instances.write().await;
+        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        if !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed) || inst.pid.is_some() {
+            return Err(InstanceError::NotStopped(id.into(), inst.state));
+        }
+        let mut stopped_inst = inst.clone();
+        stopped_inst.state = InstanceState::Stopped;
+        let mut bridges = self.bridge_installations.write().await;
+        let removed = artifacts.uninstall(&stopped_inst).map_err(bridge_failure)?;
         bridges.remove(id);
         Ok(removed)
     }
@@ -285,18 +376,20 @@ impl ModpackInstanceManager {
         {
             return Err(bridge_failure("incompatible instance"));
         }
-        let receipt_version = self.installed_loader_versions.read().await.get(&inst.id).cloned();
-        let args_version = loader_version_from_args(inst)?;
-        // Cross-check the persisted metadata version too, so a drifted record is
-        // rejected rather than silently accepted from a single source.
-        let disk_version = fabric_loader_version_from_disk(inst);
-        let actual_loader = agree_loader_versions([
-            receipt_version.as_deref(),
-            inst.loader_version.as_deref(),
-            args_version.as_deref(),
-            disk_version.as_deref(),
-        ])?;
-        if actual_loader != target.loader_version { return Err(bridge_failure("loader mismatch")); }
+        if target.loader_version != "*" {
+            let receipt_version = self.installed_loader_versions.read().await.get(&inst.id).cloned();
+            let args_version = loader_version_from_args(inst)?;
+            // Cross-check the persisted metadata version too, so a drifted record is
+            // rejected rather than silently accepted from a single source.
+            let disk_version = fabric_loader_version_from_disk(inst);
+            let actual_loader = agree_loader_versions([
+                receipt_version.as_deref(),
+                inst.loader_version.as_deref(),
+                args_version.as_deref(),
+                disk_version.as_deref(),
+            ])?;
+            if actual_loader != target.loader_version { return Err(bridge_failure("loader mismatch")); }
+        }
         let actual_java = probe_bridge_java(&inst.launch_spec.java_path).await?;
         if actual_java != target.java_major { return Err(bridge_failure("Java mismatch")); }
         Ok(())
@@ -307,7 +400,11 @@ impl ModpackInstanceManager {
         let Some(bridge) = bridges.get(&inst.id).filter(|bridge| bridge.enabled) else { return Ok(None); };
         self.validate_bridge_target(inst, &bridge.target).await?;
         // Re-verify CAS, receipt ownership and installed bytes at every launch.
-        let receipt = bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?;
+        let receipt = if bridge.manual {
+            bridge.artifacts.install_selected(inst, &bridge.artifact_id, bridge.target.java_major).map_err(bridge_failure)?
+        } else {
+            bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?
+        };
         // Random generation identity prevents stale-run reuse; this is not an auth token.
         // IPC deliberately generates no authentication credential.
         let mut entropy = [0u8; 16];
@@ -529,6 +626,34 @@ impl ModpackInstanceManager {
         Ok(inst.clone())
     }
 
+    /// The application must validate/probe a service-owned Java path first.
+    pub(crate) async fn apply_managed_java(&self, id: &str, java: std::path::PathBuf) -> Result<InstanceMetadata, InstanceError> {
+        let mut instances = self.instances.write().await;
+        let instance = instances.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        if instance.pid.is_some() || !matches!(instance.state, InstanceState::Stopped | InstanceState::Crashed) {
+            return Err(InstanceError::NotStopped(id.into(), instance.state));
+        }
+        instance.launch_spec.java_path = java.clone();
+        if let Some(options) = &mut instance.jvm_options { options.java_path = java; }
+        Ok(instance.clone())
+    }
+
+    pub async fn apply_managed_jvm_parameters(
+        &self, id: &str, spec: crate::installer::types::LaunchSpec, options: Option<crate::instance::launch_args::InstanceJvmOptions>,
+    ) -> Result<InstanceMetadata, InstanceError> {
+        let mut instances = self.instances.write().await;
+        let instance = instances.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        if instance.pid.is_some() || !matches!(instance.state, InstanceState::Stopped | InstanceState::Crashed) {
+            return Err(InstanceError::NotStopped(id.into(), instance.state));
+        }
+        if instance.launch_spec.java_path != spec.java_path || instance.launch_spec.working_dir != spec.working_dir || instance.launch_spec.env != spec.env {
+            return Err(InstanceError::LaunchFailed("只允许修改 JVM 参数，不允许替换 Java/工作目录/环境".into()));
+        }
+        instance.launch_spec = spec;
+        instance.jvm_options = options;
+        Ok(instance.clone())
+    }
+
     /// 获取实例当前的启动命令单行预览字符串
     pub async fn get_command_preview(&self, id: &str) -> Result<String, InstanceError> {
         let lock = self.instances.read().await;
@@ -594,7 +719,7 @@ impl ModpackInstanceManager {
             }
         }
 
-        let mut process_log = open_process_log(&inst.instance_dir)?;
+        let process_log = open_process_log(&inst.instance_dir)?;
         let run_log_id = process_log.log_id().to_string();
         let runtime = self.prepare_bridge(inst).await?;
         let mut cmd = tokio::process::Command::new(&inst.launch_spec.java_path);
@@ -629,7 +754,9 @@ impl ModpackInstanceManager {
         let mut log_task = tokio::spawn(capture_process_log(stdout, stderr, process_log));
         if let Some(stdin) = child.stdin.take() { self.stdin_handles.write().await.insert(id.to_owned(), stdin); }
         if let Some(runtime) = &runtime { self.bridge_runtimes.write().await.insert(id.to_owned(), runtime.clone()); }
-        inst.state = if runtime.is_some() { InstanceState::Starting } else { InstanceState::Running };
+        // Running means the owned process spawned, not game/Bridge readiness.
+        // Large packs can take arbitrarily long before their first server tick.
+        inst.state = InstanceState::Running;
         inst.pid = Some(pid);
         let (stop, mut stop_rx) = mpsc::channel(1);
         let (done_tx, done) = watch::channel(false);
@@ -641,28 +768,14 @@ impl ModpackInstanceManager {
         let runtimes = self.bridge_runtimes.clone();
         let current_run_logs = self.current_run_logs.clone();
         let instance_id = id.to_owned();
-        if let Some(runtime) = runtime.clone() {
-            let instances = instances.clone();
-            let id = instance_id.clone();
-            let ready_timeout = self.bridge_config.ready_timeout;
-            tokio::spawn(async move {
-                if await_bridge_readiness(&instances, &id, pid, &runtime, ready_timeout).await.is_err() {
-                    let lock = instances.read().await;
-                    if lock.get(&id).is_some_and(|inst| inst.pid == Some(pid) && inst.state == InstanceState::Starting) {
-                        tracing::warn!("Instance '{}' bridge readiness failed; terminating owned child.", id);
-                        let _ = stop.try_send(ProcessStop::ReadinessFailed);
-                    }
-                }
-            });
-        }
         // The configured request deadline also bounds graceful process termination.
         let stop_grace = self.bridge_config.request_timeout;
         tokio::spawn(async move {
-            let mut readiness_failed = false;
+            let mut stop_requested = false;
             let status = tokio::select! {
                 result = child.wait() => result,
-                reason = stop_rx.recv() => {
-                    readiness_failed = matches!(reason, Some(ProcessStop::ReadinessFailed));
+                _ = stop_rx.recv() => {
+                    stop_requested = true;
                     // Ask Minecraft to save and stop via stdin before OS escalation.
                     use tokio::io::AsyncWriteExt;
                     let graceful = async {
@@ -691,9 +804,12 @@ impl ModpackInstanceManager {
                     }
                 }
             };
+            let exit_reason = process_exit_description(&status, stop_requested);
+            let unexpected = !stop_requested && !status.as_ref().is_ok_and(|s| s.success());
+            let footer = format!("\n[MCS/{}] {exit_reason}\n", if unexpected { "ERROR" } else { "INFO" });
             // Descendants may retain inherited pipes; never wait unboundedly for EOF.
             let log_error = match tokio::time::timeout(std::time::Duration::from_secs(1), &mut log_task).await {
-                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Ok(mut log))) => log.append(footer.as_bytes()).err().map(|e| format!("进程退出摘要写入失败：{e}")),
                 Ok(Ok(Err(error))) => Some(format!("Process log failed: {error}")),
                 Ok(Err(error)) => Some(format!("Process log task failed: {error}")),
                 Err(_) => { log_task.abort(); Some("Process log drain timed out".into()) }
@@ -706,19 +822,17 @@ impl ModpackInstanceManager {
                     stdins.write().await.remove(&instance_id);
                     processes.write().await.remove(&instance_id);
                     current_run_logs.write().await.remove(&instance_id);
-                    let error = if readiness_failed { Some("Bridge readiness failed".into()) }
-                        else { match &status {
-                            Err(error) => Some(error.to_string()),
-                            Ok(status) if !status.success() => Some(format!("Process exited with {status}")),
-                            _ => log_error,
-                        }};
+                    let error = match &status {
+                        Err(_) => Some(exit_reason.clone()),
+                        Ok(status) if !status.success() && !stop_requested => Some(exit_reason.clone()),
+                        _ => log_error,
+                    };
                     snapshots.write().await.insert(instance_id.clone(), RuntimeSnapshot {
                         pid: None,
                         last_exit: Some(RuntimeExit { pid, exit_code: status.as_ref().ok().and_then(|s| s.code()), error }),
                     });
                     inst.pid = None;
-                    inst.state = if readiness_failed { InstanceState::Crashed }
-                    else if inst.state == InstanceState::Stopping || status.as_ref().is_ok_and(|s| s.success()) {
+                    inst.state = if inst.state == InstanceState::Stopping || status.as_ref().is_ok_and(|s| s.success()) {
                         InstanceState::Stopped
                     } else { InstanceState::Crashed };
                 }
@@ -927,6 +1041,16 @@ impl ModpackInstanceManager {
     /// binding, runtime snapshot, managed bridge binding and any bridge runtime
     /// are cleared with the metadata (a lingering bridge runtime is closed, not
     /// treated as a live child).
+    pub(crate) async fn check_removable(&self, id: &str) -> Result<(), InstanceError> {
+        let instances = self.instances.read().await;
+        let inst = instances.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        if inst.pid.is_some() || !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed)
+            || self.processes.read().await.contains_key(id) || self.stdin_handles.read().await.contains_key(id) {
+            return Err(InstanceError::LaunchFailed("删除实例前必须停止且完全回收子进程".into()));
+        }
+        Ok(())
+    }
+
     pub async fn remove_instance(&self, id: &str) -> Result<(), InstanceError> {
         let mut instances = self.instances.write().await;
         let inst = instances
@@ -1068,7 +1192,7 @@ const PROCESS_LOG_LIMIT: u64 = 4 * 1024 * 1024;
 
 // Every component is opened relative to a pinned directory descriptor. Never
 // canonicalize-then-open: an untrusted instance tree may change between syscalls.
-pub(super) fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let absolute = std::path::absolute(path)?;
     let mut dir = std::fs::File::open("/")?;
     for component in absolute.components() {
@@ -1083,7 +1207,7 @@ pub(super) fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result
     Ok(dir)
 }
 
-pub(super) fn open_relative(
+pub(crate) fn open_relative(
     dir: &std::fs::File, name: &std::ffi::OsStr, flags: i32,
 ) -> std::io::Result<std::fs::File> {
     use std::os::unix::ffi::OsStrExt;
@@ -1099,7 +1223,7 @@ pub(super) fn open_relative(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-pub(super) fn require_single_link_regular(file: &std::fs::File) -> std::io::Result<()> {
+pub(crate) fn require_single_link_regular(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
@@ -1323,10 +1447,29 @@ fn open_process_log(directory: &std::path::Path) -> std::io::Result<ProcessLog> 
     Ok(ProcessLog { runs, file, log_id, size: 0 })
 }
 
+fn process_exit_description(status: &std::io::Result<std::process::ExitStatus>, requested: bool) -> String {
+    let detail = match status {
+        Err(error) => return format!("无法读取服务端进程退出状态：{error}"),
+        Ok(status) => {
+            if let Some(code) = status.code() { format!("退出码 {code}") }
+            else {
+                #[cfg(unix)] {
+                    use std::os::unix::process::ExitStatusExt;
+                    format!("终止信号 {}；仅凭信号不能判定是否内存不足", status.signal().unwrap_or(0))
+                }
+                #[cfg(not(unix))] { status.to_string() }
+            }
+        }
+    };
+    if requested { format!("已按停止请求结束服务端进程（{detail}）。") }
+    else if status.as_ref().is_ok_and(|s| s.success()) { format!("服务端进程正常退出（{detail}）。") }
+    else { format!("服务端进程异常退出（{detail}）。请查看本次运行日志中的错误及异常堆栈。") }
+}
+
 async fn capture_process_log(
     mut stdout: tokio::process::ChildStdout, mut stderr: tokio::process::ChildStderr,
     mut log: ProcessLog,
-) -> std::io::Result<()> {
+) -> std::io::Result<ProcessLog> {
     use tokio::io::AsyncReadExt;
     let mut out = [0u8; 8192];
     let mut err = [0u8; 8192];
@@ -1346,29 +1489,9 @@ async fn capture_process_log(
         };
         log.append(bytes)?;
     }
-    Ok(())
+    Ok(log)
 }
 
-async fn await_bridge_readiness(
-    instances: &RwLock<HashMap<String, InstanceMetadata>>, id: &str, pid: u32,
-    runtime: &BridgeRuntime, ready_timeout: std::time::Duration,
-) -> Result<(), InstanceError> {
-    tokio::time::timeout(ready_timeout, async {
-        runtime.wait_ready().await.map_err(bridge_failure)?;
-        loop {
-            {
-                let mut lock = instances.write().await;
-                let Some(inst) = lock.get_mut(id) else { return Ok(()); };
-                if inst.pid != Some(pid) || inst.state != InstanceState::Starting { return Ok(()); }
-                if runtime.latest_telemetry().is_some_and(|snapshot| !snapshot.stale) {
-                    inst.state = InstanceState::Running;
-                    return Ok(());
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }).await.map_err(bridge_failure)?
-}
 
 fn reject_managed_bridge_filename(file_name: &str) -> Result<(), InstanceError> {
     let basename = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
@@ -1645,6 +1768,8 @@ mod managed_lifecycle_tests {
             root.path().join("logs/runs").join(format!("{}.log", manager.list_run_logs("test").await.unwrap()[0].id)),
         ).unwrap();
         assert!(log.contains("diagnostic") && log.contains("failure"));
+        assert!(log.contains("[MCS/ERROR]") && log.contains("退出码 23"));
+        assert!(exit.error.as_deref().unwrap().contains("退出码 23"));
         manager.acknowledge_crash("test").await.unwrap();
         manager.instances.write().await.get_mut("test").unwrap().launch_spec.jvm_args =
             vec!["-c".into(), "read line; exit 0".into()];
@@ -1766,16 +1891,27 @@ mod managed_lifecycle_tests {
         manager.stop_instance("test").await.unwrap();
     }
 
+    #[test]
+    fn signal_and_requested_stop_messages_do_not_invent_an_oom_cause() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = Ok(std::process::ExitStatus::from_raw(9));
+        let crash = process_exit_description(&status, false);
+        assert!(crash.contains("终止信号 9"));
+        assert!(crash.contains("不能判定是否内存不足"));
+        let stopped = process_exit_description(&status, true);
+        assert!(stopped.contains("按停止请求"));
+        assert!(!stopped.contains("异常退出"));
+    }
+
     async fn installed_timeout_bridge() -> (ModpackInstanceManager, tempfile::TempDir, tempfile::TempDir) {
         use std::io::Write;
         use sha2::{Digest, Sha256};
         let (mut manager, game) = bridge_candidate(17).await;
         let service = tempfile::tempdir().unwrap();
         manager.bridge_runtime_root = service.path().join("runtime");
-        manager.bridge_config.ready_timeout = std::time::Duration::from_millis(150);
         manager.bridge_config.request_timeout = std::time::Duration::from_millis(100);
         let java = game.path().join("java");
-        std::fs::write(&java, "#!/bin/sh\nif [ \"$1\" = '-version' ]; then echo 'openjdk version \"17.0.1\"' >&2; exit 0; fi\ntrap 'exit 0' TERM\nwhile :; do :; done\n").unwrap();
+        std::fs::write(&java, "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = '-version' ]; then echo 'openjdk version \"17.0.1\"' >&2; exit 0; fi; done\ntrap 'exit 0' TERM\nwhile :; do :; done\n").unwrap();
         let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         archive.start_file("META-INF/mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
         archive.write_all(b"[[mods]]\nmodId = 'mcs_bridge'\nversion = '0.1.0'\n").unwrap();
@@ -1796,7 +1932,7 @@ mod managed_lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn bridge_readiness_timeout_reaps_child_and_reports_crashed() {
+    async fn bridge_without_readiness_never_terminates_live_child() {
         for complete_handshake in [false, true] {
             let (manager, _game, _service) = installed_timeout_bridge().await;
             manager.start_instance("test").await.unwrap();
@@ -1819,12 +1955,18 @@ mod managed_lifecycle_tests {
                 assert!(ack.contains("hello_ack"));
                 held_connection = Some(stream);
             }
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                loop {
-                    if manager.get_instance("test").await.unwrap().state == InstanceState::Crashed { break; }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }).await.unwrap();
+            // No startup deadline: neither absent handshake nor an established
+            // connection without telemetry may kill a live game process.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let inst = manager.get_instance("test").await.unwrap();
+            assert_eq!(inst.state, InstanceState::Running);
+            assert!(inst.pid.is_some());
+            assert!(manager.last_exit("test").await.is_none());
+            manager.stop_instance("test").await.unwrap();
             drop(held_connection);
             assert_eq!(manager.get_instance("test").await.unwrap().pid, None);
             assert!(manager.processes.read().await.is_empty());

@@ -9,6 +9,7 @@
 mod archive;
 mod remote;
 mod worker;
+mod java_runtime;
 
 use crate::application::Application;
 use crate::auth::{self, Actor, Authenticator};
@@ -42,17 +43,15 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Semaphore};
 
-/// Per-route upload bound (512 MiB). JSON routes stay at the small default.
-const UPLOAD_LIMIT: usize = 512 * 1024 * 1024;
+/// Transport safety ceiling. Config Store MB limits are enforced per request.
+const UPLOAD_LIMIT: usize = 8192 * 1024 * 1024; // Transport safety ceiling; actual limit is Config Store MB.
 /// JSON request bodies (remote import / installation) are capped at 64 KiB.
 const JSON_BODY_LIMIT: usize = 64 * 1024;
 /// A single upload must make progress and finish within this window.
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-/// Job retention is deliberately small: 16 jobs x 512 MiB = 8 GiB worst case,
-/// matching the global retained-archive ceiling.
+/// Retain at most 16 jobs; stored bytes are separately bounded by Config Store.
 const MAX_JOBS: usize = 16;
-/// Global ceiling for all retained archives, independent of the per-job cap.
-const MAX_RETAINED_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Per-owner active-job ceiling, separate from the configured storage quota.
 const MAX_ACTIVE_PER_OWNER: usize = 4;
 const MAX_LOGS: usize = 500;
 const TTL: u64 = 24 * 3600;
@@ -165,7 +164,7 @@ impl Record {
     fn active(&self) -> bool {
         self.worker_active
             || self.in_use
-            || self.snapshot.get("status").and_then(Value::as_str) == Some("running")
+            || matches!(self.snapshot.get("status").and_then(Value::as_str), Some("running" | "blocked"))
     }
 }
 
@@ -251,6 +250,8 @@ fn push_log(record: &mut Record, stage: &str, level: &str, message: &str) {
     }));
 }
 
+mod manual;
+
 struct Coordinator {
     app: Arc<Application>,
     root: PathBuf,
@@ -272,7 +273,6 @@ struct Coordinator {
     jvm_release: Arc<dyn JvmReleaseProvider>,
     jvm_downloader: Arc<dyn JvmDownloader>,
     runtimes_root: PathBuf,
-    staging_root: PathBuf,
 }
 
 impl Coordinator {
@@ -399,6 +399,9 @@ impl Coordinator {
             if record.snapshot.get("status").and_then(Value::as_str) == Some("cancelled") {
                 return;
             }
+            if record.snapshot.get("status").and_then(Value::as_str) == Some("blocked") {
+                return;
+            }
             match &result {
                 Ok(value) => {
                     record.snapshot["status"] = json!("succeeded");
@@ -418,6 +421,19 @@ impl Coordinator {
         if self.cancelled(id) {
             cleanup_artifacts(&self.dir(id));
         }
+    }
+    /// Complete installation durably before starting independent optional work.
+    async fn finish_pack_install(self: &Arc<Self>, id: &str, request: &InstallInput, result: Result<Value, String>) {
+        self.finish(id, result);
+        let succeeded = self.jobs.lock().ok().and_then(|jobs| jobs.get(id).map(|record| record.snapshot["status"] == "succeeded")).unwrap_or(false);
+        if !request.sync_mod_info || !succeeded { return; }
+        let follow_up = self.app.request_mod_operation(&request.instance_id, crate::mod_operations::Kind::Sync, "install").await;
+        let _ = self.mutate(id, |record| {
+            match &follow_up {
+                Ok(task) => record.snapshot["mod_info_sync"] = json!({"operation_id":task.id,"instance_id":request.instance_id}),
+                Err(error) => record.snapshot["mod_info_sync_error"] = json!(format!("安装已完成，模组信息同步未能启动：{error}")),
+            }
+        });
     }
     fn create(&self, owner: String, kind: &str, extra: Value) -> ApiResult<Value> {
         let mut jobs = self.jobs.lock().map_err(unavailable)?;
@@ -489,18 +505,13 @@ impl Coordinator {
         let Ok(jobs) = self.jobs.lock() else {
             return u64::MAX;
         };
-        jobs.keys()
-            .map(|id| {
-                std::fs::metadata(self.dir(id).join("archive.zip"))
-                    .map(|meta| meta.len())
-                    .unwrap_or(0)
-            })
-            .sum()
+        manual::retained_bytes(&jobs, &self.root)
     }
     /// Remaining archive budget for a new job; `None` when the quota is exhausted.
-    fn archive_budget(&self) -> Option<u64> {
+    async fn archive_budget(&self) -> Option<u64> {
+        let limits = crate::installer::file_limits::FileLimits::from_store(self.config_store.as_ref()).await;
         let retained = self.retained_archive_bytes();
-        MAX_RETAINED_ARCHIVE_BYTES.checked_sub(retained).filter(|budget| *budget > 0)
+        limits.retained.checked_sub(retained).map(|v| v.min(limits.archive)).filter(|budget| *budget > 0)
     }
 }
 
@@ -550,7 +561,8 @@ fn import_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(180))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(120))
         .user_agent(USER_AGENT)
         .build()
         .expect("import HTTP client")
@@ -596,15 +608,24 @@ fn load_jobs(root: &FsPath) -> HashMap<String, Record> {
         let Ok(mut record) = serde_json::from_slice::<Record>(&bytes) else {
             continue;
         };
-        if record.active() {
+        if record.snapshot.get("status").and_then(Value::as_str) == Some("running") {
             record.snapshot["status"] = json!("failed");
             record.snapshot["error"] = json!("Service restarted before the job completed");
-            record.in_use = false;
+        }
+        record.in_use = false;
+        if record.snapshot["modrinth_sync"]["running"] == true {
+            record.snapshot["modrinth_sync"]["running"] = json!(false);
+            if let Some(attempt) = record.snapshot["modrinth_sync_history"].as_array_mut().and_then(|rows| rows.last_mut()) { attempt["status"] = json!("interrupted"); attempt["finished_ms"] = json!(epoch() * 1000); }
+            push_log(&mut record, "modrinth_sync", "warn", "服务重启，同步已中断；已保存文件仍保留，可重新点击同步。");
         }
         // No worker survives a restart: any job is idle until a new task owns it.
         record.worker_active = false;
         jobs.insert(name, record);
     }
+    let pinned: Vec<String> = jobs.values()
+        .filter(|r| r.snapshot["status"] == "blocked")
+        .filter_map(|r| r.snapshot["import_id"].as_str().map(str::to_owned)).collect();
+    for id in pinned { if let Some(record) = jobs.get_mut(&id) { record.in_use = true; } }
     jobs
 }
 
@@ -675,7 +696,6 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         jvm_release,
         jvm_downloader,
         runtimes_root,
-        staging_root: data_root.join("install-staging"),
     });
     {
         let mut jobs = state.jobs.lock().expect("import jobs");
@@ -686,6 +706,8 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
     }
 
     let routes = Router::new()
+        .route("/api/instances/:id/java-runtime", get(java_runtime::info))
+        .route("/api/instances/:id/java-runtime/recommended", post(java_runtime::apply))
         .route("/api/imports", post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)))
         .route("/api/imports/remote", post(remote_import))
         .route("/api/imports/:id", get(get_import).delete(delete_import))
@@ -693,7 +715,12 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .route("/api/tasks/stream", get(tasks_stream))
         .route("/api/installations", post(install))
         .route("/api/installations/base", post(install_base))
-        .route("/api/installations/:id", get(get_installation))
+        .route("/api/installations/:id", get(get_installation).delete(manual::cancel))
+        .route("/api/installations/:id/resume", post(manual::resume))
+        .route("/api/installations/:id/manual-mods", post(manual::upload_matching_limited).layer(DefaultBodyLimit::disable()))
+        .route("/api/installations/:id/manual-mods/refresh", post(manual::refresh_links))
+        .route("/api/installations/:id/manual-mods/sync-modrinth", post(manual::sync_modrinth))
+        .route("/api/installations/:id/manual-mods/:file_id", post(manual::upload_limited).layer(DefaultBodyLimit::disable()))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .with_state(state);
     auth::protected_router(routes, authenticator, origin)
@@ -1009,15 +1036,16 @@ async fn upload(
             "Expected a ZIP binary body (application/zip or application/octet-stream)".into(),
         ));
     }
+    let limits = crate::installer::file_limits::FileLimits::from_store(state.config_store.as_ref()).await;
     if headers
         .get("content-length")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|length| length > UPLOAD_LIMIT as u64)
+        .is_some_and(|length| length > limits.archive)
     {
         return Err(ApiError(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Archive exceeds the 512 MiB upload limit".into(),
+            format!("整合包超过配置上限 {} MB", limits.archive / 1024 / 1024),
         ));
     }
     // Filename is a display hint only; it is never used as a filesystem path.
@@ -1037,14 +1065,14 @@ async fn upload(
 
     let snapshot = state.create(actor.sub, "import", json!({"filename": filename}))?;
     let id = snapshot.get("id").and_then(Value::as_str).unwrap().to_string();
-    let Some(budget) = state.archive_budget() else {
+    let Some(budget) = state.archive_budget().await else {
         state.finish(&id, Err("Retained archive quota reached".into()));
         return Err(ApiError(
             StatusCode::INSUFFICIENT_STORAGE,
-            "Retained import archive quota (8 GiB) reached; delete completed imports".into(),
+            "导入包与人工上传缓存已达到配置的总量上限；请清理已完成任务".into(),
         ));
     };
-    let allowed = budget.min(UPLOAD_LIMIT as u64) as usize;
+    let allowed = budget.min(limits.archive) as usize;
     let mut guard = UploadGuard { state: state.clone(), id: id.clone(), armed: true };
     let archive = state.dir(&id).join("archive.zip");
     let streamed = tokio::time::timeout(UPLOAD_TIMEOUT, async {
@@ -1060,12 +1088,12 @@ async fn upload(
             if state.cancelled(&id) {
                 return Err("Upload cancelled".to_string());
             }
-            let chunk = chunk.map_err(|_| "Upload body interrupted or exceeded the 512 MiB limit".to_string())?;
+            let chunk = chunk.map_err(|_| "Upload body interrupted".to_string())?;
             size = size
                 .checked_add(chunk.len())
-                .ok_or("Archive exceeds the 512 MiB upload limit")?;
+                .ok_or("Archive byte count overflow")?;
             if size > allowed {
-                return Err("Archive exceeds the allowed upload or retained-quota budget".to_string());
+                return Err(format!("整合包超过本次上传或剩余缓存配额（{} MB）", allowed / 1024 / 1024));
             }
             file.write_all(&chunk)
                 .await
@@ -1097,7 +1125,7 @@ async fn upload(
     Ok((StatusCode::ACCEPTED, Json(snapshot)))
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoteRequest {
     pub(crate) provider: String,
@@ -1116,16 +1144,16 @@ async fn remote_import(
     // Accept both `curseforge` and the `curse_forge` spelling used by some clients.
     request.provider = remote::normalize_provider(&request.provider);
     remote::validate(&request).map_err(invalid)?;
-    let Some(budget) = state.archive_budget() else {
+    let Some(budget) = state.archive_budget().await else {
         return Err(ApiError(
             StatusCode::INSUFFICIENT_STORAGE,
-            "Retained import archive quota (8 GiB) reached; delete completed imports".into(),
+            "导入包与人工上传缓存已达到配置的总量上限；请清理已完成任务".into(),
         ));
     };
     let snapshot = state.create(
         actor.sub,
         "import",
-        json!({"filename": format!("{}-{}.zip", request.provider, request.version_id)}),
+        json!({"filename": format!("{}-{}.zip", request.provider, request.version_id), "remote_request": &request}),
     )?;
     let id = snapshot.get("id").and_then(Value::as_str).unwrap().to_string();
     let task = state.clone();
@@ -1135,7 +1163,7 @@ async fn remote_import(
     Ok((StatusCode::ACCEPTED, Json(snapshot)))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallInput {
     import_id: String,
@@ -1143,8 +1171,11 @@ struct InstallInput {
     instance_id: String,
     #[serde(default)]
     agree_eula: bool,
+    #[serde(default = "default_sync_mod_info")]
+    sync_mod_info: bool,
 }
 
+fn default_sync_mod_info() -> bool { true }
 async fn install(
     State(state): State<Arc<Coordinator>>,
     Extension(actor): Extension<Actor>,
@@ -1200,7 +1231,7 @@ async fn install(
     let snapshot = match state.create(
         actor.sub.clone(),
         "installation",
-        json!({"import_id": request.import_id, "name": request.name}),
+        json!({"import_id": request.import_id, "name": request.name, "install_request": &request}),
     ) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -1212,8 +1243,12 @@ async fn install(
     let task = state.clone();
     tokio::spawn(async move {
         let result = task.run_install(&id, &request, import).await;
-        task.finish(&id, result);
-        let _ = task.mutate(&request.import_id, |record| record.in_use = false);
+        task.finish_pack_install(&id, &request, result).await;
+        let blocked = task.jobs.lock().ok()
+            .and_then(|jobs| jobs.get(&id).map(|r| r.snapshot["status"] == "blocked"))
+            .unwrap_or(false);
+        let _ = task.mutate(&request.import_id, |record| record.in_use = blocked);
+        if !blocked { let _ = std::fs::remove_dir_all(task.dir(&id).join("installer")); }
         drop(permit);
     });
     Ok((StatusCode::ACCEPTED, Json(snapshot)))
@@ -1522,6 +1557,16 @@ mod tests {
     }
 
     #[test]
+    fn pack_install_defaults_to_post_install_sync_but_accepts_opt_out() {
+        let base = json!({"import_id":"import","name":"Pack","instance_id":"pack","agree_eula":true});
+        let default: InstallInput = serde_json::from_value(base.clone()).unwrap();
+        assert!(default.sync_mod_info);
+        let mut opted_out = base;
+        opted_out["sync_mod_info"] = json!(false);
+        assert!(!serde_json::from_value::<InstallInput>(opted_out).unwrap().sync_mod_info);
+    }
+
+    #[test]
     fn base_install_validation_rejects_bad_inputs() {
         let base = |kind: &str, mc: &str, loader: Option<&str>| BaseInstallInput {
             kind: kind.into(),
@@ -1569,12 +1614,13 @@ mod tests {
         }
     }
 
-    struct BaseHarness {
-        coordinator: Arc<Coordinator>,
+    pub(super) struct BaseHarness {
+        pub(super) coordinator: Arc<Coordinator>,
+        pub(super) fetcher: Arc<crate::fetcher::MockModpackFetcher>,
         _temp: tempfile::TempDir,
     }
 
-    async fn base_harness() -> BaseHarness {
+    pub(super) async fn base_harness() -> BaseHarness {
         use crate::application::{Application, ApplicationConfig, SqliteStore};
         use crate::fetcher::types::VanillaServerMeta;
         use crate::fetcher::MockModpackFetcher;
@@ -1594,7 +1640,7 @@ mod tests {
         let java = config.java_roots[0].join("java");
         std::fs::write(
             &java,
-            b"#!/bin/sh\nif [ \"$1\" = -version ]; then echo 'openjdk version \"17.0.10\" 2024-01-16' >&2; exit 0; fi\nexit 0\n",
+            b"#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = -version ]; then echo 'openjdk version \"17.0.10\" 2024-01-16' >&2; exit 0; fi; done\nmkdir -p libraries/net/neoforged/neoforge/20.4.237\nprintf '%s\\n' '-cp fixture' > libraries/net/neoforged/neoforge/20.4.237/unix_args.txt\nexit 0\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1660,16 +1706,15 @@ mod tests {
             // Unreachable local endpoint keeps Java resolution offline and
             // deterministic (falls back to the built-in rule engine).
             mojang_manifest_url: "http://127.0.0.1:1/mojang/manifest.json".into(),
-            fetcher,
+            fetcher: fetcher.clone(),
             config_store: Arc::new(InMemoryConfigStore::new()),
             jvm_store,
             jvm_probe,
             jvm_release: Arc::new(MockReleaseProvider::new()),
             jvm_downloader: Arc::new(MockJvmDownloader::new()),
             runtimes_root: root.join("runtimes"),
-            staging_root: root.join("staging"),
         });
-        BaseHarness { coordinator, _temp: temp }
+        BaseHarness { coordinator, fetcher, _temp: temp }
     }
 
     async fn wait_for_task(state: &Arc<Coordinator>, id: &str) -> Value {
@@ -1692,6 +1737,47 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("install gate was never released");
+    }
+
+    #[tokio::test]
+    async fn post_install_sync_runs_only_after_success_and_respects_opt_out() {
+        let harness = base_harness().await;
+        let state = &harness.coordinator;
+        for (instance_id, automatic) in [("auto-sync", true), ("no-sync", false)] {
+            let created = state.create("user:test".into(), "installation", json!({})).unwrap();
+            let id = created["id"].as_str().unwrap();
+            let installed = state.run_base_install(id, base_input("vanilla", None, instance_id), None, None).await.unwrap();
+            let request = InstallInput { import_id: "source".into(), name: instance_id.into(), instance_id: instance_id.into(), agree_eula: true, sync_mod_info: automatic };
+            state.finish_pack_install(id, &request, Ok(installed)).await;
+            assert_eq!(state.jobs.lock().unwrap()[id].snapshot["status"], "succeeded");
+            let operations = state.app.mod_operations();
+            tokio::time::timeout(std::time::Duration::from_secs(10), operations.tasks.wait_idle()).await.unwrap();
+            assert_eq!(operations.tasks.current(instance_id, crate::mod_operations::Kind::Sync).is_some(), automatic);
+            let stored = state.app.get(instance_id).await.unwrap();
+            let install_events = state.app.events(instance_id, 100).await.unwrap();
+            let event = install_events.iter().find(|event| event.kind == "install").unwrap();
+            assert_eq!(event.details["log_kind"], "scan");
+            let path = stored.metadata.instance_dir.join(".mcs/scan-logs").join(format!("{}.log", event.log_id.as_ref().unwrap()));
+            let log = std::fs::read_to_string(path).unwrap();
+            assert!(log.contains("Registering the instance durably"));
+            assert!(log.contains("实例注册已完成"));
+            assert_eq!(stored.metadata.state, crate::instance::InstanceState::Stopped);
+            assert!(stored.metadata.pid.is_none());
+            if automatic {
+                assert!(state.jobs.lock().unwrap()[id].snapshot["mod_info_sync"]["operation_id"].is_string());
+                assert_eq!(operations.tasks.current(instance_id, crate::mod_operations::Kind::Sync).unwrap().status, crate::mod_operations::Status::Succeeded);
+                assert_eq!(state.app.events(instance_id, 100).await.unwrap().iter().filter(|event| event.kind == "mod_sync").count(), 1);
+            } else {
+                assert!(!stored.metadata.instance_dir.join(".mcs/mod-metadata").exists());
+                assert!(!stored.metadata.instance_dir.join(".mcs/mod-diagnostics").exists());
+            }
+        }
+        let created = state.create("user:test".into(), "installation", json!({})).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let request = InstallInput { import_id: "source".into(), name: "failed".into(), instance_id: "failed".into(), agree_eula: true, sync_mod_info: true };
+        state.finish_pack_install(id, &request, Err("installation failed".into())).await;
+        assert_eq!(state.jobs.lock().unwrap()[id].snapshot["status"], "failed");
+        assert!(state.app.mod_operations().tasks.current("failed", crate::mod_operations::Kind::Sync).is_none());
     }
 
     fn base_input(kind: &str, loader: Option<&str>, instance_id: &str) -> BaseInstallInput {

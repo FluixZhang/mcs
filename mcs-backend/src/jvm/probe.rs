@@ -147,22 +147,21 @@ impl JvmProbe for SystemProcessProbe {
             return Err(JvmError::NotFound(format!("File does not exist: {:?}", java_bin)));
         }
 
-        let output = tokio::process::Command::new(java_bin)
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::process::Command::new(java_bin)
+            .env_clear()
             .kill_on_drop(true)
+            .arg("-Xmx64M")
             .arg("-version")
-            .output()
-            .await
-            .map_err(|e| JvmError::ProbeFailed {
-                path: java_bin.to_path_buf(),
-                message: e.to_string(),
-            })?;
+            .output()).await
+            .map_err(|_| JvmError::ProbeFailed { path: java_bin.to_path_buf(), message: "Java version probe exceeded 5 seconds".into() })?
+            .map_err(|e| JvmError::ProbeFailed { path: java_bin.to_path_buf(), message: e.to_string() })?;
 
         // java -version 很多实现输出在 stderr 上
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{}\n{}", stdout, stderr);
 
-        if !output.status.success() && combined.trim().is_empty() {
+        if !output.status.success() {
             return Err(JvmError::ProbeFailed {
                 path: java_bin.to_path_buf(),
                 message: format!("Process exited with: {:?}", output.status),

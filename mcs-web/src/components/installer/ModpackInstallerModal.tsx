@@ -82,6 +82,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
   const installAbortRef = useRef<AbortController | null>(null);
   const importIdRef = useRef<string | null>(null);
   const installedRef = useRef(false);
+  const submittingRef = useRef(false);
   // True once the analysis import has been handed to an installation; never delete it afterwards.
   const consumedRef = useRef(false);
   // Monotonic session token: any async result from a previous wizard session is discarded.
@@ -130,9 +131,11 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
     setCompletedInstance(null);
   };
 
-  // Cancel / close discards the wizard and deletes an abandoned analysis job.
-  // Never cancels a job already consumed by an installation.
+  // Before submission, cancel discards abandoned analysis. During the handoff
+  // destructive close is blocked; accepted installations may only be minimized.
   const handleClose = () => {
+    if (submittingRef.current) return;
+    if (installId && !completedInstance) { onMinimize(); return; }
     const id = importIdRef.current;
     if (id && !consumedRef.current) void cancelImport(id);
     resetWizard();
@@ -330,6 +333,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
   };
 
   const goBack = () => {
+    if (submittingRef.current) return;
     if (step === 'CONFIRM') {
       setSubmitError(null);
       if (mode === 'base' || mode === 'remote') setStep('SELECT');
@@ -339,7 +343,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
     setStep('TYPE');
   };
 
-  const submitInstall = async ({ name, instanceId, agreeEula }: { name: string; instanceId: string; agreeEula: boolean }) => {
+  const submitInstall = async ({ name, instanceId, agreeEula, syncModInfo }: { name: string; instanceId: string; agreeEula: boolean; syncModInfo: boolean }) => {
     // Client-side guard mirrors the backend contract: a precise loader build is
     // required for every non-vanilla family. Server 400/409 errors are surfaced
     // through startBaseInstallation's error message below.
@@ -349,6 +353,8 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
     } else if (!importId) {
       return;
     }
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     installAbortRef.current?.abort();
     const controller = new AbortController();
     installAbortRef.current = controller;
@@ -365,7 +371,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             instance_id: instanceId,
             agree_eula: agreeEula,
           }, controller.signal)
-        : await startInstallation({ import_id: importId!, name, instance_id: instanceId, agree_eula: agreeEula }, controller.signal);
+        : await startInstallation({ import_id: importId!, name, instance_id: instanceId, agree_eula: agreeEula, sync_mod_info: syncModInfo }, controller.signal);
       if (controller.signal.aborted || sessionRef.current !== session) return;
       if (mode !== 'base') consumedRef.current = true;
       setInstallId(id);
@@ -374,7 +380,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
       if (error?.name === 'AbortError' || controller.signal.aborted || sessionRef.current !== session) return;
       setSubmitError(error?.message || '无法启动安装');
     } finally {
-      if (installAbortRef.current === controller) setSubmitting(false);
+      if (installAbortRef.current === controller) { submittingRef.current = false; setSubmitting(false); }
     }
   };
 
@@ -403,7 +409,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
           <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><div><h2 className="font-pixel text-sm text-[#e5c158]">新建服务端</h2><p className="text-xs text-[#8e9988] mt-1">挑选整合包，确认版本信息</p></div></div>
           <div className="flex items-center gap-1">
             <button type="button" aria-label="最小化安装向导" title="最小化" onClick={handleMinimize} className="p-2 flex items-center gap-1.5 text-xs hover:bg-[#2e352b] border border-transparent hover:border-black"><Minus size={18} /><span className="hidden sm:inline">最小化</span></button>
-            <button type="button" aria-label="取消并关闭安装向导" onClick={handleClose} className="p-2 hover:bg-[#2e352b] border border-transparent hover:border-black"><X size={20} /></button>
+            <button type="button" aria-label={installId && !completedInstance ? '后台运行安装' : '取消并关闭安装向导'} disabled={submitting} onClick={handleClose} className="p-2 hover:bg-[#2e352b] border border-transparent hover:border-black">{installId && !completedInstance ? <Minus size={20} /> : <X size={20} />}</button>
           </div>
         </div>
         <nav aria-label="安装步骤" className="border-t border-[#293125]">
@@ -421,7 +427,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
               <div className="p-4 bg-[#182114] border-2 border-black"><Package size={34} className="text-[#a4dd87]" /></div><div className="flex-1"><h4 className="text-lg font-bold text-[#e5c158]">社区整合包</h4><p className="text-sm text-[#a3af9b] mt-2">从 CurseForge、Modrinth 浏览并选择整合包与版本</p></div><ArrowRight size={22} className="text-[#80bf62]" />
             </button>
             <button type="button" onClick={() => fileInputRef.current?.click()} className="w-full text-left bg-[#1f2620] border-2 border-[#3d4a38] hover:border-[#80bf62] p-6 sm:p-8 flex items-center gap-5 group">
-              <div className="p-4 bg-[#161b14] border-2 border-black"><FolderUp size={34} className="text-[#a4dd87]" /></div><div className="flex-1"><h4 className="text-lg font-bold text-[#e5c158]">本地文件导入</h4><p className="text-sm text-[#a3af9b] mt-2">上传 CurseForge <code>.zip</code> 或 Modrinth <code>.mrpack</code>，由后端解包识别</p></div><ArrowRight size={22} className="text-[#80bf62]" />
+              <div className="p-4 bg-[#161b14] border-2 border-black"><FolderUp size={34} className="text-[#a4dd87]" /></div><div className="flex-1"><h4 className="text-lg font-bold text-[#e5c158]">本地文件导入</h4><p className="text-sm text-[#a3af9b] mt-2">上传 CurseForge <code>.zip</code> 或 Modrinth <code>.mrpack</code></p></div><ArrowRight size={22} className="text-[#80bf62]" />
             </button>
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">{(['vanilla', 'neoforge', 'forge', 'fabric'] as InstallTargetType[]).map(type => <button key={type} type="button" onClick={() => { setMode('base'); setTarget(type); setBaseArtifact({ mcVersion: '', loaderVersion: '' }); setStep('SELECT'); }} className="text-left p-5 bg-[#20261c] border-2 border-black hover:border-[#597346]"><Layers size={23} className="text-[#8eab7b] mb-3" /><h4 className="font-bold">{type === 'vanilla' ? '官方原版' : type === 'neoforge' ? 'NeoForge' : type === 'forge' ? 'Forge' : 'Fabric'}</h4><p className="text-xs text-[#8e9988] mt-2">{type === 'vanilla' ? '纯净 Minecraft 服务端' : '自行选择游戏与加载器版本'}</p></button>)}</div>
             <input ref={fileInputRef} type="file" accept=".zip,.mrpack" className="hidden" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void handleFileSelected(file); }} />
@@ -457,6 +463,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             <ImportJobPanel
               title="实例安装"
               snapshot={installSnapshot}
+              onSnapshotUpdate={setInstallSnapshot}
               error={installError || null}
               busyLabel="正在下载依赖并部署实例…"
               onCancel={installPhase === 'ready' ? undefined : handleMinimize}
@@ -464,7 +471,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             />
             {completedInstance && (
               <div className="max-w-4xl mx-auto border-2 border-[#3f632d] bg-[#1d2918] p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4" data-testid="install-success">
-                <div><h4 className="font-bold text-[#c8edb6]">实例创建成功</h4><p className="text-xs text-[#9bb78d] mt-1">后端已返回真实实例：{completedInstance.name}（{completedInstance.id}）</p></div>
+                <div><h4 className="font-bold text-[#c8edb6]">实例创建成功</h4><p className="text-xs text-[#9bb78d] mt-1">{completedInstance.name}（{completedInstance.id}）</p></div>
                 <button type="button" onClick={handleClose} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2"><Check size={14} />完成</button>
               </div>
             )}
@@ -474,7 +481,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
 
       <footer className="shrink-0 bg-[#141912] border-t-2 border-black">
         <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 sm:py-4 flex flex-wrap items-center gap-3 sm:gap-5">
-          {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} className="text-xs text-[#a4ad9f] hover:text-white flex items-center gap-1.5 py-2"><ArrowLeft size={15} /><span>上一步</span></button>}
+          {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} disabled={submitting} className="text-xs text-[#a4ad9f] hover:text-white flex items-center gap-1.5 py-2"><ArrowLeft size={15} /><span>上一步</span></button>}
           {isPack && pack && step === 'SELECT' ? <div className="flex items-center gap-3 flex-1 min-w-0 basis-full sm:basis-auto order-first sm:order-none">
             <button type="button" title="查看已选整合包详情" aria-label={`查看 ${pack.name} 详情`} onClick={() => setDetailOpen(true)} className="flex items-center gap-3 text-left min-w-0 group">
               {packIcon('w-11 h-11')}<span className="min-w-0"><span className="block text-[10px] text-[#8e9988]">已选整合包 · {sourceLabel(pack.provider)}</span><strong className="block text-xs sm:text-sm text-[#dce8d2] group-hover:text-[#a4dd87] truncate max-w-[180px] lg:max-w-[320px]">{pack.name}</strong></span>
@@ -483,11 +490,11 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
               <label htmlFor="selected-pack-version" className="block text-[10px] text-[#8e9988] mb-1">整合包版本</label>
               {loadingVersions ? <span className="text-xs flex items-center gap-1 text-[#a4dd87]"><RefreshCw size={12} className="animate-spin" />正在获取版本…</span> : <div className="relative"><select id="selected-pack-version" aria-label="已选整合包版本" value={versionId(version)} onChange={e => setVersion(versions.find(item => versionId(item) === e.target.value) || null)} className="appearance-none w-full bg-[#222c1c] border border-[#485c3a] text-[#dce8d2] text-xs py-2 pl-3 pr-8 truncate focus:outline-none focus:border-[#a4dd87]">{!version && <option value="">请选择版本</option>}{versions.map(item => <option key={versionId(item)} value={versionId(item)}>{versionName(item)}</option>)}</select><ChevronDown size={12} className="absolute right-2.5 top-3 pointer-events-none text-[#a4dd87]" /></div>}
             </div>
-          </div> : <div className="flex-1 text-xs text-[#8e9988]">{step === 'SELECT' && !isPack ? '请选择服务端版本' : step === 'ANALYZE' ? '正在处理后端任务，请稍候' : step === 'INSTALL' ? '安装任务由后端持久化执行' : ''}</div>}
+          </div> : <div className="flex-1 text-xs text-[#8e9988]">{step === 'SELECT' && !isPack ? '请选择服务端版本' : step === 'ANALYZE' ? '正在分析…' : step === 'INSTALL' ? '正在安装…' : ''}</div>}
           {versionsError && isPack && step === 'SELECT' && <span role="alert" className="text-xs text-[#ff9e88]">{versionsError}</span>}
           <div className="ml-auto flex items-center gap-3 shrink-0">
             <button type="button" onClick={handleMinimize} className="mc-btn mc-btn-gray py-2 px-4 text-xs flex items-center gap-2"><Minus size={14} /><span>最小化</span></button>
-            <button type="button" onClick={handleClose} className="mc-btn mc-btn-gray py-2 px-4 text-xs">取消</button>
+            <button type="button" onClick={handleClose} disabled={submitting} className="mc-btn mc-btn-gray py-2 px-4 text-xs disabled:opacity-40">{installId && !completedInstance ? '后台运行' : '取消'}</button>
             {step === 'SELECT' && isPack && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2 disabled:opacity-40"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
             {step === 'SELECT' && mode === 'base' && <button type="button" disabled={!ready} onClick={() => setStep('CONFIRM')} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2 disabled:opacity-40"><span>下一步：信息确认</span><ArrowRight size={14} /></button>}
           </div>

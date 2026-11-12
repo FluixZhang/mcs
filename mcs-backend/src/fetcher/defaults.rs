@@ -13,6 +13,6 @@ pub(super) const CACHE_ENABLED: bool = true;
 pub(super) const CACHE_MAX_SIZE_GB: i64 = 20;
 pub(super) const DELIVERY_STRATEGY: &str = "hardlink_with_copy";
 
-// Preserve the existing client-wide timeout. The schema's request_timeout_secs
-// is not currently applied to this synchronous client constructor.
+// API/metadata requests retain a bounded whole-request deadline. File transfers
+// use a separate client plus a live-config inactivity timeout (no total deadline).
 pub(super) const HTTP_CLIENT_TIMEOUT_SECS: u64 = 120;

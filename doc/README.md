@@ -11,6 +11,9 @@
 | [deployment.md](deployment.md) | 路径、Compose、Nginx、游戏入口与验收 |
 | [modpack-browse-and-import.md](modpack-browse-and-import.md) | CurseForge / Modrinth 整合包检索、服务端包判定与统一元数据模型 |
 | [jvm-management-design.md](jvm-management-design.md) | JVM 运行时管理、多版本探测、版本推荐匹配与环境抽象设计 |
+| [jvm-parameters.md](jvm-parameters.md) | JVM 参数实际管理接口、来源/锁定/内存控件、安全探测与精确 Java 主版本修复 |
+| [mod-platform-policy.md](mod-platform-policy.md) | 独立同步与诊断、精确平台事实、确认停用与必需依赖保护 |
+| [instance-deletion.md](instance-deletion.md) | 完整删除实例目录、失败保护、重试和安全边界 |
 | [modpack-install-design.md](modpack-install-design.md) | 整合包与服务端安装引擎详细设计 (Vanilla/Paper/NeoForge/Staging沙箱) |
 | [modpack-fetcher-cache-design.md](modpack-fetcher-cache-design.md) | ModpackFetcher 缓存层架构设计 (L1 TTL元数据 + L2 磁盘CAS内容寻址 + SingleFlight) |
 | [config-store-design.md](config-store-design.md) | 组件配置中心设计 (ConfigStore 强类型校验、自描述 Schema 与 Fetcher 完整配置规约) |
@@ -18,6 +21,7 @@
 | [instance-runtime-and-monitoring-design.md](instance-runtime-and-monitoring-design.md) | 实例启动、实时运行与监控架构设计规范 (分 Loader 专有启动设计、双向流式控制台、三轨日志、3秒性能采样与看门狗) |
 | [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md) | 已验证的 Bridge MVP 制品、无认证私有 UDS 协议、版本矩阵与历史验收证据 |
 | [mod-scanner-design.md](mod-scanner-design.md) | 模组扫描器（scanner-core/enrichment/events/ui）实际接口、派生缓存与审计分层、安装器平台提示契约，以及设计 vs 已实现差距 |
+| [manual-mod-acquisition.md](manual-mod-acquisition.md) | 受限模组人工介入、逐项哈希校验上传、持久化等待任务与恢复安装 |
 
 ## 状态与优先级
 
@@ -26,7 +30,7 @@
 - 本轮新增：`application/`、`api.rs`、`auth.rs` 接入真实注册/查询/启停/预飞/runs/recover、可替换 ApplicationStore 与应用实例/运行记录 SQLite、在线 session/admin 鉴权和 CSRF；main 装配与恢复。具体边界以 [第一阶段 API](stage1-api.md) 为准。
 - 当前边界：前端仍使用本地模拟数据；本阶段 running=spawn 非游戏 ready，未知进程不自动收养/kill，恢复需要管理员 confirm_stopped。其他核心存储未全部迁移 SQLite，完整 WS/备份等仍须按专题推进；隔离 Compose 固定五组合真实服验收及 115 项自动测试通过，见 [结果](../test-scripts/stage1/results.json) 和 [验收说明](../test-scripts/stage1/README.md)。NeoForge 为既有 runtime 验收，不是 fresh install；生产 Mini-Auth SSO 未验收（上游为隔离 mock），生产 Compose 未更新、本轮未部署。
 - 设计建议：单机多实例模型、阶段顺序、未落地内部接口与部署细节。各专题保留历史设计，标题下的现状说明优先用于判断实现边界。
-- 模组扫描器：`mod_scanner.rs`（派生缓存、三层变更检测、单元测试）已编译；`mod_enrichment.rs` 已写但未在 `lib.rs` 注册/未装配；扫描/刷新/图标 HTTP 路由与「事件 + 审计日志」接线尚未完成。以 [模组扫描器设计](mod-scanner-design.md) 的「设计 vs 已实现」为准。
+- 模组工作流已装配真实认证 API：安装不执行模组诊断/自动停用；信息同步与诊断各自单飞、可取消，有独立事件及日志。双平台信息按实际 hash 查询，无递归远程依赖树；批量停用需有效报告和确认清单 token，必需依赖级联及 Bridge 保护由后端复核。详细边界见 [模组策略](mod-platform-policy.md) 和 [工作流契约](mod-workflow-redesign.md)。
 - 待定：真实整合包、auth 应用注册与站点验收、游戏端口授权。Bridge 已验证的版本组合见 Bridge 契约，不能外推其他版本。
 
 发生冲突时按“用户最新确认 > 当前设计 > 原始 PDF”处理，修改需求应同步 Roadmap、相关专题和子项目说明，避免只改一处。子项目 README 不复制整份设计。

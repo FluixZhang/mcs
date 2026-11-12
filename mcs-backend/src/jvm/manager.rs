@@ -204,6 +204,9 @@ impl JvmManager {
         // 探针自检
         info!("Probing and verifying downloaded Java at {:?}", java_bin);
         let mut runtime = self.probe.probe(&java_bin).await?;
+        if runtime.major_version != major_version {
+            return Err(JvmError::ProbeFailed { path: java_bin, message: format!("Requested Java {major_version}, downloaded runtime reports Java {}", runtime.major_version) });
+        }
         runtime.source = JvmSource::Managed;
         runtime.id = format!("managed:temurin-{}-{}", major_version, arch);
         runtime.display_name = format!("Eclipse Temurin {} (Managed)", runtime.full_version);
@@ -221,21 +224,22 @@ impl JvmManager {
         loader: Option<ModLoaderType>,
         progress_tx: Option<Sender<DownloadProgress>>,
     ) -> Result<JvmResolveResult, JvmError> {
+        let requirement = self.rule_engine.resolve_requirement(mc_version, loader)?;
         match self.resolve_for_mc(mc_version, loader).await {
-            Ok(res) => Ok(res),
-            Err(JvmError::MissingRequiredVersion { required_major, .. }) => {
-                info!("Required Java {} not found locally. Initiating automated download...", required_major);
-                let installed = self.ensure_version(required_major, progress_tx).await?;
+            Ok(result) if result.matched_jvm.major_version == requirement.recommended_major => Ok(result),
+            Ok(_) | Err(JvmError::MissingRequiredVersion { .. }) => {
+                // A class-file minimum does not prove that a modpack/loader is
+                // compatible with a newer major. Automatic installs provision
+                // the declared/recommended major, never silently reuse Java 25
+                // merely because Java 21 is absent.
+                let installed = self.ensure_version(requirement.recommended_major, progress_tx).await?;
                 Ok(JvmResolveResult {
                     matched_jvm: installed,
-                    recommended_major: required_major,
-                    notices: vec![format!(
-                        "Automatically installed and provisioned Java {} LTS for Minecraft {}",
-                        required_major, mc_version
-                    )],
+                    recommended_major: requirement.recommended_major,
+                    notices: vec![format!("Provisioned exact recommended Java {} for Minecraft {}; higher majors were not substituted", requirement.recommended_major, mc_version)],
                 })
             }
-            Err(e) => Err(e),
+            Err(error) => Err(error),
         }
     }
 }

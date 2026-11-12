@@ -171,6 +171,35 @@ impl CurseForgeArtifactFetcher {
         })
     }
 
+    pub async fn batch_get_projects(
+        client: &reqwest::Client,
+        base_url: &str,
+        api_key: &str,
+        project_ids: &[u64],
+    ) -> Result<Vec<crate::fetcher::types::CurseForgeProjectMeta>, FetcherError> {
+        let mut projects = Vec::new();
+        for ids in project_ids.chunks(50) {
+            let url = format!("{}/mods", base_url.trim_end_matches('/'));
+            let response = client.post(&url).header("x-api-key", api_key)
+                .json(&serde_json::json!({"modIds": ids})).send().await
+                .map_err(|e| FetcherError::HttpError { url: url.clone(), message: e.to_string() })?;
+            if !response.status().is_success() {
+                return Err(FetcherError::HttpStatusError { url, status: response.status().as_u16(), body: response.text().await.unwrap_or_default() });
+            }
+            let body: serde_json::Value = response.json().await?;
+            if let Some(data) = body.get("data").and_then(|v| v.as_array()) {
+                for item in data {
+                    let Some(id) = item.get("id").and_then(|v| v.as_u64()).filter(|id| ids.contains(id)) else { continue };
+                    let Some(slug) = item.get("slug").and_then(|v| v.as_str()).filter(|slug| official_mod_download_url(slug, 1).is_some()) else { continue };
+                    projects.push(crate::fetcher::types::CurseForgeProjectMeta {
+                        id, slug: slug.to_owned(), name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(projects)
+    }
+
     /// 获取特定 Mod/整合包的项目详情
     pub async fn get_mod(
         client: &reqwest::Client,
@@ -375,6 +404,17 @@ impl CurseForgeArtifactFetcher {
     }
 }
 
+/// Official browser download URL. Numeric project IDs are not slugs.
+pub fn official_mod_download_url(slug: &str, file_id: u64) -> Option<String> {
+    if slug.is_empty() || slug.len() > 200 || file_id == 0
+        || !slug.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || !slug.bytes().any(|c| c.is_ascii_lowercase())
+    {
+        return None;
+    }
+    Some(format!("https://www.curseforge.com/minecraft/mc-mods/{slug}/download/{file_id}"))
+}
+
 /// CurseForge releaseType 映射为统一发布渠道字符串（1=release, 2=beta, 3=alpha）
 pub fn release_channel_str(release_type: u32) -> &'static str {
     match release_type {
@@ -553,6 +593,39 @@ fn normalize_game_versions(raw: &[String]) -> (Vec<String>, Vec<ModLoaderType>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_download_uses_official_slug_and_exact_file_id() {
+        assert_eq!(official_mod_download_url("entityculling", 9100266).as_deref(),
+            Some("https://www.curseforge.com/minecraft/mc-mods/entityculling/download/9100266"));
+        for slug in ["", "448233", "../entityculling", "entityculling?x=1", "https://evil.example", "entity/culling"] {
+            assert!(official_mod_download_url(slug, 9100266).is_none(), "{slug}");
+        }
+        assert!(official_mod_download_url("entityculling", 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_projects_resolves_api_names_and_slugs_without_guessing() {
+        let app = axum::Router::new().route("/mods", axum::routing::post(
+            |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                assert_eq!(body["modIds"], serde_json::json!([42, 43]));
+                axum::Json(serde_json::json!({"data": [
+                    {"id":42,"slug":"entityculling","name":"Entity Culling"},
+                    {"id":43,"slug":"../escape","name":"Invalid"},
+                    {"id":999,"slug":"unrequested","name":"Unrequested"}
+                ]}))
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let result = CurseForgeArtifactFetcher::batch_get_projects(&reqwest::Client::new(), &url, "fixture", &[42,43]).await.unwrap();
+        server.abort();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, 42);
+        assert_eq!(result[0].slug, "entityculling");
+        assert_eq!(result[0].name, "Entity Culling");
+    }
 
     fn client_file_json() -> serde_json::Value {
         serde_json::json!({

@@ -40,7 +40,8 @@
 //! | `asset_max_bytes` | 512 KiB | hard cap for a single icon |
 //! | `request_timeout` | 30 s | per request |
 //! | `max_retries` | 2 | retries on 429/503/timeout |
-//! | `concurrency` | 4 | bounded detail/icon fan-out |
+//! | `concurrency` | 4 | files/details/icons bounded (2–8 for sync) |
+//! | `http_concurrency` | None | legacy: 2 × files; shared store default: 8 (1–16) |
 //! | `max_redirects` | 3 | manual, re-validated redirects only |
 //!
 //! # Security
@@ -97,6 +98,7 @@ use tokio::sync::Mutex;
 // Constants and public defaults
 // ---------------------------------------------------------------------------
 
+pub(crate) mod settings;
 /// Modrinth v2 API base.
 pub const DEFAULT_MODRINTH_BASE_URL: &str = "https://api.modrinth.com/v2";
 /// CurseForge v1 API base.
@@ -131,7 +133,7 @@ pub const MOD_METADATA_DIR: &str = "mod-metadata";
 pub const MOD_ASSETS_DIR: &str = "mod-assets";
 
 const CACHE_FILE: &str = "enrichment-cache.json";
-const CACHE_SCHEMA: u32 = 1;
+const CACHE_SCHEMA: u32 = 5;
 
 /// Accepted image extensions and their MIME types, in a fixed order so asset
 /// path lookup is deterministic.
@@ -148,6 +150,7 @@ const ASSET_EXTS: &[(&str, &str)] = &[
 pub const DEFAULT_ASSET_HOSTS: &[&str] = &[
     "cdn.modrinth.com",
     "cdn-raw.modrinth.com",
+    "mediafilez.forgecdn.net",
     "media.forgecdn.net",
     "edge.forgecdn.net",
 ];
@@ -376,6 +379,18 @@ impl IconState {
 pub struct ProviderMatch {
     pub provider: Provider,
     pub project_id: String,
+    /// File/version facts are authoritative only after digest AND size recheck.
+    /// Old cache rows without this field remain representable but unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_file: Option<crate::mod_platform::ExactFileMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_graph: Option<crate::platform_dependencies::Graph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -659,6 +674,8 @@ pub struct EnrichmentConfig {
     pub request_timeout: Duration,
     pub max_retries: u32,
     pub concurrency: usize,
+    /// Shared HTTP cap; None preserves the legacy twice-file-concurrency default.
+    pub http_concurrency: Option<usize>,
     pub max_redirects: usize,
     pub max_batch: usize,
     /// Hard size cap for a fetched full description (bytes).
@@ -687,6 +704,7 @@ impl EnrichmentConfig {
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             max_retries: DEFAULT_MAX_RETRIES,
             concurrency: DEFAULT_CONCURRENCY,
+            http_concurrency: None,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_batch: DEFAULT_MAX_BATCH,
             description_max_bytes: DEFAULT_DESCRIPTION_MAX_BYTES,
@@ -696,7 +714,7 @@ impl EnrichmentConfig {
 
     /// Apply the environment overrides documented in the scanner design:
     /// `MCS_MODS_ENRICH`, `MCS_MODS_ENRICH_TTL_DAYS`, `MCS_MODS_ASSET_MAX_KB`
-    /// and `MCS_MODS_ASSET_CACHE_DAYS`. Invalid values are ignored (defaults
+    /// `MCS_MODS_ENRICH_CONCURRENCY` (2–8), and `MCS_MODS_ASSET_CACHE_DAYS`. Invalid values are ignored (defaults
     /// stand) rather than failing startup.
     pub fn from_env(data_root: impl Into<PathBuf>) -> Self {
         let mut config = Self::new(data_root);
@@ -714,6 +732,9 @@ impl EnrichmentConfig {
         }
         if let Some(value) = env_u64("MCS_MODS_DESCRIPTION_MAX_KB") {
             config.description_max_bytes = value.saturating_mul(1024);
+        }
+        if let Some(value) = env_u64("MCS_MODS_ENRICH_CONCURRENCY") {
+            config.concurrency = value.clamp(2, settings::MAX_FILE_CONCURRENCY as u64) as usize;
         }
         // Share the scanner core's asset root so both writers use one
         // content-addressed directory (idempotent for identical sha256).
@@ -1262,9 +1283,13 @@ pub struct EnrichmentService {
     transport: Arc<dyn HttpTransport>,
     dns: Arc<dyn DnsResolver>,
     keys: Arc<dyn ApiKeyProvider>,
-    // Different instances share this cache. Serialize read/modify/write cycles,
-    // including attempts that happen in the same millisecond.
-    enrichment_lock: Mutex<()>,
+    // Serialize only overlapping content keys, not unrelated files. Weak entries
+    // keep the registry bounded; the registry lock is never held during IO.
+    enrichment_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    api_cooldowns: Mutex<HashMap<String, tokio::time::Instant>>,
+    // Shared across batches, scanner instances, provider details and icons:
+    // file fan-out must not multiply into unbounded transport fan-out.
+    request_slots: tokio::sync::Semaphore,
 }
 
 impl EnrichmentService {
@@ -1273,13 +1298,18 @@ impl EnrichmentService {
     pub fn new(config: EnrichmentConfig) -> Result<Self, EnrichmentError> {
         let cache = CacheStore::open(config.cache_dir.join(CACHE_FILE))?;
         let transport = Arc::new(ReqwestTransport::new(config.request_timeout)?);
+        let request_slots = tokio::sync::Semaphore::new(config.http_concurrency
+            .unwrap_or(2 * config.concurrency.clamp(2, settings::MAX_FILE_CONCURRENCY))
+            .clamp(1, settings::MAX_HTTP_CONCURRENCY));
         Ok(Self {
             config,
             cache,
             transport,
             dns: Arc::new(SystemDnsResolver),
             keys: Arc::new(EnvApiKeyProvider),
-            enrichment_lock: Mutex::new(()),
+            enrichment_locks: Mutex::new(HashMap::new()),
+            api_cooldowns: Mutex::new(HashMap::new()),
+            request_slots,
         })
     }
 
@@ -1338,6 +1368,16 @@ impl EnrichmentService {
         Ok((enrichment, icon))
     }
 
+    /// Download image bytes with the same CDN/DNS/redirect/size policy as mod
+    /// icons, without exposing the source URL or writing a shared asset cache.
+    pub async fn download_icon_bytes(&self, url: &str) -> Result<AssetBytes, EnrichmentError> {
+        let policy = AssetPolicy { allowed_hosts: self.config.allowed_asset_hosts.clone(), max_redirects: self.config.max_redirects, max_bytes: self.config.asset_max_bytes };
+        let response = self.fetch_bounded(url, &[("user-agent".into(), self.config.user_agent.clone())], &policy).await?;
+        if !(200..300).contains(&response.status) { return Err(EnrichmentError::Asset("icon unavailable".into())) }
+        let mime = sniff_image_mime(&response.body).ok_or(EnrichmentError::UnsupportedImage)?;
+        Ok(AssetBytes { key: lower_hex(&sha2::Sha256::digest(&response.body)), bytes: response.body, mime: mime.into() })
+    }
+
     async fn resolve_icon_bytes(
         &self,
         enrichment: &Enrichment,
@@ -1373,7 +1413,22 @@ impl EnrichmentService {
         inputs: &[EnrichInput],
         options: EnrichOptions,
     ) -> Result<Vec<Enrichment>, EnrichmentError> {
-        let _guard = self.enrichment_lock.lock().await;
+        // Sorted acquisition also makes overlapping multi-file batches safe.
+        let mut keys: Vec<_> = inputs.iter().filter_map(|i| Self::key_for(&i.hashes)).collect();
+        keys.sort();
+        keys.dedup();
+        let locks: Vec<_> = {
+            let mut registry = self.enrichment_locks.lock().await;
+            registry.retain(|_, lock| lock.strong_count() > 0);
+            keys.into_iter().map(|key| {
+                let lock = registry.get(&key).and_then(std::sync::Weak::upgrade)
+                    .unwrap_or_else(|| Arc::new(Mutex::new(())));
+                registry.insert(key, Arc::downgrade(&lock));
+                lock
+            }).collect()
+        };
+        let mut _guards = Vec::with_capacity(locks.len());
+        for lock in &locks { _guards.push(lock.lock().await); }
         let now = now_ms();
         let mut cache_changed = false;
         let mut results: Vec<Enrichment> = vec![Enrichment::default(); inputs.len()];
@@ -1446,9 +1501,12 @@ impl EnrichmentService {
             }
         }
 
-        let modrinth = self.modrinth_lookup(&sha512_group, &sha1_group, &inputs).await;
-        let curseforge = self.curseforge_lookup(&murmur_group, &inputs).await;
-
+        // Both exact-file providers are independent. Never wait for one before
+        // starting the other, and never follow dependency URLs from either result.
+        let (modrinth, curseforge) = tokio::join!(
+            self.modrinth_lookup(&sha512_group, &sha1_group, &inputs),
+            self.curseforge_lookup(&murmur_group, &inputs),
+        );
         let mut icon_jobs = Vec::with_capacity(pending.len());
         for &idx in &pending {
             let input = &inputs[idx];
@@ -1480,7 +1538,8 @@ impl EnrichmentService {
                 entry.data_expires_ms = now.saturating_add(self.config.cache_ttl_ms());
                 entry.notfound_until_ms = 0;
                 entry.error_until_ms = 0;
-                entry.last_error = None;
+                entry.last_error = [mr.error.clone().map(|e| format!("Modrinth: {e}")), cf.error.clone().map(|e| format!("CurseForge: {e}"))]
+                    .into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
                 status = EnrichStatus::Resolved;
             } else if any_not_found && !any_failed {
                 // Authoritative "no match": reset to a short negative cache.
@@ -1507,7 +1566,7 @@ impl EnrichmentService {
         }
 
         let force = options.force;
-        let resolved_icons = futures_util::stream::iter(icon_jobs.into_iter().map(
+        let mut resolved_icons = futures_util::stream::iter(icon_jobs.into_iter().map(
             |(idx, key, mut entry, mut enrichment, previous)| async move {
                 self.ensure_icons(&mut enrichment, force, previous.as_ref()).await;
                 entry.modrinth = enrichment.modrinth.clone();
@@ -1516,16 +1575,14 @@ impl EnrichmentService {
                 (idx, key, entry, enrichment)
             },
         ))
-        .buffer_unordered(self.config.concurrency.max(16))
-        .collect::<Vec<_>>()
-        .await;
+        .buffer_unordered(self.config.concurrency.clamp(1, settings::MAX_FILE_CONCURRENCY));
 
-        for (idx, key, entry, enrichment) in resolved_icons {
+        while let Some((idx, key, entry, enrichment)) = resolved_icons.next().await {
             self.cache.put_if_newer(key, entry).await;
+            self.cache.save().await?;
             results[idx] = enrichment;
         }
 
-        self.cache.save().await?;
         Ok(results)
     }
 
@@ -1538,6 +1595,8 @@ impl EnrichmentService {
         let Some(entry) = entry else {
             return Decision::Fetch;
         };
+        let incomplete_graph = [entry.modrinth.as_ref(), entry.curseforge.as_ref()].into_iter().flatten().any(|m| m.dependency_graph.as_ref().is_some_and(|g| !g.complete));
+        if incomplete_graph && now.saturating_sub(entry.last_attempt_ms) >= self.config.error_backoff_ms().max(120_000) && now >= entry.error_until_ms { return Decision::Fetch }
         if entry.has_data() && now < entry.data_expires_ms {
             return Decision::Serve;
         }
@@ -1644,9 +1703,10 @@ impl EnrichmentService {
             }
 
             let projects = self.modrinth_projects(&wanted_projects).await;
-            for (idx, _hash, project_id, version) in wanted_projects {
+            for (idx, hash, project_id, version) in wanted_projects {
                 let detail = projects.get(&project_id).cloned();
-                let matched = build_modrinth_match(&project_id, &version, detail.as_ref(), inputs[idx].platform_hint.as_ref());
+                let mut matched = build_modrinth_match(&project_id, &version, detail.as_ref(), inputs[idx].platform_hint.as_ref());
+                matched.exact_file = crate::mod_platform::modrinth_file_facts(&version, algorithm, &hash);
                 out.insert(idx, LookupResult { matched: Some(matched), not_found: false, failed: false, error: None });
             }
         }
@@ -1758,7 +1818,7 @@ impl EnrichmentService {
                 Ok::<(String, Value), EnrichmentError>((project_id, value))
             }
         }))
-        .buffer_unordered(self.config.concurrency.max(1))
+        .buffer_unordered(self.config.concurrency.clamp(1, settings::MAX_FILE_CONCURRENCY))
         .collect::<Vec<_>>()
         .await;
 
@@ -1902,6 +1962,8 @@ impl EnrichmentService {
                 wanted_mods.push((*idx, mod_id, file.clone()));
             }
 
+            // Keep project details for both platforms; Modrinth preference is a
+            // presentation decision, not a reason to omit CurseForge information.
             let mod_details = self.curseforge_mods(&wanted_mods, &api_key).await;
             for (idx, mod_id, file) in wanted_mods {
                 let detail = mod_details.get(&mod_id).cloned();
@@ -1971,7 +2033,7 @@ impl EnrichmentService {
                 Ok::<(u64, Value), EnrichmentError>((mod_id, value.get("data").cloned().unwrap_or(Value::Null)))
             }
         }))
-        .buffer_unordered(self.config.concurrency.max(1))
+        .buffer_unordered(self.config.concurrency.clamp(1, settings::MAX_FILE_CONCURRENCY))
         .collect::<Vec<_>>()
         .await;
 
@@ -1995,7 +2057,7 @@ impl EnrichmentService {
         body: &Value,
     ) -> Result<HttpResponse, EnrichmentError> {
         let headers = self.api_headers(extra_headers);
-        self.request_with_retry(|| {
+        self.request_with_retry(url, || {
             let headers = headers.clone();
             let body = body.clone();
             async move { self.transport.post_json(url, &headers, &body).await }
@@ -2010,7 +2072,7 @@ impl EnrichmentService {
         max_bytes: u64,
     ) -> Result<HttpResponse, EnrichmentError> {
         let headers = self.api_headers(extra_headers);
-        self.request_with_retry(|| {
+        self.request_with_retry(url, || {
             let headers = headers.clone();
             async move { self.transport.get(url, &headers, max_bytes).await }
         })
@@ -2024,22 +2086,44 @@ impl EnrichmentService {
     }
 
     /// Execute a request, retrying 429/503/timeout with `Retry-After` support.
-    async fn request_with_retry<F, Fut>(&self, mut call: F) -> Result<HttpResponse, EnrichmentError>
+    async fn request_with_retry<F, Fut>(&self, url: &str, mut call: F) -> Result<HttpResponse, EnrichmentError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<HttpResponse, TransportError>>,
     {
+        let origin = reqwest::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
         let mut attempt = 0u32;
         loop {
+            // A rate-limited peer delays new attempts for this API origin too.
+            // Never retain the cooldown mutex over sleep or transport IO.
+            loop {
+                let until = self.api_cooldowns.lock().await.get(&origin).copied();
+                match until {
+                    Some(until) if until > tokio::time::Instant::now() => tokio::time::sleep_until(until).await,
+                    _ => break,
+                }
+            }
+            let permit = self.request_slots.acquire().await.expect("request semaphore is open");
+            // A queued request may have waited behind a peer that just got 429.
+            if self.api_cooldowns.lock().await.get(&origin).is_some_and(|until| *until > tokio::time::Instant::now()) {
+                drop(permit);
+                continue;
+            }
             let response = tokio::time::timeout(self.config.request_timeout, call())
                 .await.unwrap_or(Err(TransportError::Timeout));
+            drop(permit); // Backoff must not occupy a transport slot.
             match response {
                 Ok(response) if response.status == 429 || response.status == 503 => {
+                    let wait = retry_after_ms(&response).unwrap_or_else(|| backoff_ms(attempt));
+                    let until = tokio::time::Instant::now() + Duration::from_millis(wait.min(60_000));
+                    {
+                        let mut cooldowns = self.api_cooldowns.lock().await;
+                        let deadline = cooldowns.entry(origin.clone()).or_insert(until);
+                        *deadline = (*deadline).max(until);
+                    }
                     if attempt >= self.config.max_retries {
                         return Ok(response);
                     }
-                    let wait = retry_after_ms(&response).unwrap_or_else(|| backoff_ms(attempt));
-                    tokio::time::sleep(Duration::from_millis(wait.min(60_000))).await;
                     attempt += 1;
                 }
                 Ok(response) => return Ok(response),
@@ -2245,11 +2329,12 @@ impl EnrichmentService {
                 )));
             }
 
-            let response = self
-                .transport
-                .get(current.as_str(), headers, policy.max_bytes)
-                .await
+            let permit = self.request_slots.acquire().await.expect("request semaphore is open");
+            let response = tokio::time::timeout(self.config.request_timeout,
+                self.transport.get(current.as_str(), headers, policy.max_bytes))
+                .await.unwrap_or(Err(TransportError::Timeout))
                 .map_err(|error| EnrichmentError::Transport(error.to_string()))?;
+            drop(permit);
 
             // Only real redirects are followed; `304 Not Modified` must reach
             // the caller so conditional revalidation works.
@@ -2513,6 +2598,7 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
         .or_else(|| matched.map(|m| m.provider.as_str().to_string()));
     crate::mod_scanner::Enrichment {
         platforms,
+        file_metadata: [enrichment.modrinth.clone(), enrichment.curseforge.clone()].into_iter().flatten().collect(),
         preferred_provider,
         provider: matched.map(|m| m.provider.as_str().to_string()),
         provider_mod_id: matched.map(|m| m.project_id.clone()),
@@ -2533,6 +2619,7 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
 
 #[async_trait]
 impl crate::mod_scanner::ModEnrichment for EnrichmentService {
+    fn file_concurrency(&self) -> usize { self.config.concurrency.clamp(2, settings::MAX_FILE_CONCURRENCY) }
     async fn enrich_file(
         &self,
         input: crate::mod_scanner::EnrichmentInput,
@@ -2715,11 +2802,8 @@ fn build_enrichment(
     } else {
         entry.last_status
     };
-    let fetch_error = if entry.last_status == EnrichStatus::Error {
-        entry.last_error.clone()
-    } else {
-        None
-    };
+    // A match from one provider must not hide the other provider's failure.
+    let fetch_error = entry.last_error.clone();
     Enrichment {
         key,
         file,
@@ -2736,20 +2820,12 @@ fn build_enrichment(
     }
 }
 
-/// Choose the preferred provider: a recorded platform hint wins (when that
-/// provider matched), otherwise default to whichever matched (Modrinth first).
+/// Prefer Modrinth metadata; download provenance is retained separately.
 fn choose_preferred(
-    hint: Option<&PlatformHint>,
+    _hint: Option<&PlatformHint>,
     modrinth: Option<&ProviderMatch>,
     curseforge: Option<&ProviderMatch>,
 ) -> Option<Provider> {
-    if let Some(hint) = hint {
-        match hint.provider {
-            Provider::Modrinth if modrinth.is_some() => return Some(Provider::Modrinth),
-            Provider::CurseForge if curseforge.is_some() => return Some(Provider::CurseForge),
-            _ => {}
-        }
-    }
     if modrinth.is_some() {
         Some(Provider::Modrinth)
     } else if curseforge.is_some() {
@@ -2788,6 +2864,11 @@ fn build_modrinth_match(
     ProviderMatch {
         provider: Provider::Modrinth,
         project_id: project_id.to_string(),
+        exact_file: None, // Bound to the requested content hash by the batch caller.
+        dependency_graph: None,
+        environment: version.get("environment").and_then(Value::as_str).map(str::to_string),
+        client_side: detail.and_then(|d| d.get("client_side")).and_then(Value::as_str).map(str::to_string),
+        server_side: detail.and_then(|d| d.get("server_side")).and_then(Value::as_str).map(str::to_string),
         project_url,
         version_id,
         version_name,
@@ -2848,6 +2929,9 @@ fn build_curseforge_match(
     ProviderMatch {
         provider: Provider::CurseForge,
         project_id: mod_id.to_string(),
+        exact_file: Some(crate::mod_platform::curseforge_file_facts(file)),
+        dependency_graph: None,
+        environment: None, client_side: None, server_side: None,
         project_url,
         version_id: None,
         version_name: file.get("displayName").and_then(|v| v.as_str()).map(str::to_string),
@@ -3237,6 +3321,205 @@ mod tests {
     }
 
     // -- tests ---------------------------------------------------------------
+    #[tokio::test]
+    async fn metadata_sync_keeps_direct_dependencies_without_fetching_remote_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        let input = input(b"local mod");
+        let sha512 = input.hashes.sha512.as_ref().unwrap();
+        let sha1 = input.hashes.sha1.as_ref().unwrap();
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({sha512: {
+            "id":"root-version", "project_id":"root-project", "environment":"client_and_server",
+            "dependencies":[{"version_id":"never-fetch-this-dependency", "dependency_type":"required"}],
+            "files":[{"hashes":{"sha1":sha1,"sha512":sha512},"size":9}]
+        }})));
+        transport.rule(HttpMethod::Get, "/project/root-project", json_response(200, json!({"id":"root-project","title":"Root"})));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", json_response(200, json!({"data":{"exactMatches":[]}})));
+        let svc = service(config(tmp.path()), transport.clone());
+        let result = svc.enrich_batch(&[input], EnrichOptions::default()).await.unwrap();
+        let matched = result[0].modrinth.as_ref().unwrap();
+        assert_eq!(matched.exact_file.as_ref().unwrap().dependencies.as_ref().unwrap()[0].version_id.as_deref(), Some("never-fetch-this-dependency"));
+        assert!(matched.dependency_graph.is_none());
+        assert!(!transport.calls.lock().unwrap().iter().any(|call| call.url.contains("never-fetch-this-dependency")));
+    }
+
+    #[tokio::test]
+    async fn metadata_providers_start_concurrently() {
+        struct ConcurrentTransport(tokio::sync::Barrier);
+        #[async_trait]
+        impl HttpTransport for ConcurrentTransport {
+            async fn post_json(&self, url: &str, _headers: &[(String, String)], _body: &Value) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/version_files") || url.ends_with("/fingerprints/432") {
+                    self.0.wait().await;
+                }
+                Ok(json_response(200, if url.ends_with("/version_files") { json!({}) } else { json!({"data":{"exactMatches":[]}}) }))
+            }
+            async fn get(&self, _url: &str, _headers: &[(String, String)], _max_bytes: u64) -> Result<HttpResponse, TransportError> {
+                Ok(status_response(404))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = EnrichmentService::new(config(tmp.path())).unwrap()
+            .with_transport(Arc::new(ConcurrentTransport(tokio::sync::Barrier::new(2))))
+            .with_dns(public_dns())
+            .with_api_keys(Arc::new(StaticApiKey(Some("test-key".into()))));
+        let result = tokio::time::timeout(Duration::from_secs(2), svc.enrich_batch(&[input(b"mod")], EnrichOptions::default())).await;
+        assert!(result.is_ok(), "both providers must start before either completes");
+        assert_eq!(result.unwrap().unwrap()[0].status, EnrichStatus::NotFound);
+    }
+    #[tokio::test]
+    async fn independent_files_overlap_and_transport_fanout_is_globally_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct GatedTransport {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            calls: AtomicUsize,
+            gate: tokio::sync::Semaphore,
+            started: tokio::sync::Notify,
+        }
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
+        impl GatedTransport {
+            async fn request(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _active = Active(&self.active);
+                self.peak.fetch_max(active, Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.gate.acquire().await.unwrap().forget();
+                Ok(json_response(200, if url.ends_with("/version_files") { json!({}) } else { json!({"data":{"exactMatches":[]}}) }))
+            }
+        }
+        #[async_trait]
+        impl HttpTransport for GatedTransport {
+            async fn post_json(&self, url: &str, _: &[(String, String)], _: &Value) -> Result<HttpResponse, TransportError> {
+                self.request(url).await
+            }
+            async fn get(&self, url: &str, _: &[(String, String)], _: u64) -> Result<HttpResponse, TransportError> {
+                self.request(url).await
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(GatedTransport { active: AtomicUsize::new(0), peak: AtomicUsize::new(0), calls: AtomicUsize::new(0), gate: tokio::sync::Semaphore::new(0), started: tokio::sync::Notify::new() });
+        let svc = Arc::new(EnrichmentService::new(config(tmp.path())).unwrap()
+            .with_transport(transport.clone()).with_dns(public_dns())
+            .with_api_keys(Arc::new(StaticApiKey(Some("test-key".into())))));
+        let started = std::time::Instant::now();
+        let requests: Vec<_> = (0..4).map(|i| input(format!("mod-{i}").as_bytes())).collect();
+        let task = {
+            let svc = svc.clone(); let requests = requests.clone();
+            tokio::spawn(async move {
+                futures_util::future::join_all(requests.into_iter().map(|input| {
+                    let svc = svc.clone(); async move { svc.enrich_one(input, EnrichOptions::default()).await }
+                })).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while transport.calls.load(Ordering::SeqCst) < 8 { transport.started.notified().await; }
+        }).await.expect("all four files and both providers must overlap before any response");
+        assert_eq!(transport.active.load(Ordering::SeqCst), 8);
+        println!("four files / two providers: 8 blocked requests overlap after {:?}", started.elapsed());
+        transport.gate.add_permits(8);
+        assert!(task.await.unwrap().iter().all(|r| r.as_ref().unwrap().status == EnrichStatus::NotFound));
+        for input in requests { assert!(svc.enrich_one(input, EnrichOptions::default()).await.unwrap().from_cache); }
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 8, "cache hits never repeat queries");
+
+        // Mix metadata and icon transports across many callers. The service-
+        // wide bound applies even when multiple batches are in flight.
+        let mut tasks = Vec::new();
+        for i in 0..24 {
+            let svc = svc.clone();
+            tasks.push(tokio::spawn(async move {
+                if i % 2 == 0 {
+                    svc.api_get("https://api.modrinth.com/v2/project/test", &[], 1024).await
+                } else {
+                    let policy = AssetPolicy { allowed_hosts: DEFAULT_ASSET_HOSTS.iter().map(|h| h.to_string()).collect(), max_redirects: 0, max_bytes: 1024 };
+                    svc.fetch_bounded("https://cdn.modrinth.com/icon.png", &[], &policy).await
+                }
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while transport.active.load(Ordering::SeqCst) < 8 { transport.started.notified().await; }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 16, "only eight more transports may start");
+        assert_eq!(transport.peak.load(Ordering::SeqCst), 8);
+        for task in &tasks { task.abort(); }
+        for task in tasks { assert!(task.await.unwrap_err().is_cancelled()); }
+        assert_eq!(transport.active.load(Ordering::SeqCst), 0, "cancellation drops every active IO future");
+        assert_eq!(svc.request_slots.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn overlapping_same_content_reuses_the_first_completed_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SlowTransport(AtomicUsize);
+        #[async_trait]
+        impl HttpTransport for SlowTransport {
+            async fn post_json(&self, url: &str, _: &[(String, String)], _: &Value) -> Result<HttpResponse, TransportError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(json_response(200, if url.ends_with("/version_files") { json!({}) } else { json!({"data":{"exactMatches":[]}}) }))
+            }
+            async fn get(&self, _: &str, _: &[(String, String)], _: u64) -> Result<HttpResponse, TransportError> { Ok(status_response(404)) }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SlowTransport(AtomicUsize::new(0)));
+        let svc = EnrichmentService::new(config(tmp.path())).unwrap().with_transport(transport.clone())
+            .with_api_keys(Arc::new(StaticApiKey(Some("test-key".into()))));
+        let (a, b) = tokio::join!(svc.enrich_one(input(b"same"), EnrichOptions::default()), svc.enrich_one(input(b"same"), EnrichOptions::default()));
+        assert_ne!(a.unwrap().from_cache, b.unwrap().from_cache);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 2, "one request per provider despite concurrent callers");
+        assert!(svc.enrichment_locks.lock().await.values().all(|lock| lock.strong_count() == 0));
+    }
+
+    #[test]
+    fn enrichment_configuration_cannot_escape_file_or_transport_caps() {
+        use crate::mod_scanner::ModEnrichment;
+        let tmp = tempfile::tempdir().unwrap();
+        for (value, expected) in [(0, 2), (4, 4), (usize::MAX, 8)] {
+            let mut cfg = config(tmp.path()); cfg.concurrency = value;
+            let svc = EnrichmentService::new(cfg).unwrap();
+            assert_eq!(svc.file_concurrency(), expected);
+            assert_eq!(svc.request_slots.available_permits(), 2 * expected);
+        }
+        for (value, expected) in [(0, 1), (5, 5), (usize::MAX, 16)] {
+            let mut cfg = config(tmp.path());
+            cfg.http_concurrency = Some(value);
+            let svc = EnrichmentService::new(cfg).unwrap();
+            assert_eq!(svc.request_slots.available_permits(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_cooldown_is_shared_and_cancellable_without_blocking_other_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", HttpResponse { status: 429, headers: vec![("retry-after".into(), "1".into())], body: Vec::new() });
+        let svc = service(config(tmp.path()), transport.clone());
+        assert_eq!(svc.api_post("https://api.modrinth.com/v2/version_files", &[], &json!({})).await.unwrap().status, 429);
+        let waiting = svc.api_get("https://api.modrinth.com/v2/project/test", &[], 1024);
+        assert!(tokio::time::timeout(Duration::from_millis(30), waiting).await.is_err());
+        assert_eq!(transport.call_count(), 1, "peer obeys Retry-After before sending");
+        svc.api_get("https://api.curseforge.com/v1/mods/42", &[], 1024).await.unwrap();
+        assert_eq!(transport.call_count(), 2, "the other provider is independent");
+        assert_eq!(svc.request_slots.available_permits(), 8, "cancelled backoff holds no transport permit");
+    }
+
+    #[test]
+    fn modrinth_exact_version_side_is_retained_even_when_jar_says_both() {
+        let version = json!({"id":"Y2YtN7G7", "environment":"client_only", "files":[]});
+        let project = json!({"id":"KPsw5jDu", "client_side":"required", "server_side":"unsupported"});
+        let matched = build_modrinth_match("KPsw5jDu", &version, Some(&project), None);
+        assert_eq!(matched.environment.as_deref(), Some("client_only"));
+        assert_eq!(matched.server_side.as_deref(), Some("unsupported"));
+        let saved = serde_json::to_vec(&matched).unwrap();
+        let restored: ProviderMatch = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored, matched);
+    }
+
 
     #[test]
     fn image_magic_validation_accepts_only_supported_formats() {
@@ -3379,7 +3662,8 @@ mod tests {
         assert_eq!(first.status, EnrichStatus::Resolved);
         assert!(!first.from_cache);
         assert_eq!(first.modrinth.as_ref().unwrap().title.as_deref(), Some("My Mod"));
-        assert_eq!(first.curseforge.as_ref().unwrap().title.as_deref(), Some("CF Mod"));
+        assert!(first.curseforge.as_ref().unwrap().title.is_some(), "both providers must retain their project details");
+        assert!(transport.calls.lock().unwrap().iter().any(|call| call.url.ends_with("/mods/42")));
         assert_eq!(first.preferred, Some(Provider::Modrinth));
         assert!(first.modrinth.as_ref().unwrap().icon.as_ref().unwrap().asset_key.is_some());
 
@@ -3515,16 +3799,17 @@ mod tests {
         transport.rule(HttpMethod::Post, "/fingerprints/432", curseforge_fp_response(fp, 42, 99, &sha1));
         transport.rule(HttpMethod::Get, "/mods/42", curseforge_mod_response(42, "https://media.forgecdn.net/avatars/42.png"));
         transport.rule(HttpMethod::Get, "media.forgecdn.net", image_response("image/png", &png()));
+        transport.rule(HttpMethod::Get, "cdn.modrinth.com", image_response("image/png", &png()));
 
         let svc = service(config(tmp.path()), transport.clone());
         let result = svc.enrich_one(input.clone(), EnrichOptions::default()).await.unwrap();
-        assert_eq!(result.preferred, Some(Provider::CurseForge));
+        assert_eq!(result.preferred, Some(Provider::Modrinth));
         // Both matches are preserved.
         assert!(result.modrinth.is_some());
         assert!(result.curseforge.is_some());
 
         let resolution = resolve_icon(&result, None);
-        assert_eq!(resolution.source, IconSource::Provider(Provider::CurseForge));
+        assert_eq!(resolution.source, IconSource::Provider(Provider::Modrinth));
     }
 
     #[tokio::test]
@@ -3633,6 +3918,11 @@ mod tests {
         assert_eq!(output.enrichment.title.as_deref(), Some("My Mod"));
         assert_eq!(output.enrichment.downloads, Some(1234));
         assert!(output.enrichment.icon_asset_key.is_none(), "core owns the asset key");
+        let physical = output.enrichment.file_metadata.iter().find(|m| m.provider == Provider::Modrinth).unwrap();
+        assert!(physical.exact_file.is_some(), "scanner must retain exact-file facts, not just the preferred title");
+        assert!(physical.exact_file.as_ref().unwrap().dependencies.is_none(), "missing is not an empty dependency list");
+        let persisted: crate::mod_scanner::Enrichment = serde_json::from_slice(&serde_json::to_vec(&output.enrichment).unwrap()).unwrap();
+        assert_eq!(persisted.file_metadata, output.enrichment.file_metadata);
 
         let icon = output.icon.expect("validated icon bytes are returned to the core");
         assert_eq!(icon.mime, "image/png");
@@ -3672,7 +3962,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scanner_adapter_honours_platform_hint_preference() {
+    async fn scanner_adapter_prefers_modrinth_without_losing_download_provenance() {
         let tmp = tempfile::tempdir().unwrap();
         let bytes = b"hinted-adapter-jar";
         let hashes = FileHashes::from_bytes(bytes);
@@ -3687,6 +3977,7 @@ mod tests {
         transport.rule(HttpMethod::Post, "/fingerprints/432", curseforge_fp_response(fp, 42, 99, &sha1));
         transport.rule(HttpMethod::Get, "/mods/42", curseforge_mod_response(42, "https://media.forgecdn.net/avatars/42.png"));
         transport.rule(HttpMethod::Get, "media.forgecdn.net", image_response("image/png", &png()));
+        transport.rule(HttpMethod::Get, "cdn.modrinth.com", image_response("image/png", &png()));
 
         let svc = service(config(tmp.path()), transport.clone());
         let input = crate::mod_scanner::EnrichmentInput {
@@ -3708,11 +3999,11 @@ mod tests {
         };
         let output =
             crate::mod_scanner::ModEnrichment::enrich_file(&svc, input).await.unwrap();
-        assert_eq!(output.enrichment.provider.as_deref(), Some("curseforge"), "hint wins preference while matching stays hash-based");
-        assert_eq!(output.enrichment.provider_mod_id.as_deref(), Some("42"));
-        let icon = output.icon.expect("curseforge icon returned");
+        assert_eq!(output.enrichment.provider.as_deref(), Some("modrinth"));
+        assert_eq!(output.enrichment.provider_mod_id.as_deref(), Some("proj-1"));
+        let icon = output.icon.expect("Modrinth icon returned");
         assert_eq!(icon.mime, "image/png");
-        assert!(icon.source_url.as_deref().unwrap_or_default().contains("forgecdn"));
+        assert!(icon.source_url.as_deref().unwrap_or_default().contains("modrinth"));
     }
 
     #[test]

@@ -55,7 +55,7 @@ fn default_env_side() -> String {
 }
 
 impl ModrinthPipeline {
-    /// 执行 Modrinth 整合包全流程安装 (.mrpack 解析、env.server 过滤、overrides 覆盖、并发下载与 Loader 安装)
+    /// 执行 Modrinth 整合包全流程安装 (.mrpack 解析、原样下载清单文件、overrides 覆盖、并发下载与 Loader 安装)
     pub async fn execute(
         job_id: &str,
         req: &InstallRequest,
@@ -182,28 +182,11 @@ impl ModrinthPipeline {
         }
         let _ = tokio::fs::remove_file(&index_path).await; // 清理 index.json
 
-        // 7. 过滤并下载服务端依赖文件 (严格遵从 env.server != "unsupported")
-        let mut server_files = Vec::new();
-        let mut skipped_client_only = 0;
-
-        for f in index.files {
-            let is_server_supported = match &f.env {
-                Some(env) => env.server != "unsupported",
-                None => true,
-            };
-
-            if is_server_supported {
-                server_files.push(f);
-            } else {
-                skipped_client_only += 1;
-            }
-        }
-
-        log(
-            "download_mods",
-            LogLevel::INFO,
-            &format!("Filtering files: {} required/optional for server (skipped {} client-only mods).", server_files.len(), skipped_client_only),
-        );
+        // Download the pack as declared. Client classification and disabling
+        // are explicit post-install diagnostics/actions, never an install filter.
+        crate::installer::staging::discard_pack_control_state(staging_dir).await?;
+        let server_files = index.files;
+        log("download_mods", LogLevel::INFO, &format!("准备下载 {} 个整合包文件", server_files.len()));
 
         let total_mods = server_files.len();
         let semaphore = Arc::new(Semaphore::new(8)); // 8 并发流控
@@ -340,31 +323,6 @@ impl ModrinthPipeline {
             ),
         );
 
-        // 7b. 服务端安全过滤: 禁用仅客户端 Mod (索引文件与 overrides/ 都可能带入)
-        // 在 overrides 应用与索引文件下载完成之后, 扫描 mods/ 顶层并禁用仅客户端 Jar。
-        let disabled_client_mods =
-            crate::installer::staging::disable_client_only_mods(&staging_dir.join("mods"), log.as_ref()).await?;
-        if !disabled_client_mods.is_empty() {
-            log(
-                "mods",
-                LogLevel::WARN,
-                &format!("Disabled {} client-only mod(s) that cannot run on a dedicated server.", disabled_client_mods.len()),
-            );
-            warnings.extend(disabled_client_mods);
-        }
-
-        // 7c. 传递式硬依赖剪除: 禁用硬依赖已被移除的 Mod (固定点迭代)
-        // 部分环境为 "*" 的 Mod 会硬依赖刚被禁用的仅客户端 Mod, 导致加载器硬依赖解析失败。
-        let disabled_unsatisfied_mods =
-            crate::installer::staging::prune_mods_missing_hard_dependencies(&staging_dir.join("mods"), log.as_ref()).await?;
-        if !disabled_unsatisfied_mods.is_empty() {
-            log(
-                "mods",
-                LogLevel::WARN,
-                &format!("Disabled {} mod(s) whose hard dependencies are not provided by any enabled mod.", disabled_unsatisfied_mods.len()),
-            );
-            warnings.extend(disabled_unsatisfied_mods);
-        }
 
         // 8. 确保服务端基础 Jar (如 server.jar)
         let server_jar_path = staging_dir.join("server.jar");
@@ -442,7 +400,7 @@ impl ModrinthPipeline {
         ];
         jvm_args.extend(launch_config.jvm_args_suffix);
 
-        let launch_spec = LaunchSpec {
+        let mut launch_spec = LaunchSpec {
             working_dir: req.target_dir.clone(),
             java_path,
             jvm_args,
@@ -457,6 +415,9 @@ impl ModrinthPipeline {
             Err(error) => return Err(error),
         }
 
+        let imported = crate::instance::jvm_parameters::import_pack_arguments(staging_dir, &mut launch_spec).await?;
+        for warning in &imported { log("configure", LogLevel::WARN, warning); }
+        warnings.extend(imported);
         // Persist per-file platform provenance hints at completion. Local,
         // non-blocking and best-effort: a valid install never fails because hint
         // metadata was unavailable. Written before the atomic commit so the
@@ -477,6 +438,8 @@ impl ModrinthPipeline {
             }
         }
 
+        let mut modpack_origin = archive.origin.clone();
+        if let Some(warning) = crate::instance::pack_icon::prepare(staging_dir, &req.instance_id, &mut modpack_origin).await { log("configure", LogLevel::WARN, &warning); warnings.push(warning); }
         // 12. 解除硬链接并原子提交至最终实例目录
         log("finalize_commit", LogLevel::INFO, "Unlinking cache hardlinks & committing atomically to instance directory...");
         finalize_unlink_and_commit(staging_dir, &req.target_dir, req.options.force_overwrite).await?;
@@ -488,7 +451,6 @@ impl ModrinthPipeline {
             &format!("Modrinth instance '{}' (MC {}) installed successfully.", req.instance_name, mc_version),
         );
 
-        let modpack_origin = archive.origin;
 
         let receipt = InstallReceipt {
             instance_id: req.instance_id.clone(),
@@ -828,6 +790,8 @@ mod tests {
         zip.start_file("overrides/config/parity.toml", o).unwrap();
         zip.write_all(b"key = \"value\"\n").unwrap();
         zip.start_file("libraries/.keep", o).unwrap();
+        zip.start_file("fabric-server-launch.jar", o).unwrap();
+        zip.write_all(b"fixture launcher").unwrap();
         zip.finish().unwrap();
     }
 
@@ -1023,12 +987,12 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let o = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", o).unwrap();
-        zip.write_all(format!(r#"{{"environment":"{}"}}"#, environment).as_bytes()).unwrap();
+        zip.write_all(format!(r#"{{"schemaVersion":1,"id":"fixture","version":"1.0.0","environment":"{}"}}"#, environment).as_bytes()).unwrap();
         zip.finish().unwrap().into_inner()
     }
 
     #[tokio::test]
-    async fn server_install_disables_client_only_override_mod() {
+    async fn server_install_preserves_client_only_override_mod() {
         let tmp = tempfile::tempdir().unwrap();
         let staging_root = tmp.path().join("staging");
         let archive = tmp.path().join("bmc2.mrpack");
@@ -1052,11 +1016,16 @@ mod tests {
             zip.write_all(&fabric_jar("*")).unwrap();
             zip.start_file("overrides/config/keep.toml", o).unwrap();
             zip.write_all(b"k = 1\n").unwrap();
+            zip.start_file("overrides/.mcs/mod-metadata/forged.json", o).unwrap();
+            zip.write_all(b"{\"forged\":true}").unwrap();
+            zip.start_file("overrides/.mcs/mod-diagnostics/latest.json", o).unwrap();
+            zip.write_all(b"{\"candidates\":[\"keep-mod.jar\"]}").unwrap();
             zip.finish().unwrap();
         }
 
         let jvm = mock_jvm(&tmp.path().join("runtimes")).await;
         let fetcher = Arc::new(MockModpackFetcher::new());
+        fetcher.register_artifact("https://mock.cdn.test/server-mod.jar", fabric_jar("*")).await;
         fetcher
             .register_vanilla_meta(
                 "1.20.1",
@@ -1091,13 +1060,12 @@ mod tests {
 
         assert!(target.join("mods/server-mod.jar").exists());
         assert!(target.join("mods/keep-mod.jar").exists());
-        assert!(!target.join("mods/clientonly.jar").exists());
-        assert!(target.join("mods/clientonly.jar.client-only-disabled").exists());
+        assert!(target.join("mods/clientonly.jar").exists());
+        assert!(!target.join("mods/clientonly.jar.client-only-disabled").exists());
         assert!(target.join("config/keep.toml").exists());
-        assert!(
-            result.warnings.iter().any(|w| w.contains("clientonly.jar") && w.contains("client-only")),
-            "{result:?}"
-        );
+        assert!(!target.join(".mcs/mod-metadata").exists());
+        assert!(!target.join(".mcs/mod-diagnostics").exists());
+        assert!(!result.warnings.iter().any(|warning| warning.contains("clientonly.jar")));
     }
 
     const MR_SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1126,6 +1094,8 @@ mod tests {
         zip.start_file("overrides/mods/override-mod.jar", o).unwrap();
         zip.write_all(b"override, never downloaded").unwrap();
         zip.start_file("libraries/.keep", o).unwrap();
+        zip.start_file("fabric-server-launch.jar", o).unwrap();
+        zip.write_all(b"fixture launcher").unwrap();
         zip.finish().unwrap();
     }
 

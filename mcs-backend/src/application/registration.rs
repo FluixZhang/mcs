@@ -322,7 +322,7 @@ pub(super) async fn installed_metadata(
 /// Expose a structured view only when it can faithfully reproduce the launch
 /// contract. In particular, JVM defaults / heap settings hidden in @files are
 /// unknown, not invented 1024M/2048M values.
-fn structured_options(
+pub(super) fn structured_options(
     spec: &LaunchSpec,
 ) -> Option<crate::instance::launch_args::InstanceJvmOptions> {
     use crate::instance::launch_args::InstanceJvmOptions;

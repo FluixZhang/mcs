@@ -5,10 +5,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum JvmOptionsError {
-    #[error("Invalid memory format '{0}'. Expected format like '1024M', '2G', '4096M'.")]
+    #[error("内存格式不合法：'{0}'；支持 2048MB、4GB、2048M、4G（1 MB–1 TB）")]
     InvalidMemoryFormat(String),
 
-    #[error("Initial heap size (-Xms {xms_mb}MB) cannot exceed maximum heap size (-Xmx {xmx_mb}MB)")]
+    #[error("初始内存 {xms_mb} MB 不能大于最大内存 {xmx_mb} MB")]
     XmsExceedsXmx { xms_mb: u32, xmx_mb: u32 },
 
     #[error("Maximum heap size (-Xmx {0}MB) is below the minimum required threshold of 512MB")]
@@ -77,12 +77,14 @@ impl InstanceJvmOptions {
         }
 
         // 安全检查：禁止恶意参数
+        if self.custom_flags.len() > 256 { return Err(JvmOptionsError::DisallowedFlag("参数数量超过256".into())) }
+        let mut keys = std::collections::HashSet::new();
         for flag in &self.custom_flags {
-            let trimmed = flag.trim();
-            if trimmed.starts_with("-agentpath") || trimmed.starts_with("-Xrun") {
+            if super::jvm_parameters::validate_flag(flag).is_err() || !keys.insert(super::jvm_parameters::flag_key(flag)) {
                 return Err(JvmOptionsError::DisallowedFlag(flag.clone()));
             }
         }
+        super::jvm_parameters::validate_heap_constraints(xmx_mb, &self.custom_flags).map_err(JvmOptionsError::DisallowedFlag)?;
 
         Ok(())
     }
@@ -104,8 +106,8 @@ impl InstanceJvmOptions {
         let mut args = Vec::new();
 
         // 1. 堆内存参数
-        args.push(format!("-Xms{}", self.xms.trim()));
-        args.push(format!("-Xmx{}", self.xmx.trim()));
+        args.push(format!("-Xms{}", canonical_memory(&self.xms).unwrap_or_else(|| self.xms.clone())));
+        args.push(format!("-Xmx{}", canonical_memory(&self.xmx).unwrap_or_else(|| self.xmx.clone())));
 
         // 2. 自定义 JVM 标志
         for flag in &self.custom_flags {
@@ -155,19 +157,18 @@ impl InstanceJvmOptions {
 
 /// 解析类似 "1024M", "2G", "4096m", "8g" 的内存字符串转换为 MB
 pub fn parse_memory_to_mb(mem_str: &str) -> Option<u32> {
-    let trimmed = mem_str.trim().to_uppercase();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let value = mem_str.trim().to_ascii_uppercase();
+    let value = if value.ends_with("MB") || value.ends_with("GB") { &value[..value.len() - 1] } else { &value };
+    let (digits, factor) = if let Some(v) = value.strip_suffix('G') { (v.trim(), 1024u32) }
+        else if let Some(v) = value.strip_suffix('M') { (v.trim(), 1) } else { (value.trim(), 1) };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None }
+    digits.parse::<u32>().ok()?.checked_mul(factor).filter(|v| (1..=1_048_576).contains(v))
+}
 
-    if let Some(stripped) = trimmed.strip_suffix('M') {
-        stripped.parse::<u32>().ok()
-    } else if let Some(stripped) = trimmed.strip_suffix('G') {
-        stripped.parse::<u32>().ok().map(|g| g * 1024)
-    } else {
-        // 纯数字默认按 MB 处理
-        trimmed.parse::<u32>().ok()
-    }
+pub fn canonical_memory(value: &str) -> Option<String> {
+    let mb = parse_memory_to_mb(value)?;
+    let unit = value.trim().to_ascii_uppercase();
+    Some(if unit.trim_end_matches('B').trim_end().ends_with('G') && mb % 1024 == 0 { format!("{}G", mb / 1024) } else { format!("{mb}M") })
 }
 
 #[cfg(test)]
@@ -181,6 +182,10 @@ mod tests {
         assert_eq!(parse_memory_to_mb("2048m"), Some(2048));
         assert_eq!(parse_memory_to_mb("2G"), Some(2048));
         assert_eq!(parse_memory_to_mb("4g"), Some(4096));
+        assert_eq!(parse_memory_to_mb("2048MB"), Some(2048));
+        assert_eq!(parse_memory_to_mb("4GB"), Some(4096));
+        assert_eq!(parse_memory_to_mb("4294967295GB"), None);
+        assert_eq!(parse_memory_to_mb("0M"), None);
         assert_eq!(parse_memory_to_mb("512"), Some(512));
         assert_eq!(parse_memory_to_mb("invalid"), None);
         assert_eq!(parse_memory_to_mb(""), None);

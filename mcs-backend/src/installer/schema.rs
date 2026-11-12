@@ -28,7 +28,7 @@ impl ConfigurableComponent for InstallerConfigDef {
     }
 
     fn config_schema(&self) -> Vec<ConfigFieldDef> {
-        vec![
+        let mut fields = vec![
             ConfigFieldDef {
                 key: "default_memory_mb".into(),
                 label: "默认实例分配内存 (MB)".into(),
@@ -44,7 +44,7 @@ impl ConfigurableComponent for InstallerConfigDef {
             ConfigFieldDef {
                 key: "loader_install_timeout_secs".into(),
                 label: "Loader 无头安装超时 (秒)".into(),
-                description: "无头执行 Fabric/Forge/NeoForge 安装器的最长等待秒数；超时后跳过无头安装并回退到直接启动。".into(),
+                description: "无头执行 Forge/NeoForge 安装器的最长等待秒数；超时中止安装，禁止回退原版入口。".into(),
                 field_type: ConfigFieldType::Integer {
                     min: Some(1),
                     max: Some(3600),
@@ -89,6 +89,8 @@ impl ConfigurableComponent for InstallerConfigDef {
                 requires_restart: false,
                 group: "归档安全".into(),
             },
-        ]
+        ];
+        fields.extend(super::file_limits::schema());
+        fields
     }
 }

@@ -6,15 +6,15 @@
 //! sometimes returns 404 for a valid path, so the identical path on the permitted
 //! `mediafilez.forgecdn.net` mirror is retried once.
 use super::RemoteRequest;
-use crate::fetcher::{ArtifactFetcher, CurseForgeFileMeta, FetcherError};
+use crate::fetcher::{ArtifactDownloadOptions, ArtifactFetcher, CurseForgeFileMeta, FetcherError};
 use crate::instance::ModpackOriginInfo;
 use crate::modpack::ModpackProvider;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Mirror of the upload bound; remote archives are held to the same 512 MiB cap.
-pub const MAX_REMOTE_ARCHIVE: u64 = 512 * 1024 * 1024;
+/// Transport safety ceiling; actual archive/cache allowance comes from Config Store MB.
+pub const MAX_REMOTE_ARCHIVE: u64 = 8192 * 1024 * 1024; // Hard ceiling; caller passes Config Store MB budget.
 /// Redirect hops we will follow manually, validating every target host.
 pub const MAX_REDIRECTS: usize = 5;
 
@@ -287,8 +287,8 @@ async fn resolve_modrinth(
 }
 
 /// Resolve and download the selected archive into `dest` using trusted CDNs only.
-/// `budget` is the remaining retained-archive quota; the effective cap is the
-/// smaller of that and the 512 MiB per-archive bound. `on_progress` is invoked
+/// `budget` is the smaller of remaining retained storage and Config Store's
+/// archive limit; it is enforced both on network streaming and CAS delivery.
 /// with `(bytes_written, content_length)` as chunks arrive; the caller decides
 /// how often that reaches the job snapshot.
 ///
@@ -297,20 +297,33 @@ async fn resolve_modrinth(
 /// cache keyed by `sha1:<hash>` and verifies the hash. Repeated imports of the
 /// same file therefore never re-download the pack. Only the no-hash fallback uses
 /// the bounded manual stream with per-hop SSRF validation.
+#[cfg(test)]
 pub async fn download(
+    http: &reqwest::Client, fetcher: &dyn ArtifactFetcher, req: &RemoteRequest,
+    dest: &Path, budget: u64, on_progress: impl FnMut(u64, Option<u64>) + Send + 'static,
+) -> Result<Resolved, String> {
+    download_with_options(http, fetcher, req, dest, budget, ArtifactDownloadOptions::default(), on_progress).await
+}
+
+pub async fn download_with_options(
     http: &reqwest::Client,
     fetcher: &dyn ArtifactFetcher,
     req: &RemoteRequest,
     dest: &Path,
     budget: u64,
+    mut options: ArtifactDownloadOptions,
     mut on_progress: impl FnMut(u64, Option<u64>) + Send + 'static,
 ) -> Result<Resolved, String> {
     let limit = budget.min(MAX_REMOTE_ARCHIVE);
+    options.max_bytes = options.max_bytes.min(limit);
     if limit == 0 {
         return Err("Retained import archive quota reached".into());
     }
     let resolved = resolve(fetcher, req).await?;
     let url = trusted_url(&resolved.url)?;
+    if let Some(log) = &options.log {
+        log(format!("已选择平台文件 {}；本次下载上限 {} MB", resolved.filename, options.max_bytes / 1024 / 1024));
+    }
 
     // Provider archives with a published sha1 go through the shared fetcher so
     // they are cached (and verified) instead of re-downloaded on every import.
@@ -318,12 +331,13 @@ pub async fn download(
         let name = resolved.filename.clone();
         let shared = Arc::new(Mutex::new(on_progress));
         let first = fetcher
-            .fetch_artifact_with_progress(
+            .fetch_artifact_with_options(
                 url.as_str(),
                 Some(("sha1", &sha1)),
                 &name,
                 dest,
                 Some(boxed_progress(Arc::clone(&shared))),
+                options.clone(),
             )
             .await;
         return match first {
@@ -334,12 +348,13 @@ pub async fn download(
                     .set_host(Some("mediafilez.forgecdn.net"))
                     .map_err(|_| "Cannot derive CurseForge mirror URL".to_string())?;
                 fetcher
-                    .fetch_artifact_with_progress(
+                    .fetch_artifact_with_options(
                         mirror.as_str(),
                         Some(("sha1", &sha1)),
                         &name,
                         dest,
                         Some(boxed_progress(Arc::clone(&shared))),
+                        options.clone(),
                     )
                     .await
                     .map_err(|error| format!("CurseForge CDN mirror download failed: {error}"))?;
@@ -388,6 +403,26 @@ fn is_not_found(error: &FetcherError) -> bool {
         FetcherError::NotFound(_) => true,
         FetcherError::HttpStatusError { status, .. } => *status == 404,
         _ => false,
+    }
+}
+
+/// Extra archives with an authoritative hash use the same bounded/retrying
+/// file transfer as the primary download, not the metadata HTTP client.
+pub async fn download_extra_with_fetcher(
+    http: &reqwest::Client, fetcher: &dyn ArtifactFetcher, url: &str, dest: &Path,
+    limit: u64, sha1: Option<&str>,
+) -> Result<(), String> {
+    let Some(sha1) = sha1 else { return download_extra(http, url, dest, limit, None).await };
+    let url = trusted_url(url)?;
+    let options = ArtifactDownloadOptions { max_bytes: limit.min(MAX_REMOTE_ARCHIVE), ..Default::default() };
+    match fetcher.fetch_artifact_with_options(url.as_str(), Some(("sha1", sha1)), "additional-archive.zip", dest, None, options.clone()).await {
+        Ok(_) => Ok(()),
+        Err(e) if is_forgecdn_edge(&url) && is_not_found(&e) => {
+            let mut mirror = url.clone();
+            mirror.set_host(Some("mediafilez.forgecdn.net")).map_err(|_| "Invalid CDN mirror".to_string())?;
+            fetcher.fetch_artifact_with_options(mirror.as_str(), Some(("sha1", sha1)), "additional-archive.zip", dest, None, options).await.map(|_| ()).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 

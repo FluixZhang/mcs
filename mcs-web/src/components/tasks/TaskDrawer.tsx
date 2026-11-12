@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronsRight, ListChecks, Loader2, Maximize2, PauseCircle, PlayCircle, X } from 'lucide-react';
 import type { TaskRecord } from './taskTypes';
+import { ManualModsPanel } from './ManualModsPanel';
 import {
   formatTaskTime,
   isActivePhase,
@@ -357,6 +358,7 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
             </dl>
           </div>
 
+          <ManualModsPanel key={task.id} task={task} />
           {(task.error || phase === 'failed') && (
             <div className="border border-[#6b2b2b] bg-[#241717] p-3 text-[11px] text-[#f0b0b0] break-words">
               <div className="mb-1 font-pixel text-[10px] text-[#ff6b6b]">错误</div>

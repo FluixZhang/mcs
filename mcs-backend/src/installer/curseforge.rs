@@ -159,7 +159,7 @@ impl CurseForgePipeline {
         // fetched from a known platform; server-pack contents and overrides are
         // never attributed to the pack.
         let mut provider_hints = crate::installer::staging::ProviderHintCollector::new();
-        let (mc_version, loader_info, launch_spec) = if use_manifest {
+        let (mc_version, loader_info, receipt_loader_version, mut launch_spec) = if use_manifest {
             log("inspect", LogLevel::INFO, "Branch B detected: Client Manifest Modpack (manifest.json). Processing dependencies...");
             Self::process_manifest_branch(
                 work_dir,
@@ -173,6 +173,7 @@ impl CurseForgePipeline {
                 progress_tx.clone(),
                 &mut warnings,
                 &mut provider_hints,
+                &staging_dir.parent().unwrap_or(staging_dir).join("manual-mods"),
             )
             .await?
         } else {
@@ -197,32 +198,9 @@ impl CurseForgePipeline {
             .await?
         };
 
-        // Client-only mods cannot run on a dedicated server: after the server pack /
-        // manifest has materialized mods/ (overrides + downloads), neutralize them.
-        let disabled_client_mods =
-            crate::installer::staging::disable_client_only_mods(&work_dir.join("mods"), log.as_ref()).await?;
-        if !disabled_client_mods.is_empty() {
-            log(
-                "mods",
-                LogLevel::WARN,
-                &format!("Disabled {} client-only mod(s) that cannot run on a dedicated server.", disabled_client_mods.len()),
-            );
-            warnings.extend(disabled_client_mods);
-        }
-
-        // Mods with `environment: "*"` can still HARD-depend on a mod that was just
-        // disabled as client-only; prune those transitively (fixed point) so the loader
-        // does not fail with a hard-dependency error and the server can boot.
-        let disabled_unsatisfied_mods =
-            crate::installer::staging::prune_mods_missing_hard_dependencies(&work_dir.join("mods"), log.as_ref()).await?;
-        if !disabled_unsatisfied_mods.is_empty() {
-            log(
-                "mods",
-                LogLevel::WARN,
-                &format!("Disabled {} mod(s) whose hard dependencies are not provided by any enabled mod.", disabled_unsatisfied_mods.len()),
-            );
-            warnings.extend(disabled_unsatisfied_mods);
-        }
+        // Package-supplied control state is not trusted. Metadata sync and
+        // diagnostics are separate post-registration operations.
+        crate::installer::staging::discard_pack_control_state(work_dir).await?;
 
         // 配置环境与 EULA 协议处理
         log("configure", LogLevel::INFO, "Configuring instance environment and EULA agreement...");
@@ -242,6 +220,10 @@ impl CurseForgePipeline {
             Err(error) => return Err(error),
         }
 
+        let imported = crate::instance::jvm_parameters::import_pack_arguments(work_dir, &mut launch_spec).await?;
+        for warning in &imported { log("configure", LogLevel::WARN, warning); }
+        warnings.extend(imported);
+        log("configure", LogLevel::INFO, "已读取 user_jvm_args.txt（如有），记录来源；加载器 unix_args.txt 保持只读引用，不展开。");
         // Persist the per-file platform provenance hints at install completion.
         // This is local, non-blocking and best-effort: a valid installation must
         // never fail because hint metadata was unavailable. Written into the
@@ -263,6 +245,8 @@ impl CurseForgePipeline {
             }
         }
 
+        let mut modpack_origin = archive.origin.clone();
+        if let Some(warning) = crate::instance::pack_icon::prepare(work_dir, &req.instance_id, &mut modpack_origin).await { log("configure", LogLevel::WARN, &warning); warnings.push(warning); }
         // 解除硬链接并原子提交至最终实例目录
         log("finalize_commit", LogLevel::INFO, "Unlinking cache hardlinks & committing atomically to instance directory...");
         finalize_unlink_and_commit(work_dir, &req.target_dir, req.options.force_overwrite).await?;
@@ -274,10 +258,6 @@ impl CurseForgePipeline {
             &format!("CurseForge instance '{}' (MC {}) installed successfully.", req.instance_name, mc_version),
         );
 
-        let receipt_loader_version = match &req.target {
-            InstallTarget::ServerArchive { loader_version, .. } => loader_version.clone(),
-            _ => None,
-        };
         let receipt = InstallReceipt {
             instance_id: req.instance_id.clone(),
             mc_version: mc_version.clone(),
@@ -285,7 +265,7 @@ impl CurseForgePipeline {
             loader_version: receipt_loader_version,
             server_jar_path: req.target_dir.join("server.jar"),
             installed_at: chrono_like_now(),
-            modpack_origin: archive.origin,
+            modpack_origin,
         };
 
         Ok(InstallResult {
@@ -482,7 +462,7 @@ impl CurseForgePipeline {
         log: Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>,
         progress_tx: Option<ProgressSender>,
         warnings: &mut Vec<String>,
-    ) -> Result<(String, Option<ModLoaderType>, LaunchSpec), InstallerError> {
+    ) -> Result<(String, Option<ModLoaderType>, Option<String>, LaunchSpec), InstallerError> {
         crate::installer::staging::validate_version(mc_version)?;
 
         // Prism/MultiMC exports nest the server files under `minecraft/` and ship
@@ -660,7 +640,7 @@ impl CurseForgePipeline {
             env: HashMap::new(),
         };
 
-        Ok((mc_version.to_string(), effective_loader, launch_spec))
+        Ok((mc_version.to_string(), effective_loader, effective_loader_version, launch_spec))
     }
 
     /// 分支 B: 处理客户端 Manifest (manifest.json + overrides + 并发模组下载，带细粒度资源进度跟踪)
@@ -676,8 +656,10 @@ impl CurseForgePipeline {
         progress_tx: Option<ProgressSender>,
         warnings: &mut Vec<String>,
         provider_hints: &mut crate::installer::staging::ProviderHintCollector,
-    ) -> Result<(String, Option<ModLoaderType>, LaunchSpec), InstallerError> {
+        manual_mods_dir: &Path,
+    ) -> Result<(String, Option<ModLoaderType>, Option<String>, LaunchSpec), InstallerError> {
         // 1. 读取并解析 manifest.json
+        let acquisition_limits = crate::installer::file_limits::FileLimits::from_store(config_store).await;
         let manifest_bytes = tokio::fs::read(manifest_path).await?;
         let manifest: CurseForgeManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
             InstallerError::ExecutionFailed(format!("Failed to parse CurseForge manifest.json: {}", e))
@@ -737,10 +719,10 @@ impl CurseForgePipeline {
 
         // 4. 批量查询所有依赖模组的元数据
         let file_ids: Vec<u64> = manifest.files.iter().map(|f| f.file_id).collect();
-        log("download_mods", LogLevel::INFO, &format!("Resolving metadata for {} mods via CurseForge API...", file_ids.len()));
+        log("download_mods", LogLevel::INFO, &format!("正在解析 {} 个文件的下载信息", file_ids.len()));
         let file_metas = fetcher.resolve_curseforge_files(&file_ids).await?;
         let meta_map: HashMap<u64, CurseForgeFileMeta> = file_metas.into_iter().map(|m| (m.id, m)).collect();
-        log("download_mods", LogLevel::INFO, &format!("Metadata resolved for {} mods. Preparing download directory...", meta_map.len()));
+        log("download_mods", LogLevel::INFO, &format!("已解析 {} 个下载文件，准备下载目录", meta_map.len()));
 
         // 5. 并发下载所有 Mod 文件至 mods/，细粒度展示每个资源的下载进度
         let mods_dir = staging_dir.join("mods");
@@ -751,6 +733,8 @@ impl CurseForgePipeline {
         let completed_counter = Arc::new(AtomicUsize::new(0));
         let mut download_tasks = Vec::new();
 
+        let mut required_failures = Vec::new();
+        let mut manual_mods = Vec::new();
         for (idx, file_entry) in manifest.files.into_iter().enumerate() {
             let meta_opt = meta_map.get(&file_entry.file_id).cloned();
             let sem = semaphore.clone();
@@ -758,6 +742,7 @@ impl CurseForgePipeline {
             let log_fn = log.clone();
             let counter = completed_counter.clone();
             let mod_num = idx + 1;
+            let required = file_entry.required;
 
             if let Some(meta) = meta_opt {
                 if let Some(dl_url) = meta.download_url {
@@ -836,19 +821,46 @@ impl CurseForgePipeline {
                             }
                         }
 
-                        (meta_file_id, meta_project_id, file_name, sha1, res)
+                        (meta_file_id, meta_project_id, file_name, sha1, required, res)
                     });
                 } else {
-                    let w = format!(
-                        "Mod project {} (file {}) is distribution-restricted (Opt-out) by author. Requires manual file placement in mods/.",
-                        file_entry.project_id, file_entry.file_id
-                    );
-                    log(
-                        "download_mods",
-                        LogLevel::WARN,
-                        &format!("[{}/{}] Skipped (Opt-out restricted): Project ID {}", mod_num, total_mods, file_entry.project_id),
-                    );
-                    warnings.push(w);
+                    let w = format!("模组 {}（文件 {}）作者限制第三方下载（Opt-out），请从 CurseForge 官方页面下载指定版本后上传。", meta.file_name, meta.id);
+                    log("download_mods", LogLevel::WARN, &w);
+                    if file_entry.required {
+                        crate::installer::staging::validate_relative_path(&meta.file_name)?;
+                        if meta.file_name.contains('/') || meta.file_name.contains('\\') {
+                            return Err(InstallerError::ExecutionFailed("Invalid platform filename".into()));
+                        }
+                        let mut requirement = ManualModRequirement {
+                            project_id: meta.mod_id,
+                            file_id: meta.id,
+                            name: if meta.display_name.trim().is_empty() { meta.file_name.clone() } else { meta.display_name.clone() },
+                            filename: meta.file_name.clone(),
+                            download_url: String::new(),
+                            reason: "作者限制第三方下载，平台无法自动下载；请手动下载整合包指定的文件版本。".into(),
+                            sha1: meta.sha1.clone(),
+                            size: meta.size_bytes,
+                            uploaded: false,
+                            modrinth_hint: None,
+                        };
+                        let manual_path = manual_mods_dir.join(format!("{}.jar", meta.id));
+                        if let Ok(stat) = tokio::fs::symlink_metadata(&manual_path).await {
+                            if stat.is_file() && !stat.file_type().is_symlink() && stat.len() <= acquisition_limits.manual_file {
+                                let bytes = tokio::fs::read(&manual_path).await?;
+                                if requirement.verify(&bytes).is_ok() {
+                                    tokio::fs::write(mods_dir.join(&meta.file_name), &bytes).await?;
+                                    requirement.uploaded = true;
+                                    crate::installer::provenance::record_verified_manual_provenance(
+                                        manual_mods_dir, &requirement, provider_hints,
+                                    ).await?;
+                                    log("download_mods", LogLevel::INFO, &format!("已校验人工上传文件：{}", meta.file_name));
+                                }
+                            }
+                        }
+                        manual_mods.push(requirement);
+                    } else {
+                        warnings.push(w);
+                    }
                 }
             } else {
                 let w = format!("Mod file ID {} could not be resolved from CurseForge.", file_entry.file_id);
@@ -857,6 +869,7 @@ impl CurseForgePipeline {
                     LogLevel::WARN,
                     &format!("[{}/{}] Metadata unresolved: File ID {}", mod_num, total_mods, file_entry.file_id),
                 );
+                if file_entry.required { required_failures.push(w.clone()); }
                 warnings.push(w);
             }
         }
@@ -870,7 +883,7 @@ impl CurseForgePipeline {
 
         let mut completed = 0;
         let results = futures_util::future::join_all(download_tasks).await;
-        for (file_id, project_id, fname, sha1, res) in results {
+        for (file_id, project_id, fname, sha1, required, res) in results {
             match res {
                 Ok(_) => {
                     completed += 1;
@@ -894,6 +907,7 @@ impl CurseForgePipeline {
                 }
                 Err(e) => {
                     let w = format!("Failed to download mod file {} ({}): {}", fname, file_id, e);
+                    if required { required_failures.push(w.clone()); }
                     warnings.push(w);
                 }
             }
@@ -908,6 +922,29 @@ impl CurseForgePipeline {
             ),
         );
 
+        if !required_failures.is_empty() {
+            return Err(InstallerError::ExecutionFailed(format!(
+                "整合包必需文件未下载完整：{} 个文件失败或受限；安装已中止，不会注册为成功。{}",
+                required_failures.len(),
+                required_failures.iter().take(10).cloned().collect::<Vec<_>>().join("; ")
+            )));
+        }
+        if !manual_mods.is_empty() {
+            let ids: Vec<u64> = manual_mods.iter().map(|m| m.project_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            match fetcher.resolve_curseforge_projects(&ids).await {
+                Ok(projects) => {
+                    for requirement in &mut manual_mods {
+                        if let Some(project) = projects.iter().find(|p| p.id == requirement.project_id) {
+                            requirement.apply_project(project);
+                        }
+                    }
+                }
+                Err(_) => log("download_mods", LogLevel::WARN, "暂时无法获取部分模组的官方 slug，请稍后在人工介入列表刷新下载链接；不会猜测下载地址。"),
+            }
+        }
+        if manual_mods.iter().any(|m| !m.uploaded) {
+            return Err(InstallerError::ManualModsRequired(manual_mods));
+        }
         // 6. 准备服务端 Jar (如 server.jar)
         let server_jar_path = staging_dir.join("server.jar");
         if !server_jar_path.exists() {
@@ -981,7 +1018,7 @@ impl CurseForgePipeline {
             env: HashMap::new(),
         };
 
-        Ok((mc_version, launch_config.loader_type.or(loader_type), launch_spec))
+        Ok((mc_version, launch_config.loader_type.or(loader_type), launch_config.loader_version, launch_spec))
     }
 }
 
@@ -1176,7 +1213,7 @@ fn launch_entrypoint_exists(staging_dir: &Path, jvm_args: &[String]) -> bool {
 }
 
 /// Does the discovered launch command reference the declared loader family?
-fn launch_matches_loader(jvm_args: &[String], loader: ModLoaderType) -> bool {
+pub(super) fn launch_matches_loader(jvm_args: &[String], loader: ModLoaderType) -> bool {
     let joined = jvm_args.join(" ").to_ascii_lowercase();
     match loader {
         ModLoaderType::NeoForge => joined.contains("neoforge"),
@@ -1600,7 +1637,7 @@ mod tests {
         )
         .await
         .expect_err("failed loader foundation must not degrade to vanilla while claiming Fabric");
-        assert!(err.to_string().contains("could not be verified"), "{err}");
+        assert!(err.to_string().contains("vanilla fallback rejected"), "{err}");
     }
 
     /// Real integration sample when present; skipped otherwise.
@@ -1638,10 +1675,9 @@ mod tests {
         .expect("real server pack must install");
         assert_eq!(result.receipt.mc_version, "1.20.6");
         assert_eq!(result.receipt.loader, Some(ModLoaderType::Fabric));
-        // Sodium is genuinely `environment: "client"` and must be disabled on a server
-        // install (kept on disk under the sidecar name); a `"*"` mod stays loadable.
-        assert!(!target.join("mods/sodium-fabric-0.5.11+mc1.20.6.jar").exists());
-        assert!(target.join("mods/sodium-fabric-0.5.11+mc1.20.6.jar.client-only-disabled").exists());
+        // Side classification is a separate post-install diagnostic operation.
+        assert!(target.join("mods/sodium-fabric-0.5.11+mc1.20.6.jar").exists());
+        assert!(!target.join("mods/sodium-fabric-0.5.11+mc1.20.6.jar.client-only-disabled").exists());
         assert!(target.join("mods/fabric-api-0.100.8+1.20.6.jar").exists());
         assert!(target.join("config/crash_assistant/config.toml").exists());
         assert!(!target.join("minecraft").exists());
@@ -1668,6 +1704,8 @@ mod tests {
         zip.start_file("overrides/config/parity.toml", o).unwrap();
         zip.write_all(b"key = \"value\"\n").unwrap();
         zip.start_file("libraries/.keep", o).unwrap();
+        zip.start_file("libraries/net/minecraftforge/forge/47.2.0/unix_args.txt", o).unwrap();
+        zip.write_all(b"-cp fixture\n").unwrap();
         zip.finish().unwrap();
     }
 
@@ -1752,6 +1790,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_unresolved_or_restricted_mod_aborts_without_commit() {
+        for restricted in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("pack.zip");
+            build_manifest_pack(&archive);
+            let jvm = mock_jvm(&tmp.path().join("runtimes")).await;
+            let fetcher = Arc::new(MockModpackFetcher::new());
+            if restricted {
+                fetcher.register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+                    id: 2001, mod_id: 100, display_name: "Restricted".into(),
+                    file_name: "restricted.jar".into(), download_url: None,
+                    is_server_pack: false, server_pack_file_id: None, sha1: None,
+                    size_bytes: 1, game_versions: vec!["1.20.1".into()],
+                    published_at: String::new(), download_count: 0, release_type: 1,
+                }).await;
+            }
+            let target = tmp.path().join("target");
+            let req = InstallRequest {
+                instance_id: "required-failure".into(), instance_name: "Required failure".into(),
+                target_dir: target.clone(),
+                target: InstallTarget::LocalArchive {
+                    archive_path: archive, format: "curseforge".into(), origin: None,
+                },
+                options: InstallOptions { agree_eula: true, max_memory_mb: Some(2048), force_overwrite: false },
+            };
+            let store = Arc::new(InMemoryInstallStore::new());
+            let config = Arc::new(crate::config::InMemoryConfigStore::new());
+            let err = CurseForgePipeline::execute(
+                "required-failure", &req, 0, None, None, &tmp.path().join("staging"),
+                &jvm, fetcher.as_ref(), config.as_ref(), store, None,
+            ).await.expect_err("incomplete required downloads must fail");
+            if restricted {
+                assert!(matches!(err, InstallerError::ManualModsRequired(_)), "{err}");
+            } else {
+                assert!(err.to_string().contains("必需文件未下载完整"), "{err}");
+            }
+            assert!(!target.exists(), "failed installation must not publish an instance");
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_mod_waits_then_resumes_only_after_verified_upload() {
+        use sha1::{Digest, Sha1};
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("pack.zip");
+        build_manifest_pack(&archive);
+        let root = tmp.path().join("staging");
+        let jvm = mock_jvm(&tmp.path().join("runtimes")).await;
+        let fetcher = Arc::new(MockModpackFetcher::new());
+        seed_fetcher(&fetcher, &archive).await;
+        let bytes = b"verified restricted mod fixture";
+        fetcher.register_curseforge_file(crate::fetcher::types::CurseForgeFileMeta {
+            id: 2001, mod_id: 100, display_name: "Restricted Mod".into(), file_name: "restricted.jar".into(),
+            download_url: None, is_server_pack: false, server_pack_file_id: None,
+            sha1: Some(format!("{:x}", Sha1::digest(bytes))), size_bytes: bytes.len() as u64,
+            game_versions: vec!["1.20.1".into()], published_at: String::new(), download_count: 0, release_type: 1,
+        }).await;
+        let target = tmp.path().join("target");
+        let req = InstallRequest {
+            instance_id: "manual-resume".into(), instance_name: "Manual resume".into(), target_dir: target.clone(),
+            target: InstallTarget::LocalArchive { archive_path: archive, format: "curseforge".into(), origin: None },
+            options: InstallOptions { agree_eula: true, max_memory_mb: Some(2048), force_overwrite: false },
+        };
+        let config = Arc::new(crate::config::InMemoryConfigStore::new());
+        for attempt in 0..3 {
+            let store = Arc::new(InMemoryInstallStore::new());
+            let result = CurseForgePipeline::execute(
+                &format!("manual-{attempt}"), &req, 0, None, None, &root, &jvm,
+                fetcher.as_ref(), config.as_ref(), store, None,
+            ).await;
+            if attempt < 2 {
+                let InstallerError::ManualModsRequired(mods) = result.unwrap_err() else { panic!("must wait for manual upload") };
+                assert_eq!(mods[0].file_id, 2001);
+                assert!(!mods[0].uploaded);
+                assert!(!target.exists());
+                std::fs::create_dir_all(root.join("manual-mods")).unwrap();
+                std::fs::write(root.join("manual-mods/2001.jar"), if attempt == 0 { b"wrong".as_slice() } else { bytes.as_slice() }).unwrap();
+            } else {
+                let installed = result.expect("verified manual file resumes installation");
+                assert_eq!(installed.receipt.loader_version.as_deref(), Some("47.2.0"));
+                assert_eq!(std::fs::read(target.join("mods/restricted.jar")).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn local_and_remote_curseforge_manifest_parity() {
         let tmp = tempfile::tempdir().unwrap();
         let staging_root = tmp.path().join("staging");
@@ -1779,6 +1903,7 @@ mod tests {
         )
         .await
         .expect("remote install must succeed");
+        assert_eq!(remote.receipt.loader_version.as_deref(), Some("47.2.0"));
 
         let local_dir = tmp.path().join("local");
         let local_req = InstallRequest {
@@ -1828,7 +1953,7 @@ mod tests {
             "author": "tester",
             "files": [
                 {"projectID": 100, "fileID": 2001, "required": true},
-                {"projectID": 101, "fileID": 2002, "required": true}
+                {"projectID": 101, "fileID": 2002, "required": false}
             ],
             "overrides": "overrides"
         }"#;
@@ -1836,6 +1961,8 @@ mod tests {
         zip.start_file("overrides/mods/override-mod.jar", o).unwrap();
         zip.write_all(b"override, never downloaded").unwrap();
         zip.start_file("libraries/.keep", o).unwrap();
+        zip.start_file("libraries/net/minecraftforge/forge/47.2.0/unix_args.txt", o).unwrap();
+        zip.write_all(b"-cp fixture\n").unwrap();
         zip.finish().unwrap();
     }
 
@@ -1928,14 +2055,14 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let o = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", o).unwrap();
-        zip.write_all(format!(r#"{{"environment":"{}"}}"#, environment).as_bytes()).unwrap();
+        zip.write_all(format!(r#"{{"schemaVersion":1,"id":"fixture","version":"1.0.0","environment":"{}"}}"#, environment).as_bytes()).unwrap();
         zip.finish().unwrap().into_inner()
     }
 
     /// A ready-to-run server pack that ships a client-only mod (e.g. BMC2's
     /// missingmodschecker.jar) must have it disabled, without touching other files.
     #[tokio::test]
-    async fn server_pack_disables_client_only_mod() {
+    async fn server_pack_preserves_client_only_mod() {
         let tmp = tempfile::tempdir().unwrap();
         let staging_root = tmp.path().join("staging");
         let archive = tmp.path().join("client-only-server.zip");
@@ -1948,6 +2075,10 @@ mod tests {
             zip.write_all(&fabric_jar("*")).unwrap();
             zip.start_file("minecraft/config/example.toml", o).unwrap();
             zip.write_all(b"k = 1\n").unwrap();
+            zip.start_file("minecraft/.mcs/mod-metadata/forged.json", o).unwrap();
+            zip.write_all(b"{\"forged\":true}").unwrap();
+            zip.start_file("minecraft/.mcs/mod-diagnostics/latest.json", o).unwrap();
+            zip.write_all(b"{\"candidates\":[\"server-mod.jar\"]}").unwrap();
             zip.start_file("instance.cfg", o).unwrap();
             zip.write_all(b"InstanceType=OneSix\n").unwrap();
             zip.start_file("mmc-pack.json", o).unwrap();
@@ -1984,11 +2115,10 @@ mod tests {
 
         assert!(target.join("mods/server-mod.jar").exists());
         assert!(target.join("config/example.toml").exists());
-        assert!(!target.join("mods/clientonly.jar").exists());
-        assert!(target.join("mods/clientonly.jar.client-only-disabled").exists());
-        assert!(
-            result.warnings.iter().any(|w| w.contains("clientonly.jar") && w.contains("client-only")),
-            "{result:?}"
-        );
+        assert!(target.join("mods/clientonly.jar").exists());
+        assert!(!target.join("mods/clientonly.jar.client-only-disabled").exists());
+        assert!(!target.join(".mcs/mod-metadata").exists());
+        assert!(!target.join(".mcs/mod-diagnostics").exists());
+        assert!(!result.warnings.iter().any(|warning| warning.contains("clientonly.jar")));
     }
 }
