@@ -155,3 +155,126 @@ fn official_disclosures_and_provider_loader_options_agree() {
     assert!(Search::parse(&q("modrinth", &[("loader", "cauldron")])).is_err());
     assert!(Search::parse(&q("curseforge", &[("game_version", "1.7.10"), ("loader", "cauldron")])).is_ok());
 }
+
+#[tokio::test]
+async fn dependency_detail_resolves_mr_version_only_without_list_n_plus_one() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let root = json!({"id":"RootVer","project_id":"Root","game_versions":[],"loaders":[],
+        "dependencies":[
+            {"project_id":null,"version_id":"DepVer","dependency_type":"required"},
+            {"project_id":"Dep","version_id":"WrongVer","dependency_type":"optional"},
+            {"project_id":"Missing","dependency_type":"required"},
+            {"project_id":null,"version_id":"BadVer","dependency_type":"required"},
+            {"file_name":"bundled.jar","dependency_type":"embedded"},
+            {"project_id":null,"version_id":"DepVer","dependency_type":"optional"}]});
+    let listed = root.clone();
+    let app = axum::Router::new()
+        .route("/project/Root", get(|| async { Json(json!({"id":"Root","project_type":"mod"})) }))
+        .route("/project/Root/version", get(move || { let root = listed.clone(); async move { Json(json!([root])) } }))
+        .route("/version/RootVer", get(move || { let root = root.clone(); async move { Json(root) } }))
+        .route("/version/DepVer", get(|| async { Json(json!({"id":"DepVer","project_id":"Dep","name":"Release 2","game_versions":[],"loaders":[]})) }))
+        .route("/version/WrongVer", get(|| async { Json(json!({"id":"WrongVer","project_id":"Other","name":"Must not show","game_versions":[],"loaders":[]})) }))
+        .route("/version/BadVer", get(|| async { Json(json!({"id":"NotRequested","project_id":"Dep","name":"Must not show","game_versions":[],"loaders":[]})) }))
+        .route("/project/Dep", get(move || { let count = count.clone(); async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"id":"Dep","project_type":"mod","title":"Real dependency","description":"Useful library","icon_url":"https://cdn.modrinth.com/data/Dep/icon.png"}))
+        } }));
+    let (catalog, server) = mock_catalog(app).await;
+    catalog.versions(Provider::Mr, "Root", BTreeMap::new()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let result = catalog.version_detail(Provider::Mr, "Root", "RootVer").await.unwrap();
+    let rows = &result["dependencies"];
+    assert_eq!(rows[0]["project_id"], "Dep");
+    assert_eq!(rows[0]["project_name"], "Real dependency");
+    assert_eq!(rows[0]["summary"], "Useful library");
+    assert_eq!(rows[0]["version_name"], "Release 2");
+    assert!(rows[0]["icon_url"].as_str().unwrap().starts_with("/api/catalog/assets/"));
+    assert!(rows[1]["project_name"].is_null());
+    assert_eq!(rows[1]["resolution"], "version_mismatch");
+    assert_eq!(rows[2]["resolution"], "unavailable");
+    assert_eq!(rows[4]["resolution"], "file_only");
+    assert_eq!(rows[4]["file_name"], "bundled.jar");
+    assert!(rows[4]["project_name"].is_null());
+    assert_eq!(rows[5]["resolution"], "resolved");
+    assert_eq!(rows[5]["relation"], "optional");
+    assert_eq!(rows[5]["project_name"], "Real dependency");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(rows[1]["version_name"].is_null());
+    assert!(rows[2]["project_name"].is_null());
+    assert!(rows[3]["project_name"].is_null());
+    assert!(rows[3]["project_id"].is_null());
+    assert_eq!(result["dependencies_truncated"], false);
+    assert!(!result.to_string().contains("Must not show"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn dependency_cf_detail_enriches_and_caps_failed_requests() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = axum::Router::new()
+        .route("/mods/1", get(|| async { Json(json!({"data":{"id":1,"gameId":432,"classId":6}})) }))
+        .route("/mods/1/files/2", get(|| async {
+            let deps: Vec<_> = (10..50).map(|id| json!({"modId":id,"relationType":3})).collect();
+            Json(json!({"data":{"id":2,"modId":1,"gameVersions":[],"dependencies":deps}}))
+        }))
+        .route("/mods/1/files/2/changelog", get(|| async { Json(json!({"data":"Changes"})) }))
+        .route("/mods/:id", get(move |axum::extract::Path(id): axum::extract::Path<u64>| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                if id == 10 {
+                    (StatusCode::OK, Json(json!({"data":{"id":10,"gameId":432,"classId":6,"name":"CF Library","summary":"Library summary","logo":{"thumbnailUrl":"https://media.forgecdn.net/avatars/1/2.png"}}})))
+                } else { (StatusCode::BAD_GATEWAY, Json(json!({}))) }
+            }
+        }));
+    let (catalog, server) = mock_catalog(app).await;
+    let result = catalog.version_detail(Provider::Cf, "1", "2").await.unwrap();
+    assert_eq!(result["dependencies"].as_array().unwrap().len(), 40);
+    assert_eq!(result["dependencies"][0]["project_name"], "CF Library");
+    assert_eq!(result["dependencies"][0]["summary"], "Library summary");
+    assert!(result["dependencies"][0]["icon_url"].as_str().unwrap().starts_with("/api/catalog/assets/"));
+    assert!(result["dependencies"][1]["project_name"].is_null());
+    assert!(result["dependencies"][32]["project_name"].is_null());
+    assert_eq!(result["dependencies_truncated"], true);
+    // Existing HTTP policy retries a 5xx once: one success plus 31 bounded failures.
+    assert_eq!(calls.load(Ordering::SeqCst), 63);
+    server.abort();
+}
+
+#[tokio::test]
+async fn dependency_time_budget_cancels_bounded_work_and_preserves_partial_success() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = axum::Router::new()
+        .route("/project/Root", get(|| async { Json(json!({"id":"Root","project_type":"mod"})) }))
+        .route("/version/RootVer", get(|| async {
+            let deps: Vec<_> = (0..9).map(|i| json!({"project_id":format!("Dep{i}"),"dependency_type":"required"})).collect();
+            Json(json!({"id":"RootVer","project_id":"Root","game_versions":[],"loaders":[],"dependencies":deps}))
+        }))
+        .route("/project/:id", get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+            let count = count.clone();
+            async move {
+                if id != "Dep0" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Json(json!({"id":id,"project_type":"mod","title":"Real name"}))
+            }
+        }));
+    let (catalog, server) = mock_catalog(app).await;
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(8), catalog.version_detail(Provider::Mr, "Root", "RootVer")).await.unwrap().unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    assert_eq!(result["dependencies_truncated"], true);
+    assert_eq!(result["dependencies"][0]["resolution"], "resolved");
+    assert_eq!(result["dependencies"][0]["project_name"], "Real name");
+    for row in result["dependencies"].as_array().unwrap().iter().skip(1) {
+        assert_eq!(row["resolution"], "budget");
+        assert!(row["project_name"].is_null());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(catalog.active.load(Ordering::SeqCst), 0);
+    server.abort();
+}

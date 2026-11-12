@@ -20,6 +20,7 @@ export function ModCatalogDialog({ onClose }: { onClose: () => void }) {
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState(0);
   const [dictionaryRevision, setDictionaryRevision] = useState(0);
+  const [resetEpoch, setResetEpoch] = useState(0);
   const [advanced, setAdvanced] = useState(false);
   const [notice, setNotice] = useState('');
   const [project, setProject] = useState<CatalogHit | null>(null);
@@ -51,32 +52,34 @@ export function ModCatalogDialog({ onClose }: { onClose: () => void }) {
       if (loaders.length !== common.loaders?.length && common.loaders?.length) changed.push('目标平台不支持或超出数量上限的 Loader');
       setCommon({ game_versions: games, loaders });
     }
-    setNotice(changed.length ? `切换平台时已移除${changed.join('、')}；请核对当前条件。` : '关键词、共同支持的 MC / Loader 条件已保留；分类、排序及高级条件按平台分别保存。');
+    setNotice(changed.length ? `切换平台时已移除${changed.join('、')}；请核对当前条件。` : '');
     setProvider(next); setOffset(0); setProject(null);
   };
-  const reset = () => { setCommon({}); changeGroups([]); setPlatforms(previous => ({ ...previous, [provider]: {} })); setKeyword(''); setDraft(''); setOffset(0); setNotice('已重置当前平台和共同条件，另一平台的专属条件保持不变。'); };
+  const reset = () => { setResetEpoch(value => value + 1); setCommon({}); changeGroups([]); setPlatforms(previous => ({ ...previous, [provider]: {} })); setKeyword(''); setDraft(''); setOffset(0); setNotice('当前筛选已重置。'); };
   const retryDictionaries = () => setDictionaryRevision(value => value + 1);
-  return <WorkspaceDialog title="浏览平台模组" layout="detail" onClose={onClose}>
-    <section className="border-b-2 border-black bg-[#1d231b] px-5 py-5 sm:px-8">
-      <p className="text-xs leading-6 text-[#9aab90]">全局平台目录 · 仅搜索与浏览 · 不需要选择实例</p>
-      <div role="group" aria-label="模组平台" className="mt-4 flex gap-3">{(['curseforge', 'modrinth'] as const).map(source => <button key={source} className={`${catalogButton} ${provider === source ? '!border-[#87cf69] !text-[#c8edb6]' : ''}`} aria-pressed={provider === source} onClick={() => switchProvider(source)}>{platformLabel(source)}</button>)}</div>
+  return <WorkspaceDialog title="浏览平台模组" layout="detail" fullscreen onClose={onClose}>
+    <section className="border-b-2 border-black bg-[#1d231b] px-4 py-3 sm:px-6">
+      <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
+      <div role="group" aria-label="模组平台" className="flex flex-wrap items-center gap-1 self-start border-2 border-black bg-[#151813] p-1">{(['curseforge', 'modrinth'] as const).map(source => <button type="button" key={source} className={`px-3 py-2 text-xs font-mono-code transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#87cf69] ${provider === source ? 'bg-[#31482a] text-[#b5f59d] font-bold' : 'text-[#9ea898] hover:text-white hover:bg-[#22271f]'}`} aria-pressed={provider === source} onClick={() => switchProvider(source)}>{platformLabel(source)}</button>)}</div>
+      {caps?.available && <form className="flex min-w-0 flex-1 gap-2" onSubmit={event => { event.preventDefault(); setKeyword(draft.trim()); setOffset(0); setRevision(value => value + 1); }}><input type="search" aria-label="搜索平台模组" className={`${catalogInput} flex-1 !py-2`} placeholder={`搜索 ${platformLabel(provider)} 模组…`} maxLength={256} value={draft} onChange={event => setDraft(event.target.value)} /><button type="submit" className="mc-btn mc-btn-green gap-2 !px-4 !py-2 !text-xs"><Search size={14} />搜索</button></form>}
+      </div>
       {notice && <p role="status" className="mt-3 text-xs leading-6 text-[#d6b893]">{notice}</p>}
       <CatalogStatus loading={capabilities.loading} error={capabilities.error} retry={retryDictionaries} />
       {caps && !caps.available && <div role="alert" className="mt-4 border border-[#684333] bg-[#2b211a] p-4 text-sm text-[#edb49a]"><p>{caps.unavailable_reason === 'curseforge_key_not_configured' ? 'CurseForge 未配置 API Key，此平台暂不可用。可手动切换 Modrinth 继续浏览。' : `平台暂不可用：${caps.unavailable_reason || '未提供原因'}`}</p><button className={`${catalogButton} mt-3`} onClick={retryDictionaries}>重新检查平台</button></div>}
       {caps?.available && <>
-        <form className="mt-5 flex gap-3" onSubmit={event => { event.preventDefault(); setKeyword(draft.trim()); setOffset(0); setRevision(value => value + 1); }}><input aria-label="搜索平台模组" className={`${catalogInput} flex-1`} placeholder="输入模组名称或关键词" maxLength={256} value={draft} onChange={event => setDraft(event.target.value)} /><button type="submit" className={catalogButton}><Search size={14} />搜索</button></form>
-        <div className="mt-4 grid items-start gap-4 sm:grid-cols-2 xl:grid-cols-4">{fields.filter(field => ['game_versions', 'loaders', 'categories', 'sort'].includes(field.id)).map(field => <CatalogFilterField key={`${provider}:${field.id}`} field={field} value={values[field.id] || []} onChange={next => change(field.id, next)} />)}</div>
-        {dictionaries.loading && <p role="status" className="mt-3 text-xs text-[#8e9988]">正在读取平台筛选字典；基础关键词搜索仍可用。</p>}
-        {(dictionaries.error || !!dictionaries.data?.dictionary_errors.length) && <div role="alert" className="mt-3 text-xs leading-6 text-[#d6b893]"><p>部分字典不可用；未使用这些条件的基础搜索仍可继续。已选条件不会被静默丢弃。</p><p>{dictionaries.error || dictionaries.data?.dictionary_errors.map(error => `${error.field}: ${error.error}`).join('；')}</p><button className={`${catalogButton} mt-2`} onClick={retryDictionaries}>重试筛选字典</button></div>}
-        <button className={`${catalogButton} mt-4`} aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}>{advanced ? '收起高级筛选' : '高级筛选'}</button>
-        {advanced && <div className="mt-4 border-2 border-black bg-[#1a2017] p-4"><div className="grid items-start gap-4 sm:grid-cols-2 xl:grid-cols-4">{fields.filter(field => !['game_versions', 'loaders', 'categories', 'sort'].includes(field.id)).map(field => <CatalogFilterField key={`${provider}:${field.id}`} field={field} value={values[field.id] || []} onChange={next => change(field.id, next)} />)}</div><p className="mt-4 text-xs leading-6 text-[#8e9988]">{provider === 'curseforge' ? 'CurseForge 不提供项目运行环境、开源状态、许可证或披露标签筛选；不会对当前页做伪筛选。' : 'Modrinth 不提供 CurseForge 作者 ID、主要作者 ID、Slug 精确条件或游戏版本类型 ID 的等价筛选。'}</p>{caps.supported_fields.includes('groups') && groupFields.length > 0 ? <CatalogGroups fields={groupFields} groups={groups} onChange={changeGroups} /> : <p className="mt-3 text-xs text-[#8e9988]">当前平台不支持高级 OR / AND 条件组。</p>}</div>}
+
+        <div className="mt-3 grid items-start gap-3 border border-black bg-[#1a1e18] p-3 sm:grid-cols-2 xl:grid-cols-[repeat(4,minmax(0,1fr))_auto]">{fields.filter(field => ['game_versions', 'loaders', 'categories', 'sort'].includes(field.id)).map(field => <CatalogFilterField key={`${provider}:${resetEpoch}:${field.id}`} field={field} value={values[field.id] || []} onChange={next => change(field.id, next)} />)}<button type="button" className={catalogButton} aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}>{advanced ? '收起高级' : '高级筛选'}</button></div>
+        {dictionaries.loading && <p role="status" className="mt-3 text-xs text-[#8e9988]">正在加载筛选项…</p>}
+        {(dictionaries.error || !!dictionaries.data?.dictionary_errors.length) && <div role="alert" className="mt-3 text-xs leading-6 text-[#d6b893]"><p>部分筛选项加载失败，仍可搜索。</p><p>{dictionaries.error || dictionaries.data?.dictionary_errors.map(error => `${error.field}: ${error.error}`).join('；')}</p><button className={`${catalogButton} mt-2`} onClick={retryDictionaries}>重试筛选字典</button></div>}
+
+        {advanced && <div className="mt-4 border-2 border-black bg-[#1a2017] p-4"><div className="grid items-start gap-4 sm:grid-cols-2 xl:grid-cols-4">{fields.filter(field => !['game_versions', 'loaders', 'categories', 'sort'].includes(field.id)).map(field => <CatalogFilterField key={`${provider}:${resetEpoch}:${field.id}`} field={field} value={values[field.id] || []} onChange={next => change(field.id, next)} />)}</div>{caps.supported_fields.includes('groups') && groupFields.length > 0 ? <CatalogGroups fields={groupFields} groups={groups} onChange={changeGroups} /> : <p className="mt-3 text-xs text-[#8e9988]">当前平台不支持高级 OR / AND 条件组。</p>}</div>}
         <CatalogFilterChips fields={fields} values={values} keyword={keyword} remove={(field, value) => change(field, (values[field] || []).filter(item => item !== value))} clearKeyword={() => { setKeyword(''); setDraft(''); setOffset(0); }} reset={reset} />
         {!!groups.length && <div className="mt-3 space-y-2 text-xs text-[#c8edb6]"><p>高级组合与普通筛选同时满足（AND）：</p>{catalogGroupSummary(groups, groupFields).map((summary, index) => <button type="button" key={index} className="block max-w-full break-words border border-[#46543b] bg-[#25321e] px-2 py-1 text-left" onClick={() => changeGroups(groups.filter((_, item) => item !== index))} aria-label={`移除第 ${index + 1} 个高级条件组`}>第 {index + 1} 组（{summary}） ×</button>)}</div>}
         {issue && <p role="alert" className="mt-3 text-xs leading-6 text-[#edb49a]">{issue} 当前搜索已暂停，条件未被忽略。</p>}
       </>}
     </section>
-    <main className="p-5 sm:p-8">
-      <p className="mb-5 text-xs leading-6 text-[#829577]">搜索结果是项目级信息；MC、Loader 与环境标签可能来自不同版本，不代表具体发布文件兼容。请在详情的版本列表中核对同一版本。</p>
+    <main className="p-4 sm:p-6">
+
       <CatalogStatus loading={result.loading} error={result.error} retry={() => setRevision(value => value + 1)} />
       {result.data && <><CatalogResults hits={result.data.hits} provider={provider} open={setProject} /><CatalogPagination page={result.data.pagination} provider={provider} offset={offset} setOffset={setOffset} /></>}
     </main>

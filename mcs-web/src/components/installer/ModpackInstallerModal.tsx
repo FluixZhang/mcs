@@ -433,7 +433,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             <input ref={fileInputRef} type="file" accept=".zip,.mrpack" className="hidden" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void handleFileSelected(file); }} />
           </section>}
 
-          {step === 'SELECT' && (isPack ? <ModpackPicker selectedModpack={pack || undefined} onSelect={selectPack} /> : <BaseLoaderPicker targetType={target} mcVersion={baseArtifact.mcVersion} loaderVersion={baseArtifact.loaderVersion} onChange={({ mcVersion, loaderVersion }) => setBaseArtifact({ mcVersion, loaderVersion: loaderVersion || '' })} />)}
+          {step === 'SELECT' && (isPack ? <ModpackPicker selectedModpack={pack || undefined} selectedVersion={version} onSelect={selectPack} /> : <BaseLoaderPicker targetType={target} mcVersion={baseArtifact.mcVersion} loaderVersion={baseArtifact.loaderVersion} onChange={({ mcVersion, loaderVersion }) => setBaseArtifact({ mcVersion, loaderVersion: loaderVersion || '' })} />)}
 
           {step === 'ANALYZE' && <ImportJobPanel
             title="整合包分析"

@@ -3,8 +3,8 @@ import { Loader2, Package } from 'lucide-react';
 import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
 
-export const catalogButton = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-[10px]';
-export const catalogInput = 'w-full min-w-0 border-2 border-[#46543b] bg-[#12170f] p-2 text-xs text-[#e8ece1]';
+export const catalogButton = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#87cf69]';
+export const catalogInput = 'w-full min-w-0 border border-black bg-[#121411] px-2 py-1.5 text-xs text-[#e8ece1] font-mono-code focus:border-[#87cf69] focus:outline-none disabled:opacity-50';
 export const platformLabel = (provider: string) => provider === 'curseforge' ? 'CurseForge' : 'Modrinth';
 
 /** A request is owned by its URL and sequence; an old response never becomes current data. */

@@ -90,7 +90,8 @@ pub(super) fn version(provider: Provider, value: &Value) -> Result<Value> {
             if mr {
                 json!({
                     "project_id":dependency["project_id"], "version_id":dependency["version_id"],
-                    "relation":dependency["dependency_type"]
+                    "relation":dependency["dependency_type"],
+                    "file_name":dependency["file_name"].as_str()
                 })
             } else {
                 json!({

@@ -11,8 +11,8 @@ export type CatalogSearch = { provider: CatalogProvider; applied_filters: Record
 export type CatalogVersion = {
   version_id: string; name: string | null; version_number: string | null; game_versions: string[]; loaders: string[];
   release_type: string | null; published_at: string | null;
-  dependencies: { project_id: string | null; version_id: string | null; relation: string }[] | null;
-  changelog: string | null; changelog_format: string; environment: unknown;
+  dependencies: { project_id: string | null; version_id: string | null; relation: string; project_name?: string | null; summary?: string | null; icon_url?: string | null; version_name?: string | null; file_name?: string | null; resolution?: string }[] | null;
+  dependencies_truncated?: boolean; changelog: string | null; changelog_format: string; environment: unknown;
 };
 
 export type CatalogOption = { id: string; label?: string; name?: string; parent_id?: string | null; browse_only?: boolean };

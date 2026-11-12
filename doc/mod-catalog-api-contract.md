@@ -12,6 +12,8 @@ All endpoints GET only, authenticated `auth_session` cookie. No download/install
 - `/api/catalog/mods/:provider/:project_id/versions/:version_id`
 - `/api/catalog/assets/:opaque_key` authenticated image bytes (icon_url is this local URL or null).
 
+Dependency detail enrichment is read-only: at most 32 distinct `(project_id, version_id)` pairs, concurrency 4, a shared 5-second wall-clock budget, and no recursive resolution. MR version-only edges resolve their owning project; a project/version mismatch never borrows another project's name. Names, summaries and local opaque icons come from verified provider metadata, not IDs or guesses. Failed metadata remains null; file-only edges retain the declared filename. UI presents name/icon cards, not project/version IDs. Retrieving a version again can retry failed or budget-limited metadata.
+
 IDs are stable IDs, not slugs. CF numeric IDs serialized as strings. All JSON snake_case.
 
 ## Search query
@@ -46,7 +48,13 @@ type Version = {
  version_id:string;name:string|null;version_number:string|null;
  game_versions:string[];loaders:string[];
  release_type:'release'|'beta'|'alpha'|null;published_at:string|null;
- dependencies:Array<{project_id:string|null;version_id:string|null;relation:string}>|null;
+ dependencies:Array<{
+   project_id:string|null;version_id:string|null;relation:string;file_name?:string|null;
+   // Resolved only on single-version detail, never the version list.
+   project_name?:string|null;summary?:string|null;icon_url?:string|null;version_name?:string|null;
+   resolution?:'resolved'|'unavailable'|'budget'|'version_mismatch'|'file_only';
+ }>|null;
+ dependencies_truncated?:boolean; // Detail enrichment count/time budget reached; declared rows remain.
  changelog:string|null;changelog_format:'markdown'|'html';environment:unknown|null;
 };
 type VersionsResponse = {provider:Provider;project_id:string;pagination:Pagination;versions:Version[];truncated:boolean;warning?:string};

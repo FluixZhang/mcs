@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ModpackItem, ModpackSourceProvider } from '../../types/installer';
 import { fetchOfficialMcVersions, RemoteGameVersion } from '../../data/remote-versions';
 import { formatVersionRange, formatLoaderRange } from '../../utils/version-range';
@@ -19,10 +19,11 @@ function formatDownloadCount(count: number): string {
 
 interface ModpackPickerProps {
   selectedModpack?: ModpackItem;
+  selectedVersion?: any;
   onSelect: (modpack: ModpackItem, version?: any) => void;
 }
 
-export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, onSelect }) => {
+export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, selectedVersion, onSelect }) => {
   const [provider, setProvider] = useState<ModpackSourceProvider>('curseforge');
   const [searchQuery, setSearchQuery] = useState('');
   const [mcVersionFilter, setMcVersionFilter] = useState('all');
@@ -32,7 +33,15 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
   // 分页状态
   const [page, setPage] = useState(0);
   const pageSize = 16;
-  const [totalCount, setTotalCount] = useState(0);
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const searchRequest = useRef<AbortController | null>(null);
+  const searchSequence = useRef(0);
+  const cancelSearch = () => { searchSequence.current += 1; searchRequest.current?.abort(); };
+  const switchProvider = (next: ModpackSourceProvider) => {
+    if (next === provider) return;
+    cancelSearch();
+    setProvider(next); setSearchResults([]); setApiError(null); setTotalCount(null); setHasSearched(false); setPage(0);
+  };
 
   const [isLoading, setIsLoading] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -65,7 +74,8 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
   }, []);
   // 打开整合包选择页面时，自动执行一次首屏实时拉取（按综合热度）
   React.useEffect(() => {
-    handlePerformSearch(searchQuery, 0);
+    void handlePerformSearch(searchQuery, 0);
+    return cancelSearch;
   }, [provider]);
 
   // 触发实时搜索或热门拉取 (支持 CurseForge / Modrinth 真实接口与分页)
@@ -80,6 +90,11 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
       sortBy?: 'relevance' | 'downloads' | 'updated' | 'newest';
     }
   ) => {
+    cancelSearch();
+    const sequence = searchSequence.current;
+    const controller = new AbortController();
+    searchRequest.current = controller;
+    const isCurrent = () => !controller.signal.aborted && sequence === searchSequence.current;
     setIsLoading(true);
     setApiError(null);
     setHasSearched(true);
@@ -101,14 +116,16 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
       if (activeMcVersion !== 'all') params.append('game_version', activeMcVersion);
       if (activeLoader !== 'all') params.append('loader', activeLoader);
 
-      const resp = await fetch(`/api/modpacks/search?${params.toString()}`);
+      const resp = await fetch(`/api/modpacks/search?${params.toString()}`, { signal: controller.signal });
+      if (!isCurrent()) return;
       if (resp.ok) {
         const data = await resp.json();
+        if (!isCurrent()) return;
         const hits: ModpackItem[] = (data.hits || []).map((h: any) => {
           const rawDownloads = h.download_count ?? h.downloadCount ?? h.downloads ?? 0;
           return {
             id: h.id,
-            provider: h.provider || provider,
+            provider: activeProvider,
             slug: h.slug,
             name: h.name,
             summary: h.summary || '',
@@ -121,29 +138,34 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
           };
         });
         setSearchResults(hits);
-        setTotalCount(data.total || hits.length);
+        setTotalCount(typeof data.total === 'number' && Number.isFinite(data.total) && data.total >= 0 ? data.total : null);
       } else {
-        setApiError('CurseForge API 接口暂未返回，请检查服务端 API 连接或直接使用本地文件导入。');
+        setApiError(`${activeProvider === 'curseforge' ? 'CurseForge' : 'Modrinth'} 暂时无法访问（HTTP ${resp.status}），请重试。`);
         setSearchResults([]);
+        setTotalCount(null);
       }
     } catch (e: any) {
+      if (!isCurrent()) return;
       setApiError(`网络请求失败: ${e.message || '无法连接到后端'}`);
       setSearchResults([]);
+      setTotalCount(null);
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
   };
 
-  const totalPages = Math.ceil(totalCount / pageSize);
+  const totalPages = totalCount === null ? null : Math.max(1, Math.ceil(totalCount / pageSize));
+  const hasNextPage = totalPages === null ? searchResults.length === pageSize : page < totalPages - 1;
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col gap-4">
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-3">
       {/* 平台 Tab 切换与搜索栏 */}
-      <div className="flex shrink-0 flex-col gap-3 xl:flex-row xl:items-center">
+      <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
         <div className="flex flex-wrap items-center gap-1 self-start bg-[#151813] border-2 border-black p-1">
           <button
             type="button"
-            onClick={() => { setProvider('curseforge'); setSearchResults([]); setHasSearched(false); setPage(0); }}
+            aria-pressed={provider === 'curseforge'}
+            onClick={() => switchProvider('curseforge')}
             className={`px-3 py-2 text-xs font-mono-code flex items-center gap-2 transition-colors ${
               provider === 'curseforge'
                 ? 'bg-[#31482a] text-[#b5f59d] font-bold'
@@ -155,7 +177,8 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
           </button>
           <button
             type="button"
-            onClick={() => { setProvider('modrinth'); setSearchResults([]); setHasSearched(false); setPage(0); }}
+            aria-pressed={provider === 'modrinth'}
+            onClick={() => switchProvider('modrinth')}
             className={`px-3 py-2 text-xs font-mono-code flex items-center gap-2 transition-colors ${
               provider === 'modrinth'
                 ? 'bg-[#31482a] text-[#b5f59d] font-bold'
@@ -179,17 +202,17 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
                 value={searchQuery}
                 onKeyDown={(e) => { if (e.key === 'Enter') handlePerformSearch(searchQuery, 0); }}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-3 py-2.5 text-sm bg-[#151813] border-2 border-black text-[#e8ece1] placeholder-[#5f6958] font-mono-code focus:outline-none focus:border-[#55ff55]"
+                className="w-full pl-8 pr-3 py-2 text-sm bg-[#151813] border-2 border-black text-[#e8ece1] placeholder-[#5f6958] font-mono-code focus:outline-none focus:border-[#55ff55]"
               />
             </div>
             <button
               type="button"
               disabled={isLoading}
               onClick={() => handlePerformSearch(searchQuery, 0)}
-              className="mc-btn mc-btn-green shrink-0 text-xs py-2.5 px-4 flex items-center gap-2"
+              className="mc-btn mc-btn-green shrink-0 text-xs !py-2 !px-3 flex items-center gap-2"
             >
               {isLoading ? <RefreshCw size={12} className="animate-spin" /> : <Search size={12} />}
-              <span>检索</span>
+              <span>搜索</span>
             </button>
           </div>
         )}
@@ -197,11 +220,12 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
 
       {/* 快捷版本、Loader 与排序筛选器 */}
       {(
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 text-xs font-mono-code text-[#97a391] bg-[#1a1e18] px-3 py-3 border border-[#10120f]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs font-mono-code text-[#97a391] bg-[#1a1e18] px-3 py-2 border border-[#10120f]">
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-1.5">
-              <span>MC 版本:</span>
+              <span>MC</span>
               <select
+                aria-label="Minecraft 版本"
                 value={mcVersionFilter}
                 disabled={loadingVersions}
                 onChange={(e) => { 
@@ -223,8 +247,9 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
             </div>
 
             <div className="flex items-center gap-1.5">
-              <span>模组加载器:</span>
+              <span>Loader</span>
               <select
+                aria-label="模组加载器"
                 value={loaderFilter}
                 onChange={(e) => { 
                   const nextLoader = e.target.value;
@@ -241,8 +266,9 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
             </div>
 
             <div className="flex items-center gap-1.5">
-              <span>排序规则:</span>
+              <span>排序</span>
               <select
+                aria-label="排序"
                 value={sortBy}
                 onChange={(e) => { 
                   const nextSort = e.target.value as any;
@@ -260,10 +286,10 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
           </div>
 
           {/* 分页按钮 */}
-          {searchResults.length > 0 && totalPages > 1 && (
+          {hasSearched && !apiError && (
             <div className="flex items-center gap-2">
               <span className="text-xs text-[#97a391]">
-                {page + 1} / {totalPages} 页
+                {totalCount !== null && `共 ${totalCount} 项 · `}{page + 1}{totalPages !== null && ` / ${totalPages}`} 页
               </span>
               <button
                 type="button"
@@ -276,7 +302,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
               </button>
               <button
                 type="button"
-                disabled={page >= totalPages - 1 || isLoading}
+                disabled={!hasNextPage || isLoading}
                 onClick={() => handlePerformSearch(searchQuery, page + 1)}
                 aria-label="下一页"
                 className="p-2 bg-[#121411] border border-black hover:bg-[#22271f] disabled:opacity-40"
@@ -292,16 +318,16 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
       {isLoading ? (
         <div role="status" className="flex-1 content-center bg-[#171a15] border-2 border-black p-12 text-center text-xs text-[#a4ad9f] font-mono-code space-y-2">
           <RefreshCw size={24} className="mx-auto animate-spin text-[#55ff55]" />
-          <div>正在从 {provider === 'curseforge' ? 'CurseForge' : 'Modrinth'} 实时检索远程元数据...</div>
+          <div>正在搜索 {provider === 'curseforge' ? 'CurseForge' : 'Modrinth'}…</div>
         </div>
       ) : searchResults.length > 0 ? (
-        <div className="grid min-h-0 flex-1 grid-cols-1 content-start gap-4 overflow-y-auto pr-1 pb-1 mc-scrollbar lg:grid-cols-2 2xl:grid-cols-3">
+        <div className="grid min-h-0 flex-1 grid-cols-1 content-start gap-3 overflow-y-auto pr-1 pb-1 mc-scrollbar lg:grid-cols-2 2xl:grid-cols-3">
           {searchResults.map((pack) => {
             const isSelected = selectedModpack?.id === pack.id;
             return (
               <article
                 key={pack.id}
-                className={`relative flex min-h-[190px] gap-4 border-2 p-4 transition-colors ${
+                className={`relative flex min-h-[164px] gap-3 border-2 p-3 transition-colors ${
                   isSelected
                     ? 'border-[#70c957] bg-[#273521]'
                     : 'border-black bg-[#1b1f19] hover:bg-[#232c1e] hover:border-[#526747]'
@@ -317,11 +343,10 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
                   }}
                   className="absolute inset-0 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#8cdb70]"
                 />
-                <div className="pointer-events-none h-16 w-16 shrink-0 overflow-hidden border-2 border-black bg-[#121411] flex items-center justify-center sm:h-20 sm:w-20">
-                  {pack.iconUrl ? (
-                    <img src={pack.iconUrl} alt="" loading="lazy" className="h-full w-full object-cover" />
-                  ) : (
-                    <Box size={32} className="text-[#64755a]" />
+                <div className="pointer-events-none relative h-12 w-12 shrink-0 overflow-hidden border-2 border-black bg-[#121411] flex items-center justify-center sm:h-14 sm:w-14">
+                  <Box size={24} className="text-[#64755a]" />
+                  {pack.iconUrl && (
+                    <img src={pack.iconUrl} alt="" loading="lazy" onError={(event) => { event.currentTarget.style.display = 'none'; }} className="absolute inset-0 h-full w-full object-contain" />
                   )}
                 </div>
                 <div className="pointer-events-none flex min-w-0 flex-1 flex-col">
@@ -329,13 +354,13 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
                     <h4 className="line-clamp-2 break-words text-base font-bold leading-snug text-[#f0f4ea]">{pack.name}</h4>
                     {isSelected && <Check size={17} aria-label="已选择" className="mt-0.5 shrink-0 text-[#8cdb70]" />}
                   </div>
-                  <p className="mt-2 line-clamp-3 break-words text-sm leading-relaxed text-[#a5b09d]">{pack.summary || '暂无简介'}</p>
-                  <div className="mt-auto pt-4 text-xs leading-relaxed text-[#b7c4ad] font-mono-code">
-                    <div className="flex flex-wrap gap-x-3 gap-y-1">
-                      <span>{formatVersionRange(pack.gameVersions)}</span>
-                      <span className="text-[#9bc788]">{formatLoaderRange(pack.loaders)}</span>
+                  <p className="mt-1.5 line-clamp-2 break-words text-sm leading-relaxed text-[#a5b09d]">{pack.summary || '暂无简介'}</p>
+                  <div className="mt-auto pt-3 text-xs leading-relaxed text-[#b7c4ad] font-mono-code">
+                    <div className="flex flex-wrap gap-1.5">
+                      <span className="border border-[#46543b] bg-[#151c12] px-1.5 py-0.5">{formatVersionRange(pack.gameVersions)}</span>
+                      <span className="border border-[#46543b] bg-[#151c12] px-1.5 py-0.5 text-[#9bc788]">{formatLoaderRange(pack.loaders)}</span>
                     </div>
-                    <div className="mt-3 flex items-center justify-between gap-2">
+                    <div className="mt-2 flex items-center justify-between gap-2">
                       <span className="flex items-center gap-1.5 text-[#85947a]">
                         {pack.downloadCount > 0 && <><Download size={13} />{formatDownloadCount(pack.downloadCount)}</>}
                       </span>
@@ -365,18 +390,16 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, o
               <span>{apiError}</span>
             </div>
           ) : hasSearched ? (
-            <div>未在 {provider === 'curseforge' ? 'CurseForge' : 'Modrinth'} 检索到对应整合包，请尝试缩短或修改搜索关键词。</div>
+            <div>未找到整合包，试试其他关键词或筛选条件。</div>
           ) : (
-            <div className="space-y-1">
-              <div>输入关键字（如 <code>All the Mods</code>、<code>Create</code>、<code>RLCraft</code>）并点击检索。</div>
-              <div className="text-[11px] text-[#636e5f]">支持多关键词模糊搜索、版本/模组加载器聚合与下载量精准排序。</div>
-            </div>
+            <div>搜索整合包名称，或浏览热门项目。</div>
           )}
         </div>
       )}
       {/* 整合包详情与依赖模组弹窗 */}
       <ModpackDetailModal
         modpack={detailModpack}
+        selectedVersion={detailModpack && selectedModpack && detailModpack.provider.toLowerCase().replace('_', '') === selectedModpack.provider.toLowerCase().replace('_', '') && detailModpack.id === selectedModpack.id ? selectedVersion : undefined}
         isOpen={isDetailOpen}
         onClose={() => setIsDetailOpen(false)}
         onSelectAndInstall={(pack, ver) => {

@@ -284,7 +284,99 @@ impl Catalog {
             let log = self.get(provider, &format!("/mods/{id}/files/{version_id}/changelog"), &[], false).await?;
             output["changelog"] = log["data"].clone();
         }
+        self.resolve_dependencies(provider, &mut output).await;
         Ok(output)
+    }
+
+    // Detail-only enrichment. Keep all declared edges, even when metadata is unavailable.
+    async fn resolve_dependencies(&self, provider: Provider, output: &mut Value) {
+        use futures_util::{stream, StreamExt};
+        const LIMIT: usize = 32;
+        output["dependencies_truncated"] = json!(false);
+        let Some(rows) = output["dependencies"].as_array_mut() else { return };
+        for row in rows.iter_mut() {
+            row["resolution"] = json!(if row["project_id"].is_null() && row["version_id"].is_null() {
+                if row["file_name"].is_string() { "file_only" } else { "unavailable" }
+            } else { "budget" });
+            for field in ["project_name", "summary", "icon_url", "version_name"] {
+                row[field] = Value::Null;
+            }
+        }
+        let mut truncated = false;
+        let mut identities = HashMap::new();
+        let mut pending: Vec<(Vec<usize>, Value)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row["resolution"] != "budget" { continue; }
+            let key = json!([row["project_id"], row["version_id"]]).to_string();
+            if let Some(&slot) = identities.get(&key) {
+                let (indices, _): &mut (Vec<usize>, Value) = &mut pending[slot];
+                indices.push(index);
+            } else if pending.len() < LIMIT {
+                identities.insert(key, pending.len());
+                pending.push((vec![index], row.clone()));
+            } else {
+                truncated = true;
+            }
+        }
+        let mut work = stream::iter(pending).map(|(indices, row)| async move {
+            (indices, self.resolve_dependency(provider, row).await)
+        }).buffer_unordered(4);
+        // One wall-clock budget, not a timeout multiplied by the dependency count.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(deadline, work.next()).await {
+                Ok(Some((indices, Ok(row)))) => {
+                    for index in indices {
+                        for field in ["project_id", "project_name", "summary", "icon_url", "version_name", "resolution"] {
+                            rows[index][field] = row[field].clone();
+                        }
+                    }
+                },
+                Ok(Some((indices, Err(error)))) => {
+                    for index in indices {
+                        rows[index]["resolution"] = json!(if error.message == "dependency_version_mismatch" {
+                            "version_mismatch"
+                        } else { "unavailable" });
+                    }
+                },
+                Ok(None) => break,
+                Err(_) => { truncated = true; break; }
+            }
+        }
+        output["dependencies_truncated"] = json!(truncated);
+    }
+
+    async fn resolve_dependency(&self, provider: Provider, mut row: Value) -> Result<Value> {
+        let mut project_id = row["project_id"].as_str().map(str::to_owned);
+        let mut version_name = Value::Null;
+        if provider == Provider::Mr {
+            if let Some(version_id) = row["version_id"].as_str() {
+                let resolved = async {
+                    query::id(provider, version_id)?;
+                    let raw = self.get(provider, &format!("/version/{version_id}"), &[], false).await?;
+                    let owner = raw["project_id"].as_str().ok_or_else(Error::upstream)?;
+                    query::id(provider, owner)?;
+                    if raw["id"] != version_id || project_id.as_deref().is_some_and(|id| id != owner) {
+                        return Err(Error::bad("dependency_version_mismatch"));
+                    }
+                    Ok((owner.to_owned(), raw["name"].as_str().map(|name| json!(name)).unwrap_or(Value::Null)))
+                }.await;
+                match resolved {
+                    Ok((owner, name)) => { project_id = Some(owner); version_name = name; },
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let project_id = project_id.ok_or_else(Error::missing)?;
+        let raw = self.project(provider, &project_id).await?;
+        let hit = self.hit(provider, &raw)?;
+        row["project_id"] = json!(project_id);
+        row["project_name"] = hit["name"].as_str().map(|name| json!(name)).unwrap_or(Value::Null);
+        row["summary"] = hit["summary"].as_str().map(|summary| json!(summary)).unwrap_or(Value::Null);
+        row["icon_url"] = hit["icon_url"].clone();
+        row["version_name"] = version_name;
+        row["resolution"] = json!("resolved");
+        Ok(row)
     }
 }
 

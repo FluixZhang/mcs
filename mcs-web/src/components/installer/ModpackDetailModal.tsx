@@ -24,7 +24,7 @@ const modWebsite = (dependency: any): string | undefined => {
   } catch { return undefined; }
 };
 const versionId = (version: any): string => String(version?.version_id ?? version?.versionId ?? 'local');
-const versionName = (version: any): string => version?.version_name || version?.versionName || version?.version_number || version?.versionNumber || '本地版本';
+const versionName = (version: any): string => version?.version_name || version?.versionName || version?.version_number || version?.versionNumber || '信息暂不可用';
 const gameVersions = (version: any): string => (version?.game_versions || version?.gameVersions || []).join(', ') || '未提供';
 // Only expose loader families from version summaries, never precise loader builds.
 const loaderTypes = (version: any): string => {
@@ -58,8 +58,9 @@ const formatPublishedAt = (value: unknown): string | null => {
 };
 const versionStats = (version: any): string[] => {
   const stats: string[] = [];
-  const downloads = Number(version?.download_count ?? version?.downloadCount);
-  if (Number.isFinite(downloads) && downloads >= 0) stats.push(`下载 ${formatDownloadCount(downloads)}`);
+  const rawDownloads = version?.download_count ?? version?.downloadCount;
+  const downloads = Number(rawDownloads);
+  if (rawDownloads != null && Number.isFinite(downloads) && downloads >= 0) stats.push(`下载 ${formatDownloadCount(downloads)}`);
   const size = Number(version?.primary_file?.size_bytes ?? version?.primaryFile?.sizeBytes);
   if (Number.isFinite(size) && size > 0) stats.push(`大小 ${formatBytes(size)}`);
   const published = formatPublishedAt(version?.published_at ?? version?.publishedAt);
@@ -86,7 +87,7 @@ const RESOURCE_ROLES: Record<string, ResourceRoleStyle> = {
 // Role comes only from the backend-provided field; never inferred from filenames.
 const resourceRole = (role: unknown): ResourceRoleStyle | null => RESOURCE_ROLES[String(role ?? '').toLowerCase()] ?? null;
 const resourceName = (resource: any): string =>
-  resource?.filename || resource?.file_name || (resource?.file_id ?? resource?.fileId ? `文件 ${resource?.file_id ?? resource?.fileId}` : '未命名文件');
+  resource?.filename || resource?.file_name || '信息暂不可用';
 // Prefer backend-provided resources; otherwise fall back to the version's primary file.
 const versionResources = (version: any): any[] => {
   const raw = version?.resources;
@@ -120,6 +121,41 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
   const [expandedChangelogId, setExpandedChangelogId] = useState<string | null>(null);
   const [changelogs, setChangelogs] = useState<Record<string, Changelog>>({});
   const changelogRequests = useRef<Set<AbortController>>(new Set());
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  useEffect(() => {
+    if (!isOpen || !modpack) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const dialog = dialogRef.current;
+    dialog?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      // Let nested dialogs and native controls own their keyboard interactions.
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const owner = target?.closest('[role="dialog"]');
+      if (owner && owner !== dialog) return;
+      if (event.key === 'Escape') {
+        if (target?.closest('select')) return;
+        event.preventDefault(); event.stopPropagation(); closeRef.current();
+      } else if (event.key === 'Tab' && dialog) {
+        const items = Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), [tabindex="0"]')).filter(item => item.getClientRects().length > 0);
+        const first = items[0]; const last = items[items.length - 1];
+        if (!first) { event.preventDefault(); dialog.focus(); }
+        else if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog)) { event.preventDefault(); first.focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, [isOpen, modpack]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -239,49 +275,49 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
   const visibleMods = filteredMods.slice(modsStart, modsStart + MODS_PER_PAGE);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-xs">
-      <div role="dialog" aria-modal="true" aria-labelledby="modpack-detail-title" className="mc-panel flex h-[100dvh] max-h-[100dvh] w-full max-w-[1440px] flex-col border-4 border-black bg-[#242823] text-[#e8ece1] shadow-2xl sm:h-[calc(100dvh-2rem)]">
+    <div className="fixed inset-0 z-50 bg-[#1b2019]">
+      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="modpack-detail-title" className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#1b2019] text-[#e8ece1] outline-none">
         <header className="flex shrink-0 items-center justify-between gap-4 border-b-2 border-black bg-[#1a1e18] px-4 py-3 sm:px-6">
           <span className="font-pixel text-xs text-[#e5c158]">整合包详情</span>
           <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="mc-btn mc-btn-gray shrink-0 !p-2"><X size={18} /></button>
         </header>
         <div className="mc-scrollbar min-h-0 flex-1 overflow-y-auto">
-          <section className="border-b-2 border-black bg-[#1d231b] px-5 py-6 sm:px-8 sm:py-8">
-            <div className="flex items-start gap-4 sm:gap-6">
-              {modpack.iconUrl ? <img src={modpack.iconUrl} alt="" className="h-16 w-16 shrink-0 border-2 border-black object-cover sm:h-24 sm:w-24" /> : <div className="flex h-16 w-16 shrink-0 items-center justify-center border-2 border-black bg-[#151813] sm:h-24 sm:w-24"><Box size={32} className="text-[#718465]" /></div>}
+          <section className="border-b-2 border-black bg-[#1d231b] px-4 py-4 sm:px-6">
+            <div className="mx-auto flex max-w-[1600px] items-start gap-4">
+              {modpack.iconUrl ? <img src={modpack.iconUrl} alt="" className="h-16 w-16 shrink-0 border-2 border-black object-contain sm:h-20 sm:w-20" /> : <div className="flex h-16 w-16 shrink-0 items-center justify-center border-2 border-black bg-[#151813] sm:h-20 sm:w-20"><Box size={32} className="text-[#718465]" /></div>}
               <div className="min-w-0 flex-1">
                 <span className="font-mono-code text-[10px] uppercase tracking-wider text-[#8e9988]">{modpack.provider === 'local' ? '本地导入' : modpack.provider.toLowerCase().replace('_', '') === 'curseforge' ? 'CurseForge' : 'Modrinth'}</span>
                 <h2 id="modpack-detail-title" className="mt-2 break-words font-pixel text-base leading-relaxed text-[#e5c158] sm:text-xl">{modpack.name}</h2>
-                <p className="mt-3 max-w-3xl break-words text-sm leading-6 text-[#bdc7b7]">{modpack.summary}</p>
-                {selectedVer && <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-xs text-[#96a58c]"><span>Minecraft {gameVersions(selectedVer)}</span><span>{loaderTypes(selectedVer)}</span></div>}
+                <p className="mt-2 max-w-3xl break-words text-sm leading-6 text-[#bdc7b7]">{modpack.summary}</p>
+                {selectedVer && <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-xs text-[#96a58c]"><span>Minecraft {gameVersions(selectedVer)}</span><span>{loaderTypes(selectedVer)}</span></div>}
               </div>
             </div>
           </section>
-          <div className="grid items-start gap-6 p-4 sm:p-8 lg:grid-cols-[minmax(0,1fr)_300px] lg:gap-8">
+          <div className="mx-auto grid w-full max-w-[1600px] items-start gap-4 p-4 sm:px-6 lg:grid-cols-[minmax(0,1fr)_280px]">
             <aside className="order-first min-w-0 border-2 border-black bg-[#1a2017] p-4 lg:order-last lg:sticky lg:top-6 sm:p-5" data-testid="pack-version-metadata">
               <h3 className="font-pixel text-xs text-[#e5c158]">选择整合包版本</h3>
-              <label className="mt-5 block text-xs text-[#a4ad9f]" htmlFor="detail-pack-version">整合包版本</label>
-              <select id="detail-pack-version" aria-label="详情整合包版本" disabled={!selectableVersions.length} className="mt-2 w-full min-w-0 border-2 border-[#46543b] bg-[#12170f] px-2 py-3 text-sm text-[#e8ece1] focus:border-[#87cf69] focus:outline-none" value={selectedVer ? versionId(selectedVer) : ''} onChange={(event) => { setSelectedVer(selectableVersions.find((v) => versionId(v) === event.target.value)); setExpandedChangelogId(null); }}>
+              <label className="sr-only text-[#a4ad9f]" htmlFor="detail-pack-version">整合包版本</label>
+              <select id="detail-pack-version" aria-label="详情整合包版本" disabled={!selectableVersions.length} className="mt-2 w-full min-w-0 border-2 border-[#46543b] bg-[#12170f] px-2 py-2 text-sm text-[#e8ece1] focus:border-[#87cf69] focus:outline-none" value={selectedVer ? versionId(selectedVer) : ''} onChange={(event) => { setSelectedVer(selectableVersions.find((v) => versionId(v) === event.target.value)); setExpandedChangelogId(null); }}>
                 {!selectableVersions.length && <option value="">{isLoading ? '正在获取版本…' : '暂无可用版本'}</option>}
                 {selectableVersions.map((v) => <option key={versionId(v)} value={versionId(v)}>{versionName(v)}</option>)}
               </select>
-              <dl className="mt-5 space-y-3 text-xs">
+              <dl className="mt-3 space-y-2 text-xs">
                 <div className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">Minecraft</dt><dd className="break-words text-right">{gameVersions(selectedVer)}</dd></div>
                 <div className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">加载器</dt><dd className="text-right">{loaderTypes(selectedVer)}</dd></div>
               </dl>
-              {onSelectAndInstall && <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="mc-btn mc-btn-green mt-6 w-full px-4 py-3 text-sm">使用此版本</button>}
+              {onSelectAndInstall && <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="mc-btn mc-btn-green mt-4 w-full px-4 py-2 text-sm">使用此版本</button>}
               <button type="button" onClick={onClose} className="mc-btn mc-btn-gray mt-3 w-full !py-2 !text-xs">{onSelectAndInstall ? '返回列表' : '关闭详情'}</button>
             </aside>
             <main className="min-w-0">
-              <div role="tablist" aria-label="整合包内容" className="mb-6 flex gap-1 border-b-2 border-black">
-                {tabs.map((tab) => <button key={tab.id} type="button" role="tab" id={`pack-tab-${tab.id}`} aria-controls="pack-tab-content" aria-selected={activeTab === tab.id} onClick={() => setActiveTab(tab.id)} className={`border-b-2 px-3 py-3 text-xs sm:px-5 sm:text-sm ${activeTab === tab.id ? 'border-[#87cf69] bg-[#2a3524] text-[#c8edb6]' : 'border-transparent text-[#909d87] hover:bg-[#20281c] hover:text-white'}`}>{tab.label}</button>)}
+              <div role="tablist" aria-label="整合包内容" className="mb-4 flex gap-1 border-b-2 border-black">
+                {tabs.map((tab) => <button key={tab.id} type="button" role="tab" id={`pack-tab-${tab.id}`} aria-controls="pack-tab-content" aria-selected={activeTab === tab.id} onClick={() => setActiveTab(tab.id)} className={`border-b-2 px-3 py-2 text-xs ${activeTab === tab.id ? 'border-[#87cf69] bg-[#2a3524] text-[#c8edb6]' : 'border-transparent text-[#909d87] hover:bg-[#20281c] hover:text-white'}`}>{tab.label}</button>)}
               </div>
               {detailError && <p role="alert" className="mb-5 border border-[#704a32] bg-[#2b2219] p-4 text-sm text-[#edc090]">{detailError}</p>}
               <div role="tabpanel" id="pack-tab-content" aria-labelledby={`pack-tab-${activeTab}`} className="text-sm">
                 {isLoading && activeTab !== 'dependencies' ? <div className="flex items-center justify-center gap-3 py-16 text-[#9eac93]"><RefreshCw size={20} className="animate-spin" />正在获取项目详情…</div> : activeTab === 'desc' ? (
                   detailData?.description_markdown ? <div className={proseClass} dangerouslySetInnerHTML={{ __html: modpack.provider === 'modrinth' ? renderMarkdownToHtml(detailData.description_markdown) : sanitizeHtmlLinks(detailData.description_markdown) }} /> : <p className="py-12 text-[#8e9988]">该整合包暂未提供详细介绍。</p>
                 ) : activeTab === 'versions' ? (
-                  <div className="space-y-4">
+                  <div className="space-y-3">
                     {selectableVersions.map((ver) => {
                       const id = versionId(ver);
                       const selected = selectedVer && versionId(selectedVer) === id;
@@ -292,7 +328,17 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                       const resources = versionResources(ver);
                       return <article key={id} className={`min-w-0 border-2 ${selected ? 'border-[#60884a] bg-[#252f20]' : 'border-black bg-[#1b2118]'}`}>
                         <button type="button" onClick={() => setSelectedVer(ver)} aria-pressed={!!selected} className="flex w-full items-start gap-3 p-4 text-left hover:bg-[#2c3825]">
-                          <div className="min-w-0 flex-1"><div className="flex items-center gap-2"><span className="break-words font-bold text-[#e2e9da]">{versionName(ver)}</span><span title={`发布类型：${channel.label}`} aria-label={`发布类型 ${channel.label}`} className={`inline-flex h-5 w-5 shrink-0 items-center justify-center border font-mono-code text-[11px] font-bold ${channel.className}`}>{channel.letter}</span></div><div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#a4b298]"><span>MC {gameVersions(ver)}</span><span>{loaderTypes(ver)}</span></div>{stats.length > 0 && <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#8e9988]">{stats.map((stat) => <span key={stat}>{stat}</span>)}</div>}</div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span title={`发布类型：${channel.label}`} aria-label={`发布类型 ${channel.label}`} className={`inline-flex h-6 w-6 shrink-0 items-center justify-center border font-mono-code text-xs font-bold ${channel.className}`}>{channel.letter}</span>
+                              <span className="break-words font-bold text-[#e2e9da]">{versionName(ver)}</span>
+                            </div>
+                            <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-mono-code">
+                              <span className="border border-[#46543b] bg-[#151c12] px-2 py-0.5 text-[#b9d1ac]">MC {gameVersions(ver)}</span>
+                              <span className="border border-[#46543b] bg-[#151c12] px-2 py-0.5 text-[#9bc788]">{loaderTypes(ver)}</span>
+                            </div>
+                            {stats.length > 0 && <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#8e9988]">{stats.map((stat) => <span key={stat}>{stat}</span>)}</div>}
+                          </div>
                           {selected && <Check size={18} className="shrink-0 text-[#87cf69]" aria-label="已选中" />}
                         </button>
                         {resources.length > 0 && <ul data-testid="version-resources" aria-label={`${versionName(ver)} 资源文件`} className="space-y-1.5 border-t border-[#35402e] px-4 py-3 text-xs">
@@ -306,7 +352,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                               {Number.isFinite(size) && size > 0 && <span className="shrink-0 text-[#8e9988]">{formatBytes(size)}</span>}
                               {role && <span className={`shrink-0 border px-1.5 py-0.5 ${role.className}`}>{role.label}</span>}
                               {(resource.recommended ?? resource.preferred) === true && <span className="shrink-0 border border-[#7a5a24] bg-[#33260f] px-1.5 py-0.5 text-[#e5c158]">推荐</span>}
-                              {Number.isFinite(downloads) && downloads >= 0 && <span className="shrink-0 text-[#8e9988]">下载 {formatDownloadCount(downloads)}</span>}
+                              {(resource.download_count ?? resource.downloadCount) != null && Number.isFinite(downloads) && downloads >= 0 && <span className="shrink-0 text-[#8e9988]">下载 {formatDownloadCount(downloads)}</span>}
                               {published && <span className="shrink-0 text-[#8e9988]">发布 {published}</span>}
                             </li>;
                           })}
@@ -320,8 +366,8 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                 ) : (
                   <div>
                     <h3 className="mb-2 text-base text-[#d2ddca]">包含模组{depsVersionId === versionId(selectedVer) && ` · ${dependencies.length}`}</h3>
-                    <div className="mb-5 space-y-3">
-                      <label htmlFor="included-mods-search" className="block text-xs text-[#a4b298]">搜索名称或作者</label>
+                    <div className="mb-3 space-y-2">
+                      <label htmlFor="included-mods-search" className="sr-only">搜索名称或作者</label>
                       <div className="flex gap-2">
                         <input id="included-mods-search" type="search" aria-label="搜索包含模组" data-testid="included-mods-search" value={modSearch} onChange={(event) => { setModSearch(event.target.value); setModsPage(1); }} disabled={loadingDeps || !selectedVer} placeholder="输入模组名称或作者…" className="min-w-0 flex-1 border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-sm text-[#e8ece1] placeholder:text-[#74816a] focus:border-[#87cf69] focus:outline-none disabled:opacity-50" />
                         {modSearch && <button type="button" onClick={() => { setModSearch(''); setModsPage(1); }} aria-label="清空模组搜索" className="border border-[#46543b] px-3 text-xs text-[#bdc7b7] hover:bg-[#2c3825]">清空</button>}
@@ -329,24 +375,25 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                       {!loadingDeps && !metadataError && selectedVer && <p role="status" className="text-xs text-[#8e9988]">{query ? `匹配 ${filteredMods.length} / 共 ${dependencies.length} 个模组` : `共 ${dependencies.length} 个模组`}{filteredMods.length > 0 && ` · 显示 ${modsStart + 1}–${Math.min(modsStart + MODS_PER_PAGE, filteredMods.length)}`}</p>}
                     </div>
                     {loadingDeps ? (
-                      <div role="status" className="flex items-center gap-3 py-10 text-[#a4b298]"><RefreshCw size={20} className="shrink-0 animate-spin" />正在读取模组清单，首次加载可能需要一些时间…</div>
+                      <div role="status" className="flex items-center gap-3 py-10 text-[#a4b298]"><RefreshCw size={20} className="shrink-0 animate-spin" />正在读取模组清单…</div>
                     ) : metadataError ? (
                       <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-[#edb49a]"><p>无法读取该版本模组清单：{metadataError}</p><button type="button" onClick={() => setRetryDeps((n) => n + 1)} className="mc-btn mc-btn-gray mt-3 !px-3 !py-2 !text-xs">重试</button></div>
                     ) : !selectedVer ? <p className="py-8 text-[#8e9988]">请先选择整合包版本。</p> : filteredMods.length ? (
                       <div data-testid="included-mods">
                         <div data-testid="included-mods-grid" className="grid gap-2 sm:grid-cols-2">
                           {visibleMods.map((dep: any, index: number) => {
-                            const name = dep.name || '未命名模组';
+                            const name = dep.resolved !== false && typeof dep.name === 'string' && dep.name.trim() && dep.name !== String(dep.project_id ?? '') && dep.name !== `CurseForge project ${dep.project_id}` ? dep.name : '信息暂不可用';
                             const authors = modAuthors(dep);
                             const website = modWebsite(dep);
                             return <article key={`${dep.project_id || dep.name}-${modsStart + index}`} className="flex min-w-0 items-start gap-3 border border-black bg-[#1b2118] p-3">
                               <div aria-hidden="true" className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden border border-[#36432e] bg-[#12170f] text-[#718465]">
                                 <Box size={22} />
-                                {dep.icon_url && <img key={dep.icon_url} src={dep.icon_url} alt="" loading="lazy" onError={(event) => { event.currentTarget.style.display = 'none'; }} className="absolute inset-0 h-10 w-10 object-cover" />}
+                                {dep.icon_url && <img key={dep.icon_url} src={dep.icon_url} alt="" loading="lazy" onError={(event) => { event.currentTarget.style.display = 'none'; }} className="absolute inset-0 h-10 w-10 object-contain" />}
                               </div>
                               <div className="min-w-0 flex-1">
                                 <h4 className="break-words text-sm font-bold leading-5 text-[#dce5d5]">{website ? <a href={website} target="_blank" rel="noopener noreferrer" className="hover:text-[#87cf69] hover:underline" aria-label={`查看 ${name} 项目（新窗口）`}>{name}</a> : name}</h4>
-                                <p className="mt-1 break-words text-xs leading-5 text-[#8e9988]">{authors.length ? `作者：${authors.join(', ')}` : '作者未提供'}</p>
+                                {name === '信息暂不可用' && modpack.provider !== 'local' && <button type="button" onClick={() => setRetryDeps(n => n + 1)} className="mt-1 text-xs text-[#87cf69] hover:underline">重试</button>}
+                                <p className="mt-1 break-words text-xs leading-5 text-[#8e9988]">{authors.length ? authors.join(', ') : ''}</p>
                               </div>
                             </article>;
                           })}

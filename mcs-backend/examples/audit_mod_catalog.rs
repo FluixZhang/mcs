@@ -74,6 +74,37 @@ async fn main() -> Result<(), String> {
         };
         let advanced = checked(catalog.search(extended).await)?;
         assert!(advanced["hits"].is_array());
+        if std::env::args().any(|arg| arg == "--dependencies") {
+            let candidates = checked(catalog.search(query(&[
+                ("provider", id), ("q", "chipped"), ("game_version", "1.20.1"),
+                ("loader", "fabric"), ("sort", "downloads"), ("limit", "1"),
+            ])).await)?;
+            let dependency_project = candidates["hits"][0]["project_id"].as_str().ok_or("dependency sample project not found")?;
+            let releases = checked(catalog.versions(provider, dependency_project, query(&[
+                ("game_version", "1.20.1"), ("loader", "fabric"), ("limit", "1"),
+            ])).await)?;
+            let release = releases["versions"][0]["version_id"].as_str().ok_or("dependency sample version not found")?;
+            let release = checked(catalog.version_detail(provider, dependency_project, release).await)?;
+            let dependencies = release["dependencies"].as_array().ok_or("dependency sample missing declarations")?;
+            assert!(!dependencies.is_empty());
+            let mut resolved = 0;
+            let mut icons = 0;
+            for dependency in dependencies {
+                if dependency["resolution"] != "resolved" { continue; }
+                assert!(!dependency["project_name"].as_str().unwrap_or("").trim().is_empty());
+                resolved += 1;
+                if let Some(icon) = dependency["icon_url"].as_str() {
+                    let key = icon.strip_prefix("/api/catalog/assets/").ok_or("dependency icon is not local")?;
+                    assert_eq!(checked(catalog.asset(key).await)?.status().as_u16(), 200);
+                    icons += 1;
+                }
+            }
+            assert!(resolved > 0, "no real dependency names resolved");
+            assert!(icons > 0, "no real dependency icons resolved");
+            println!("{}", json!({"provider":id,"dependency_sample":dependency_project,
+                "declared":dependencies.len(),"resolved_names":resolved,"verified_icons":icons,
+                "truncated":release["dependencies_truncated"],"jar_downloads":false}));
+        }
         println!("{}", json!({"provider":id,"success":true,"category_count":categories.len(),
             "game_version_count":games.len(),"dictionary_errors":filters["dictionary_errors"],
             "search_hits":hits.len(),"project_id":project,"matching_versions":rows.len(),
