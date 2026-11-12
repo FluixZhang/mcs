@@ -34,11 +34,14 @@ export function TextEditor({ value, onChange, editable, line = 1, onSave }: { va
     setFindResult(''); locate(value.slice(0, index).split('\n').length); node.setSelectionRange(index, index + find.length);
   };
   return <div className="file-editor">
-    <div className="file-toolbar">
-      <input ref={finder} aria-label="编辑器内查找" placeholder="文本内查找" value={find} onChange={event => setFind(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') search(); }} />
-      <button className="file-button" onClick={search} disabled={!find}>下一个</button><span>{findResult}</span>
-      <label>行 <input className="file-line-input" aria-label="跳转行号" type="number" min="1" value={jump} onChange={event => setJump(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') locate(Number(jump) || 1); }} /></label>
-      <button className="file-button" onClick={() => locate(Number(jump) || 1)}>跳转</button>
+    <div className="file-toolbar file-editor-toolbar">
+      <div className="file-editor-find-wrap">
+        <input ref={finder} className="file-editor-find-input font-mono-code" aria-label="编辑器内查找" placeholder="文本内查找… [回车]" value={find} onChange={event => setFind(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') search(); }} />
+        {findResult && <span className="file-find-result font-pixel">{findResult}</span>}
+      </div>
+      <button type="button" className="file-button mc-btn mc-btn-gray" onClick={search} disabled={!find}>下一个</button>
+      <label>行 <input className="file-line-input font-mono-code" aria-label="跳转行号" type="number" min="1" value={jump} onChange={event => setJump(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') locate(Number(jump) || 1); }} /></label>
+      <button type="button" className="file-button mc-btn mc-btn-gray" onClick={() => locate(Number(jump) || 1)}>跳转</button>
       <label><input type="checkbox" checked={wrap} onChange={event => setWrap(event.target.checked)} /> 换行</label>
     </div>
     <div className="file-text-area">
@@ -48,7 +51,10 @@ export function TextEditor({ value, onChange, editable, line = 1, onSave }: { va
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); finder.current?.focus(); }
       }} />
     </div>
-    <div className="file-editor-status">第 {position} 行 · 共 {value.split('\n').length} 行 · {editable ? '编辑中 · Ctrl/Cmd+S 保存' : '只读预览'} · Ctrl/Cmd+F 查找</div>
+    <div className="file-editor-status font-mono-code">
+      <span>第 {position} 行 · 共 {value.split('\n').length} 行</span>
+      <span>{editable ? '编辑模式 · Ctrl/Cmd+S 保存' : '只读预览模式'} · Ctrl/Cmd+F 查找</span>
+    </div>
   </div>;
 }
 
