@@ -441,13 +441,17 @@ export default function App() {
 
             <div className="flex-1 min-h-0 flex overflow-hidden">
               <main
-                className={`flex-1 mc-scrollbar p-4 ${
-                  activeTab === 'console' ? 'flex flex-col min-h-0 overflow-hidden' : 'overflow-y-auto'
+                className={`flex-1 mc-scrollbar ${
+                  activeTab === 'files'
+                    ? 'flex flex-col min-h-0 overflow-hidden p-0'
+                    : activeTab === 'console' ? 'flex flex-col min-h-0 overflow-hidden p-4' : 'overflow-y-auto p-4'
                 }`}
               >
                 <div
-                  className={`w-full mx-auto flex flex-col gap-4 max-w-6xl ${
-                    activeTab === 'console' ? 'flex-1 min-h-0' : ''
+                  className={`w-full mx-auto flex flex-col ${
+                    activeTab === 'files'
+                      ? 'flex-1 min-h-0 max-w-none h-full'
+                      : `gap-4 max-w-6xl ${activeTab === 'console' ? 'flex-1 min-h-0' : ''}`
                   }`}
                 >
                   {activeTab === 'home' && (

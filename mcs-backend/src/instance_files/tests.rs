@@ -6,6 +6,44 @@ fn root() -> (tempfile::TempDir, Root) {
     (t, r)
 }
 #[test]
+fn root_properties_has_a_narrow_readonly_view() {
+    let (t, r) = root();
+    let path = t.path().join("server.properties");
+    let content = "\u{feff}server-port=25565\r\nrcon.password=fixture-only\r\n";
+    std::fs::write(&path, content).unwrap();
+    let (text, revision) = r.text("server.properties").unwrap();
+    assert_eq!(text, content);
+    assert_eq!(r.text("server.properties").unwrap().1, revision);
+    for stopped in [false, true] {
+        let entry = r.entry("server.properties", stopped);
+        assert_eq!(entry["kind"], "file");
+        assert_eq!(entry["capabilities"]["read"], true);
+        for capability in ["browse", "download", "editable", "create", "delete", "move"] {
+            assert_eq!(entry["capabilities"][capability], false, "{capability}");
+        }
+    }
+    assert_eq!(r.open("server.properties").unwrap_err().0, 403);
+    assert_eq!(r.edit("server.properties", &revision, "changed").unwrap_err().0, 403);
+    assert_eq!(r.delete("server.properties", &revision).unwrap_err().0, 403);
+    assert_eq!(r.move_file("server.properties", "config/moved", &revision, "any").unwrap_err().0, 403);
+    assert_eq!(r.create("server.properties", "any", false, None).unwrap_err().0, 403);
+    std::fs::write(t.path().join("config/server.properties"), content).unwrap();
+    assert_eq!(r.text("config/server.properties").unwrap_err().0, 403);
+    std::fs::write(&path, "different").unwrap();
+    assert_ne!(r.text("server.properties").unwrap().1, revision);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("config/server.properties", &path).unwrap();
+    assert_eq!(r.text("server.properties").unwrap_err().0, 403);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::hard_link(t.path().join("config/server.properties"), &path).unwrap();
+    assert_eq!(r.text("server.properties").unwrap_err().0, 403);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(r.text("server.properties").unwrap_err().0, 403);
+    assert_eq!(r.entry("server.properties", true)["kind"], "restricted");
+}
+
+#[test]
 fn traversal_and_links() {
     let (t, r) = root();
     for p in [

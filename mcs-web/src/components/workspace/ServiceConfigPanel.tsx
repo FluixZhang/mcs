@@ -623,7 +623,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
     if (entry.sensitive) {
       return (
         <div className="space-y-1">
-          <div className="mc-input w-full !py-1 flex items-center gap-2 text-[11px] text-[#e5c158] select-none">
+          <div className="mc-input w-full !py-1 flex items-center gap-2 text-[11px] text-[#e5c158]">
             <EyeOff size={12} className="shrink-0" />
             <span className="font-mono-code tracking-widest">
               {entry.has_value ? '••••••••••' : '（未设置）'}

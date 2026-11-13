@@ -176,7 +176,7 @@ impl Backend for Native {
     async fn begin(&self, task: &View) -> Result<(), String> {
         self.save_task(task).await?;
         let app = self.app()?;
-        let title = match task.kind { Kind::Sync => "同步模组信息", Kind::Diagnose => "模组诊断" };
+        let title = match task.kind { Kind::Sync => "同步模组信息", Kind::Diagnose => "分析模组依赖" };
         app.begin_scan_log(&task.instance_id, &task.id, &format!("{title}\n")).await.map_err(|e| e.to_string())?;
         app.record_mod_event(&task.instance_id,
             match task.kind { Kind::Sync => "mod_sync", Kind::Diagnose => "mod_diagnose" },
@@ -247,12 +247,12 @@ impl Backend for Native {
         let probe = crate::jvm::probe::SystemProcessProbe::new();
         ctx.java_version = tokio::select! {
             biased;
-            _ = context.cancelled() => return Err("诊断已取消".into()),
+            _ = context.cancelled() => return Err("依赖分析已取消".into()),
             result = probe.probe(&selected) => result.ok().map(|runtime| runtime.full_version),
         };
         let mut records = cached_to_records(&ctx, rows, None);
         let total = records.len();
-        context.report("开始模组诊断", |view| { view.phase = "diagnosing".into(); view.total = total; }).await?;
+        context.report("开始模组依赖分析", |view| { view.phase = "diagnosing".into(); view.total = total; }).await?;
         for (index, record) in records.iter_mut().enumerate() {
             context.checkpoint()?;
             let path = record.path.clone();
@@ -272,7 +272,7 @@ impl Backend for Native {
         context.checkpoint()?;
         let result = build_entries(&ctx, &records, &load_state(&ctx.dir));
         let candidates: Vec<_> = result.entries.iter().filter(|row| row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge).map(|row| row.file.clone()).collect();
-        context.report(&format!("诊断结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖", candidates.len(), result.counts.missing_deps), |_| {}).await?;
+        context.report(&format!("依赖分析结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖", candidates.len(), result.counts.missing_deps), |_| {}).await?;
         for row in &result.entries {
             if row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge {
                 context.report(&format!("仅客户端：{:?}", row.file), |_| {}).await?;
@@ -295,7 +295,7 @@ impl Backend for Native {
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             write_context.checkpoint()?;
             let _publication = write_context.publication()?;
-            Directory::instance(&root, "mod-diagnostics", true).map_err(|e| e.to_string())?.ok_or("诊断目录不可用")?
+            Directory::instance(&root, "mod-diagnostics", true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?
                 .write("latest.json", &report, REPORT_CAP).map_err(|e| e.to_string())
         }).await.map_err(|e| e.to_string())?
     }
@@ -321,10 +321,10 @@ pub(super) fn verify_inventory(mods: &FsPath, expected: &[(String, String)]) -> 
     let actual = physical_names(mods)?;
     let mut names: Vec<_> = expected.iter().map(|(name, _)| name.clone()).collect();
     names.sort();
-    if actual != names { return Err("模组目录已变化，请重新同步并诊断".into()); }
+    if actual != names { return Err("模组目录已变化，请重新同步并分析模组依赖".into()); }
     for (name, expected) in expected {
         sanitize_file(name).map_err(|_| "模组文件名不合法".to_string())?;
-        if hash_file(&mods.join(name)).map_err(|e| e.to_string())?.sha512 != *expected { return Err(format!("{name:?} 已变化，请重新同步并诊断")); }
+        if hash_file(&mods.join(name)).map_err(|e| e.to_string())?.sha512 != *expected { return Err(format!("{name:?} 已变化，请重新同步并分析模组依赖")); }
     }
     Ok(())
 }
@@ -417,7 +417,7 @@ pub(super) async fn clear(State(state): State<Arc<ModsState>>, Path(id): Path<St
             state.app.begin_scan_log(&id, &operation, "清空模组信息\n").await?;
             state.app.record_mod_event(&id, "mod_metadata_clear", "清空模组信息", Some(operation.clone()), json!({"log_kind":"scan"})).await?;
             let result = ops.native.clear(&ctx).await;
-            let footer = match &result { Ok(()) => "已清空模组信息及诊断，模组文件未改动".to_string(), Err(error) => format!("清空未完成：{error}") };
+            let footer = match &result { Ok(()) => "已清空模组信息及依赖分析，模组文件未改动".to_string(), Err(error) => format!("清空未完成：{error}") };
             state.app.finish_scan_log(&id, &operation, &[footer]).await?;
             result.map_err(AppError::Invalid)?;
             Ok(Json(json!({"cleared":true,"log_id":operation})))
@@ -507,7 +507,7 @@ pub(super) async fn one(State(state): State<Arc<ModsState>>, Path((id, file)): P
 }
 
 pub(super) async fn retired() -> (StatusCode, Json<Value>) {
-    (StatusCode::GONE, Json(json!({"message":"请使用模组信息同步或独立诊断"})))
+    (StatusCode::GONE, Json(json!({"message":"请使用模组信息同步或独立依赖分析"})))
 }
 
 

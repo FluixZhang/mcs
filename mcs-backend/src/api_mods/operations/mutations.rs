@@ -34,7 +34,7 @@ fn change_file(ctx: &ModsContext, file: &str, action: Action, reason: &str) -> R
     let mut state = load_state(&ctx.dir);
     state.remove(file);
     if matches!(action, Action::Disable) {
-        state.insert(target.clone(), ModStateRecord { by: "user".into(), reason: reason.into(), detail: Some(match reason { "client_only" => "按诊断报告停用客户端模组", "missing_dependency" => "按已确认计划级联停用：必需依赖将被停用", _ => "用户手动停用" }.into()), at_ms: Some(now_ms()) });
+        state.insert(target.clone(), ModStateRecord { by: "user".into(), reason: reason.into(), detail: Some(match reason { "client_only" => "按依赖分析报告停用客户端模组", "missing_dependency" => "按已确认计划级联停用：必需依赖将被停用", _ => "用户手动停用" }.into()), at_ms: Some(now_ms()) });
     }
     write_state(&ctx.dir, &state)?;
     Ok(target)
@@ -183,24 +183,24 @@ fn conflict(message: &str) -> ApiError { ApiError::App(AppError::Conflict(messag
 
 fn plan(report: &Value) -> Result<Value, ApiError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let graph = report["disable_graph"].as_array().ok_or_else(|| conflict("诊断缺少依赖计划，请重新诊断"))?;
-    let candidates: BTreeSet<String> = report["candidates"].as_array().ok_or_else(|| conflict("诊断缺少停用清单"))?.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| conflict("诊断目标无效"))).collect::<Result<_, _>>()?;
+    let graph = report["disable_graph"].as_array().ok_or_else(|| conflict("依赖分析缺少依赖计划，请重新分析模组依赖"))?;
+    let candidates: BTreeSet<String> = report["candidates"].as_array().ok_or_else(|| conflict("依赖分析缺少停用清单"))?.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| conflict("依赖分析目标无效"))).collect::<Result<_, _>>()?;
     if candidates.is_empty() { return Err(conflict("报告中没有可停用的客户端模组")); }
     let mut work = 0usize;
     budget(&mut work, graph.len() + candidates.len()).map_err(|e| conflict(&e))?;
     let mut by_file = BTreeMap::new();
     for row in graph {
-        let file = row["file"].as_str().ok_or_else(|| conflict("诊断文件无效"))?;
-        if by_file.insert(file, row).is_some() { return Err(conflict("诊断文件重复")); }
+        let file = row["file"].as_str().ok_or_else(|| conflict("依赖分析文件无效"))?;
+        if by_file.insert(file, row).is_some() { return Err(conflict("依赖分析文件重复")); }
     }
     let mut removed = candidates.clone();
     loop {
         budget(&mut work, removed.len() + graph.len()).map_err(|e| conflict(&e))?;
         let mut next = removed.clone();
         for row in graph {
-            let file = row["file"].as_str().ok_or_else(|| conflict("诊断文件无效"))?;
-            for dep in row["dependencies"].as_array().ok_or_else(|| conflict("诊断依赖无效"))? {
-                let providers = dep["providers"].as_array().ok_or_else(|| conflict("诊断提供者无效"))?;
+            let file = row["file"].as_str().ok_or_else(|| conflict("依赖分析文件无效"))?;
+            for dep in row["dependencies"].as_array().ok_or_else(|| conflict("分析报告的依赖信息无效"))? {
+                let providers = dep["providers"].as_array().ok_or_else(|| conflict("依赖分析提供者无效"))?;
                 let uncertain = dep["uncertain_providers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                 budget(&mut work, providers.len() + uncertain.len() + 1).map_err(|e| conflict(&e))?;
                 let affected = providers.iter().chain(uncertain).any(|p| p.as_str().is_some_and(|p| removed.contains(p)));
@@ -215,9 +215,9 @@ fn plan(report: &Value) -> Result<Value, ApiError> {
     let mut files = Vec::new();
     for file in &removed {
         sanitize_file(file)?;
-        let row = by_file.get(file.as_str()).ok_or_else(|| conflict("诊断目标不再启用"))?;
+        let row = by_file.get(file.as_str()).ok_or_else(|| conflict("依赖分析目标不再启用"))?;
         if row["is_bridge"] == true || split_state(file).is_some_and(|(name, _)| name == BRIDGE_COMPANION) { return Err(ApiError::Mods(ModsError::BridgeProtected { action: "批量停用" })); }
-        if !split_state(file).is_some_and(|(_, state)| state.enabled()) { return Err(conflict("诊断目标不可修改")); }
+        if !split_state(file).is_some_and(|(_, state)| state.enabled()) { return Err(conflict("依赖分析目标不可修改")); }
         let mut causes = BTreeMap::new();
         for dep in row["dependencies"].as_array().unwrap() {
             let providers = dep["providers"].as_array().unwrap();
@@ -243,9 +243,9 @@ pub(super) fn generation(ctx: &ModsContext) -> Result<Value, String> {
 }
 
 async fn checked_plan(ctx: &ModsContext, report: &Value) -> Result<Value, ApiError> {
-    if report["instance_generation"] != generation(ctx).map_err(api_error)? { return Err(conflict("实例世代已变化，请重新诊断")); }
-    let expected: Vec<(String, String)> = report["files"].as_array().ok_or_else(|| conflict("诊断格式不完整"))?.iter().map(|row| {
-        Ok((row["file"].as_str().ok_or_else(|| conflict("诊断缺少文件名"))?.into(), row["sha512"].as_str().ok_or_else(|| conflict("诊断缺少文件哈希"))?.into()))
+    if report["instance_generation"] != generation(ctx).map_err(api_error)? { return Err(conflict("实例世代已变化，请重新分析模组依赖")); }
+    let expected: Vec<(String, String)> = report["files"].as_array().ok_or_else(|| conflict("依赖分析格式不完整"))?.iter().map(|row| {
+        Ok((row["file"].as_str().ok_or_else(|| conflict("依赖分析缺少文件名"))?.into(), row["sha512"].as_str().ok_or_else(|| conflict("依赖分析缺少文件哈希"))?.into()))
     }).collect::<Result<_, ApiError>>()?;
     let mods = ctx.mods_dir();
     let mut expected = expected;
@@ -280,7 +280,7 @@ pub(in crate::api_mods) async fn preview(State(state): State<Arc<ModsState>>, Pa
     let root = ctx.dir.clone();
     let owner_id = ctx.id.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let missing = "诊断不存在或已过期，请重新诊断";
+        let missing = "依赖分析不存在或已过期，请重新分析模组依赖";
         let metadata = Directory::instance(&root, "mod-metadata", false).map_err(|e| e.to_string())?.ok_or(missing)?;
         let owner = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?.ok_or(missing)?;
         if owner["instance_id"] != owner_id || owner["schema"] != 1 { return Err(missing.into()); }
@@ -303,12 +303,12 @@ pub(in crate::api_mods) async fn disable_clients(State(state): State<Arc<ModsSta
         let ops = state.app.mod_operations();
         state.app.mod_files_write(&id, &pinned, |instance| async {
             let ctx = context_from_instance(instance);
-            let report = ops.native.diagnostic(&ctx).await.map_err(api_error)?.ok_or_else(|| ApiError::App(AppError::Conflict("诊断不存在或已过期，请重新诊断".into())))?;
+            let report = ops.native.diagnostic(&ctx).await.map_err(api_error)?.ok_or_else(|| ApiError::App(AppError::Conflict("依赖分析不存在或已过期，请重新分析模组依赖".into())))?;
             let plan = checked_plan(&ctx, &report).await?;
             if plan["confirmation_token"].as_str() != Some(token.as_str()) { return Err(conflict("预览已失效，请重新预览并确认")); }
             let candidates: Vec<String> = plan["files"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap().to_owned()).collect();
             let operation = crate::mod_operations::operation_id("modbulk");
-            state.app.begin_scan_log(&id, &operation, &format!("按诊断停用 {} 个客户端模组\n", candidates.len())).await?;
+            state.app.begin_scan_log(&id, &operation, &format!("按依赖分析停用 {} 个客户端模组\n", candidates.len())).await?;
             state.app.append_scan_log(&id, &operation, &[format!("确认计划：{}", plan)]).await?;
             let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
             let mut changed = Vec::new();

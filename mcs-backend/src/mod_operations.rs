@@ -187,7 +187,7 @@ impl Service {
                 return Ok(job.view());
             }
             if slot.diagnose.as_ref().is_some_and(|job| job.view().active()) {
-                return Err("模组诊断正在进行，请先取消诊断".into());
+                return Err("模组依赖分析正在进行，请先取消依赖分析".into());
             }
             let job = Job::new(instance, Kind::Sync, source, None);
             slot.sync = Some(job.clone());

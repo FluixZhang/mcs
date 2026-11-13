@@ -28,7 +28,8 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
   const logEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const viewport = logEndRef.current?.parentElement;
+    if (viewport && !window.getSelection()?.toString()) viewport.scrollTop = viewport.scrollHeight;
   }, [logs]);
 
   return (
@@ -136,12 +137,12 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
         <div className="flex items-center justify-between text-[11px] font-pixel text-[#97a391] px-1">
           <div className="flex items-center gap-1.5">
             <Terminal size={12} />
-            <span>安装器语义事件日志</span>
+            <span>安装任务日志</span>
           </div>
-          <span className="text-[10px] text-[#6d7967] font-mono-code">已自动滤除 ANSI 乱码</span>
+          <span className="text-[10px] text-[#6d7967] font-mono-code">包含安装器输出</span>
         </div>
 
-        <div className="bg-[#0e100c] border-2 border-black p-3 h-[180px] overflow-y-auto font-mono-code text-[11px] mc-scrollbar space-y-1">
+        <div className="mc-log-output bg-[#0e100c] border-2 border-black p-3 h-[180px] overflow-y-auto font-mono-code text-[11px] mc-scrollbar space-y-1">
           {logs.map((lg, i) => (
             <div key={i} className="leading-snug flex items-start gap-2">
               <span className="text-[#5f6958] shrink-0">[{lg.timestamp}]</span>
@@ -156,7 +157,7 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
               >
                 [{lg.stage}]
               </span>
-              <span className="text-[#d8ded3] break-all">{lg.message}</span>
+              <span className="text-[#d8ded3] break-all whitespace-pre-wrap">{lg.message}</span>
               {lg.isCacheHit && (
                 <span className="text-[9px] bg-[#1a2e16] text-[#55ff55] px-1 py-0.2 border border-[#2b4c24] shrink-0">
                   CAS-HIT

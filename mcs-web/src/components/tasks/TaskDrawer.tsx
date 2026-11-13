@@ -171,7 +171,7 @@ const TaskLogs: React.FC<{
   return (
     <div
       ref={scrollRef}
-      className="max-h-[50vh] overflow-y-auto mc-scrollbar bg-[#0c0e0b] border border-black p-2 font-mono-code text-[10px] leading-relaxed space-y-0.5"
+      className="mc-log-output max-h-[50vh] overflow-y-auto mc-scrollbar bg-[#0c0e0b] border border-black p-2 font-mono-code text-[10px] leading-relaxed space-y-0.5"
     >
       {logs.map((entry, index) => (
         <div key={entry.seq ?? index} className="flex items-start gap-1.5">
@@ -179,7 +179,7 @@ const TaskLogs: React.FC<{
           <span className={`shrink-0 font-bold ${logLevelClass(entry.level)}`}>
             {(entry.level || 'info').toUpperCase()}
           </span>
-          <span className="break-all text-[#d8ded3]">{entry.message}</span>
+          <span className="break-all whitespace-pre-wrap text-[#d8ded3]">{entry.message}</span>
         </div>
       ))}
     </div>
@@ -292,7 +292,7 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
   // Keep the newest log line in view as the task streams.
   useEffect(() => {
     const element = logRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
+    if (element && !window.getSelection()?.toString()) element.scrollTop = element.scrollHeight;
   }, [logs.length, task.id]);
 
   return (

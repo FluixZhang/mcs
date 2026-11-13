@@ -19,6 +19,7 @@ pub use paper::*;
 pub use vanilla::*;
 pub mod curseforge;
 pub use curseforge::*;
+mod process_output;
 pub mod loader;
 pub use loader::*;
 pub mod modrinth;

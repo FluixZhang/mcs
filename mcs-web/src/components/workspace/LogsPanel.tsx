@@ -29,6 +29,8 @@ interface LogsPanelProps {
   focusedLogId: string | null;
   /** Called once a requested `focusedLogId` has been selected. */
   onLogFocusHandled: () => void;
+  /** Event selections use the right-hand pane rather than a modal. */
+  embedded?: boolean;
 }
 
 /** Formats a millisecond timestamp as `YYYY-MM-DD HH:mm:ss`; passes through if invalid. */
@@ -88,11 +90,16 @@ function normalizeRun(raw: unknown): LogRun | null {
  * Run-log browser (`GET /api/instances/:id/logs` + `.../logs/:log_id`). Lists past
  * runs and opens an inline monospace viewer. Only backend data is rendered.
  */
+const RunLogFrame: React.FC<{ embedded: boolean; onClose: () => void; children: React.ReactNode }> = ({ embedded, onClose, children }) => embedded
+  ? <>{children}</>
+  : <WorkspaceDialog title="运行日志" wide onClose={onClose}>{children}</WorkspaceDialog>;
+
 export const LogsPanel: React.FC<LogsPanelProps> = ({
   instanceId,
   serverState,
   focusedLogId,
   onLogFocusHandled,
+  embedded = false,
 }) => {
   const [runs, setRuns] = useState<LogRun[] | null>(null);
   const [retention, setRetention] = useState<number | null>(null);
@@ -224,7 +231,8 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
 
   // The viewer shows the tail, so scroll to the newest line after each load.
   useEffect(() => {
-    viewerEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    const viewport = viewerEndRef.current?.parentElement;
+    if (viewport && !window.getSelection()?.toString()) viewport.scrollTop = viewport.scrollHeight;
   }, [lines, viewNonce]);
 
   const viewerOpen = selectedId !== null;
@@ -233,6 +241,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
 
   return (
     <div className="flex flex-col gap-4" data-testid="logs-panel">
+      {(!embedded || !viewerOpen) && (
       <div className="mc-panel-sub p-4 sm:p-5">
         <div className="flex items-center justify-between gap-2 flex-wrap mb-4">
           <div className="flex items-center gap-2">
@@ -323,14 +332,16 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Modal log viewer */}
       {viewerOpen && (
-        <WorkspaceDialog title="运行日志" wide onClose={closeViewer}>
+        <RunLogFrame embedded={embedded} onClose={closeViewer}>
           <div data-testid="log-viewer" className="flex h-[70dvh] min-h-0 flex-col border-2 border-black bg-[#242823]">
             <div className="bg-[#1b1e19] px-3 py-2 border-b-2 border-black flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <FileClock size={14} className="text-[#55ff55] shrink-0" />
+                <span className="text-xs text-[#9eb590] shrink-0">运行日志</span>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-code text-[#8e9988] mt-0.5">
                     {selectedRun ? (
@@ -358,6 +369,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                 </div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                {embedded && <button type="button" className="mc-btn mc-btn-gray !text-[9px] !py-1 !px-2" onClick={closeViewer}>返回列表</button>}
                 <button
                   type="button"
                   onClick={refreshView}
@@ -385,7 +397,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                 <Loader2 size={14} className="animate-spin" /> 正在获取日志内容…
               </div>
             ) : lines && lines.length > 0 ? (
-              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain mc-scrollbar bg-[#0c0e0b] p-3 font-mono-code text-[12px] leading-relaxed flex flex-col gap-0.5 select-text">
+              <div className="mc-log-output flex-1 min-h-0 overflow-y-auto overscroll-contain mc-scrollbar bg-[#0c0e0b] p-3 font-mono-code text-[12px] leading-relaxed flex flex-col gap-0.5 select-text">
                 {lines.map((line, index) => {
                   const level = inferLevel(line);
                   return (
@@ -405,7 +417,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
               </div>
             )}
           </div>
-        </WorkspaceDialog>
+        </RunLogFrame>
       )}
     </div>
   );

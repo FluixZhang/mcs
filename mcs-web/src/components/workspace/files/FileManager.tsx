@@ -99,6 +99,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [includeLogs, setIncludeLogs] = useState(false);
   const [results, setResults] = useState<SearchResults | null>(null);
   const [searching, setSearching] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<'explorer' | 'search'>('explorer');
+  const [mobileView, setMobileView] = useState<'sidebar' | 'editor'>('sidebar');
 
   useEffect(() => setPage(0), [path, filter, typeFilter, hidden, sort, results, directory]);
   useEffect(() => setPickerPage(0), [pickerPath, pickerDirectory]);
@@ -108,8 +110,9 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const pickerSequence = useRef(0);
   const metadataRequest = useRef<{ controller?: AbortController; sequence: number }>({ sequence: 0 });
   const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
+  const isServerProperties = (selected?.path === 'server.properties') || (document?.path === 'server.properties');
   const dirty = !!document && value !== editorText(document);
-  const canEdit = !!document?.editable && !document.truncated && !mixedNewlines(document) && writable;
+  const canEdit = !isServerProperties && !!document?.editable && !document.truncated && !mixedNewlines(document) && writable;
   const snapshot = useRef({ dirty, operation: false, canEdit });
   snapshot.current = { dirty, operation: !!operation, canEdit };
   const guard = useCallback<LeaveGuard>((next) => {
@@ -153,9 +156,11 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     clearEditor(); cancelSearch(); listRequest.current.controller?.abort(); listRequest.current.sequence++; setError(''); setNotice(''); setFilter(''); setTypeFilter('all');
     if (back) setHistory(previous => previous.slice(0, -1)); else if (path !== next) setHistory(previous => [...previous, path]);
     setPath(next);
+    setSidebarTab('explorer'); setMobileView('sidebar'); setPage(0);
   });
 
   const openFile = (entryOrPath: FileEntry | string, hitLine = 1) => guard(() => {
+    setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
     const state = textRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
     setDocument(null); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
@@ -194,7 +199,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   };
 
   const save = async (): Promise<boolean> => {
-    if (submitting.current || !document || !dirty || !canEdit || !editing || conflict) return !dirty;
+    if (submitting.current || !document || !dirty || !canEdit || !editing || conflict || isServerProperties) return !dirty;
     submitting.current = true; setBusy(true); setError(''); setNotice('');
     listRequest.current.controller?.abort(); listRequest.current.sequence++;
     const content = originalText(document, value);
@@ -228,6 +233,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
   const search = async () => {
     if (!query.trim() || submitting.current) return;
+    setSidebarTab('search');
     const state = searchRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
     setSearching(true); setResults(null); setError('');
     try {
@@ -241,6 +247,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     const parent = directoryRef.current;
     if (!parent || !writable || (!parent.path && (kind === 'file' || kind === 'upload'))) return;
     const source = entry && selectedRef.current?.path === entry.path ? selectedRef.current : entry;
+    if (source?.path === 'server.properties') {
+      setOperationError('根目录 server.properties 为受保护核心配置文件，仅供只读查看；修改请前往「服务配置」页面');
+      return;
+    }
     setOperationOutcome(null); setVerifiedNavigation(null); setOperation({ kind, entry: source, parent }); setInput(kind === 'rename' ? source?.name || '' : kind === 'move' ? source?.path || '' : kind === 'directory' && !parent.path ? ROOT_DIRECTORIES.find(name => !parent.entries.some(item => item.name === name)) || '' : ''); setConfirmed(false); setOperationError(''); setOperationConflict(false); setUpload(null); setProgress(0); setPicker(false);
   });
 
@@ -296,6 +306,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     if (submitting.current || !operation || !writable || operationConflict || operationOutcome) return;
     const { kind, entry, parent } = operation;
     const destination = kind === 'move' ? input : kind === 'rename' ? joinPath(parentPath(entry!.path), input) : joinPath(parent.path, kind === 'upload' ? upload?.name || '' : input);
+    if (destination === 'server.properties' || entry?.path === 'server.properties') {
+      setOperationError('根目录 server.properties 为受保护核心配置文件，仅供只读查看；修改请前往「服务配置」页面');
+      return;
+    }
     if (kind !== 'delete' && !destination.includes('/') && ((kind === 'file' || kind === 'upload') || !ROOT_DIRECTORIES.includes(destination) || ((kind === 'move' || kind === 'rename') && !isDirectory(entry!)))) { setOperationError('实例根目录仅允许 config、defaultconfigs、data 数据目录；文件请放入可写子目录'); return; }
     if (kind !== 'delete' && (!validPath(destination) || (kind !== 'move' && kind !== 'upload' && input.includes('/')))) { setOperationError('请输入有效的实例内相对路径，不可使用 / 开头、.. 或反斜杠'); return; }
     if (kind === 'delete' && (!confirmed || input !== entry?.name)) { setOperationError('请输入完整名称并确认不可恢复'); return; }
@@ -378,7 +392,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       return a.name.localeCompare(b.name);
     });
 
-  const rowCount = results ? results.hits.length : entries.length;
+  const rowCount = sidebarTab === 'search' ? results?.hits.length || 0 : entries.length;
   const lastPage = Math.max(0, Math.ceil(rowCount / 100) - 1);
   const visiblePage = Math.min(page, lastPage);
   const pickerEntries = pickerDirectory?.entries.filter(entry => isDirectory(entry) && entry.capabilities.browse) || [];
@@ -386,10 +400,27 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const visiblePickerPage = Math.min(pickerPage, lastPickerPage);
   const operationAllowed = !!operation && writable && (operation.kind === 'delete' ? operation.entry?.capabilities.delete : operation.kind === 'move' || operation.kind === 'rename' ? operation.entry?.capabilities.move : operation.parent.capabilities.create);
   const closeOperation = () => { if (!submitting.current) { setOperation(null); setPicker(false); if (verifiedNavigation !== null) { clearEditor(); setHistory([]); setPath(verifiedNavigation); } else if (operationOutcome) { cancelSearch(); void loadDirectory(); } setOperationOutcome(null); setVerifiedNavigation(null); } };
-  const dismissEditor = () => guard(clearEditor);
+  const dismissEditor = () => guard(() => { clearEditor(); setMobileView('sidebar'); });
 
   const ui = (
     <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`}>
+
+      {!writable && <p className="file-hint">实例运行中或状态未就绪，仅可浏览和下载。</p>}
+      {error && <p className="file-error" role="alert">{error}</p>}
+      {durabilityWarning && <p className="file-warning" role="status">{durabilityWarning}</p>}
+      {auditWarning && <p className="file-warning" role="status">{auditWarning}</p>}
+      {notice && <p className="file-notice" role="status">{notice}</p>}
+
+      {/* Workspace Grid */}
+      <div className="file-workspace">
+        {/* Left Column: File Browser */}
+        <section className={`file-browser file-sidebar ${mobileView === 'editor' ? 'mobile-hidden' : ''}`} aria-label="目录和文件列表">
+          <div className="file-sidebar-tabs" aria-label="侧栏视图">
+            <button type="button" aria-pressed={sidebarTab === 'explorer'} className={`file-sidebar-tab ${sidebarTab === 'explorer' ? 'is-active' : ''}`} onClick={() => { cancelSearch(); setSidebarTab('explorer'); setPage(0); }}><Folder size={13} />文件浏览</button>
+            <button type="button" aria-pressed={sidebarTab === 'search'} className={`file-sidebar-tab ${sidebarTab === 'search' ? 'is-active' : ''}`} onClick={() => { setSidebarTab('search'); setPage(0); }}><Search size={13} />搜索</button>
+            {(selected || document) && <button type="button" className="file-sidebar-tab file-mobile-back" onClick={() => setMobileView('editor')} aria-label="返回已打开的文件">编辑器{dirty ? ' ●' : ''}</button>}
+          </div>
+          {sidebarTab === 'explorer' && <>
       {/* Top Breadcrumb & Navigation Bar */}
       <div className="file-toolbar file-topbar">
         <div className="file-nav-controls">
@@ -411,7 +442,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             title="返回上级目录"
           >
             <ArrowUp size={13} />
-            <span>上级</span>
           </button>
         </div>
 
@@ -429,7 +459,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             title="重新读取目录"
           >
             <RefreshCw size={13} className={listing ? 'spin' : ''} />
-            <span>刷新目录</span>
           </button>
           {!fullscreen && (
             <button
@@ -440,14 +469,16 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               title="展开为全屏窗口"
             >
               <Maximize2 size={13} />
-              <span>展开</span>
             </button>
           )}
         </div>
       </div>
+          </>}
 
+          {sidebarTab === 'search' && <>
       {/* Recursive Search Panel */}
       <div className="file-search-panel">
+        <p className="file-hint">搜索范围：{scope === 'instance' ? '整个实例' : path || '实例根目录'}</p>
         <div className="file-search-bar">
           <div className="file-search-input-group">
             <Search size={13} className="file-search-icon" />
@@ -539,7 +570,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               <button
                 type="button"
                 className="file-button mc-btn mc-btn-gray file-search-cancel"
-                onClick={cancelSearch}
+                onClick={() => { cancelSearch(); setSidebarTab('explorer'); setPage(0); }}
               >
                 <span>{searching ? '取消搜索' : '返回目录'}</span>
               </button>
@@ -570,26 +601,16 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             <button
               type="button"
               className="file-search-exit-link font-pixel"
-              onClick={cancelSearch}
+              onClick={() => { cancelSearch(); setSidebarTab('explorer'); setPage(0); }}
             >
               [返回目录]
             </button>
           </div>
         )}
       </div>
-
-      {!writable && <p className="file-hint">实例运行中或状态未就绪，仅可浏览和下载。</p>}
-      {error && <p className="file-error" role="alert">{error}</p>}
-      {durabilityWarning && <p className="file-warning" role="status">{durabilityWarning}</p>}
-      {auditWarning && <p className="file-warning" role="status">{auditWarning}</p>}
-      {notice && <p className="file-notice" role="status">{notice}</p>}
-
-      {/* Workspace Grid */}
-      <div className="file-workspace">
-        {/* Left Column: File Browser */}
-        <section className="file-browser" aria-label="目录和文件列表">
+          </>}
           {/* Local Filter & Sort Toolbar */}
-          {!results && !searching && (
+          {sidebarTab === 'explorer' && (
           <div className="file-browser-filter-bar">
             <div className="file-filter-input-wrap">
               <Filter size={12} className="file-filter-icon" />
@@ -653,7 +674,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           )}
 
           {/* Create Bar */}
-          {directory?.capabilities.create && writable && (
+          {sidebarTab === 'explorer' && directory?.capabilities.create && writable && (
             <>
               <div className="file-toolbar file-create-bar">
                 {path && (
@@ -706,6 +727,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
           {/* Entries Container */}
           <div className="file-entries mc-scrollbar" aria-busy={listing || searching}>
+            {sidebarTab === 'search' && !results && !searching && <p className="file-hint">输入关键词，搜索文件名或文本内容。内容搜索不包含受保护配置。</p>}
             {results ? (
               results.hits
                 .slice(visiblePage * 100, (visiblePage + 1) * 100)
@@ -721,7 +743,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                   />
                 ))
             ) : (
-              entries
+              (sidebarTab === 'explorer' ? entries : [])
                 .slice(visiblePage * 100, (visiblePage + 1) * 100)
                 .map(entry => {
                   const visual = getFileVisualInfo(entry);
@@ -764,7 +786,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             )}
 
             {listing && !results && <p className="file-hint font-mono-code">读取目录中…</p>}
-            {!listing && !searching && (results ? results.hits.length === 0 : directory && entries.length === 0) && (
+            {!listing && !searching && (results ? results.hits.length === 0 : sidebarTab === 'explorer' && directory && entries.length === 0) && (
               <p className="file-hint font-mono-code">
                 {results
                   ? results.partial ? '当前已扫描范围没有匹配项' : '没有搜索匹配项'
@@ -808,7 +830,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           )}
 
           {/* Empty Directory Actions */}
-          {path &&
+          {sidebarTab === 'explorer' && path &&
             directory &&
             !directory.incomplete &&
             directory.entries.length === 0 &&
@@ -853,9 +875,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         </section>
 
         {/* Right Column: Preview & Editor */}
-        <section className="file-preview" aria-label="文件预览和编辑">
+        <section className={`file-preview ${mobileView === 'sidebar' ? 'mobile-hidden' : ''}`} aria-label="文件预览和编辑">
           <div className="file-toolbar file-preview-heading">
             <div className="file-preview-title">
+              <button type="button" className="file-button mc-btn mc-btn-gray file-mobile-back" onClick={() => setMobileView('sidebar')} aria-label="返回文件列表"><ArrowLeft size={13} />列表</button>
               {selected && (
                 <span className={`file-type-badge ${getFileVisualInfo(selected).badgeClass} font-pixel`}>
                   {getFileVisualInfo(selected).label}

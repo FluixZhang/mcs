@@ -202,7 +202,7 @@ impl LoaderInstaller {
                         cmd.kill_on_drop(true);
 
                         // Bound headless execution; use the same duration in diagnostics.
-                        let run_result = tokio::time::timeout(install_timeout, cmd.output()).await;
+                        let run_result = tokio::time::timeout(install_timeout, super::process_output::run_logged(&mut cmd, log.clone())).await;
                         match run_result {
                             Ok(Ok(output)) if output.status.success() => {
                                 log("resolve_loader", LogLevel::INFO, "Headless loader installation completed successfully. Dependencies generated in libraries/.");
@@ -215,8 +215,8 @@ impl LoaderInstaller {
                                 log("resolve_loader", LogLevel::WARN, &format!("Headless loader install warning: exit status {}: {}", output.status, stderr.chars().take(MAX_INSTALLER_ERROR_CHARS).collect::<String>()));
                             }
                             Ok(Err(e)) => {
-                                installer_failure = Some(format!("spawn failed: {e}"));
-                                log("resolve_loader", LogLevel::ERROR, &format!("Failed to spawn headless loader installer: {e}"));
+                                installer_failure = Some(format!("execute/read failed: {e}"));
+                                log("resolve_loader", LogLevel::ERROR, &format!("Failed to execute/read headless loader installer: {e}"));
                             }
                             Err(_) => {
                                 installer_failure = Some(format!("timed out after {}s", install_timeout.as_secs()));
@@ -734,6 +734,34 @@ mod tests {
             assert!(err.to_string().contains("library download timed out"), "{err}");
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forge_and_neoforge_forward_installer_output_to_the_job_logger() {
+        use std::os::unix::fs::PermissionsExt;
+        for (loader, library) in [
+            ("neoforge-21.1.248", "net/neoforged/neoforge/21.1.248"),
+            ("forge-1.20.1-47.2.0", "net/minecraftforge/forge/1.20.1-47.2.0"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("staging");
+            std::fs::create_dir(&root).unwrap();
+            let java = temp.path().join("fixture-java");
+            std::fs::write(&java, format!("#!/bin/sh\necho 'fixture installer stdout'\necho 'fixture installer stderr' >&2\nmkdir -p libraries/{library}\nprintf 'fixture' > libraries/{library}/unix_args.txt\n")).unwrap();
+            std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let rows = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let captured = rows.clone();
+            let log: Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync> = Arc::new(move |stage, _, message| {
+                assert_eq!(stage, "resolve_loader");
+                captured.lock().unwrap().push(message.to_string());
+            });
+            let fetcher = crate::fetcher::MockModpackFetcher::new();
+            LoaderInstaller::ensure_loader_dependencies_with_config(&root, "1.20.1", loader, &java, &fetcher, log, None, None).await.unwrap();
+            let messages = rows.lock().unwrap().join("\n");
+            assert!(messages.contains("[installer stdout]\nfixture installer stdout"), "{messages}");
+            assert!(messages.contains("[installer stderr]\nfixture installer stderr"), "{messages}");
+        }
+    }
+
     /// Minimal class file carrying `java/util/Collections.sort(List, Comparator)`
     /// and a trailing `invokestatic` on it, enough to exercise the patcher.
     fn legacy_class_with_buggy_sort() -> Vec<u8> {

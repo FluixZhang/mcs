@@ -284,7 +284,8 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
 
   // Auto-scroll to the newest line.
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const viewport = logEndRef.current?.parentElement;
+    if (viewport && !window.getSelection()?.toString()) viewport.scrollTop = viewport.scrollHeight;
   }, [logs]);
 
   const handleSend = async (command: string) => {
@@ -501,7 +502,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
           </div>
         </div>
       )}
-      <div className="flex-1 min-h-0 bg-[#0c0e0b] p-3 font-mono-code text-[12px] overflow-y-auto mc-scrollbar flex flex-col gap-1 leading-relaxed border-b-2 border-black select-text">
+      <div className="mc-log-output flex-1 min-h-0 bg-[#0c0e0b] p-3 font-mono-code text-[12px] overflow-y-auto mc-scrollbar flex flex-col gap-1 leading-relaxed border-b-2 border-black select-text">
         {logs.length > 0 ? (
           logs.map((log) => {
             let colorClass = 'text-[#b9c2b4]';

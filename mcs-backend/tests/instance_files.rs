@@ -192,7 +192,7 @@ impl Fixture {
             .clone()
     }
     async fn upload(&self, path: &str, bytes: &[u8], extra: bool, expected: u16) -> Value {
-        let parent = path.rsplit_once('/').unwrap().0;
+        let parent = path.rsplit_once('/').map(|v| v.0).unwrap_or("");
         let rev = self.list(parent).await["revision"]
             .as_str()
             .unwrap()
@@ -217,6 +217,51 @@ impl Fixture {
         *req.body_mut() = Body::from(body);
         self.check(req, expected, true).await
     }
+}
+
+#[tokio::test]
+async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
+    let f = Fixture::new().await;
+    let original = "\u{feff}server-port=25565\r\nrcon.password=fixture-private-value\r\n";
+    fs::write(f.dir.join("server.properties"), original).unwrap();
+    f.create("config", "directory").await;
+    let root = f.list("").await;
+    let entry = root["entries"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "server.properties").unwrap();
+    assert_eq!(entry["kind"], "file");
+    assert_eq!(entry["capabilities"]["read"], true);
+    for capability in ["editable", "download", "create", "delete", "move", "browse"] {
+        assert_eq!(entry["capabilities"][capability], false, "{capability}");
+    }
+    let view = f.json("GET", "/text?path=server.properties", Value::Null, 200).await;
+    assert_eq!(view["content"], original);
+    assert_eq!(view["editable"], false);
+    assert_eq!(view["bom"], true);
+    assert_eq!(view["newline"], "crlf");
+    assert!(view["reason"].as_str().unwrap().contains("服务配置"));
+    f.json("GET", "/download?path=server.properties", Value::Null, 403).await;
+    f.json("PUT", "/text", json!({"path":"server.properties","expected_revision":view["revision"],"content":"changed"}), 403).await;
+    f.json("POST", "/delete", json!({"path":"server.properties","expected_revision":entry["revision"],"confirmed":true}), 403).await;
+    f.json("POST", "/create", json!({"path":"server.properties","kind":"file","expected_revision":root["revision"]}), 403).await;
+    let config = f.list("config").await;
+    f.json("POST", "/move", json!({"path":"server.properties","destination":"config/moved","expected_revision":entry["revision"],"destination_revision":config["revision"],"confirmed":true}), 403).await;
+    f.create("config/source.txt", "file").await;
+    let source_rev = f.entry_revision("config/source.txt").await;
+    f.json("POST", "/move", json!({"path":"config/source.txt","destination":"server.properties","expected_revision":source_rev,"destination_revision":root["revision"],"confirmed":true}), 403).await;
+    f.upload("server.properties", b"changed", false, 403).await;
+    let found = f.json("POST", "/search", json!({"path":"","query":"server.properties","mode":"name"}), 200).await;
+    assert_eq!(found["hits"], json!([{"path":"server.properties"}]));
+    let hidden = f.json("POST", "/search", json!({"path":"","query":"fixture-private-value","mode":"content","include_logs":true}), 200).await;
+    assert_eq!(hidden["hits"], json!([]));
+    fs::write(f.dir.join("config/server.properties"), original).unwrap();
+    f.json("GET", "/text?path=config/server.properties", Value::Null, 403).await;
+    assert_eq!(fs::read_to_string(f.dir.join("server.properties")).unwrap(), original);
+    fs::remove_file(f.dir.join("server.properties")).unwrap();
+    symlink("config/server.properties", f.dir.join("server.properties")).unwrap();
+    f.json("GET", "/text?path=server.properties", Value::Null, 403).await;
+    fs::remove_file(f.dir.join("server.properties")).unwrap();
+    fs::hard_link(f.dir.join("config/server.properties"), f.dir.join("server.properties")).unwrap();
+    f.json("GET", "/text?path=server.properties", Value::Null, 403).await;
 }
 
 #[tokio::test]
@@ -399,7 +444,7 @@ async fn authentication_csrf_and_unsafe_paths_fail_closed() {
     )
     .await;
     for path in [
-        "server.properties",
+        "config/server.properties",
         ".env",
         ".mcs/key",
         "config/credentials.txt",

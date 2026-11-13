@@ -136,6 +136,18 @@ impl Root {
         }
         self.open_internal(path)
     }
+    /// Viewing the root configuration is deliberately narrower than general
+    /// file access: downloads, content searches and mutations still use `open`.
+    pub(crate) fn open_text_view(&self, path: &str) -> Result<File> {
+        if path != "server.properties" {
+            return self.open(path);
+        }
+        let file = self.open_internal(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error(403, "配置路径不是普通文件"));
+        }
+        Ok(file)
+    }
     fn open_internal(&self, path: &str) -> Result<File> {
         let mut f = self.fd.try_clone()?;
         if path.is_empty() {
@@ -219,7 +231,7 @@ impl Root {
         Ok(f)
     }
     pub fn text(&self, path: &str) -> Result<(String, String)> {
-        let mut f = self.open(path)?;
+        let mut f = self.open_text_view(path)?;
         let (bytes, m) = read_stable(&mut f)?;
         let revision = self.digest(path, &m, Some(&bytes));
         let content = String::from_utf8(bytes).map_err(|_| Error(415, "仅支持UTF-8文本"))?;
@@ -295,7 +307,7 @@ impl Root {
     }
     pub fn entry(&self, path: &str, stopped: bool) -> Value {
         let name = path.rsplit('/').next().unwrap_or("");
-        match self.open(path) {
+        match self.open_text_view(path) {
             Ok(mut f) => {
                 let m = match f.metadata() {
                     Ok(m) => m,
@@ -306,7 +318,7 @@ impl Root {
                     && self.write_allowed(path)
                     && (m.mode() & 0o7000 == 0 && (dir || m.mode() & 0o111 == 0));
                 let rev = self.revision(path, &mut f, false).ok();
-                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"download":!dir&&m.len()<=DOWNLOAD_LIMIT,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":if write{""}else{"只读路径或实例未停止"}})
+                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"download":path!="server.properties"&&!dir&&m.len()<=DOWNLOAD_LIMIT,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":if path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if write{""}else{"只读路径或实例未停止"}})
             }
             Err(_) => locked(path, name),
         }

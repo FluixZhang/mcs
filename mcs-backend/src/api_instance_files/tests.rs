@@ -243,7 +243,7 @@ async fn real_router_complete_file_flow() {
         "/etc/passwd",
         "data/.env",
         ".mcs/file-editor",
-        "server.properties",
+        "data/server.properties",
     ] {
         let (s, _) = request(&f, "GET", &format!("/text?path={path}"), None).await;
         assert!(s.is_client_error(), "{path}")

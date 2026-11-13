@@ -352,7 +352,7 @@ export const ConfigSection: React.FC = () => {
     if (type === 'secret') {
       const configured = isSecretConfigured(entry);
       return (
-        <div className="mc-input w-full !py-1 flex items-center gap-2 text-[11px] text-[#e5c158] select-none">
+        <div className="mc-input w-full !py-1 flex items-center gap-2 text-[11px] text-[#e5c158]">
           <EyeOff size={12} className="shrink-0" />
           <span className="font-mono-code tracking-widest">{configured ? '••••••••••' : '（未设置）'}</span>
         </div>

@@ -313,12 +313,12 @@ const JobLogList: React.FC<JobLogListProps> = ({ logs }) => {
   const count = logs?.length ?? 0;
   useEffect(() => {
     const container = endRef.current?.parentElement;
-    if (container) container.scrollTop = container.scrollHeight;
+    if (container && !window.getSelection()?.toString()) container.scrollTop = container.scrollHeight;
   }, [count]);
   return (
     <div
       data-testid="import-job-logs"
-      className="h-[220px] overflow-y-auto mc-scrollbar bg-[#0c0e0b] border-2 border-black p-3 font-mono-code text-[11px] leading-relaxed space-y-1"
+      className="mc-log-output h-[220px] overflow-y-auto mc-scrollbar bg-[#0c0e0b] border-2 border-black p-3 font-mono-code text-[11px] leading-relaxed space-y-1"
     >
       {count === 0 ? (
         <div className="text-[#5f6958] italic">等待后端返回日志…</div>
@@ -329,7 +329,7 @@ const JobLogList: React.FC<JobLogListProps> = ({ logs }) => {
             <span className={`shrink-0 font-bold ${levelClass(entry.level)}`}>
               {(entry.level || 'info').toUpperCase()}
             </span>
-            <span className="break-all text-[#d8ded3]">{entry.message}</span>
+            <span className="break-all whitespace-pre-wrap text-[#d8ded3]">{entry.message}</span>
           </div>
         ))
       )}

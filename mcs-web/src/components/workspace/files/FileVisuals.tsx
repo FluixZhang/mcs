@@ -71,6 +71,18 @@ export function getFileVisualInfo(entry: FileEntry): FileVisualInfo {
 
   const name = entry.name.toLowerCase();
 
+  // Special recognition for server.properties (safe read-only core config)
+  if (name === 'server.properties' || entry.path === 'server.properties') {
+    return {
+      category: 'config',
+      label: '核心配置',
+      badgeClass: 'file-type-badge badge-config',
+      iconColor: '#5ce0e5',
+      isRestricted: false,
+      IconComponent: FileCode,
+    };
+  }
+
   // Config files
   if (
     name.endsWith('.json') ||

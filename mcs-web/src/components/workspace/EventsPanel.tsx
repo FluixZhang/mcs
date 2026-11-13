@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, History, RefreshCw, Search, ScrollText } from 'lucide-react';
+import { AlertCircle, History, RefreshCw, Search } from 'lucide-react';
 import { OperationLog } from './OperationLog';
 import { LogsPanel } from './LogsPanel';
+import { getEventVisual } from './EventVisual';
 
 export interface InstanceEvent {
   id: number;
@@ -22,7 +23,7 @@ interface Props {
 const labels: Record<string, string> = {
   install: '安装', register: '注册', start: '启动', started: '启动', stop: '停止', stopped: '停止', crash: '崩溃', recover: '恢复',
   bridge_install: '安装 Bridge', bridge_replace: '更新 Bridge', bridge_uninstall: '卸载 Bridge',
-  mod_sync: '同步模组信息', mod_diagnose: '模组诊断', mod_disable_clients: '停用客户端模组', mod_enable: '启用模组', mod_disable: '停用模组', mod_delete: '删除模组', mod_metadata_clear: '清理同步信息',
+  mod_sync: '同步模组信息', mod_diagnose: '分析模组依赖', mod_disable_clients: '停用客户端模组', mod_enable: '启用模组', mod_disable: '停用模组', mod_delete: '删除模组', mod_metadata_clear: '清理同步信息',
   mod_scan: '历史模组扫描', mod_refresh: '历史模组刷新',
 };
 function timestamp(event: InstanceEvent): string {
@@ -95,23 +96,28 @@ export const EventsPanel: React.FC<Props> = ({ instanceId, serverState, focusedL
   const visible = useMemo(() => events.filter(event => `${labels[event.kind] || event.kind} ${event.message}`.toLowerCase().includes(query.trim().toLowerCase())), [events, query]);
   const operation = selected?.log_id && selected.log_kind === 'scan';
   return <section className="mc-panel space-y-4 p-4 sm:p-5">
-    <header className="mc-section-header -mx-4 -mt-4 mb-4 px-4 py-3 sm:-mx-5 sm:-mt-5 sm:px-5 flex-wrap"><h2 className="flex items-center gap-2 mc-section-title text-sm"><History size={19} />日志与事件</h2><div className="flex gap-3 text-xs text-[#9eb590]"><button className="mc-btn mc-btn-gray gap-1.5 !px-3 !py-2 !text-[10px]" onClick={() => { setSelected(null); setRunFocus(null); }}><ScrollText size={14} />运行日志</button><button aria-label="刷新事件" className="mc-btn mc-btn-gray !px-3 !py-2" title="刷新事件" onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button></div></header>
+    <header className="mc-section-header -mx-4 -mt-4 mb-4 px-4 py-3 sm:-mx-5 sm:-mt-5 sm:px-5 flex-wrap"><h2 className="flex items-center gap-2 mc-section-title text-sm"><History size={18} />日志与事件</h2><button type="button" aria-label="刷新事件" className="mc-btn mc-btn-gray !px-3 !py-1.5 !text-[10px]" onClick={() => setRevision(value => value + 1)}><RefreshCw size={13} className={loading ? 'animate-spin' : ''} />刷新</button></header>
     {error && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={14} className="shrink-0" />{error}</div>}
-    <div className="grid items-start gap-4 xl:grid-cols-[minmax(260px,1fr)_minmax(0,2fr)]">
+    <div className="grid items-start gap-4 lg:grid-cols-[minmax(220px,280px)_minmax(0,1fr)]">
       <div className="overflow-hidden mc-panel-sub">
         <label className="flex items-center gap-2 border-b border-black p-3 text-[#819873]"><Search size={14} /><input aria-label="搜索事件" className="w-full bg-transparent text-xs text-[#b9cdb0] outline-none" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索操作或事件" /></label>
         <div className="mc-scrollbar max-h-[65vh] overflow-auto">
           {!visible.length && <div className="p-8 text-center text-xs text-[#8e9988]">{loading ? '正在读取事件…' : error ? '暂时无法读取事件' : query.trim() ? '没有匹配的事件' : '暂无事件'}</div>}
-          {visible.map(event => <button type="button" key={event.id} aria-pressed={selected?.id === event.id} className={`block w-full border-b border-black p-3 text-left hover:bg-[#2e352b] ${selected?.id === event.id ? 'bg-[#2a3524] border-l-2 border-l-[#87cf69]' : ''}`} onClick={() => { setSelected(event); setRunFocus(event.log_kind === 'scan' ? null : event.log_id); }}>
-            <div className="flex items-center justify-between gap-2 text-xs"><span className={event.kind.includes('crash') || event.kind.includes('fail') ? 'text-[#e9a18b]' : 'text-[#aac795]'}>{labels[event.kind] || event.kind}</span><span className="shrink-0 text-[10px] text-[#74866a]">{timestamp(event)}</span></div>
-            <div className="mt-1.5 break-words text-xs leading-5 text-[#bac9b1]">{event.message}</div>
-          </button>)}
+          {visible.map(event => {
+            const visual = getEventVisual(event.kind);
+            const Icon = visual.Icon;
+            return <button type="button" key={event.id} aria-pressed={selected?.id === event.id} title={event.message} className={`block w-full min-w-0 border-b border-black border-l-2 px-2.5 py-2 text-left hover:bg-[#2e352b] ${selected?.id === event.id ? 'bg-[#2a3524] border-l-[#87cf69]' : 'border-l-transparent'}`} onClick={() => { setSelected(event); setRunFocus(event.log_kind === 'scan' ? null : event.log_id); }}>
+              <span className="flex items-center gap-1.5 min-w-0 text-[11px]" style={{ color: visual.color }}><Icon size={13} className="shrink-0" /><span className="truncate font-medium">{labels[event.kind] || event.kind}</span></span>
+              <span className="mt-1 block truncate text-[11px] text-[#9cb195]">{event.message}</span>
+              <span className="mt-1 block font-mono-code text-[9px] text-[#819176]">{timestamp(event)}{event.log_id && ` · ${event.log_kind === 'scan' ? '任务日志' : '运行日志'}`}</span>
+            </button>;
+          })}
         </div>
         {events.length >= limit && limit < 500 && <button className="mc-btn mc-btn-gray w-full !p-3 !text-[10px]" onClick={() => setLimit(value => Math.min(500, value + 100))}>加载更多</button>}
       </div>
       <div className="min-w-0 space-y-3">
-        {selected && <div className="mc-panel-sub p-3 text-xs text-[#b4c6a9]"><div className="font-medium">{labels[selected.kind] || selected.kind} · {timestamp(selected)}</div><div className="mt-2 whitespace-pre-wrap break-words">{selected.message}</div>{typeof selected.details?.error === 'string' && <div className="mt-2 text-[#daa88f]">{selected.details.error}</div>}</div>}
-        {operation ? <OperationLog key={`${instanceId}:${selected!.log_id}`} instanceId={instanceId} logId={selected!.log_id!} live={activeOperation === `${instanceId}:${selected!.log_id}`} /> : selected && !selected.log_id ? <div className="border-2 border-dashed border-[#46543b] p-8 text-center text-xs text-[#859b78]">此事件未关联独立日志</div> : <LogsPanel instanceId={instanceId} serverState={serverState} focusedLogId={runFocus} onLogFocusHandled={() => setRunFocus(null)} />}
+        {selected && <div className="mc-panel-sub select-text p-3 text-xs text-[#b4c6a9]"><div className="font-medium">{labels[selected.kind] || selected.kind} · {timestamp(selected)}</div><div className="mt-2 whitespace-pre-wrap break-words">{selected.message}</div>{typeof selected.details?.error === 'string' && <div className="mt-2 text-[#daa88f]">{selected.details.error}</div>}</div>}
+        {operation ? <OperationLog key={`${instanceId}:${selected!.log_id}`} instanceId={instanceId} logId={selected!.log_id!} live={activeOperation === `${instanceId}:${selected!.log_id}`} /> : selected && !selected.log_id ? <div className="border-2 border-dashed border-[#46543b] p-8 text-center text-xs text-[#859b78]">此事件未关联独立日志</div> : <LogsPanel embedded key={`${instanceId}:${selected?.id ?? 'runs'}`} instanceId={instanceId} serverState={serverState} focusedLogId={runFocus} onLogFocusHandled={() => setRunFocus(null)} />}
       </div>
     </div>
   </section>;

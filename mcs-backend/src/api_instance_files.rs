@@ -144,7 +144,7 @@ async fn text(
 ) -> Result<Response, Error> {
     let permit = READ.try_acquire().map_err(|_| Error(429, "读取繁忙"))?;
     let (r, s) = context(&app, &id).await?;
-    let v=tokio::task::spawn_blocking(move||{let _permit=permit;let (content,rev)=r.text(&q.path)?;let mut editable=r.entry(&q.path,s)["capabilities"]["editable"].as_bool().unwrap_or(false);if fs::newline(&content)=="mixed"{editable=false}Ok::<_,Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),"content":content,"revision":rev,"encoding":"utf-8","editable":editable,"reason":if editable{""}else{"只读路径、混合换行或实例未停止"},"truncated":false}))}).await.map_err(|_|Error(503,"读取失败"))??;
+    let v=tokio::task::spawn_blocking(move||{let _permit=permit;let (content,rev)=r.text(&q.path)?;let mut editable=r.entry(&q.path,s)["capabilities"]["editable"].as_bool().unwrap_or(false);if fs::newline(&content)=="mixed"{editable=false}Ok::<_,Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),"content":content,"revision":rev,"encoding":"utf-8","editable":editable,"reason":if q.path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if editable{""}else{"只读路径、混合换行或实例未停止"},"truncated":false}))}).await.map_err(|_|Error(503,"读取失败"))??;
     Ok(value(v))
 }
 async fn download(
@@ -530,7 +530,8 @@ async fn search(
                     break 'scan;
                 }
                 let path = fs::join(&path, &name);
-                let file = match r.open(&path) { Ok(file) => file, Err(_) => continue };
+                let opened = if q.mode == "name" { r.open_text_view(&path) } else { r.open(&path) };
+                let file = match opened { Ok(file) => file, Err(_) => continue };
                 let metadata = match file.metadata() { Ok(metadata) => metadata, Err(_) => continue };
                 if q.mode == "name" && path.to_lowercase().contains(&needle) {
                     hits.push(json!({"path": path}));
