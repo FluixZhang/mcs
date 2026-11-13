@@ -30,7 +30,7 @@ export const validPath = (path: string) => !!path && !path.startsWith('/') && !p
 export const failureMessage = (error: unknown) => error instanceof FileFailure ? error.message : '连接中断，操作结果尚不确定；请刷新核对，勿盲目重复提交';
 export const reasonLabel = (reason?: string) => {
   if (!reason) return '此项不可操作';
-  if (/只读路径/.test(reason)) return '只读路径';
+  if (/只读/.test(reason)) return reason;
   if (/running|stopped|lifecycle|未停止|运行中/i.test(reason)) return '实例运行中，仅可查看';
   if (/binary|encoding|utf|text/i.test(reason)) return '不支持此文件的文本预览';
   if (/size|large|limit/i.test(reason)) return '文件超过读取限制';

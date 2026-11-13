@@ -483,7 +483,7 @@ async fn search(
     }
     let permit = SEARCH.try_acquire().map_err(|_| Error(429, "搜索繁忙"))?;
     let (r, _) = context(&a, &id).await?;
-    r.open(&q.path)?;
+    if q.mode == "name" { r.open_view(&q.path)?; } else { r.open(&q.path)?; }
     let flag = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(flag.clone());
     let result = tokio::task::spawn_blocking(move || {
@@ -530,7 +530,7 @@ async fn search(
                     break 'scan;
                 }
                 let path = fs::join(&path, &name);
-                let opened = if q.mode == "name" { r.open_text_view(&path) } else { r.open(&path) };
+                let opened = if q.mode == "name" { r.open_view(&path) } else { r.open(&path) };
                 let file = match opened { Ok(file) => file, Err(_) => continue };
                 let metadata = match file.metadata() { Ok(metadata) => metadata, Err(_) => continue };
                 if q.mode == "name" && path.to_lowercase().contains(&needle) {

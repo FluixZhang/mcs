@@ -44,6 +44,46 @@ fn root_properties_has_a_narrow_readonly_view() {
 }
 
 #[test]
+fn mcs_subtree_is_readonly_and_cannot_escape() {
+    let (t, r) = root();
+    std::fs::create_dir_all(t.path().join(".mcs/nested")).unwrap();
+    std::fs::write(t.path().join(".mcs/nested/.hidden.txt"), "\u{feff}fixture\r\n").unwrap();
+    for stopped in [true, false] {
+        let directory = r.list(".mcs/nested", stopped).unwrap();
+        assert_eq!(directory["capabilities"]["browse"], true);
+        let entry = &directory["entries"][0];
+        assert_eq!(entry["name"], ".hidden.txt");
+        assert_eq!(entry["capabilities"]["read"], true);
+        for capability in ["editable", "download", "create", "delete", "move"] {
+            assert_eq!(entry["capabilities"][capability], false);
+            assert_eq!(directory["capabilities"][capability], false);
+        }
+    }
+    let path = ".mcs/nested/.hidden.txt";
+    let (text, rev) = r.text(path).unwrap();
+    assert_eq!(text, "\u{feff}fixture\r\n");
+    assert_eq!(r.edit(path, &rev, "changed").unwrap_err().0, 403);
+    assert_eq!(r.delete(path, &rev).unwrap_err().0, 403);
+    assert_eq!(r.open(path).unwrap_err().0, 403);
+    for path in [".mcs/../config", ".mcs//x", ".mcs/./x", ".mcs/../../outside"] {
+        assert_eq!(r.open_view(path).unwrap_err().0, 400, "{path}");
+    }
+    for path in ["config/.mcs/x", ".mcs-other/x", ".MCS/x"] {
+        assert_eq!(r.open_view(path).unwrap_err().0, 403, "{path}");
+    }
+    std::os::unix::fs::symlink("../../config", t.path().join(".mcs/link")).unwrap();
+    assert_eq!(r.list(".mcs/link", true).unwrap_err().0, 403);
+    std::fs::hard_link(t.path().join(path), t.path().join(".mcs/hard.txt")).unwrap();
+    assert_eq!(r.text(".mcs/hard.txt").unwrap_err().0, 403);
+    let fifo = CString::new(t.path().join(".mcs/fifo").to_str().unwrap()).unwrap();
+    unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+    assert_eq!(r.open_view(".mcs/fifo").unwrap_err().0, 403);
+    std::fs::rename(t.path().join(".mcs"), t.path().join(".mcs.saved")).unwrap();
+    std::os::unix::fs::symlink("config", t.path().join(".mcs")).unwrap();
+    assert_eq!(r.list(".mcs", true).unwrap_err().0, 403);
+}
+
+#[test]
 fn traversal_and_links() {
     let (t, r) = root();
     for p in [

@@ -265,6 +265,67 @@ async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
 }
 
 #[tokio::test]
+async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
+    let f = Fixture::new().await;
+    f.create("config", "directory").await;
+    fs::create_dir_all(f.dir.join(".mcs/nested")).unwrap();
+    let original = "\u{feff}fixture-mcs-private-value\r\n";
+    fs::write(f.dir.join(".mcs/nested/.hidden.txt"), original).unwrap();
+    fs::write(f.dir.join(".mcs/binary.zip"), [0xff, 0, 0xfe]).unwrap();
+    let root = f.list("").await;
+    assert!(root["entries"].as_array().unwrap().iter().any(|entry| entry["path"] == ".mcs" && entry["capabilities"]["browse"] == true));
+    let directory = f.list(".mcs/nested").await;
+    let entry = &directory["entries"][0];
+    for cap in ["editable", "download", "create", "delete", "move"] {
+        assert_eq!(entry["capabilities"][cap], false);
+        assert_eq!(directory["capabilities"][cap], false);
+    }
+    let path = ".mcs/nested/.hidden.txt";
+    let view = f.json("GET", &format!("/text?path={path}"), Value::Null, 200).await;
+    assert_eq!(view["content"], original);
+    assert_eq!(view["editable"], false);
+    assert_eq!(view["bom"], true);
+    assert_eq!(view["newline"], "crlf");
+    for uri in [format!("{BASE}?path=.mcs"), format!("{BASE}/text?path={path}")] {
+        let mut req = f.request("GET", &uri, Value::Null);
+        req.headers_mut().remove("cookie"); f.check(req, 401, false).await;
+        let mut req = f.request("GET", &uri, Value::Null);
+        req.headers_mut().insert("cookie", "auth_session=reader".parse().unwrap()); f.check(req, 403, false).await;
+    }
+    f.json("GET", "/text?path=.mcs/binary.zip", Value::Null, 415).await;
+    f.json("GET", &format!("/download?path={path}"), Value::Null, 403).await;
+    f.json("PUT", "/text", json!({"path":path,"expected_revision":view["revision"],"content":"changed"}), 403).await;
+    f.json("POST", "/delete", json!({"path":path,"expected_revision":entry["revision"],"confirmed":true}), 403).await;
+    f.json("POST", "/create", json!({"path":".mcs/nested/new","kind":"file","expected_revision":directory["revision"]}), 403).await;
+    f.upload(".mcs/nested/upload", b"changed", false, 403).await;
+    fs::create_dir(f.dir.join(".mcs/empty")).unwrap();
+    for directory_path in [".mcs", ".mcs/empty"] {
+        let revision = f.entry_revision(directory_path).await;
+        f.json("POST", "/delete", json!({"path":directory_path,"expected_revision":revision,"confirmed":true}), 403).await;
+    }
+    let config = f.list("config").await;
+    f.json("POST", "/move", json!({"path":path,"destination":"config/moved","expected_revision":entry["revision"],"destination_revision":config["revision"],"confirmed":true}), 403).await;
+    f.create("config/source.txt", "file").await;
+    let revision = f.entry_revision("config/source.txt").await;
+    f.json("POST", "/move", json!({"path":"config/source.txt","destination":".mcs/nested/moved","expected_revision":revision,"destination_revision":directory["revision"],"confirmed":true}), 403).await;
+    for start in ["", ".mcs"] {
+        let found = f.json("POST", "/search", json!({"path":start,"query":".hidden.txt","mode":"name"}), 200).await;
+        assert_eq!(found["hits"], json!([{"path":path}]));
+    }
+    let hidden = f.json("POST", "/search", json!({"path":"","query":"fixture-mcs-private-value","mode":"content","include_logs":true}), 200).await;
+    assert_eq!(hidden["hits"], json!([]));
+    f.json("POST", "/search", json!({"path":".mcs","query":"fixture","mode":"content"}), 403).await;
+    f.json("GET", "/text?path=.mcs%2F..%2Fconfig%2Fsource.txt", Value::Null, 400).await;
+    symlink("../config/source.txt", f.dir.join(".mcs/link")).unwrap();
+    fs::hard_link(f.dir.join("config/source.txt"), f.dir.join(".mcs/hard")).unwrap();
+    for path in [".mcs/link", ".mcs/hard"] { f.json("GET", &format!("/text?path={path}"), Value::Null, 403).await; }
+    assert_eq!(fs::read_to_string(f.dir.join(".mcs/nested/.hidden.txt")).unwrap(), original);
+    assert!(!f.dir.join(".mcs/nested/new").exists());
+    assert!(!f.dir.join(".mcs/nested/upload").exists());
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn real_file_workflow_revisions_streaming_and_durable_audit() {
     let f = Fixture::new().await;
     let mut operations = vec![];
@@ -446,7 +507,7 @@ async fn authentication_csrf_and_unsafe_paths_fail_closed() {
     for path in [
         "config/server.properties",
         ".env",
-        ".mcs/key",
+        ".private/key",
         "config/credentials.txt",
         "config/Bridge.txt",
     ] {

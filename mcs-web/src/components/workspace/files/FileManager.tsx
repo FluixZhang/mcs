@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ArrowUp,
   Folder,
   Maximize2,
   RefreshCw,
   Search,
   Upload,
   Download,
-  Filter,
   X,
 } from 'lucide-react';
 import { WorkspaceDialog } from '../WorkspaceDialog';
@@ -29,14 +27,8 @@ import {
   type SearchResults,
 } from './api';
 import { TextEditor, ChangeComparison, editorText, originalText, mixedNewlines } from './TextEditor';
-import {
-  Breadcrumb,
-  SearchHitRow,
-  getFileVisualInfo,
-  formatMtime,
-  matchesLocalTypeFilter,
-  type LocalTypeFilter,
-} from './FileVisuals';
+import { SearchHitRow, formatMtime } from './FileVisuals';
+import { FileTree, readOnlyEntry } from './FileTree';
 import './files.css';
 
 export type LeaveGuard = (next: () => void) => boolean;
@@ -51,14 +43,11 @@ const UNKNOWN_MUTATION_WARNING = '请求已发出，但提交结果未知，请�
 export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }: Props) {
   const base = `/api/instances/${encodeURIComponent(instanceId)}/files`;
   const [path, setPath] = useState('');
-  const [history, setHistory] = useState<string[]>([]);
+  const [treeRevision, setTreeRevision] = useState(0);
+  const [previewReason, setPreviewReason] = useState('');
   const [directory, setDirectory] = useState<Directory | null>(null);
   const directoryRef = useRef(directory); directoryRef.current = directory;
   const [listing, setListing] = useState(false);
-  const [filter, setFilter] = useState('');
-  const [typeFilter, setTypeFilter] = useState<LocalTypeFilter>('all');
-  const [hidden, setHidden] = useState(false);
-  const [sort, setSort] = useState('name');
   const [page, setPage] = useState(0);
   const [pickerPage, setPickerPage] = useState(0);
   const [selected, setSelected] = useState<FileEntry | null>(null);
@@ -102,7 +91,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [sidebarTab, setSidebarTab] = useState<'explorer' | 'search'>('explorer');
   const [mobileView, setMobileView] = useState<'sidebar' | 'editor'>('sidebar');
 
-  useEffect(() => setPage(0), [path, filter, typeFilter, hidden, sort, results, directory]);
+  useEffect(() => setPage(0), [results]);
   useEffect(() => setPickerPage(0), [pickerPath, pickerDirectory]);
   const listRequest = useRef<{ controller?: AbortController; sequence: number }>({ sequence: 0 });
   const textRequest = useRef<{ controller?: AbortController; sequence: number }>({ sequence: 0 });
@@ -152,37 +141,41 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     finally { if (!controller.signal.aborted && sequence === state.sequence) setListing(false); }
   }, [base, path]);
   useEffect(() => { setDirectory(null); void loadDirectory(); return () => { listRequest.current.controller?.abort(); listRequest.current.sequence++; }; }, [loadDirectory]);
-  const navigate = (next: string, back = false) => guard(() => {
-    clearEditor(); cancelSearch(); listRequest.current.controller?.abort(); listRequest.current.sequence++; setError(''); setNotice(''); setFilter(''); setTypeFilter('all');
-    if (back) setHistory(previous => previous.slice(0, -1)); else if (path !== next) setHistory(previous => [...previous, path]);
-    setPath(next);
-    setSidebarTab('explorer'); setMobileView('sidebar'); setPage(0);
-  });
+  const navigate = (next: string) => {
+    if (submitting.current || snapshot.current.operation) return;
+    cancelSearch(); setPath(next); setSidebarTab('explorer'); setMobileView('sidebar');
+  };
 
   const openFile = (entryOrPath: FileEntry | string, hitLine = 1) => guard(() => {
     setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
     const state = textRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
-    setDocument(null); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
+    setDocument(null); setPreviewReason(''); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
     void (async () => {
       try {
         const parent = await filesRequest<Directory>(base, `?${new URLSearchParams({ path: parentPath(requestedPath) })}`, 'GET', undefined, controller.signal);
         const entry = parent.entries.find(item => item.path === requestedPath);
         if (!entry) throw new FileFailure(404);
         if (controller.signal.aborted || sequence !== state.sequence) return;
-        if (isDirectory(entry) && entry.capabilities.browse) { setReading(false); navigate(entry.path); return; }
+        if (isDirectory(entry) && entry.capabilities.browse) { setSelected(entry); setReading(false); navigate(entry.path); return; }
         setSelected(entry);
         if (!entry.capabilities.read) { setReading(false); return; }
         const result = await filesRequest<TextDocument>(base, `/text?${new URLSearchParams({ path: entry.path })}`, 'GET', undefined, controller.signal);
         if (controller.signal.aborted || sequence !== state.sequence) return;
         setDocument(result); setValue(editorText(result));
         if (hitLine > 1) setNotice('搜索行号仅供参考；已重新读取当前文件内容');
-      } catch (error) { if (!controller.signal.aborted && sequence === state.sequence) setError(failureMessage(error)); }
+      } catch (error) {
+        if (!controller.signal.aborted && sequence === state.sequence) {
+          if (error instanceof FileFailure && (error.status === 415 || error.status === 413)) setPreviewReason(error.status === 415 ? '当前文件类型或编码无法进行文本预览。' : '文件超过文本预览限制。');
+          else setError(failureMessage(error));
+        }
+      }
       finally { if (!controller.signal.aborted && sequence === state.sequence) setReading(false); }
     })();
   });
 
   const refreshSelectedMetadata = async (target: string) => {
+    setTreeRevision(value => value + 1);
     const state = metadataRequest.current; state.controller?.abort();
     const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
     // Never substitute the text hash revision for list/metadata revisions.
@@ -245,7 +238,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
   const beginOperation = (kind: Operation['kind'], entry?: FileEntry) => guard(() => {
     const parent = directoryRef.current;
-    if (!parent || !writable || (!parent.path && (kind === 'file' || kind === 'upload'))) return;
+    if (!parent || parent.path !== path || listing || !writable || (!parent.path && (kind === 'file' || kind === 'upload'))) return;
     const source = entry && selectedRef.current?.path === entry.path ? selectedRef.current : entry;
     if (source?.path === 'server.properties') {
       setOperationError('根目录 server.properties 为受保护核心配置文件，仅供只读查看；修改请前往「服务配置」页面');
@@ -344,7 +337,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       }
       setOperation(null); setNotice('操作完成'); setError(''); cancelSearch();
       if (entry?.path === selected?.path) clearEditor();
-      if (entry?.path === path && isDirectory(entry)) { clearEditor(); setHistory([]); setPath(kind === 'delete' ? parentPath(path) : destination); }
+      setTreeRevision(value => value + 1);
+      if (entry?.path === path && isDirectory(entry)) { clearEditor(); setPath(kind === 'delete' ? parentPath(path) : destination); }
       else void loadDirectory();
     } catch (error) {
       if (alive.current) {
@@ -371,35 +365,14 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     setNotice('已交给浏览器处理下载；请查看下载记录，错误响应会在独立页面显示。');
   };
 
-  const entries = (directory?.entries || [])
-    .filter(entry => {
-      if (!hidden && entry.name.startsWith('.')) return false;
-      if (filter && !entry.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase())) return false;
-      if (!matchesLocalTypeFilter(entry, typeFilter)) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      const aDir = a.kind === 'directory';
-      const bDir = b.kind === 'directory';
-      if (aDir !== bDir) return aDir ? -1 : 1;
-      if (sort === 'mtime') return (b.mtime || 0) - (a.mtime || 0);
-      if (sort === 'size') return (b.size || 0) - (a.size || 0);
-      if (sort === 'type') {
-        const visualA = getFileVisualInfo(a);
-        const visualB = getFileVisualInfo(b);
-        return visualA.label.localeCompare(visualB.label) || a.name.localeCompare(b.name);
-      }
-      return a.name.localeCompare(b.name);
-    });
-
-  const rowCount = sidebarTab === 'search' ? results?.hits.length || 0 : entries.length;
+  const rowCount = sidebarTab === 'search' ? results?.hits.length || 0 : 0;
   const lastPage = Math.max(0, Math.ceil(rowCount / 100) - 1);
   const visiblePage = Math.min(page, lastPage);
   const pickerEntries = pickerDirectory?.entries.filter(entry => isDirectory(entry) && entry.capabilities.browse) || [];
   const lastPickerPage = Math.max(0, Math.ceil(pickerEntries.length / 100) - 1);
   const visiblePickerPage = Math.min(pickerPage, lastPickerPage);
   const operationAllowed = !!operation && writable && (operation.kind === 'delete' ? operation.entry?.capabilities.delete : operation.kind === 'move' || operation.kind === 'rename' ? operation.entry?.capabilities.move : operation.parent.capabilities.create);
-  const closeOperation = () => { if (!submitting.current) { setOperation(null); setPicker(false); if (verifiedNavigation !== null) { clearEditor(); setHistory([]); setPath(verifiedNavigation); } else if (operationOutcome) { cancelSearch(); void loadDirectory(); } setOperationOutcome(null); setVerifiedNavigation(null); } };
+  const closeOperation = () => { if (!submitting.current) { setOperation(null); setPicker(false); if (verifiedNavigation !== null) { clearEditor(); setPath(verifiedNavigation); } else if (operationOutcome) { cancelSearch(); void loadDirectory(); } if (operationOutcome) setTreeRevision(value => value + 1); setOperationOutcome(null); setVerifiedNavigation(null); } };
   const dismissEditor = () => guard(() => { clearEditor(); setMobileView('sidebar'); });
 
   const ui = (
@@ -419,61 +392,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             <button type="button" aria-pressed={sidebarTab === 'explorer'} className={`file-sidebar-tab ${sidebarTab === 'explorer' ? 'is-active' : ''}`} onClick={() => { cancelSearch(); setSidebarTab('explorer'); setPage(0); }}><Folder size={13} />文件浏览</button>
             <button type="button" aria-pressed={sidebarTab === 'search'} className={`file-sidebar-tab ${sidebarTab === 'search' ? 'is-active' : ''}`} onClick={() => { setSidebarTab('search'); setPage(0); }}><Search size={13} />搜索</button>
             {(selected || document) && <button type="button" className="file-sidebar-tab file-mobile-back" onClick={() => setMobileView('editor')} aria-label="返回已打开的文件">编辑器{dirty ? ' ●' : ''}</button>}
+            {!fullscreen && <button type="button" className="file-sidebar-tab" disabled={busy} onClick={() => setFullscreen(true)} aria-label="展开为全屏窗口" title="展开为全屏窗口"><Maximize2 size={13} /></button>}
           </div>
-          {sidebarTab === 'explorer' && <>
-      {/* Top Breadcrumb & Navigation Bar */}
-      <div className="file-toolbar file-topbar">
-        <div className="file-nav-controls">
-          <button
-            type="button"
-            className="file-button mc-btn mc-btn-gray"
-            disabled={!history.length || busy}
-            onClick={() => navigate(history[history.length - 1], true)}
-            aria-label="后退"
-            title="后退"
-          >
-            <ArrowLeft size={13} />
-          </button>
-          <button
-            type="button"
-            className="file-button mc-btn mc-btn-gray"
-            disabled={!path || busy}
-            onClick={() => navigate(parentPath(path))}
-            title="返回上级目录"
-          >
-            <ArrowUp size={13} />
-          </button>
-        </div>
-
-        <Breadcrumb path={path} onNavigate={navigate} disabled={busy} />
-
-        <div className="file-top-actions">
-          <button
-            type="button"
-            className="file-button mc-btn mc-btn-gray"
-            disabled={listing || busy}
-            onClick={() => {
-              cancelSearch();
-              void loadDirectory();
-            }}
-            title="重新读取目录"
-          >
-            <RefreshCw size={13} className={listing ? 'spin' : ''} />
-          </button>
-          {!fullscreen && (
-            <button
-              type="button"
-              className="file-button mc-btn mc-btn-gray"
-              disabled={busy}
-              onClick={() => setFullscreen(true)}
-              title="展开为全屏窗口"
-            >
-              <Maximize2 size={13} />
-            </button>
-          )}
-        </div>
-      </div>
-          </>}
 
           {sidebarTab === 'search' && <>
       {/* Recursive Search Panel */}
@@ -609,72 +529,9 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         )}
       </div>
           </>}
-          {/* Local Filter & Sort Toolbar */}
-          {sidebarTab === 'explorer' && (
-          <div className="file-browser-filter-bar">
-            <div className="file-filter-input-wrap">
-              <Filter size={12} className="file-filter-icon" />
-              <input
-                aria-label="当前列表筛选"
-                className="file-filter-input font-mono-code"
-                placeholder="筛选当前列表…"
-                value={filter}
-                onChange={event => setFilter(event.target.value)}
-              />
-              {filter && (
-                <button
-                  type="button"
-                  className="file-filter-clear-btn"
-                  onClick={() => setFilter('')}
-                  aria-label="清除筛选"
-                  title="清除"
-                >
-                  <X size={11} />
-                </button>
-              )}
-            </div>
-
-            <select
-              aria-label="文件类型过滤"
-              className="file-type-filter-select font-mono-code"
-              value={typeFilter}
-              onChange={event => setTypeFilter(event.target.value as LocalTypeFilter)}
-              title="本地类型过滤 (仅筛选当前已加载列表)"
-            >
-              <option value="all">全部类型</option>
-              <option value="directory">文件夹</option>
-              <option value="config">配置文件</option>
-              <option value="text">文本文件</option>
-              <option value="log">日志文件</option>
-              <option value="archive">压缩归档</option>
-              <option value="binary">程序/二进制</option>
-            </select>
-
-            <select
-              aria-label="文件排序"
-              className="file-sort-select font-mono-code"
-              value={sort}
-              onChange={event => setSort(event.target.value)}
-            >
-              <option value="name">名称</option>
-              <option value="type">类型</option>
-              <option value="size">大小 ↓</option>
-              <option value="mtime">修改时间 ↓</option>
-            </select>
-
-            <label className="file-hidden-toggle font-mono-code" title="显示点号开头的隐藏文件">
-              <input
-                type="checkbox"
-                checked={hidden}
-                onChange={event => setHidden(event.target.checked)}
-              />
-              <span>隐藏项</span>
-            </label>
-          </div>
-          )}
 
           {/* Create Bar */}
-          {sidebarTab === 'explorer' && directory?.capabilities.create && writable && (
+          {sidebarTab === 'explorer' && directory?.path === path && !listing && directory?.capabilities.create && writable && (
             <>
               <div className="file-toolbar file-create-bar">
                 {path && (
@@ -713,91 +570,24 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                   </button>
                 )}
               </div>
-              {!path && (
-                <p className="file-hint font-pixel text-[9px] text-[#97a58c]">
-                  根目录受保护：仅允许新建 config、defaultconfigs、data 数据目录。进入可写子目录后可新建文件与上传。
-                </p>
-              )}
             </>
           )}
 
-          {directory?.incomplete && (
-            <p className="file-warning">目录达到扫描上限，列表不完整。请缩小目录范围。</p>
-          )}
-
-          {/* Entries Container */}
-          <div className="file-entries mc-scrollbar" aria-busy={listing || searching}>
-            {sidebarTab === 'search' && !results && !searching && <p className="file-hint">输入关键词，搜索文件名或文本内容。内容搜索不包含受保护配置。</p>}
-            {results ? (
-              results.hits
-                .slice(visiblePage * 100, (visiblePage + 1) * 100)
-                .map((hit, index) => (
-                  <SearchHitRow
-                    key={`${hit.path}:${index}`}
-                    path={hit.path}
-                    line={hit.line}
-                    snippet={hit.snippet}
-                    isSelected={selected?.path === hit.path}
-                    disabled={busy}
-                    onClick={() => openFile(hit.path, hit.line || 1)}
-                  />
-                ))
-            ) : (
-              (sidebarTab === 'explorer' ? entries : [])
-                .slice(visiblePage * 100, (visiblePage + 1) * 100)
-                .map(entry => {
-                  const visual = getFileVisualInfo(entry);
-                  const Icon = visual.IconComponent;
-                  const isSelected = selected?.path === entry.path;
-                  const isDir = isDirectory(entry);
-                  return (
-                    <button
-                      type="button"
-                      className={`file-entry ${isSelected ? 'selected' : ''}`}
-                      key={entry.path}
-                      disabled={busy}
-                      onClick={() =>
-                        isDir && entry.capabilities.browse ? navigate(entry.path) : openFile(entry)
-                      }
-                      title={`${entry.name} (${visual.label})${entry.reason ? ` · ${reasonLabel(entry.reason)}` : ''}${entry.size !== undefined ? ` · ${sizeLabel(entry.size)}` : ''}`}
-                    >
-                      <div className="file-entry-primary">
-                        <Icon size={14} className="file-entry-icon" style={{ color: visual.iconColor }} />
-                        <span className="file-entry-name font-mono-code truncate">{entry.name}</span>
-                        <span className={`file-type-badge ${visual.badgeClass} font-pixel`}>
-                          {visual.label}
-                        </span>
-                        {isDir && entry.capabilities.browse && (
-                          <span className="file-entry-arrow" aria-hidden="true">›</span>
-                        )}
-                      </div>
-                      <div className="file-entry-meta">
-                        <span className="file-entry-meta-size font-mono-code">
-                          {isDir ? '目录' : sizeLabel(entry.size)}
-                          {entry.reason && !isDir && (
-                            <span className="file-entry-reason font-pixel"> · {reasonLabel(entry.reason)}</span>
-                          )}
-                        </span>
-                        <span className="file-entry-meta-time font-mono-code">{formatMtime(entry.mtime)}</span>
-                      </div>
-                    </button>
-                  );
-                })
-            )}
-
-            {listing && !results && <p className="file-hint font-mono-code">读取目录中…</p>}
-            {!listing && !searching && (results ? results.hits.length === 0 : sidebarTab === 'explorer' && directory && entries.length === 0) && (
-              <p className="file-hint font-mono-code">
-                {results
-                  ? results.partial ? '当前已扫描范围没有匹配项' : '没有搜索匹配项'
-                  : directory?.incomplete
-                  ? '当前已加载范围没有匹配项'
-                  : directory?.entries.length
-                  ? '当前过滤条件下没有匹配项'
-                  : '目录为空'}
-              </p>
-            )}
+          <div className="file-tree-pane" style={{ display: sidebarTab === 'explorer' ? 'flex' : 'none' }}>
+            <FileTree base={base} selectedPath={selected?.path} revealPath={selected ? isDirectory(selected) ? selected.path : parentPath(selected.path) : ''}
+              currentPath={path} busy={busy} refreshKey={`${treeRevision}:${writable}`} onFile={openFile}
+              onDirectory={next => { if (!submitting.current && !snapshot.current.operation) setPath(next); }}
+              onRefresh={() => { setTreeRevision(value => value + 1); void loadDirectory(); }} />
           </div>
+          {sidebarTab === 'search' && <div className="file-entries mc-scrollbar" aria-busy={searching}>
+            {!results && !searching && <p className="file-hint">输入关键词，搜索文件名或文本内容。内容搜索不包含受保护配置。</p>}
+            {searching && <p className="file-hint">搜索中…</p>}
+            {results?.hits.slice(visiblePage * 100, (visiblePage + 1) * 100).map((hit, index) => (
+              <SearchHitRow key={`${hit.path}:${index}`} path={hit.path} line={hit.line} snippet={hit.snippet}
+                isSelected={selected?.path === hit.path} disabled={busy} onClick={() => openFile(hit.path, hit.line || 1)} />
+            ))}
+            {results && !results.hits.length && <p className="file-hint">{results.partial ? '当前已扫描范围没有匹配项' : '没有搜索匹配项'}</p>}
+          </div>}
 
           {/* Pagination Toolbar */}
           {rowCount > 0 && (
@@ -831,7 +621,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
           {/* Empty Directory Actions */}
           {sidebarTab === 'explorer' && path &&
-            directory &&
+            directory?.path === path && !listing &&
             !directory.incomplete &&
             directory.entries.length === 0 &&
             writable &&
@@ -879,11 +669,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           <div className="file-toolbar file-preview-heading">
             <div className="file-preview-title">
               <button type="button" className="file-button mc-btn mc-btn-gray file-mobile-back" onClick={() => setMobileView('sidebar')} aria-label="返回文件列表"><ArrowLeft size={13} />列表</button>
-              {selected && (
-                <span className={`file-type-badge ${getFileVisualInfo(selected).badgeClass} font-pixel`}>
-                  {getFileVisualInfo(selected).label}
-                </span>
-              )}
+              {selected && (readOnlyEntry(selected) || !writable) && <span className="file-tree-ro-tag">只读</span>}
               <strong className="file-preview-path font-mono-code">
                 {selected?.path || '文件预览'}
               </strong>
@@ -905,7 +691,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           {selected && (
             <div className="file-preview-meta-bar">
               <span className="font-mono-code text-[#a8b89e]">
-                {sizeLabel(selected.size)}
+                {selected.kind === 'restricted' ? '—' : sizeLabel(selected.size)}
                 {document ? ` · ${document.encoding}${document.bom ? ' BOM' : ''} · ${document.newline}` : ''}
               </span>
               {dirty && <span className="file-warning-badge font-pixel">● 已修改</span>}
@@ -1045,11 +831,18 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               />
             </>
           ) : (
-            <p className="file-empty font-mono-code">
-              {selected
-                ? reasonLabel(selected.reason)
-                : '从左侧选择文件查看；文件默认只读。'}
-            </p>
+            selected ? <div className="file-info mc-scrollbar">
+              <h3>文件基本信息</h3>
+              <dl>
+                <dt>名称</dt><dd>{selected.name}</dd>
+                <dt>路径</dt><dd>{selected.path}</dd>
+                <dt>类型</dt><dd>{isDirectory(selected) ? '目录' : selected.kind === 'restricted' ? '受保护项目' : '文件'}</dd>
+                <dt>大小</dt><dd>{selected.kind === 'restricted' ? '—' : sizeLabel(selected.size)}</dd>
+                <dt>修改时间</dt><dd>{formatMtime(selected.mtime)}</dd>
+                <dt>访问</dt><dd>{(readOnlyEntry(selected) || !writable) ? '只读' : '按当前文件权限操作'}</dd>
+              </dl>
+              <p>{previewReason || (selected.reason ? reasonLabel(selected.reason) : '此文件不提供文本预览。')}</p>
+            </div> : <p className="file-empty font-mono-code">从左侧选择文件查看。</p>
           )}
         </section>
       </div>
@@ -1057,7 +850,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   );
 
   return (
-    <div>
+    <div className="file-manager-host">
       {fullscreen ? (
         <WorkspaceDialog
           title="实例文件"
