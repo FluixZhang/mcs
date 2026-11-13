@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod acquisition;
 mod assets;
 mod http;
 mod mapping;

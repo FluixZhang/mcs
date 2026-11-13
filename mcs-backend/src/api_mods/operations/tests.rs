@@ -35,8 +35,15 @@ impl HttpTransport for Transport {
 
 async fn fixture() -> (String, Arc<Application>, tempfile::TempDir, Arc<Transport>, ModsContext) {
     let (url, app, _store, temp) = crate::api_mods::tests::http_fixture().await;
-    app.config_store().set("fetcher", "curseforge_api_key", crate::config::ConfigValue::String("test-key-not-a-production-secret".into())).await.unwrap();
+    let transport = install_transport(&app).await;
     let ctx = load_context(&app, "inst").await.unwrap();
+    (url, app, temp, transport, ctx)
+}
+
+// Exercise real sync/diagnosis with deterministic provider responses, never the network.
+async fn install_transport(app: &Arc<Application>) -> Arc<Transport> {
+    app.config_store().set("fetcher", "curseforge_api_key", crate::config::ConfigValue::String("test-key-not-a-production-secret".into())).await.unwrap();
+    let ctx = load_context(app, "inst").await.unwrap();
     let native = &app.mod_operations().native;
     let old = native.cache(&ctx, true).await.unwrap().unwrap();
     let mut config = EnrichmentConfig::new(old.directory.path());
@@ -46,7 +53,11 @@ async fn fixture() -> (String, Arc<Application>, tempfile::TempDir, Arc<Transpor
     let transport = Transport::new();
     let enrichment = Arc::new(EnrichmentService::new(config).unwrap().with_transport(transport.clone()).with_api_keys(old.keys.clone()));
     native.handles.lock().await.insert("inst".into(), Arc::new(Cache { scanner: old.scanner.clone(), enrichment, keys: old.keys.clone(), directory: old.directory.clone() }));
-    (url, app, temp, transport, ctx)
+    transport
+}
+
+pub(in crate::api_mods) async fn install_test_transport(app: &Arc<Application>) {
+    install_transport(app).await;
 }
 
 async fn idle(app: &Arc<Application>) {
@@ -242,7 +253,7 @@ fn add_jar(ctx: &ModsContext, name: &str, descriptor: &[u8], icon: Option<&[u8]>
     zip.finish().unwrap();
 }
 async fn post(base: &str, path: &str, value: Value) -> reqwest::Response {
-    reqwest::Client::new().post(format!("{base}/api/instances/inst/mods{path}")).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&value).send().await.unwrap()
+    reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap().post(format!("{base}/api/instances/inst/mods{path}")).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&value).send().await.unwrap()
 }
 
 #[tokio::test]
@@ -258,12 +269,17 @@ async fn bulk_disable_requires_current_diagnosis_and_records_single_and_batch_lo
     assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
     let preview = preview_body(&base).await;
     let response = post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "bulk_disable response: {}", text);
     assert!(ctx.mods_dir().join("client-extra.jar.disabled").exists());
     assert!(ctx.mods_dir().join("client.jar.client-only-disabled").exists());
     assert!(ctx.mods_dir().join(BRIDGE_COMPANION).exists());
     assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none());
     assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    idle(&app).await;
+    let refreshed = ops.tasks.current("inst", Kind::Diagnose).unwrap();
+    assert_eq!(refreshed.status, Status::Succeeded, "{refreshed:?}");
     assert_eq!(post(&base, "/client-extra.jar.disabled/enable", json!({"force":false})).await.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(post(&base, "/client-extra.jar.disabled/enable", json!({"force":true})).await.status(), reqwest::StatusCode::OK);
     assert!(ctx.mods_dir().join("client-extra.jar").exists());
@@ -530,25 +546,79 @@ fn environment_providers_do_not_invent_foreign_loader_or_unknown_java() {
     assert_eq!(resolve_builtin("fabricloader", "fabricloader", Some(">=0.15"), &unknown).unwrap().status, "unknown");
 }
 
-async fn single_mutation(base: &str, file: &str, action: &str, force: bool) -> reqwest::Response {
+// Preserve the actual endpoint as well as the error body: single_mutation may
+// return a rejected preview without ever sending the mutation. Task snapshots
+// distinguish per-instance admission from process-wide impact capacity errors.
+async fn assert_single_write_ok(app: &Arc<Application>, response: reqwest::Response, action: &str) {
+    let status = response.status();
+    let endpoint = response.url().path().to_owned();
+    let ops = app.mod_operations();
+    let busy = ops.tasks.busy("inst");
+    let sync = ops.tasks.current("inst", Kind::Sync);
+    let diagnose = ops.tasks.current("inst", Kind::Diagnose);
+    let body = response.text().await.expect("mutation response body must be readable");
+    assert_eq!(status, reqwest::StatusCode::OK,
+        "action={action}; endpoint={endpoint}; body={body}; busy={busy}; sync={sync:?}; diagnose={diagnose:?}");
+}
+
+async fn single_mutation(base: &str, app: &Arc<Application>, file: &str, action: &str, force: bool) -> reqwest::Response {
+    idle(app).await;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+    if action == "enable" {
+        let mut url = reqwest::Url::parse(base).unwrap();
+        {
+            let mut segments = url.path_segments_mut().unwrap();
+            segments.extend(["api", "instances", "inst", "mods", file, "enable"]);
+        }
+        return client.post(url).json(&json!({"force":force})).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
+    }
+
+    // A 202 owns an already-created diagnosis: wait for it, check success, then
+    // preview once more. Never hide preparation failure with a tokenless write.
+    let preview_body = json!({"action": action, "file": file, "cascade_files": []});
+    let mut preview_res = post(base, "/impact/preview", preview_body.clone()).await;
+    if preview_res.status() == reqwest::StatusCode::ACCEPTED {
+        let preparing: Value = preview_res.json().await.unwrap();
+        let task_id = preparing["task"]["id"].as_str().unwrap();
+        idle(app).await;
+        let task = app.mod_operations().tasks.current("inst", Kind::Diagnose).unwrap();
+        assert_eq!(task.id, task_id);
+        assert_eq!(task.status, Status::Succeeded, "{task:?}");
+        preview_res = post(base, "/impact/preview", preview_body).await;
+        assert_ne!(preview_res.status(), reqwest::StatusCode::ACCEPTED, "completed diagnosis must produce a plan");
+    }
+    if preview_res.status() != reqwest::StatusCode::OK {
+        return preview_res;
+    }
+    let plan: Value = preview_res.json().await.unwrap();
+    let token = plan["confirmation_token"].as_str().expect("ready preview must have a token");
+    let body = json!({
+        "action": action,
+        "file": file,
+        "cascade_files": [],
+        "confirmation_token": token,
+        "acknowledge_risks": true
+    });
+
     let mut url = reqwest::Url::parse(base).unwrap();
     {
         let mut segments = url.path_segments_mut().unwrap();
         segments.extend(["api", "instances", "inst", "mods", file]);
         if action != "delete" { segments.push(action); }
     }
-    let client = reqwest::Client::new();
-    let request = if action == "delete" { client.delete(url) } else { client.post(url).json(&json!({"force":force})) };
+    let request = if action == "delete" { client.delete(url).json(&body) } else { client.post(url).json(&body) };
     request.header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap()
 }
 
 #[tokio::test]
 async fn single_mutations_round_trip_index_state_and_invalidate_diagnosis() {
+    let _fixture_guard = mutations::impact::lock_impact_http_fixture().await;
     let (base, app, _temp, _transport, ctx) = fixture().await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let before = app.mod_operations().native.records(&ctx).await.unwrap().into_iter().find(|r| r.file == "plain.jar").unwrap();
     assert!(app.mod_operations().native.diagnostic(&ctx).await.unwrap().is_some());
-    assert_eq!(single_mutation(&base, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::OK);
+    let res_dis = single_mutation(&base, &app, "plain.jar", "disable", false).await;
+    assert_single_write_ok(&app, res_dis, "disable").await;
     assert!(!ctx.mods_dir().join("plain.jar").exists());
     assert!(ctx.mods_dir().join("plain.jar.disabled").exists());
     assert!(app.mod_operations().native.diagnostic(&ctx).await.unwrap().is_none());
@@ -561,12 +631,14 @@ async fn single_mutations_round_trip_index_state_and_invalidate_diagnosis() {
     assert_eq!(disabled.hashes.sha512, before.hashes.sha512);
     assert_eq!(disabled.metadata, before.metadata);
     assert_eq!(serde_json::to_value(&disabled.enrichment).unwrap(), serde_json::to_value(&before.enrichment).unwrap());
-    assert_eq!(single_mutation(&base, "plain.jar.disabled", "enable", false).await.status(), reqwest::StatusCode::OK);
+    let res_en = single_mutation(&base, &app, "plain.jar.disabled", "enable", false).await;
+    assert_single_write_ok(&app, res_en, "enable").await;
     assert!(ctx.mods_dir().join("plain.jar").exists());
     assert!(!load_state(&ctx.dir).contains_key("plain.jar.disabled"));
     let enabled = app.mod_operations().native.records(&ctx).await.unwrap().into_iter().find(|r| r.file == "plain.jar").unwrap();
     assert!(enabled.enabled); assert_eq!(enabled.hashes.sha512, before.hashes.sha512);
-    assert_eq!(single_mutation(&base, "plain.jar", "delete", false).await.status(), reqwest::StatusCode::OK);
+    let res_del = single_mutation(&base, &app, "plain.jar", "delete", false).await;
+    assert_single_write_ok(&app, res_del, "delete").await;
     assert!(!ctx.mods_dir().join("plain.jar").exists());
 }
 
@@ -575,26 +647,31 @@ async fn incompatible_diagnosis_requires_explicit_force_on_current_handler() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     add_jar(&ctx, "newmod.jar.disabled", br#"{"schemaVersion":1,"id":"newmod","version":"1","depends":{"minecraft":">=99.0"}}"#, None);
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let response = single_mutation(&base, "newmod.jar.disabled", "enable", false).await;
+    let response = single_mutation(&base, &app, "newmod.jar.disabled", "enable", false).await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(response.json::<Value>().await.unwrap()["error"], "force_required");
     assert!(ctx.mods_dir().join("newmod.jar.disabled").exists());
-    assert_eq!(single_mutation(&base, "newmod.jar.disabled", "enable", true).await.status(), reqwest::StatusCode::OK);
+    assert_eq!(single_mutation(&base, &app, "newmod.jar.disabled", "enable", true).await.status(), reqwest::StatusCode::OK);
     assert!(ctx.mods_dir().join("newmod.jar").exists());
 }
 
 #[tokio::test]
 async fn every_single_write_obeys_lifecycle_and_recovery_gate() {
+    let _fixture_guard = mutations::impact::lock_impact_http_fixture().await;
     let (base, app, store, _temp) = crate::api_mods::tests::http_fixture().await;
+    install_test_transport(&app).await;
     let ctx = load_context(&app, "inst").await.unwrap();
     for (state, recovery) in [(InstanceState::Starting, false), (InstanceState::Running, false), (InstanceState::Stopping, false), (InstanceState::Crashed, true)] {
         let mut stored = store.get_instance("inst").await.unwrap();
         stored.metadata.state = state; stored.recovery_required = recovery;
         store.save_instance(stored).await.unwrap();
         for action in ["enable", "disable", "delete"] {
-            let response = single_mutation(&base, "plain.jar", action, true).await;
+            let response = single_mutation(&base, &app, "plain.jar", action, true).await;
             assert_eq!(response.status(), reqwest::StatusCode::CONFLICT, "{state:?} {action}");
-            assert_eq!(response.json::<Value>().await.unwrap()["error"], "state_conflict");
+            let error: Value = response.json().await.unwrap();
+            assert_eq!(error["error"], "state_conflict");
+            let expected = if recovery { "恢复" } else { "正在运行中" };
+            assert!(error["message"].as_str().unwrap().contains(expected), "{state:?} {action}: {error}");
         }
         assert!(ctx.mods_dir().join("plain.jar").exists());
     }
@@ -602,37 +679,95 @@ async fn every_single_write_obeys_lifecycle_and_recovery_gate() {
         let mut stored = store.get_instance("inst").await.unwrap();
         stored.metadata.state = state; stored.metadata.pid = None; stored.recovery_required = false;
         store.save_instance(stored).await.unwrap();
-        assert_eq!(single_mutation(&base, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::OK);
-        assert_eq!(single_mutation(&base, "plain.jar.disabled", "enable", false).await.status(), reqwest::StatusCode::OK);
+        // When instance is stopped/crashed, single_mutation previews and commits
+        let res_dis = single_mutation(&base, &app, "plain.jar", "disable", false).await;
+        assert_eq!(res_dis.status(), reqwest::StatusCode::OK, "res_dis failed: {}", res_dis.text().await.unwrap_or_default());
+        let res_en = single_mutation(&base, &app, "plain.jar.disabled", "enable", false).await;
+        assert_eq!(res_en.status(), reqwest::StatusCode::OK, "res_en failed: {}", res_en.text().await.unwrap_or_default());
     }
 }
 
 #[tokio::test]
 async fn current_mutations_protect_bridge_paths_symlinks_and_existing_targets() {
+    let _fixture_guard = mutations::impact::lock_impact_http_fixture().await;
     let (base, app, _store, _temp) = crate::api_mods::tests::http_fixture().await;
+    install_test_transport(&app).await;
     let ctx = load_context(&app, "inst").await.unwrap();
     let bridge_bytes = std::fs::read(ctx.mods_dir().join(BRIDGE_COMPANION)).unwrap();
     for action in ["enable", "disable", "delete"] {
-        let response = single_mutation(&base, BRIDGE_COMPANION, action, true).await;
+        let response = single_mutation(&base, &app, BRIDGE_COMPANION, action, true).await;
         assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
         assert_eq!(response.json::<Value>().await.unwrap()["error"], "bridge_protected");
         for file in ["../outside.jar", "sub/evil.jar", "/abs.jar", "a.txt"] {
-            assert!(single_mutation(&base, file, action, true).await.status().is_client_error(), "{file} {action}");
+            assert!(single_mutation(&base, &app, file, action, true).await.status().is_client_error(), "{file} {action}");
         }
     }
     assert_eq!(std::fs::read(ctx.mods_dir().join(BRIDGE_COMPANION)).unwrap(), bridge_bytes);
     let original = std::fs::read(ctx.mods_dir().join("plain.jar")).unwrap();
     std::fs::write(ctx.mods_dir().join("plain.jar.disabled"), b"existing target").unwrap();
-    assert_eq!(single_mutation(&base, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(single_mutation(&base, &app, "plain.jar", "disable", false).await.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(std::fs::read(ctx.mods_dir().join("plain.jar.disabled")).unwrap(), b"existing target");
     assert_eq!(std::fs::read(ctx.mods_dir().join("plain.jar")).unwrap(), original);
     #[cfg(unix)] {
         let outside = ctx.dir.join("outside.jar"); std::fs::write(&outside, b"outside").unwrap();
         std::os::unix::fs::symlink(&outside, ctx.mods_dir().join("evil.jar")).unwrap();
         for action in ["enable", "disable", "delete"] {
-            assert!(single_mutation(&base, "evil.jar", action, true).await.status().is_client_error());
+            assert!(single_mutation(&base, &app, "evil.jar", action, true).await.status().is_client_error());
         }
         assert_eq!(std::fs::read(outside).unwrap(), b"outside");
         assert!(std::fs::symlink_metadata(ctx.mods_dir().join("evil.jar")).unwrap().file_type().is_symlink());
     }
+}
+
+#[tokio::test]
+async fn impact_preparation_reuses_created_task_and_unknown_only_requires_ack() {
+    let _fixture_guard = mutations::impact::lock_impact_http_fixture().await;
+    let (base, app, _temp, transport, ctx) = fixture().await;
+    std::fs::write(ctx.mods_dir().join("opaque.jar"), b"not a zip archive").unwrap();
+    let before = physical_names(&ctx.mods_dir()).unwrap();
+    transport.slow.store(true, Ordering::SeqCst);
+    let request = json!({"action":"disable", "file":"plain.jar", "cascade_files":[]});
+    let response = post(&base, "/impact/preview", request.clone()).await;
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    let preparing: Value = response.json().await.unwrap();
+    let task_id = preparing["task"]["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), transport.began.acquire()).await.unwrap().unwrap().forget();
+    let repeated = post(&base, "/impact/preview", request.clone()).await;
+    assert_eq!(repeated.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(repeated.json::<Value>().await.unwrap()["task"]["id"], task_id);
+    assert_eq!(physical_names(&ctx.mods_dir()).unwrap(), before);
+    transport.slow.store(false, Ordering::SeqCst);
+    transport.release.add_permits(16);
+    idle(&app).await;
+    let task = app.mod_operations().tasks.current("inst", Kind::Diagnose).unwrap();
+    assert_eq!(task.id, task_id);
+    assert_eq!(task.status, Status::Succeeded, "{task:?}");
+    let response = post(&base, "/impact/preview", request).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let plan: Value = response.json().await.unwrap();
+    assert!(plan["residual_risks"].as_array().unwrap().is_empty());
+    assert!(!plan["unknown"].as_array().unwrap().is_empty(), "{plan}");
+    assert_eq!(plan["requires_ack"], true);
+    let mut commit = json!({
+        "action":"disable", "file":"plain.jar", "cascade_files":[],
+        "confirmation_token":plan["confirmation_token"], "acknowledge_risks":false
+    });
+    let rejected = post(&base, "/plain.jar/disable", commit.clone()).await;
+    assert_eq!(rejected.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = rejected.json().await.unwrap();
+    assert!(error["message"].as_str().unwrap().contains("确认风险"), "{error}");
+    assert_eq!(physical_names(&ctx.mods_dir()).unwrap(), before);
+    commit["acknowledge_risks"] = json!(true);
+    let accepted = post(&base, "/plain.jar/disable", commit).await;
+    assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+    let result: Value = accepted.json().await.unwrap();
+    assert_eq!(result["changed"], json!(["plain.jar.disabled"]));
+    assert_eq!(result["partial"], false);
+    let refresh_id = result["refresh_task"]["id"].as_str().unwrap();
+    idle(&app).await;
+    let refresh = app.mod_operations().tasks.current("inst", Kind::Diagnose).unwrap();
+    assert_eq!(refresh.id, refresh_id);
+    assert_eq!(refresh.status, Status::Succeeded, "{refresh:?}");
+    assert_eq!(std::fs::read(ctx.mods_dir().join("opaque.jar")).unwrap(), b"not a zip archive");
+    app.shutdown().await.unwrap();
 }

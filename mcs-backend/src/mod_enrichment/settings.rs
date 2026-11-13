@@ -1,4 +1,4 @@
-//! Operational settings in the existing shared fetcher ConfigStore namespace.
+//! Provider policy and operational settings in the existing shared fetcher ConfigStore namespace.
 //! Snapshot at metadata-service creation; changes require service restart.
 use super::{EnrichmentConfig, DEFAULT_CONCURRENCY, DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT_SECS};
 use crate::config::{ConfigFieldDef, ConfigFieldType, ConfigStore, ConfigValue};
@@ -13,6 +13,10 @@ const SETTINGS: [(&str, i64, i64, i64); 4] = [
     ("mods_http_concurrency", 8, 1, MAX_HTTP_CONCURRENCY as i64),
     ("mods_request_timeout_secs", DEFAULT_REQUEST_TIMEOUT_SECS as i64, 3, 300),
     ("mods_request_retry_count", DEFAULT_MAX_RETRIES as i64, 0, 8),
+];
+const PROVIDERS: [(&str, &str); 2] = [
+    ("mods_modrinth_enabled", "启用 Modrinth 模组信息查询"),
+    ("mods_curseforge_enabled", "启用 CurseForge 模组信息查询"),
 ];
 
 pub(crate) fn schema() -> Vec<ConfigFieldDef> {
@@ -30,7 +34,13 @@ pub(crate) fn schema() -> Vec<ConfigFieldDef> {
             default_value: ConfigValue::Integer(default), requires_restart: true,
             group: "模组信息同步".into(),
         }
-    }).collect()
+    }).chain(PROVIDERS.iter().map(|&(key, label)| ConfigFieldDef {
+        key: key.into(), label: label.into(),
+        description: "关闭后不查询该平台、不读取其凭据；仍扫描本地描述符和真实文件哈希。总开关 MCS_MODS_ENRICH 仍有效。重启服务生效。".into(),
+        field_type: ConfigFieldType::Boolean,
+        default_value: ConfigValue::Boolean(true), requires_restart: true,
+        group: "模组信息同步".into(),
+    })).collect()
 }
 
 async fn value(store: &dyn ConfigStore, index: usize) -> i64 {
@@ -41,11 +51,19 @@ async fn value(store: &dyn ConfigStore, index: usize) -> i64 {
     }
 }
 
+async fn provider_value(store: &dyn ConfigStore, index: usize) -> bool {
+    match store.get("fetcher", PROVIDERS[index].0).await {
+        Ok(ConfigValue::Boolean(value)) => value,
+        _ => true,
+    }
+}
 impl EnrichmentConfig {
     /// Existing environment options remain supported. File concurrency priority:
     /// valid legacy environment override > shared store > compiled default.
     /// Other settings here use store > default; no parallel configuration store.
     pub async fn apply_store(&mut self, store: &dyn ConfigStore) {
+        self.modrinth_enabled = provider_value(store, 0).await;
+        self.curseforge_enabled = provider_value(store, 1).await;
         self.concurrency = super::env_u64("MCS_MODS_ENRICH_CONCURRENCY")
             .map(|value| value.clamp(2, MAX_FILE_CONCURRENCY as u64) as usize)
             .unwrap_or(value(store, 0).await as usize);
@@ -87,6 +105,31 @@ mod tests {
         assert_eq!(config.http_concurrency, Some(8));
     }
 
+    #[tokio::test]
+    async fn provider_switches_are_registered_booleans_and_keep_master_switch() {
+        let store = InMemoryConfigStore::new();
+        store.register_schema("fetcher", ArtifactFetcherConfigDef.config_schema()).await.unwrap();
+        let mut config = EnrichmentConfig::new("unused");
+        assert!(config.enabled && config.modrinth_enabled && config.curseforge_enabled);
+        for (key, _) in PROVIDERS {
+            assert_eq!(store.get("fetcher", key).await.unwrap(), ConfigValue::Boolean(true));
+            assert!(store.set("fetcher", key, ConfigValue::String("false".into())).await.is_err());
+            store.set("fetcher", key, ConfigValue::Boolean(false)).await.unwrap();
+        }
+        config.apply_store(&store).await;
+        assert!(config.enabled);
+        assert!(!config.modrinth_enabled && !config.curseforge_enabled);
+        store.reset("fetcher", "mods_modrinth_enabled").await.unwrap();
+        config.apply_store(&store).await;
+        assert!(config.modrinth_enabled && !config.curseforge_enabled);
+        config.enabled = false;
+        config.apply_store(&store).await;
+        assert!(!config.enabled, "store must not override the master switch");
+        assert!(!config.provider_enabled(super::super::Provider::Modrinth));
+        config.apply_store(&InMemoryConfigStore::new()).await;
+        assert!(config.modrinth_enabled && config.curseforge_enabled);
+        assert!(!config.enabled);
+    }
     #[tokio::test]
     async fn unregistered_store_uses_defaults() {
         let mut config = EnrichmentConfig::new("unused");

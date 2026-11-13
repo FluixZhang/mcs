@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let application = Application::initialize(config, repository).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let reconciler = application.spawn_reconciler();
+    let mod_watcher = application.spawn_mod_watcher();
     info!("MCS Backend & Web listening on http://{}", listener.local_addr()?);
     let shutdown_app = application.clone();
     let result = axum::serve(listener, web::router(application.clone(), authenticator, origin))
@@ -34,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }).await;
     reconciler.abort();
+    mod_watcher.abort();
     application.shutdown().await?;
     result?;
     Ok(())

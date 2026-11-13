@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("download {:.2} / {:.2} MB", current as f64 / 1048576.0, total as f64 / 1048576.0);
                 *last = Instant::now();
             }
-        })), ArtifactDownloadOptions { max_bytes: 2048 * 1024 * 1024, log: Some(Arc::new(|m| println!("{m}"))), cancelled: None }
+        })), ArtifactDownloadOptions { max_bytes: 2048 * 1024 * 1024, log: Some(Arc::new(|m| println!("{m}"))), cancelled: None, ..Default::default() }
     ).await?;
     println!("download_verified bytes={} elapsed_secs={:.2}", std::fs::metadata(&dest)?.len(), started.elapsed().as_secs_f64());
     // Read all ZIP entries to verify CRC/stream integrity, without materializing

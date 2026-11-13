@@ -1,22 +1,54 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, Power, RefreshCw, Search, Trash2, BookOpen, ExternalLink, Play, PowerOff } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, Power, RefreshCw, Search, Trash2, BookOpen, ExternalLink, Play, PowerOff, Plus, Download } from 'lucide-react';
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
 import { OperationLog } from './OperationLog';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { ModDependenciesView, type DependencyRelations } from './ModDependenciesView';
+import { ModAdditionsDialog } from './ModAdditionsDialog';
+import { ModImpactDialog } from './ModImpactDialog';
+import type { CatalogProvider } from '../catalog/catalog-api';
+import type { AdditionTask } from './modAdditionsTypes';
 
 type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
 type Dependency = { mod_id: string; kind: string; status: string; status_label: string; version_range?: string; provider_file?: string; provider_version?: string | null };
 type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; platforms: { provider: string; project_id: string; url?: string }[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; archive_kind?: 'loader_library' | 'mod' | 'unknown'; dependency_relations?: DependencyRelations; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
-type Information = { mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
+type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
 type Tasks = { sync?: Task | null; diagnosis?: Task | null };
 type DisablePreview = { report_id: string; revision: unknown; candidate_count: number; cascade_count: number; total_count: number; files: { file: string; reason: 'client_candidate' | 'mandatory_dependency'; causes: { file: string; dependency: string }[] }[]; inventory_hash: string; confirmation_token: string };
 interface Props { instanceId: string; serverState?: string; recoveryNeeded?: boolean }
 class ApiFailure extends Error { constructor(message: string, public code?: string, public status?: number) { super(message); } }
 const active = (task?: Task | null) => !!task && ['queued', 'running'].includes(task.status);
-const phases: Record<string, string> = { queued: '准备中', waiting_sync: '等待信息同步', hashing: '核对文件', syncing: '同步信息', diagnosing: '依赖分析中', publishing: '保存中', saving: '保存中', finished: '已结束' };
+const phases: Record<string, string> = {
+  queued: '准备中',
+  waiting_sync: '等待信息同步',
+  hashing: '核对文件',
+  syncing: '同步信息',
+  diagnosing: '依赖分析中',
+  publishing: '保存中',
+  saving: '保存中',
+  finished: '已结束',
+  inspecting: '检验中',
+  downloading: '下载中',
+  installing: '安装中',
+  plan_ready: '计划就绪',
+  staging: '暂存检验中',
+  staging_candidates: '下载候选至暂存',
+  finalizing: '收尾持久化中',
+  recovering: '确认恢复中',
+};
 const statuses: Record<string, string> = { succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
+const taskKindLabel = (kind: string) => {
+  switch (kind) {
+    case 'sync': return '信息同步';
+    case 'diagnosis': return '依赖分析';
+    case 'community_prepare': return '社区准备';
+    case 'upload_inspect': return '上传检验';
+    case 'install': return '模组安装';
+    case 'recovery_accept': return '接受恢复现状';
+    default: return kind;
+  }
+};
 const button = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-[10px]';
 const environment = (value?: string) => ({ client: '客户端', client_only: '客户端', server: '服务端', server_only: '服务端', both: '通用', client_and_server: '通用', client_or_server: '通用', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
 const diagnosticLabel = (mod: Mod) => {
@@ -70,21 +102,35 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const base = `/api/instances/${encodeURIComponent(instanceId)}/mods`;
   const [data, setData] = useState<Information | null>(null);
   const [tasks, setTasks] = useState<Tasks>({});
+  const [additionsTasks, setAdditionsTasks] = useState<AdditionTask[]>([]);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState('');
   const [working, setWorking] = useState(false);
   const [metadataOpen, setMetadataOpen] = useState(false);
   const [metadataError, setMetadataError] = useState('');
   const metadataSubmitting = useRef(false);
-  const [modAction, setModAction] = useState<{ mod: Mod; kind: 'enable' | 'disable' | 'delete'; forceReason?: string } | null>(null);
+
+  // Single mod enable modal
+  const [modAction, setModAction] = useState<{ mod: Mod; kind: 'enable'; forceReason?: string } | null>(null);
   const [modActionError, setModActionError] = useState('');
   const modSubmitting = useRef(false);
+
+  // Cascade impact dialog for disable / delete
+  const [impactAction, setImpactAction] = useState<{ file: string; modName?: string; iconUrl?: string; action: 'disable' | 'delete' } | null>(null);
+
+  // Additions dialog state (Community download & custom upload)
+  const [additionsOpen, setAdditionsOpen] = useState(false);
+  const [additionsInitialProject, setAdditionsInitialProject] = useState<{ provider: CatalogProvider; project_id: string } | undefined>(undefined);
+  const [additionsInitialTaskId, setAdditionsInitialTaskId] = useState<string | undefined>(undefined);
+
+  // Disable clients batch preview
   const [previewOpen, setPreviewOpen] = useState(false);
   const [preview, setPreview] = useState<DisablePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const previewController = useRef<AbortController | null>(null);
   const batchSubmitting = useRef(false);
+
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [page, setPage] = useState(0);
@@ -94,45 +140,153 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const loadSequence = useRef(0);
   const autoLog = useRef(true);
   const autoLogTarget = useRef<string | null>(null);
+  const wasActiveRef = useRef(false);
   const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
-  const busy = active(tasks.sync) || active(tasks.diagnosis);
-  const load = useCallback(async (signal?: AbortSignal) => {
+
+  const allTasks = useMemo(() => {
+    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null }> = [];
+    if (tasks.sync) list.push(tasks.sync);
+    if (tasks.diagnosis) list.push(tasks.diagnosis);
+    for (const t of additionsTasks) {
+      if (!list.some(item => item.id === t.id)) {
+        list.push({
+          id: t.id,
+          kind: t.kind,
+          status: t.status,
+          phase: t.phase,
+          total: t.total,
+          completed: t.completed,
+          current_file: t.current_file,
+          error: t.error,
+          cancel_requested: t.cancel_requested,
+          log_id: t.log_id,
+          changed_files: t.changed_files,
+          refresh_error: t.refresh_error,
+        });
+      }
+    }
+    return list;
+  }, [tasks, additionsTasks]);
+
+  const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
+  const planReadyTasks = useMemo(() => allTasks.filter(t => t.phase === 'plan_ready'), [allTasks]);
+  const busy = activeTasks.length > 0;
+
+  // Load the full inventory & diagnosis report on demand
+  const loadInformation = useCallback(async (signal?: AbortSignal) => {
     const current = epoch.current;
     const sequence = ++loadSequence.current;
-    const [information, operations] = await Promise.all([request<Information>(base, 'GET', undefined, signal), request<Tasks>(`${base}/sync`, 'GET', undefined, signal)]);
-    if (current !== epoch.current || signal?.aborted || sequence !== loadSequence.current) return;
-    setData(information); setTasks(operations);
-    setReadError('');
-    if (autoLog.current) {
-      // Keep the diagnosis as the follow target, even while showing its prerequisite.
-      const diagnosis = operations.diagnosis;
-      let preferred = [operations.sync, diagnosis].find(task => task?.id === autoLogTarget.current);
-      if (autoLogTarget.current && diagnosis?.depends_on === autoLogTarget.current) {
-        preferred = diagnosis;
-      } else if (autoLogTarget.current === null) {
-        preferred = active(diagnosis) ? diagnosis : active(operations.sync) ? operations.sync : undefined;
-      }
-      if (preferred) {
-        autoLogTarget.current = preferred.id;
-        setLog(active(preferred) && preferred.phase === 'waiting_sync' && preferred.depends_on ? preferred.depends_on : preferred.id);
+    try {
+      const information = await request<Information>(base, 'GET', undefined, signal);
+      if (current !== epoch.current || signal?.aborted || sequence !== loadSequence.current) return;
+      setData(information);
+      setReadError('');
+    } catch (err) {
+      if (current === epoch.current && !signal?.aborted && sequence === loadSequence.current) {
+        setReadError(err instanceof Error ? err.message : '读取模组信息失败');
       }
     }
   }, [base]);
+
+  // Lightweight status polling for task progress & external watcher discovery
+  const pollStatus = useCallback(async (signal?: AbortSignal) => {
+    const current = epoch.current;
+    try {
+      const [operations, additionsResult] = await Promise.all([
+        request<Tasks>(`${base}/sync`, 'GET', undefined, signal),
+        request<{ tasks: AdditionTask[] }>(`${base}/additions/tasks`, 'GET', undefined, signal).catch(() => ({ tasks: [] })),
+      ]);
+      if (current !== epoch.current || signal?.aborted) return;
+      setTasks(operations);
+      setAdditionsTasks(additionsResult?.tasks || []);
+
+      if (autoLog.current) {
+        const mergedList = [
+          operations.sync,
+          operations.diagnosis,
+          ...(additionsResult?.tasks || []).map(t => ({
+            id: t.id,
+            kind: t.kind,
+            status: t.status,
+            phase: t.phase,
+            total: t.total,
+            completed: t.completed,
+            hashed: 0,
+            failed: 0,
+            current_file: t.current_file,
+            cancel_requested: t.cancel_requested ?? false,
+            error: t.error,
+            log_id: t.log_id,
+          })),
+        ].filter(Boolean);
+
+        let preferred = mergedList.find(task => task && (task.id === autoLogTarget.current || task.log_id === autoLogTarget.current));
+        if (autoLogTarget.current && operations.diagnosis?.depends_on === autoLogTarget.current) {
+          preferred = operations.diagnosis;
+        } else if (!preferred && autoLogTarget.current === null) {
+          preferred = mergedList.find(task => task && ['queued', 'running'].includes(task.status));
+        }
+
+        if (preferred) {
+          const targetId = preferred.log_id || preferred.id;
+          autoLogTarget.current = targetId;
+          setLog(active(preferred) && preferred.phase === 'waiting_sync' && preferred.depends_on ? preferred.depends_on : targetId);
+        }
+      }
+
+      // Check if any active task just completed in the background
+      const anyActive = (operations.sync && active(operations.sync)) ||
+                        (operations.diagnosis && active(operations.diagnosis)) ||
+                        (additionsResult?.tasks || []).some(t => ['queued', 'running'].includes(t.status));
+      if (wasActiveRef.current && !anyActive) {
+        // Task completed! Refresh the full inventory report now
+        void loadInformation();
+      }
+      wasActiveRef.current = Boolean(anyActive);
+    } catch {
+      // Handled by poll loop backoff
+    }
+  }, [base, loadInformation]);
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    await Promise.all([loadInformation(signal), pollStatus(signal)]);
+  }, [loadInformation, pollStatus]);
+
   useEffect(() => {
     epoch.current += 1;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let consecutiveErrors = 0;
+    wasActiveRef.current = false;
     setMetadataOpen(false); setMetadataError(''); metadataSubmitting.current = false;
     setModAction(null); setModActionError(''); modSubmitting.current = false;
+    setImpactAction(null);
+    setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined);
     previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false); setPreviewError(''); batchSubmitting.current = false;
-    setReadError(''); autoLog.current = true; autoLogTarget.current = null; setData(null); setTasks({}); setError(''); setSelected(null); setLog(null); setQuery(''); setFilter('all'); setPage(0); setWorking(false);
+    setReadError(''); autoLog.current = true; autoLogTarget.current = null; setData(null); setTasks({}); setAdditionsTasks([]); setError(''); setSelected(null); setLog(null); setQuery(''); setFilter('all'); setPage(0); setWorking(false);
+
+    // Initial full inventory load
+    void loadInformation(controller.signal);
+
     const poll = async () => {
-      try { await load(controller.signal); } catch (error) { if (!controller.signal.aborted) setReadError(error instanceof Error ? error.message : '读取失败'); }
-      if (!controller.signal.aborted) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
+      try {
+        await pollStatus(controller.signal);
+        consecutiveErrors = 0;
+      } catch (error) {
+        consecutiveErrors++;
+        if (!controller.signal.aborted && consecutiveErrors > 2) {
+          setReadError(error instanceof Error ? error.message : '状态轮询异常');
+        }
+      }
+      if (!controller.signal.aborted) {
+        const interval = document.hidden ? 10000 : (consecutiveErrors > 2 ? 6000 : 2500);
+        timer = setTimeout(poll, interval);
+      }
     };
     void poll();
     return () => { epoch.current += 1; controller.abort(); previewController.current?.abort(); clearTimeout(timer); };
-  }, [load]);
+  }, [loadInformation, pollStatus]);
+
   const act = async (path: string, method = 'POST', body: unknown = {}, after?: (result: any) => void) => {
     const current = epoch.current;
     setWorking(true); setError('');
@@ -142,17 +296,19 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       after?.(result);
       if ((result?.id || result?.log_id) && !path.endsWith('/cancel')) {
         autoLog.current = true;
-        autoLogTarget.current = result.id || result.log_id;
+        autoLogTarget.current = result.log_id || result.id;
         setLog(result.phase === 'waiting_sync' && result.depends_on ? result.depends_on : autoLogTarget.current);
       }
       await load();
     } catch (error) { if (current === epoch.current) { setError(error instanceof Error ? error.message : '操作失败'); void load().catch(() => {}); } }
     finally { if (current === epoch.current) setWorking(false); }
   };
+
   const closePreview = () => {
     if (batchSubmitting.current) return;
     previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false);
   };
+
   const fetchPreview = async () => {
     if (batchSubmitting.current || working || busy || !writable || !data?.diagnostic?.operation_id || !data.diagnostic.candidates.length) return;
     const current = epoch.current;
@@ -171,6 +327,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       if (!controller.signal.aborted && current === epoch.current) setPreviewLoading(false);
     }
   };
+
   const submitPreview = async () => {
     if (!preview || !preview.confirmation_token || !preview.total_count || batchSubmitting.current || previewLoading || working || busy || !writable || !data?.diagnostic?.operation_id || !data.diagnostic.candidates.length) return;
     const current = epoch.current;
@@ -183,7 +340,6 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       await load().catch(error => { if (current === epoch.current) setReadError(error instanceof Error ? error.message : '刷新失败'); });
     } catch (error) {
       if (current !== epoch.current) return;
-      // Never reuse a token after a failed submission, including uncertain network outcomes.
       setPreview(null);
       setPreviewError(`${error instanceof Error ? error.message : '停用失败'}。${error instanceof ApiFailure && error.status === 409 ? '计划已过期或依赖分析不可用，请重新获取清单；必要时先重新分析模组依赖。' : '请重新获取实际清单，再次确认后才能提交。'}`);
       void load().catch(() => {});
@@ -191,28 +347,51 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       if (current === epoch.current) { batchSubmitting.current = false; setWorking(false); }
     }
   };
-  const openModAction = (mod: Mod, kind: 'enable' | 'disable' | 'delete') => { setModActionError(''); setModAction({ mod, kind }); };
+
+  const openModAction = (mod: Mod, kind: 'enable' | 'disable' | 'delete') => {
+    if (kind === 'disable' || kind === 'delete') {
+      setImpactAction({
+        file: mod.file,
+        modName: mod.name,
+        iconUrl: mod.icon_url,
+        action: kind,
+      });
+      return;
+    }
+    setModActionError('');
+    setModAction({ mod, kind });
+  };
+
+  const openAdditionsWithTask = (taskId: string) => {
+    setAdditionsInitialProject(undefined);
+    setAdditionsInitialTaskId(taskId);
+    setAdditionsOpen(true);
+  };
+
   const actionMod = data?.mods.find(mod => mod.file === modAction?.mod.file);
   const actionStale = !!modAction && (!actionMod || actionMod.enabled !== modAction.mod.enabled || actionMod.hashes.sha1 !== modAction.mod.hashes.sha1 || actionMod.hashes.sha512 !== modAction.mod.hashes.sha512);
+
   const submitModAction = async () => {
-    if (!modAction || modSubmitting.current || working || busy || !writable || actionStale || !actionMod || (modAction.kind === 'delete' ? !actionMod.deletable : !actionMod.toggleable)) return;
+    if (!modAction || modSubmitting.current || working || busy || !writable || actionStale || !actionMod || !actionMod.toggleable) return;
     const current = epoch.current;
     const { mod, kind, forceReason } = modAction;
     modSubmitting.current = true; setWorking(true); setModActionError('');
     try {
-      const result = await request<{ file?: string; log_id?: string }>(`${base}/${encodeURIComponent(mod.file)}${kind === 'delete' ? '' : `/${kind}`}`, kind === 'delete' ? 'DELETE' : 'POST', kind === 'delete' ? undefined : forceReason && kind === 'enable' ? { force: true } : {});
+      const result = await request<{ file?: string; log_id?: string }>(`${base}/${encodeURIComponent(mod.file)}/enable`, 'POST', forceReason ? { force: true } : {});
       if (current !== epoch.current) return;
       setModAction(null);
-      if (selected === mod.file) setSelected(kind === 'delete' ? null : result?.file || null);
+      if (selected === mod.file) setSelected(result?.file || null);
       if (result?.log_id) { autoLog.current = true; autoLogTarget.current = result.log_id; setLog(result.log_id); }
       await load().catch(error => { if (current === epoch.current) setReadError(error instanceof Error ? error.message : '刷新失败'); });
     } catch (error) {
       if (current !== epoch.current) return;
-      if (error instanceof ApiFailure && error.code === 'force_required' && kind === 'enable') {
+      if (error instanceof ApiFailure && error.code === 'force_required') {
         setModAction({ mod, kind, forceReason: error.message });
+      } else if (error instanceof ApiFailure && (error.status === 409 || error.status === 410)) {
+        setModAction(null);
+        setError('模组文件或依赖状态已变化，本次操作已失效，请重新核对模组状态。');
       } else {
         setModActionError(`${error instanceof Error ? error.message : '操作失败'}。如文件或状态已变化，请关闭对话框并刷新列表后重新确认。`);
-        // A failed force attempt must be explicitly negotiated again on retry.
         if (forceReason) setModAction({ mod, kind });
       }
       void load().catch(() => {});
@@ -220,6 +399,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       if (current === epoch.current) { modSubmitting.current = false; setWorking(false); }
     }
   };
+
   const clearMetadata = async () => {
     if (metadataSubmitting.current || working || busy) return;
     const current = epoch.current;
@@ -235,10 +415,12 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       if (current === epoch.current) { metadataSubmitting.current = false; setWorking(false); }
     }
   };
+
   const rows = useMemo(() => (data?.mods || []).filter(mod => {
     const text = `${mod.name || ''} ${mod.file} ${mod.mod_id || ''}`.toLowerCase();
     return text.includes(query.toLowerCase()) && (filter === 'all' || filter === 'enabled' && mod.enabled || filter === 'disabled' && !mod.enabled || filter === 'problems' && mod.diagnosis && diagnosticLabel(mod) !== '已分析' && diagnosticLabel(mod) !== '依赖保留');
   }).sort((a, b) => (a.name || a.file).localeCompare(b.name || b.file)), [data, query, filter]);
+
   useEffect(() => { setPage(0); }, [query, filter]);
   const pages = Math.max(1, Math.ceil(rows.length / 50));
   const visible = rows.slice(Math.min(page, pages - 1) * 50, (Math.min(page, pages - 1) + 1) * 50);
@@ -246,29 +428,195 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const candidates = data?.diagnostic?.candidates || [];
   const hasDiagnostic = !!data?.diagnostic?.operation_id;
   const disableClientsReason = !hasDiagnostic ? '请先完成依赖分析，再预览停用清单' : working || busy ? '请等待当前任务完成' : !writable ? recoveryNeeded ? '请先解决实例恢复状态' : '请先停止实例' : !candidates.length ? '依赖分析未发现可停用的客户端模组' : '';
-  const selectedTask = [tasks.sync, tasks.diagnosis].find(task => task?.id === log);
+  const selectedTask = allTasks.find(task => task.id === log || task.log_id === log);
+
+  const mcVersion = data?.mc_version || '';
+  const loader = data?.loader || '';
+  const rawLoader = loader.toLowerCase().trim();
+  const isSupportedLoader = ['fabric', 'forge', 'neoforge'].includes(rawLoader);
+  const unsupportedLoaderReason = !rawLoader
+    ? '当前实例未配置或未读取到模组加载器，无法安装模组'
+    : rawLoader === 'vanilla'
+    ? '当前实例为原生 Minecraft（无模组加载器），不支持安装模组；请先切换为 Fabric、NeoForge 等模组加载器'
+    : `当前实例加载器「${loader}」不受模组管理支持（仅支持 Fabric、Forge、NeoForge）`;
+
+  const addDisabled = working || busy || !writable || !isSupportedLoader;
+  const addTitle = !writable
+    ? (recoveryNeeded ? '需先解决实例恢复状态' : '需先停止实例')
+    : !isSupportedLoader
+    ? unsupportedLoaderReason
+    : undefined;
+
   return <section className="mc-panel space-y-4 p-4 sm:p-5">
     <header className="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 className="flex items-center gap-2 font-pixel text-sm text-[#e5c158]"><Package size={19} />模组管理</h2><div className="mt-1 text-xs text-[#8e9988]">已同步 {data?.counts.synced ?? '—'} / {data?.counts.total ?? '—'}{(data?.counts.pending || 0) > 0 && <span className="ml-3 text-[#c3ba84]">等待同步 {data!.counts.pending}</span>}</div></div>
-      <div className="flex flex-wrap gap-2">
+      <div>
+        <h2 className="flex items-center gap-2 font-pixel text-sm text-[#e5c158]"><Package size={19} />模组管理</h2>
+        <div className="mt-1 text-xs text-[#8e9988]">
+          已同步 {data?.counts.synced ?? '—'} / {data?.counts.total ?? '—'}
+          {(data?.counts.pending || 0) > 0 && <span className="ml-3 text-[#c3ba84]">等待同步 {data!.counts.pending}</span>}
+          {mcVersion && <span className="ml-3 font-mono-code text-[#96a58c]">MC {mcVersion} · {loader}</span>}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {/* Compact task status chip */}
+        <button
+          type="button"
+          onClick={() => {
+            if (log) {
+              setLog(null);
+              autoLog.current = false;
+            } else {
+              const target = activeTasks[0]?.log_id || activeTasks[0]?.id || planReadyTasks[0]?.log_id || planReadyTasks[0]?.id || allTasks[0]?.log_id || allTasks[0]?.id;
+              if (target) {
+                autoLog.current = true;
+                autoLogTarget.current = target;
+                setLog(target);
+              }
+            }
+          }}
+          className="mc-btn mc-btn-gray !px-2.5 !py-2 !text-[10px] flex items-center gap-1.5"
+          title="点击查看/收起任务进度与实时日志"
+        >
+          {activeTasks.length > 0 ? (
+            <>
+              <Loader2 size={13} className="animate-spin text-[#87cf69]" />
+              <span className="text-[#c8edb6] font-medium">
+                {activeTasks.length} 任务进行中 · {taskKindLabel(activeTasks[0].kind)}
+              </span>
+            </>
+          ) : planReadyTasks.length > 0 ? (
+            <>
+              <AlertCircle size={13} className="text-[#e5c158]" />
+              <span className="text-[#e5c158] font-medium">
+                {planReadyTasks.length} 项安装计划待确认
+              </span>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 size={13} className="text-[#8e9988]" />
+              <span className="text-[#8e9988]">任务队列空闲</span>
+            </>
+          )}
+        </button>
+
+        {/* Single "新增模组" button */}
+        <button
+          type="button"
+          className="mc-btn mc-btn-green gap-2 !px-3 !py-2 !text-[10px] font-bold"
+          disabled={addDisabled}
+          title={addTitle}
+          onClick={() => {
+            setAdditionsInitialProject(undefined);
+            setAdditionsInitialTaskId(undefined);
+            setAdditionsOpen(true);
+          }}
+        >
+          <Plus size={14} />
+          新增模组
+        </button>
+
         <button className="mc-btn mc-btn-green gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void act('/sync')}><RefreshCw size={14} />同步信息</button>
         <button className={button} disabled={working || active(tasks.diagnosis)} onClick={() => void act('/diagnostics')}><FileSearch size={14} />分析模组依赖</button>
         <button className={button} disabled={!!disableClientsReason} title={disableClientsReason || undefined} onClick={() => void fetchPreview()}><Power size={14} />停用客户端模组（{candidates.length}）</button>
         <button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => { setMetadataError(''); setMetadataOpen(true); }}><Trash2 size={14} />清理同步信息</button>
       </div>
     </header>
+
     {!hasDiagnostic && <p className="text-xs text-[#8e9988]">依赖分析完成后，可预览并确认停用客户端模组。</p>}
     {!writable && <div className="text-xs text-[#86947d]">{recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}</div>}
     {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
-    <div className="flex flex-wrap gap-3">{[tasks.sync, tasks.diagnosis].filter(Boolean).map(task => <div key={task!.id} className="min-w-64 flex-1 mc-panel-sub p-3">
-      <div className="flex items-center justify-between gap-3 text-xs"><button className="flex min-w-0 items-center gap-2 text-[#b6caaa]" onClick={() => { autoLog.current = false; setLog(task!.id); }}>{active(task) ? <Loader2 size={14} className="animate-spin" /> : task!.status === 'succeeded' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}{task!.kind === 'sync' ? active(task) ? '信息同步' : '上次同步' : active(task) ? '模组依赖分析' : '上次依赖分析'} · {active(task) ? task!.cancel_requested ? '正在取消' : phases[task!.phase] || '进行中' : statuses[task!.status] || '状态未知'}</button>{active(task) && <button disabled={working || task!.cancel_requested || ['publishing', 'saving'].includes(task!.phase)} className={button} onClick={() => void act(`/operations/${encodeURIComponent(task!.id)}/cancel`)}>取消</button>}</div>
-      {active(task) && <><div className="mt-2 h-1 overflow-hidden rounded bg-[#293225]"><div className="h-full bg-[#80bf62] transition-all" style={{ width: `${task!.total ? Math.min(100, (task!.phase === 'hashing' ? task!.hashed : task!.completed) / task!.total * 100) : 0}%` }} /></div><div className="mt-2 flex gap-3 text-[11px] text-[#8c9c83]"><span>{task!.phase === 'hashing' ? task!.hashed : task!.completed} / {task!.total}</span><span className="truncate" title={task!.current_file || undefined}>{task!.current_file || (task!.phase === 'waiting_sync' ? '等待前置同步结束' : '')}</span></div></>}
-      {task!.error && <div className="mt-2 text-xs text-[#deae95]">{task!.error}</div>}
-    </div>)}</div>
-    {log && <div><div className="mb-1 flex justify-end"><button className={button} onClick={() => { autoLog.current = false; setLog(null); }}>收起日志</button></div><OperationLog instanceId={instanceId} logId={log} live={active(selectedTask)} /></div>}
+
+    {/* All merged active / recent tasks */}
+    {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || t.phase === 'plan_ready' || (log && (t.id === log || t.log_id === log))).length > 0 && (
+      <div className="flex flex-wrap gap-3">
+        {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || t.phase === 'plan_ready' || (log && (t.id === log || t.log_id === log))).map(task => (
+          <div key={task.id} className="min-w-64 flex-1 mc-panel-sub p-3">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <button
+                className="flex min-w-0 items-center gap-2 text-[#b6caaa] text-left"
+                onClick={() => {
+                  autoLog.current = false;
+                  setLog(task.log_id || task.id);
+                }}
+              >
+                {['queued', 'running'].includes(task.status) ? (
+                  <Loader2 size={14} className="animate-spin text-[#87cf69]" />
+                ) : task.status === 'succeeded' ? (
+                  <CheckCircle2 size={14} className="text-[#87cf69]" />
+                ) : (
+                  <AlertCircle size={14} className="text-[#edb49a]" />
+                )}
+                <span className="truncate">
+                  {taskKindLabel(task.kind)} · {task.cancel_requested ? '正在取消' : phases[task.phase] || task.phase || statuses[task.status] || '处理中'}
+                </span>
+              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {task.phase === 'plan_ready' && (
+                  <button
+                    type="button"
+                    className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
+                    onClick={() => openAdditionsWithTask(task.id)}
+                  >
+                    继续确认计划
+                  </button>
+                )}
+                {['queued', 'running'].includes(task.status) && (
+                  <button
+                    disabled={working || task.cancel_requested || ['publishing', 'saving'].includes(task.phase)}
+                    className={button}
+                    onClick={() => {
+                      if (task.kind === 'sync' || task.kind === 'diagnosis') {
+                        void act(`/operations/${encodeURIComponent(task.id)}/cancel`);
+                      } else {
+                        void act(`/additions/tasks/${encodeURIComponent(task.id)}/cancel`);
+                      }
+                    }}
+                  >
+                    取消
+                  </button>
+                )}
+              </div>
+            </div>
+            {['queued', 'running'].includes(task.status) && (
+              <>
+                <div className="mt-2 h-1 overflow-hidden rounded bg-[#293225]">
+                  <div
+                    className="h-full bg-[#80bf62] transition-all"
+                    style={{
+                      width: `${task.total ? Math.min(100, Math.round((task.completed / task.total) * 100)) : 0}%`,
+                    }}
+                  />
+                </div>
+                <div className="mt-2 flex gap-3 text-[11px] text-[#8c9c83]">
+                  <span>{task.completed} / {task.total}</span>
+                  <span className="truncate" title={task.current_file || undefined}>
+                    {task.current_file || (task.phase === 'waiting_sync' ? '等待前置同步结束' : '')}
+                  </span>
+                </div>
+              </>
+            )}
+            {task.error && <div className="mt-2 text-xs text-[#deae95]">{task.error}</div>}
+            {task.changed_files && task.changed_files.length > 0 && (
+              <div className="mt-2 text-xs text-[#d6b893]">
+                已实际改动文件：{task.changed_files.join('、')}
+              </div>
+            )}
+            {task.refresh_error && (
+              <div className="mt-2 text-xs text-[#e5c158]">
+                ⚠️ 模组变动已写入，但后续依赖分析异常：{task.refresh_error}（可稍后手动点击同步或分析）
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    )}
+
+    {log && <div><div className="mb-1 flex justify-end"><button className={button} onClick={() => { autoLog.current = false; setLog(null); }}>收起日志</button></div><OperationLog instanceId={instanceId} logId={log} live={active(selectedTask as any)} /></div>}
+
     <div className="flex flex-wrap items-center gap-3"><label className="flex flex-1 items-center gap-2 border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-[#87997b]"><Search size={14} /><input aria-label="搜索模组" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称、文件或 ID" className="w-full bg-transparent text-xs text-[#c4d2bd] outline-none" /></label><select aria-label="筛选模组" value={filter} onChange={event => setFilter(event.target.value)} className="border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-xs text-[#b4c5aa]"><option value="all">全部</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="problems">依赖分析问题</option></select></div>
     {!data ? <div className="p-10 text-center text-sm text-[#86947b]">正在读取…</div> : !rows.length ? <div className="border-2 border-dashed border-[#46543b] p-10 text-center text-sm text-[#86947b]">{data.counts.pending ? '等待同步模组信息' : data.counts.total ? '没有匹配的模组' : '暂无模组文件'}</div> : <div className="overflow-x-auto border-2 border-black"><table className="w-full text-left text-xs"><thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">模组</th><th className="p-3">状态</th><th className="p-3">环境</th><th className="p-3">依赖分析</th><th className="p-3 text-right">操作</th></tr></thead><tbody>{visible.map(mod => <tr key={mod.file} className="border-t border-black hover:bg-[#1a1e18]/70"><td className="max-w-sm p-3"><button className="group flex w-full items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-[#87cf69]" aria-label={`查看 ${mod.name || mod.file} 的详细介绍与依赖分析`} onClick={() => setSelected(mod.file)}><ModIcon mod={mod} /><span className="min-w-0"><span className="block truncate font-medium text-[#cad8c2]">{mod.name || mod.file}{mod.is_bridge && <span className="ml-2 text-[10px] text-[#84b66d]">托管 Bridge</span>}{mod.archive_kind === 'loader_library' && <span className="ml-2 border border-[#35535c] bg-[#19262b] px-1.5 py-0.2 font-mono-code text-[10px] text-[#93d2df] cursor-help" title="由归档内 FMLModType 声明识别，不是普通 mods.toml 模组">加载器运行库</span>}</span><span className="mt-1 block truncate text-[10px] text-[#7b8a72]" title={mod.file}>{mod.file}{mod.version ? ` · ${mod.version}` : ''}</span><span className="mt-1 flex items-center gap-1 text-[10px] text-[#87cf69] group-hover:underline"><BookOpen size={12} />详细介绍与依赖分析</span></span></button></td><td className="p-3"><span className={mod.enabled ? 'text-[#94c77c]' : 'text-[#87917e]'}>{mod.enabled ? '已启用' : '已停用'}</span></td><td className="p-3 text-[#9cae91]">{environment(mod.environment)}</td><td className="p-3 text-[#b5bc96]">{diagnosticLabel(mod)}</td><td className="p-3"><div className="flex justify-end gap-3"><button className={button} title={!writable ? '需先停止实例' : undefined} disabled={working || busy || !writable || !mod.toggleable} onClick={() => openModAction(mod, mod.enabled ? 'disable' : 'enable')}>{mod.enabled ? <PowerOff size={14} /> : <Play size={14} />}{mod.enabled ? '停用' : '启用'}</button><button className="mc-btn mc-btn-red !px-2 !py-1 !text-[10px]" disabled={working || busy || !writable || !mod.deletable} onClick={() => openModAction(mod, 'delete')}><Trash2 size={14} />删除</button></div></td></tr>)}</tbody></table></div>}
     {pages > 1 && <div className="flex items-center justify-end gap-3 text-xs text-[#8ea181]"><button className={button} disabled={page === 0} onClick={() => setPage(value => value - 1)}>上一页</button><span>{Math.min(page + 1, pages)} / {pages}</span><button className={button} disabled={page >= pages - 1} onClick={() => setPage(value => value + 1)}>下一页</button></div>}
+
     {previewOpen && <WorkspaceDialog title="确认停用客户端模组" wide onClose={closePreview}>
       <p className="text-sm leading-7 text-[#bdc7b7]">以下为服务器计算的实际停用清单，包含因必需依赖被停用而受影响的模组。确认后才会执行；文件会保留，但下次启动时不再加载。</p>
       {previewLoading && <div role="status" className="mt-4 flex items-center gap-2 text-xs text-[#9cae91]"><Loader2 size={16} className="animate-spin" />正在获取实际停用清单…</div>}
@@ -286,26 +634,105 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       {disableClientsReason && <p className="mt-4 text-xs text-[#86947d]">{disableClientsReason}</p>}
       <div className="mt-5 flex flex-wrap justify-end gap-3"><button className={button} disabled={batchSubmitting.current} onClick={closePreview}>取消</button><button className={button} disabled={previewLoading || !!disableClientsReason} onClick={() => void fetchPreview()}><RefreshCw size={14} />重新获取清单</button><button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={!preview?.confirmation_token || !preview.total_count || previewLoading || !!disableClientsReason} onClick={() => void submitPreview()}>{batchSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在停用…</> : <><PowerOff size={14} />确认停用 {preview?.total_count ?? 0} 个模组</>}</button></div>
     </WorkspaceDialog>}
-    {modAction && <WorkspaceDialog title={modAction.forceReason ? '强制启用确认' : `${modAction.kind === 'enable' ? '启用' : modAction.kind === 'disable' ? '停用' : '删除'}模组`} compact danger={modAction.kind === 'delete' || !!modAction.forceReason} onClose={() => { if (!modSubmitting.current) setModAction(null); }}>
+
+    {/* Enable single mod dialog (force negotiation) */}
+    {modAction && <WorkspaceDialog title={modAction.forceReason ? '强制启用确认' : '启用模组'} compact danger={!!modAction.forceReason} onClose={() => { if (!modSubmitting.current) setModAction(null); }}>
       <div className="flex items-start gap-4 border-2 border-black bg-[#1d231b] p-4"><ModIcon mod={modAction.mod} /><div className="min-w-0"><h3 className="break-words font-pixel text-sm leading-7 text-[#e5c158]">{modAction.mod.name || modAction.mod.file}</h3><p className="mt-2 break-all font-mono-code text-xs text-[#8e9988]">{modAction.mod.file}</p></div></div>
-      <p className="mt-4 text-sm leading-7 text-[#bdc7b7]">{modAction.kind === 'delete' ? '将删除此模组文件，无法通过启用按钮恢复。依赖它的模组可能无法正常加载。' : modAction.kind === 'disable' ? '将停用此模组，保留文件；下次启动时不再加载。依赖它的模组可能受到影响。' : '将启用此模组，下次启动时尝试加载；服务端仍会执行兼容性与文件安全检查。'}</p>
+      <p className="mt-4 text-sm leading-7 text-[#bdc7b7]">将启用此模组，下次启动时尝试加载；服务端仍会执行兼容性与文件安全检查。</p>
       {modAction.forceReason && <div role="alert" className="mt-3 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]"><p>{modAction.forceReason}</p><p>强制启用可能导致启动失败或模组不兼容。只有再次确认才会提交强制启用请求。</p></div>}
       {actionStale && <p role="alert" className="mt-3 text-xs text-[#edb49a]">模组文件或状态已变化，本次确认已过期。请关闭对话框并刷新列表后重新选择。</p>}
       {modActionError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{modActionError}</p>}
       {(!writable || busy) && <p className="mt-3 text-xs text-[#86947d]">请先停止实例、解决恢复状态并等待活动任务完成。</p>}
-      <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={modSubmitting.current} onClick={() => { if (!modSubmitting.current) setModAction(null); }}>取消</button><button className={`${modAction.kind === 'delete' || modAction.forceReason ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-3 !py-2 !text-[10px]`} disabled={working || busy || !writable || actionStale || !actionMod || (modAction.kind === 'delete' ? !actionMod.deletable : !actionMod.toggleable)} onClick={() => void submitModAction()}>{modSubmitting.current ? <><Loader2 size={14} className="animate-spin" />提交中…</> : modAction.forceReason ? '确认强制启用' : modAction.kind === 'delete' ? '确认删除' : modAction.kind === 'disable' ? '确认停用' : '确认启用'}</button></div>
+      <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={modSubmitting.current} onClick={() => { if (!modSubmitting.current) setModAction(null); }}>取消</button><button className={`${modAction.forceReason ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-3 !py-2 !text-[10px]`} disabled={working || busy || !writable || actionStale || !actionMod || !actionMod.toggleable} onClick={() => void submitModAction()}>{modSubmitting.current ? <><Loader2 size={14} className="animate-spin" />提交中…</> : modAction.forceReason ? '确认强制启用' : '确认启用'}</button></div>
     </WorkspaceDialog>}
+
+    {/* Server-verified Cascade Impact Dialog for Disable / Delete */}
+    {impactAction && (
+      <ModImpactDialog
+        instanceId={instanceId}
+        file={impactAction.file}
+        modName={impactAction.modName}
+        iconUrl={impactAction.iconUrl}
+        action={impactAction.action}
+        onClose={() => setImpactAction(null)}
+        onSuccess={(changed, logId) => {
+          setImpactAction(null);
+          if (selected && changed.includes(selected)) {
+            if (impactAction.action === 'delete') setSelected(null);
+          }
+          if (logId) {
+            autoLog.current = true;
+            autoLogTarget.current = logId;
+            setLog(logId);
+          }
+          void load();
+        }}
+      />
+    )}
+
+    {/* New Mod Additions Dialog (Community download & custom upload with server plan / commit) */}
+    {additionsOpen && (
+      <ModAdditionsDialog
+        instanceId={instanceId}
+        mcVersion={mcVersion}
+        loader={loader}
+        initialProject={additionsInitialProject}
+        initialTaskId={additionsInitialTaskId}
+        onClose={() => {
+          setAdditionsOpen(false);
+          setAdditionsInitialProject(undefined);
+          setAdditionsInitialTaskId(undefined);
+        }}
+        onTaskStarted={(task) => {
+          setAdditionsOpen(false);
+          setAdditionsInitialProject(undefined);
+          setAdditionsInitialTaskId(undefined);
+          if (task.log_id || task.id) {
+            autoLog.current = true;
+            autoLogTarget.current = task.log_id || task.id;
+            setLog(autoLogTarget.current);
+          }
+          void pollStatus();
+        }}
+      />
+    )}
+
     {metadataOpen && <WorkspaceDialog title="清理同步信息" compact danger onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}>
       <p className="text-sm leading-7 text-[#bdc7b7]">确认清理模组同步信息与依赖分析结果？清理后需要重新同步和依赖分析。</p>
       <p className="mt-3 border-2 border-[#46543b] bg-[#12170f] p-3 text-xs leading-6 text-[#a8bd99]">不会删除 JAR 文件，也不会删除历史事件日志。</p>
       {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
       <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={metadataSubmitting.current} onClick={() => setMetadataOpen(false)}>取消</button><button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void clearMetadata()}>{metadataSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在清理…</> : '确认清理'}</button></div>
     </WorkspaceDialog>}
-    {detail && <ModDetails key={`${instanceId}:${detail.file}`} mod={detail} allMods={data?.mods || []} onSelectMod={setSelected} base={base} onClose={() => setSelected(null)} />}
+
+    {detail && (
+      <ModDetails
+        key={`${instanceId}:${detail.file}`}
+        mod={detail}
+        allMods={data?.mods || []}
+        onSelectMod={setSelected}
+        onOpenPlatformVersions={(target) => {
+          setSelected(null);
+          setAdditionsInitialTaskId(undefined);
+          setAdditionsInitialProject(target);
+          setAdditionsOpen(true);
+        }}
+        base={base}
+        writable={writable}
+        onClose={() => setSelected(null)}
+      />
+    )}
   </section>;
 };
 
-const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void; allMods?: Mod[]; onSelectMod?: (file: string) => void }> = ({ mod, base, onClose, allMods = [], onSelectMod }) => {
+const ModDetails: React.FC<{
+  mod: Mod;
+  base: string;
+  onClose: () => void;
+  allMods?: Mod[];
+  onSelectMod?: (file: string) => void;
+  onOpenPlatformVersions?: (target: { provider: CatalogProvider; project_id: string }) => void;
+  writable?: boolean;
+}> = ({ mod, base, onClose, allMods = [], onSelectMod, onOpenPlatformVersions, writable = false }) => {
   const [detailTab, setDetailTab] = useState<'description' | 'dependencies'>('description');
   const handleSelectMod = (file: string) => {
     setProvider('');
@@ -358,7 +785,30 @@ const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void; allMod
       </div>
       <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2">{[['文件', mod.file], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供'], ['大小', `${(mod.size / 1024 / 1024).toFixed(2)} MiB`]].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-1 break-all leading-6 text-[#c8d6bf]">{value}</dd></div>)}</dl>
     </section>
-    <div className="mt-5"><button className={button} disabled={!providers.length} title={!providers.length ? '尚未关联平台介绍，请先同步模组信息' : undefined} onClick={() => { setProvider(providers.includes('modrinth') ? 'modrinth' : providers[0]); setRetry(value => value + 1); }}><BookOpen size={16} />模组详细介绍</button></div>
+    <div className="mt-5 flex flex-wrap gap-2">
+      <button className={button} disabled={!providers.length} title={!providers.length ? '尚未关联平台介绍，请先同步模组信息' : undefined} onClick={() => { setProvider(providers.includes('modrinth') ? 'modrinth' : providers[0]); setRetry(value => value + 1); }}>
+        <BookOpen size={16} />模组详细介绍
+      </button>
+      {providers.length > 0 && onOpenPlatformVersions && (
+        <button
+          className={button}
+          disabled={!writable}
+          title={!writable ? '实例运行中已锁定' : undefined}
+          onClick={() => {
+            const preferred = providers.includes('modrinth') ? 'modrinth' : providers[0];
+            const platformAssoc = mod.platforms.find(p => p.provider === preferred);
+            if (platformAssoc) {
+              onOpenPlatformVersions({
+                provider: preferred as CatalogProvider,
+                project_id: platformAssoc.project_id,
+              });
+            }
+          }}
+        >
+          <Download size={16} />平台版本
+        </button>
+      )}
+    </div>
     <section className="mt-5 border-2 border-black bg-[#1a2017] p-4">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <h4 className="font-pixel text-xs text-[#c6d6bb]">兼容性与模组依赖分析</h4>

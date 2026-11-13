@@ -24,6 +24,16 @@ async fn curseforge_fixture(uri: axum::http::Uri, axum::extract::Query(query): a
     axum::Json(body)
 }
 
+// Small, explicit upstream fixtures, not claimed as live official metadata.
+async fn loader_fixture(uri: axum::http::Uri) -> Response {
+    match uri.path() {
+        "/forge.xml" => ([ ("content-type", "text/xml") ], "<?xml version=\"1.0\"?>\n<metadata>\n<versioning>\n<versions>\n  <version>1.12.2-14.23.5.2859</version>\n  <version>1.12.2-14.23.5.2860</version>\n  <version>1.20.1-47.3.0</version>\n</versions>\n</versioning>\n</metadata>").into_response(),
+        "/neoforge.xml" => ([ ("content-type", "text/xml") ], "<metadata>\n<versioning>\n<versions>\n  <version>20.4.100</version>\n  <version>20.4.101</version>\n  <version>20.6.1</version>\n</versions>\n</versioning>\n</metadata>").into_response(),
+        "/fabric/versions/loader/1.20.1" => Json(json!([{"loader":{"version":"0.15.11"}},{"loader":{"version":"0.15.10"}}])).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 struct TestServer {
     pub base_url: String,
     _shutdown: oneshot::Sender<()>,
@@ -32,6 +42,10 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with_loader_sources(false).await
+    }
+
+    async fn start_with_loader_sources(live: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let base_url = format!("http://{}", addr);
@@ -39,13 +53,18 @@ impl TestServer {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
         let (upstream_tx, upstream_rx) = oneshot::channel();
-        tokio::spawn(async move { axum::serve(upstream, Router::new().fallback(get(curseforge_fixture))).with_graceful_shutdown(async { let _ = upstream_rx.await; }).await.unwrap(); });
+        tokio::spawn(async move { axum::serve(upstream, Router::new().route("/forge.xml", get(loader_fixture)).route("/neoforge.xml", get(loader_fixture)).route("/fabric/versions/loader/:mc", get(loader_fixture)).fallback(get(curseforge_fixture))).with_graceful_shutdown(async { let _ = upstream_rx.await; }).await.unwrap(); });
         let config = Arc::new(InMemoryConfigStore::new());
         config.register_schema("fetcher", crate::fetcher::ArtifactFetcherConfigDef.config_schema()).await.unwrap();
-        config.set("fetcher", "curseforge_base_url", ConfigValue::String(upstream_url)).await.unwrap();
+        config.set("fetcher", "curseforge_base_url", ConfigValue::String(upstream_url.clone())).await.unwrap();
         let secrets = Arc::new(crate::secret::EnvSecretStore::new());
         secrets.set_override("curseforge_api_key", "local-fixture-not-a-production-credential");
-        let state = ModpackApiState { fetcher: Arc::new(UnifiedArtifactFetcher::with_secret_store(config, None, secrets)), ..Default::default() };
+        let mut state = ModpackApiState { fetcher: Arc::new(UnifiedArtifactFetcher::with_secret_store(config, None, secrets)), ..Default::default() };
+        if !live {
+            state.forge_metadata_url = format!("{upstream_url}/forge.xml");
+            state.neoforge_metadata_url = format!("{upstream_url}/neoforge.xml");
+            state.fabric_meta_base_url = format!("{upstream_url}/fabric");
+        }
         let app = router(state);
 
         let (tx, rx) = oneshot::channel();
@@ -86,8 +105,50 @@ async fn test_mc_versions_endpoint() {
 }
 
 #[tokio::test]
+#[ignore = "explicit live official Forge metadata diagnostic; no credentials"]
+async fn live_forge_metadata_transport_diagnostic() {
+    let state = ModpackApiState::default();
+    let started = std::time::Instant::now();
+    let response = state.http_client.get("https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml")
+        .send().await.expect("official Forge request must succeed");
+    eprintln!("Forge headers: status={} version={:?} content_type={:?} content_encoding={:?} content_length={:?} elapsed={:?}",
+        response.status(), response.version(), response.headers().get("content-type"),
+        response.headers().get("content-encoding"), response.content_length(), started.elapsed());
+    assert!(response.status().is_success());
+    let bytes = response.bytes().await.expect("official Forge body must be readable, not replaced by an empty string");
+    eprintln!("Forge body: bytes={} prefix_hex={:02x?} elapsed={:?}", bytes.len(), &bytes[..bytes.len().min(24)], started.elapsed());
+    let text = std::str::from_utf8(&bytes).expect("official XML must be UTF-8 text, not an undecoded compressed body");
+    let matches = text.lines().map(str::trim).filter(|line| line.starts_with("<version>1.12.2-") && line.ends_with("</version>")).count();
+    eprintln!("Forge XML: lines={} old_parser_1_12_2_matches={} contains_expected={}", text.lines().count(), matches, text.contains("1.12.2-14.23.5.2860"));
+    assert!(text.contains("1.12.2-14.23.5.2860"));
+    assert!(matches > 0, "official Forge metadata must yield 1.12.2 versions");
+}
+
+#[tokio::test]
 async fn test_loaders_endpoint_all_types() {
     let server = TestServer::start().await;
+    assert_loader_versions(&server).await;
+    let client = reqwest::Client::new();
+    for (path, expected) in [
+        ("forge/1.12.2", json!(["14.23.5.2860", "14.23.5.2859"])),
+        ("neoforge/1.20.4", json!(["20.4.101", "20.4.100"])),
+        ("fabric/1.20.1", json!(["0.15.11", "0.15.10"])),
+        ("forge/0.0.0", json!([])),
+    ] {
+        let result: Value = client.get(format!("{}/api/loaders/{path}", server.base_url))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(result, expected, "filter/order contract for {path}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "explicit live official Forge/Fabric/NeoForge endpoint verification; external network required"]
+async fn live_loaders_endpoint_all_types() {
+    let server = TestServer::start_with_loader_sources(true).await;
+    assert_loader_versions(&server).await;
+}
+
+async fn assert_loader_versions(server: &TestServer) {
     let client = reqwest::Client::new();
 
     // 1. NeoForge 1.20.4 (应当返回 20.4.x 系列)
@@ -121,12 +182,47 @@ async fn test_loaders_endpoint_all_types() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    let json: Value = resp.json().await.unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "Forge response: {body}");
+    let json: Value = serde_json::from_str(&body).unwrap();
     assert!(json.is_array());
     let arr = json.as_array().unwrap();
     assert!(!arr.is_empty(), "Forge 1.12.2 should have versions");
     assert!(arr.iter().any(|v| v.as_str().unwrap_or("").contains("14.23.5.2860")));
+}
+
+#[tokio::test]
+async fn test_loader_body_failures_are_502_not_empty_success() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for loader in ["forge", "neoforge", "fabric"] {
+        for stall in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let upstream = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                stream.read(&mut request).await.unwrap();
+                // Headers succeed; the declared body never completes. This
+                // reproduces EOF/total-deadline failures after HTTP 200.
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<metadata>").await.unwrap();
+                if stall { tokio::time::sleep(std::time::Duration::from_secs(2)).await; }
+            });
+            let state = ModpackApiState {
+                http_client: reqwest::Client::builder().timeout(std::time::Duration::from_millis(250)).build().unwrap(),
+                forge_metadata_url: url.clone(), neoforge_metadata_url: url.clone(), fabric_meta_base_url: url,
+                ..Default::default()
+            };
+            let response = get_loader_versions_handler(State(state), Path((loader.into(), "1.20.4".into()))).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{loader}, stall={stall}");
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "upstream_body_error", "{body}");
+            assert_eq!(body["loader"], loader);
+            assert_eq!(body["timeout"], stall);
+            upstream.abort();
+        }
+    }
 }
 
 #[tokio::test]

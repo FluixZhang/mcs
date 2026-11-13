@@ -27,12 +27,116 @@ fn range_total(value: &str, offset: u64) -> Option<u64> {
     (start == offset && end >= start && end < total).then_some(total)
 }
 
+const MAX_OFFICIAL_REDIRECTS: usize = 5;
+
+fn validate_official_url(origin: OfficialArtifactOrigin, url: &reqwest::Url) -> Result<(), &'static str> {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty() || url.password().is_some()
+        || !url.host_str().is_some_and(|host| origin.hosts().contains(&host))
+    {
+        return Err("artifact URL must use an exact official HTTPS/443 host without userinfo");
+    }
+    // The closed DNS-name allowlist also excludes every IP literal and suffix lookalike.
+    Ok(())
+}
+
+fn validate_official_hop(origin: OfficialArtifactOrigin, next: &reqwest::Url, previous: &[reqwest::Url]) -> Result<(), &'static str> {
+    validate_official_url(origin, next)?;
+    for url in previous { validate_official_url(origin, url)?; }
+    // previous includes the initial URL: the first redirect has length one.
+    if previous.len() > MAX_OFFICIAL_REDIRECTS { return Err("official artifact redirect limit exceeded"); }
+    let mut target = next.clone();
+    target.set_fragment(None);
+    if previous.iter().any(|url| { let mut url = url.clone(); url.set_fragment(None); url == target }) {
+        return Err("official artifact redirect loop");
+    }
+    Ok(())
+}
+
+fn artifact_redirect_policy(options: &ArtifactDownloadOptions) -> reqwest::redirect::Policy {
+    if options.reject_redirects { return reqwest::redirect::Policy::none() }
+    let Some(origin) = options.official_origin else { return reqwest::redirect::Policy::limited(5) };
+    let options = options.clone();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if cancelled(&options) { return attempt.error("artifact download cancelled") }
+        match validate_official_hop(origin, attempt.url(), attempt.previous()) {
+            Ok(()) => {
+                emit(&options, format!("official artifact redirect {}/{}: {} -> {}", attempt.previous().len(), MAX_OFFICIAL_REDIRECTS,
+                    attempt.previous().last().and_then(|url| url.host_str()).unwrap_or(""), attempt.url().host_str().unwrap_or("")));
+                attempt.follow()
+            }
+            Err(message) => attempt.error(message),
+        }
+    })
+}
+
+// Conservative public-unicast filter. Deny special-use, local, documentation and
+// transition ranges, not just RFC1918. IPv6 is restricted to ordinary global unicast.
+fn public_artifact_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(a == 0 || a == 10 || a == 127 || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)))
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            (a & 0xe000) == 0x2000
+                && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
+                && a != 0x2002 && !(a == 0x3fff && b <= 0x0fff)
+        }
+    }
+}
+
+fn checked_artifact_addresses(addresses: Vec<std::net::SocketAddr>) -> Result<reqwest::dns::Addrs, std::io::Error> {
+    if addresses.is_empty() || addresses.iter().any(|address| !public_artifact_ip(address.ip())) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "official artifact DNS returned a non-public or empty address set"));
+    }
+    Ok(Box::new(addresses.into_iter()))
+}
+
+struct OfficialArtifactDns(OfficialArtifactOrigin);
+impl reqwest::dns::Resolve for OfficialArtifactDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let origin = self.0;
+        Box::pin(async move {
+            if !origin.hosts().contains(&host.as_str()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "non-official artifact DNS name").into());
+            }
+            // The connector receives these exact checked addresses, with no second
+            // lookup (DNS-rebinding gap). Fail closed if ANY answer is non-public.
+            let addresses = tokio::net::lookup_host((host.as_str(), 443)).await?.collect();
+            Ok(checked_artifact_addresses(addresses)?)
+        })
+    }
+}
+
+fn artifact_client(options: &ArtifactDownloadOptions) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(30))
+        .redirect(artifact_redirect_policy(options));
+    if let Some(origin) = options.official_origin {
+        // A proxy could resolve/connect to a private address outside our resolver.
+        builder = builder.no_proxy().https_only(true).referer(false)
+            .dns_resolver(Arc::new(OfficialArtifactDns(origin)));
+    }
+    builder.build()
+}
+
 impl UnifiedArtifactFetcher {
     pub(super) async fn download_artifact(
         &self, url: &str, expected_hash: Option<(&str, &str)>, name: &str, dest: &Path,
         progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>, options: ArtifactDownloadOptions,
     ) -> Result<PathBuf, FetcherError> {
         if cancelled(&options) { return Err(error(url, "下载已取消")) }
+        if let Some(origin) = options.official_origin {
+            let parsed = reqwest::Url::parse(url).map_err(|_| error(url, "invalid official artifact URL"))?;
+            validate_official_url(origin, &parsed).map_err(|message| error(url, message))?;
+        }
         if let Some((algo, _)) = expected_hash {
             if !matches!(algo.to_ascii_lowercase().as_str(), "sha1" | "sha256") {
                 return Err(FetcherError::CacheError(format!("Unsupported hash algorithm: {algo}")));
@@ -54,8 +158,7 @@ impl UnifiedArtifactFetcher {
         let temp = dest.with_extension("download.tmp");
         let policy = TransferPolicy::load(self.config_store.as_ref()).await;
         // Do not reuse the API client's 120s whole-request timeout for file bodies.
-        let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5)).build()?;
+        let client = artifact_client(&options)?;
         let user_agent = self.get_config_str("user_agent", defaults::USER_AGENT).await;
         transfer(&client, url, &temp, expected_hash, progress.as_deref(), &options, policy, &user_agent).await?;
         if cancelled(&options) { return Err(error(url, "下载已取消")) }
@@ -97,6 +200,7 @@ async fn transfer(
         }
         let response = match tokio::time::timeout(policy.idle, request.send()).await {
             Ok(Ok(r)) => r,
+            Ok(Err(e)) if e.is_redirect() => return Err(error(url, format!("artifact redirect rejected: {e}"))),
             Ok(Err(e)) => { last_error = format!("连接中断：{e}"); continue }
             Err(_) => { last_error = format!("连续 {} 秒未收到响应头", policy.idle.as_secs()); continue }
         };
@@ -174,6 +278,160 @@ mod tests {
     }
     fn hash(bytes: &[u8]) -> String { format!("{:x}", sha1::Sha1::digest(bytes)) }
     fn policy() -> TransferPolicy { TransferPolicy { idle: Duration::from_secs(2), retries: 1 } }
+
+    fn parsed(url: &str) -> reqwest::Url { reqwest::Url::parse(url).unwrap() }
+
+    #[test]
+    fn official_redirect_allows_only_provider_specific_https_hops() {
+        let cf = OfficialArtifactOrigin::CurseForge;
+        let mr = OfficialArtifactOrigin::Modrinth;
+        let edge = parsed("https://edge.forgecdn.net/files/8211/462/fabulously-optimized-5.13.0.zip");
+        let mediafilez = parsed("https://mediafilez.forgecdn.net/files/8211/462/fabulously-optimized-5.13.0.zip");
+        assert!(validate_official_hop(cf, &mediafilez, &[edge.clone()]).is_ok());
+        for host in cf.hosts() {
+            let next = parsed(&format!("https://{host}:443/next"));
+            assert!(validate_official_hop(cf, &next, &[edge.clone()]).is_ok());
+            assert!(validate_official_url(mr, &next).is_err());
+        }
+        let cdn = parsed("https://cdn.modrinth.com/a");
+        assert!(validate_official_hop(mr, &cdn.join("/b").unwrap(), &[cdn.clone()]).is_ok());
+        assert!(validate_official_hop(cf, &cdn, &[edge]).is_err());
+        assert!(validate_official_hop(mr, &mediafilez, &[cdn]).is_err());
+    }
+
+    #[test]
+    fn official_redirect_rejects_cross_host_downgrade_userinfo_ports_and_ip_literals() {
+        let cf = OfficialArtifactOrigin::CurseForge;
+        let previous = [parsed("https://edge.forgecdn.net/original")];
+        for url in [
+            "https://evil.example/file", "https://cdn.modrinth.com/file",
+            "https://mediafilez.forgecdn.net.evil.example/file", "https://evil.mediafilez.forgecdn.net/file",
+            "https://mediafilez.forgecdn.net./file", "https://forgecdn.net/file",
+            "http://mediafilez.forgecdn.net/file", "ftp://mediafilez.forgecdn.net/file",
+            "https://user@mediafilez.forgecdn.net/file", "https://user:pass@mediafilez.forgecdn.net/file",
+            "https://:pass@mediafilez.forgecdn.net/file", "https://mediafilez.forgecdn.net@evil.example/file",
+            "https://mediafilez.forgecdn.net:80/file", "https://mediafilez.forgecdn.net:444/file",
+            "https://mediafilez.forgecdn.net:0/file", "https://127.0.0.1/file", "https://2130706433/file",
+            "https://10.0.0.1/file", "https://169.254.169.254/file", "https://1.1.1.1/file",
+            "https://[::1]/file", "https://[::ffff:127.0.0.1]/file", "https://[2606:4700::1111]/file",
+        ] {
+            let target = parsed(url);
+            assert!(validate_official_url(cf, &target).is_err(), "initial URL accepted: {url}");
+            assert!(validate_official_hop(cf, &target, &previous).is_err(), "redirect accepted: {url}");
+        }
+        let valid = parsed("https://mediafilez.forgecdn.net/file");
+        assert!(validate_official_hop(cf, &valid, &[parsed("https://evil.example/start")]).is_err());
+    }
+
+    #[test]
+    fn official_redirect_rejects_loops_and_has_a_hard_hop_limit() {
+        let origin = OfficialArtifactOrigin::CurseForge;
+        let previous = vec![parsed("https://edge.forgecdn.net/a"), parsed("https://mediafilez.forgecdn.net/a")];
+        for target in [&previous[0], &previous[1], &parsed("https://edge.forgecdn.net/a#different-fragment")] {
+            assert_eq!(validate_official_hop(origin, target, &previous), Err("official artifact redirect loop"));
+        }
+        let mut chain = Vec::new();
+        for i in 0..MAX_OFFICIAL_REDIRECTS {
+            chain.push(parsed(&format!("https://edge.forgecdn.net/{i}")));
+        }
+        let next = parsed("https://mediafilez.forgecdn.net/final");
+        assert!(validate_official_hop(origin, &next, &chain).is_ok());
+        chain.push(parsed("https://media.forgecdn.net/another"));
+        assert_eq!(validate_official_hop(origin, &next, &chain), Err("official artifact redirect limit exceeded"));
+    }
+
+    #[test]
+    fn official_dns_rejects_private_special_and_mixed_answers() {
+        for ip in [
+            "0.0.0.0", "10.1.2.3", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254",
+            "172.16.0.1", "172.31.255.255", "192.168.1.1", "192.0.0.1", "192.0.2.1", "192.88.99.1",
+            "198.18.0.1", "198.19.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "::", "::1", "::ffff:8.8.8.8", "64:ff9b::a00:1", "100::1", "fc00::1", "fd00::1", "fe80::1", "ff02::1",
+            "2001::1", "2001:20::1", "2001:db8::1", "2002:7f00:1::1", "3fff::1",
+        ] {
+            let ip = ip.parse().unwrap();
+            assert!(!public_artifact_ip(ip), "accepted {ip}");
+            assert!(checked_artifact_addresses(vec![std::net::SocketAddr::new(ip, 443)]).is_err());
+            assert!(checked_artifact_addresses(vec!["1.1.1.1:443".parse().unwrap(), std::net::SocketAddr::new(ip, 443)]).is_err());
+        }
+        assert!(checked_artifact_addresses(Vec::new()).is_err());
+        let public = vec!["1.1.1.1:443".parse().unwrap(), "[2606:4700::1111]:443".parse().unwrap()];
+        assert_eq!(checked_artifact_addresses(public.clone()).unwrap().collect::<Vec<_>>(), public);
+    }
+
+    #[tokio::test]
+    async fn official_dns_refuses_unknown_names_without_lookup() {
+        use reqwest::dns::Resolve;
+        let dns = OfficialArtifactDns(OfficialArtifactOrigin::Modrinth);
+        assert!(dns.resolve("localhost".parse().unwrap()).await.is_err());
+        assert!(dns.resolve("edge.forgecdn.net".parse().unwrap()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn default_import_redirects_remain_compatible() {
+        let app = Router::new().route("/redirect", get(|| async { axum::response::Redirect::temporary("/target") }))
+            .route("/target", get(|| async { "artifact" }));
+        let (base, server) = serve(app).await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("mod.jar");
+        let fetcher = UnifiedArtifactFetcher::new(Arc::new(crate::config::InMemoryConfigStore::new()), None);
+        fetcher.fetch_artifact_with_options(&format!("{base}/redirect"), Some(("sha1", &hash(b"artifact"))), "mod.jar", &dest, None,
+            ArtifactDownloadOptions::default()).await.unwrap();
+        assert_eq!(tokio::fs::read(dest).await.unwrap(), b"artifact");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_reject_redirects_overrides_official_policy() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reached = calls.clone();
+        let app = Router::new().route("/redirect", get(|| async { axum::response::Redirect::temporary("/target") }))
+            .route("/target", get(move || { let reached = reached.clone(); async move { reached.fetch_add(1, Ordering::SeqCst); "artifact" } }));
+        let (base, server) = serve(app).await;
+        // Exercise the exact production policy constructor; the local transport is
+        // deliberately not the official HTTPS/DNS client (no local allowlist bypass).
+        let options = ArtifactDownloadOptions { reject_redirects: true, official_origin: Some(OfficialArtifactOrigin::CurseForge), ..Default::default() };
+        let client = reqwest::Client::builder().redirect(artifact_redirect_policy(&options)).build().unwrap();
+        let response = client.get(format!("{base}/redirect")).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn official_initial_url_is_checked_before_creating_a_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("absent/mod.jar");
+        let fetcher = UnifiedArtifactFetcher::new(Arc::new(crate::config::InMemoryConfigStore::new()), None);
+        let result = fetcher.fetch_artifact_with_options("http://127.0.0.1:1/never-connect", None, "mod.jar", &dest, None,
+            ArtifactDownloadOptions { official_origin: Some(OfficialArtifactOrigin::CurseForge), ..Default::default() }).await;
+        assert!(result.unwrap_err().to_string().contains("official HTTPS/443"));
+        assert!(!dest.parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn allowlisted_acquisition_does_not_follow_redirects() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reached = calls.clone();
+        let app = Router::new()
+            .route("/redirect", get(|| async { axum::response::Redirect::temporary("/target") }))
+            .route("/target", get(move || {
+                let reached = reached.clone();
+                async move { reached.fetch_add(1, Ordering::SeqCst); "artifact" }
+            }));
+        let (base, server) = serve(app).await;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("mod.jar");
+        let fetcher = UnifiedArtifactFetcher::new(Arc::new(crate::config::InMemoryConfigStore::new()), None);
+        let result = fetcher.fetch_artifact_with_options(
+            &format!("{base}/redirect"), Some(("sha1", &hash(b"artifact"))), "mod.jar", &dest, None,
+            ArtifactDownloadOptions { max_bytes: 32, reject_redirects: true, ..Default::default() },
+        ).await;
+        assert!(matches!(result, Err(FetcherError::HttpStatusError { status: 307, .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "unvalidated redirect target must not be contacted");
+        assert!(!dest.exists());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn active_slow_download_does_not_inherit_api_whole_request_deadline() {

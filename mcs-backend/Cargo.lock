@@ -865,6 +865,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "reqwest",
+ "ring",
  "rusqlite",
  "rust-embed",
  "serde",

@@ -2,6 +2,7 @@
 //! GET never initiates parsing or remote synchronisation. Metadata is stored
 //! separately from diagnostics, and writes share the application lifecycle gate.
 pub(crate) mod operations;
+pub(crate) mod additions;
 use crate::application::{AppError, Application};
 use crate::auth::{self, Authenticator};
 use crate::instance::InstanceState;
@@ -55,6 +56,9 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
 
 fn routes(state: Arc<ModsState>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
     let routes = Router::new()
+        .merge(additions::routes())
+        .route("/api/instances/:id/mods/impact/preview", post(operations::mutations::impact::preview))
+        .route("/api/instances/:id/mods/impact/commit", post(operations::mutations::impact::commit))
         .route("/api/instances/:id/mods", get(operations::information))
         .route("/api/instances/:id/mod-assets/:key", get(operations::asset))
         .route("/api/instances/:id/mods/information", get(operations::information))
@@ -2262,7 +2266,9 @@ mod tests {
 
     #[tokio::test]
     async fn http_layer_returns_honest_status_codes() {
+        let _fixture_guard = operations::mutations::impact::lock_impact_http_fixture().await;
         let (base, app, store, _temp) = http_fixture().await;
+        operations::mutations::impact::install_test_transport(&app).await;
         seed_info(&app).await;
         let client = reqwest::Client::new();
         let url = |path: &str| format!("{base}{path}");
@@ -2338,8 +2344,8 @@ mod tests {
         assert_eq!(body["error"], "bridge_protected");
         assert!(body["message"].as_str().unwrap().contains("禁止"));
 
-        // A normal delete returns its audit log ID.
-        let deleted = client
+        // Unconfirmed delete without confirmation body is refused with 409.
+        let unconfirmed = client
             .delete(url("/api/instances/inst/mods/plain.jar"))
             .header("Cookie", "auth_session=test")
             .header("Origin", "http://localhost:3000")
@@ -2347,12 +2353,58 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(deleted.status(), reqwest::StatusCode::OK);
-        let deleted: serde_json::Value = deleted.json().await.unwrap();
-        assert_eq!(deleted["deleted"], true);
-        let log_id = deleted["log_id"].as_str().unwrap();
-        assert!(log_id.starts_with("modchange-"));
-        let event = app.events("inst", 100).await.unwrap().into_iter().find(|event| event.kind == "mod_delete").unwrap();
+        assert_eq!(unconfirmed.status(), reqwest::StatusCode::CONFLICT);
+        let unconfirmed_body: serde_json::Value = unconfirmed.json().await.unwrap();
+        assert_eq!(unconfirmed_body["error"], "state_conflict");
+        assert!(unconfirmed_body["message"].as_str().unwrap().contains("请先预览依赖影响并确认"));
+
+        // Running preview -> diagnose -> confirmed delete flow.
+        let preview_del = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({"action": "delete", "file": "plain.jar"}))
+            .send()
+            .await
+            .unwrap();
+        if preview_del.status() == reqwest::StatusCode::ACCEPTED {
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();
+        }
+        let preview_ready = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({"action": "delete", "file": "plain.jar"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview_ready.status(), reqwest::StatusCode::OK, "delete preview: {}", preview_ready.text().await.unwrap());
+        let plan: serde_json::Value = preview_ready.json().await.unwrap();
+        let token = plan["confirmation_token"].as_str().unwrap();
+
+        // Calling legacy delete with confirmation body forwards to impact commit.
+        let deleted = client
+            .delete(url("/api/instances/inst/mods/plain.jar"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "delete",
+                "file": "plain.jar",
+                "confirmation_token": token,
+                "acknowledge_risks": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), reqwest::StatusCode::OK, "delete commit: {}; busy={}; diagnose={:?}", deleted.text().await.unwrap(), app.mod_operations().tasks.busy("inst"), app.mod_operations().tasks.current("inst", crate::mod_operations::Kind::Diagnose));
+        let deleted_body: serde_json::Value = deleted.json().await.unwrap();
+        assert!(deleted_body["changed"].as_array().unwrap().contains(&serde_json::json!("plain.jar")));
+        let log_id = deleted_body["log_id"].as_str().unwrap();
+        assert!(log_id.starts_with("moddel-"));
+        let event = app.events("inst", 100).await.unwrap().into_iter().find(|event| event.kind == "mod_impact_delete").unwrap();
         assert_eq!(event.log_id.as_deref(), Some(log_id));
 
         // Detail view for a missing file is 404.
@@ -2369,12 +2421,56 @@ mod tests {
         running.metadata.state = InstanceState::Running;
         running.metadata.pid = Some(4242);
         store.save_instance(running).await.unwrap();
+
+        // 1. Unconfirmed disable is rejected with 409
+        let unconfirmed_dis = client
+            .post(url("/api/instances/inst/mods/client.jar/disable"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed_dis.status(), reqwest::StatusCode::CONFLICT);
+
+        // Preview client.jar for disable
+        let preview_dis = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
+            .send()
+            .await
+            .unwrap();
+        if preview_dis.status() == reqwest::StatusCode::ACCEPTED {
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();
+        }
+        let preview_dis_ready = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview_dis_ready.status(), reqwest::StatusCode::OK, "disable preview: {}", preview_dis_ready.text().await.unwrap());
+        let plan_dis: serde_json::Value = preview_dis_ready.json().await.unwrap();
+        let dis_token = plan_dis["confirmation_token"].as_str().unwrap();
+
+        // 2. Confirmed disable while running is rejected by lifecycle gate
         let refused = client
             .post(url("/api/instances/inst/mods/client.jar/disable"))
             .header("Cookie", "auth_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
-            .json(&serde_json::json!({}))
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "client.jar",
+                "confirmation_token": dis_token,
+                "acknowledge_risks": true
+            }))
             .send()
             .await
             .unwrap();
@@ -2389,16 +2485,47 @@ mod tests {
         crashed.metadata.pid = None;
         crashed.recovery_required = false;
         store.save_instance(crashed).await.unwrap();
+
+        let preview_cr = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
+            .send()
+            .await
+            .unwrap();
+        if preview_cr.status() == reqwest::StatusCode::ACCEPTED {
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();
+        }
+        let preview_cr_ready = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview_cr_ready.status(), reqwest::StatusCode::OK, "crashed preview: {}", preview_cr_ready.text().await.unwrap());
+        let plan_cr: serde_json::Value = preview_cr_ready.json().await.unwrap();
+        let cr_token = plan_cr["confirmation_token"].as_str().unwrap();
+
         let accepted = client
             .post(url("/api/instances/inst/mods/client.jar/disable"))
             .header("Cookie", "auth_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
-            .json(&serde_json::json!({}))
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "client.jar",
+                "confirmation_token": cr_token,
+                "acknowledge_risks": true
+            }))
             .send()
             .await
             .unwrap();
-        assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+        assert_eq!(accepted.status(), reqwest::StatusCode::OK, "crashed commit: {}", accepted.text().await.unwrap());
 
         // A crashed instance whose old process may still exist is refused with
         // an honest Chinese message telling the operator to recover first.
@@ -2410,6 +2537,12 @@ mod tests {
             .header("Cookie", "auth_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "delete",
+                "file": "client.jar.disabled",
+                "confirmation_token": "dummy_token",
+                "acknowledge_risks": true
+            }))
             .send()
             .await
             .unwrap();
@@ -2417,6 +2550,147 @@ mod tests {
         let body: serde_json::Value = refused.json().await.unwrap();
         assert_eq!(body["error"], "state_conflict");
         assert!(body["message"].as_str().unwrap().contains("恢复"));
+    }
+
+    #[tokio::test]
+    async fn http_impact_enforces_tokens_risk_ack_and_stale_hash() {
+        let _fixture_guard = operations::mutations::impact::lock_impact_http_fixture().await;
+        let (base, app, _store, _temp) = http_fixture().await;
+        operations::mutations::impact::install_test_transport(&app).await;
+        seed_info(&app).await;
+        let ctx = load_context(&app, "inst").await.unwrap();
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
+        let url = |path: &str| format!("{base}{path}");
+
+        // Add a dependent mod so we can test residual risks and acknowledge_risks
+        write_jar(
+            &ctx.mods_dir(),
+            "dep_mod.jar",
+            &[("fabric.mod.json", fabric("dep_mod", "1.0.0", r#", "depends": {"plain": "*"}"#).as_slice())],
+        );
+
+        // Diagnose so that the instance report includes dep_mod.jar
+        app.request_mod_operation("inst", crate::mod_operations::Kind::Diagnose, "test").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();
+        let diagnosis = app.mod_operations().tasks.current("inst", crate::mod_operations::Kind::Diagnose).unwrap();
+        assert_eq!(diagnosis.status, crate::mod_operations::Status::Succeeded, "{diagnosis:?}");
+
+        // 1. Commit without token -> 409 Conflict, files unchanged
+        let no_token_resp = client
+            .post(url("/api/instances/inst/mods/impact/commit"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "plain.jar",
+                "confirmation_token": "",
+                "acknowledge_risks": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_token_resp.status(), reqwest::StatusCode::CONFLICT);
+        assert!(ctx.mods_dir().join("plain.jar").exists());
+        assert!(!ctx.mods_dir().join("plain.jar.disabled").exists());
+
+        // 2. Preview plain.jar with dep_mod.jar unselected (cascade_files: [])
+        let preview_resp = client
+            .post(url("/api/instances/inst/mods/impact/preview"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "plain.jar",
+                "cascade_files": []
+            }))
+            .send().await.unwrap();
+        assert_eq!(preview_resp.status(), reqwest::StatusCode::OK, "impact preview: {}", preview_resp.text().await.unwrap());
+        let plan: serde_json::Value = preview_resp.json().await.unwrap();
+        assert!(plan["requires_ack"] == true);
+        assert!(!plan["residual_risks"].as_array().unwrap().is_empty());
+        let token = plan["confirmation_token"].as_str().unwrap();
+
+        // Commit without acknowledging risks -> 409 Conflict, files unchanged
+        let unack_resp = client
+            .post(url("/api/instances/inst/mods/impact/commit"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "plain.jar",
+                "cascade_files": [],
+                "confirmation_token": token,
+                "acknowledge_risks": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unack_resp.status(), reqwest::StatusCode::CONFLICT);
+        let unack_err: serde_json::Value = unack_resp.json().await.unwrap();
+        assert!(unack_err["message"].as_str().unwrap().contains("确认风险"), "unack commit: {unack_err}; busy={}; sync={:?}; diagnose={:?}", app.mod_operations().tasks.busy("inst"), app.mod_operations().tasks.current("inst", crate::mod_operations::Kind::Sync), app.mod_operations().tasks.current("inst", crate::mod_operations::Kind::Diagnose));
+        assert!(ctx.mods_dir().join("plain.jar").exists());
+        assert!(!ctx.mods_dir().join("plain.jar.disabled").exists());
+
+        // 3. Stale hash: modify file on disk before committing
+        let path = ctx.mods_dir().join("plain.jar");
+        let orig_plain = std::fs::read(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let mut tampered = orig_plain.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, tampered).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap())).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+
+        let stale_commit = client
+            .post(url("/api/instances/inst/mods/impact/commit"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "plain.jar",
+                "cascade_files": [],
+                "confirmation_token": token,
+                "acknowledge_risks": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_commit.status(), reqwest::StatusCode::CONFLICT);
+        let stale_err: serde_json::Value = stale_commit.json().await.unwrap();
+        assert!(stale_err["message"].as_str().unwrap().contains("校验失败"), "{stale_err}");
+        // plain.jar must not be disabled
+        assert!(ctx.mods_dir().join("plain.jar").exists());
+        assert!(!ctx.mods_dir().join("plain.jar.disabled").exists());
+
+        // Restore file, now commit with acknowledged risks succeeds!
+        std::fs::write(ctx.mods_dir().join("plain.jar"), orig_plain).unwrap();
+        let ok_commit = client
+            .post(url("/api/instances/inst/mods/impact/commit"))
+            .header("Cookie", "auth_session=test")
+            .header("Origin", "http://localhost:3000")
+            .header("X-MCS-Request", "1")
+            .json(&serde_json::json!({
+                "action": "disable",
+                "file": "plain.jar",
+                "cascade_files": [],
+                "confirmation_token": token,
+                "acknowledge_risks": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_commit.status(), reqwest::StatusCode::OK, "impact commit: {}", ok_commit.text().await.unwrap());
+        assert!(!ctx.mods_dir().join("plain.jar").exists());
+        assert!(ctx.mods_dir().join("plain.jar.disabled").exists());
+        // dep_mod.jar was not selected, so it remains enabled
+        assert!(ctx.mods_dir().join("dep_mod.jar").exists());
     }
 
     #[tokio::test]

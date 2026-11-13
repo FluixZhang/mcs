@@ -197,6 +197,9 @@ pub struct Enrichment {
     pub categories: Vec<String>,
     pub updated_ms: Option<u64>,
     pub checked_ms: Option<u64>,
+    /// Effective remote-provider policy for this attempt, not match verification.
+    /// None on legacy snapshots forces a policy-aware adapter to revisit the row.
+    pub provider_policy: Option<u8>,
     /// Content-addressed local icon key; served by `GET /api/mod-assets/:key`.
     pub icon_asset_key: Option<String>,
     /// Honest reason a lookup failed (kept empty on success and while pending).
@@ -259,6 +262,11 @@ pub struct EnrichmentOutput {
 pub trait ModEnrichment: Send + Sync {
     /// Independent files in flight; each file may query both platforms at once.
     fn file_concurrency(&self) -> usize { 4 }
+    /// None preserves legacy/custom adapters' cache behavior.
+    fn provider_policy(&self) -> Option<u8> { None }
+    fn policy_changed(&self, enrichment: &Enrichment) -> bool {
+        self.provider_policy().is_some_and(|policy| enrichment.provider_policy != Some(policy))
+    }
     async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String>;
     async fn enrich_files(
         &self,
@@ -1423,7 +1431,7 @@ impl ModScanner {
                                 provided: old.provided.clone(),
                                 enrichment: old.enrichment.clone(),
                                 moved_from: Some(old.file.clone()),
-                                enrich_needed: req.mode == ScanMode::Sync && (old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some()),
+                                enrich_needed: req.mode == ScanMode::Sync && (old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)),
                             },
                             log: format!("{}: 由 {} 移动而来（内容未变）", hashed.disk.file, old.file),
                         });
@@ -1527,7 +1535,7 @@ impl ModScanner {
             }
             if let PreparedKind::Touch { .. } = &item.kind {
                 if let Some(old) = cached.iter().find(|old| old.file == item.disk.file) {
-                    if self.config.enrich_enabled && (req.mode != ScanMode::Sync || old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some()) {
+                    if self.config.enrich_enabled && (req.mode != ScanMode::Sync || old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)) {
                         item.kind = PreparedKind::Reuse {
                             hashes: old.hashes.clone(),
                             metadata: old.metadata.clone(),
@@ -1619,6 +1627,7 @@ impl ModScanner {
                 match outcome {
                     Ok(output) => {
                         let mut result = output.enrichment;
+                        result.provider_policy = self.enrichment.provider_policy();
                         if let Some(icon) = output.icon {
                             match self
                                 .store_asset(icon.bytes, icon.mime, icon.source_url)
@@ -1639,6 +1648,7 @@ impl ModScanner {
                         if result.fetch_error.is_some()
                             && result.platforms.is_empty()
                             && result.provider.is_none()
+                            && !self.enrichment.policy_changed(enrichment)
                         {
                             enrichment.fetch_error = result.fetch_error;
                             enrichment.checked_ms = result.checked_ms;

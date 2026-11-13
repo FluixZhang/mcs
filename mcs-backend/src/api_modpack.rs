@@ -62,6 +62,10 @@ pub struct ModpackApiState {
     /// Overridable so tests can point at a mock Mojang manifest.
     pub mojang_manifest_url: String,
     pub java_cache: JavaRequirementCache,
+    /// Loader upstreams are overridable for deterministic HTTP contract tests.
+    pub forge_metadata_url: String,
+    pub neoforge_metadata_url: String,
+    pub fabric_meta_base_url: String,
 }
 
 impl Default for ModpackApiState {
@@ -78,6 +82,9 @@ impl Default for ModpackApiState {
             http_client,
             mojang_manifest_url: MOJANG_VERSION_MANIFEST.to_string(),
             java_cache: JavaRequirementCache::default(),
+            forge_metadata_url: "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml".into(),
+            neoforge_metadata_url: "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml".into(),
+            fabric_meta_base_url: "https://meta.fabricmc.net/v2".into(),
         }
     }
 }
@@ -191,6 +198,15 @@ async fn get_modpack_detail_handler(
     }
 }
 
+// A successful status line is not a successful metadata read. In particular,
+// reqwest's total deadline can expire after headers arrive; never turn that
+// failure into a successful empty list of loader versions.
+fn loader_body_error(loader: &str, error: &reqwest::Error) -> Response {
+    (StatusCode::BAD_GATEWAY, Json(json!({
+        "error": "upstream_body_error", "loader": loader, "timeout": error.is_timeout()
+    }))).into_response()
+}
+
 /// 实时拉取 Forge / Fabric / NeoForge 官方适配的版本列表
 async fn get_loader_versions_handler(
     State(state): State<ModpackApiState>,
@@ -200,10 +216,13 @@ async fn get_loader_versions_handler(
     match loader.as_str() {
         // 1. Forge 官方 Maven metadata (通过带 User-Agent 的请求避开 403)
         "forge" => {
-            let url = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
+            let url = &state.forge_metadata_url;
             match state.http_client.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = match resp.text().await {
+                        Ok(text) => text,
+                        Err(error) => return loader_body_error("forge", &error),
+                    };
                     let prefix = format!("{}-", mc_version);
                     // 提取 XML 中的 <version>标签
                     let mut matched: Vec<String> = Vec::new();
@@ -233,10 +252,13 @@ async fn get_loader_versions_handler(
         }
         // 2. Fabric 官方 Meta API
         "fabric" => {
-            let url = format!("https://meta.fabricmc.net/v2/versions/loader/{}", mc_version);
+            let url = format!("{}/versions/loader/{}", state.fabric_meta_base_url.trim_end_matches('/'), mc_version);
             match state.http_client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let items: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+                    let items: serde_json::Value = match resp.json().await {
+                        Ok(items) => items,
+                        Err(error) => return loader_body_error("fabric", &error),
+                    };
                     let mut versions = Vec::new();
                     if let Some(arr) = items.as_array() {
                         for item in arr {
@@ -255,10 +277,13 @@ async fn get_loader_versions_handler(
         }
         // 3. NeoForge 官方 Maven
         "neoforge" => {
-            let url = "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
+            let url = &state.neoforge_metadata_url;
             match state.http_client.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = match resp.text().await {
+                        Ok(text) => text,
+                        Err(error) => return loader_body_error("neoforge", &error),
+                    };
                     let parts: Vec<u32> = mc_version.split('.').filter_map(|p| p.parse().ok()).collect();
                     let major = parts.get(0).copied().unwrap_or(0);
                     let minor = parts.get(1).copied().unwrap_or(0);

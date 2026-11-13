@@ -48,6 +48,7 @@ httpdate = "1"
 async-trait = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
+ring = "0.17.14" # Already used by TLS; recovery confirmations use its HMAC implementation.
 sha1 = "0.10"
 flate2 = "1.0"
 tar = "0.4"

@@ -73,14 +73,35 @@ pub struct CurseForgeFileMeta {
 /// Bounded acquisition progress messages, forwarded to the owning task journal.
 pub type AcquisitionProgress = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 
+/// Closed provider allowlists, applied to the initial URL and every redirect.
+/// No arbitrary hosts, wildcard suffixes, HTTP, or alternate ports are admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficialArtifactOrigin {
+    Modrinth,
+    CurseForge,
+}
+impl OfficialArtifactOrigin {
+    pub fn hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::Modrinth => &["cdn.modrinth.com"],
+            Self::CurseForge => &["edge.forgecdn.net", "mediafilez.forgecdn.net", "media.forgecdn.net"],
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ArtifactDownloadOptions {
     pub max_bytes: u64,
+    /// Explicitly reject all redirects, even when an official origin is selected.
+    /// Existing import flows keep their historical policy unless they opt in.
+    pub reject_redirects: bool,
+    /// Opt-in HTTPS/443 exact-host policy, including public-only DNS resolution.
+    pub official_origin: Option<OfficialArtifactOrigin>,
     pub cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     pub log: Option<AcquisitionProgress>,
 }
 impl Default for ArtifactDownloadOptions {
-    fn default() -> Self { Self { max_bytes: u64::MAX, cancelled: None, log: None } }
+    fn default() -> Self { Self { max_bytes: u64::MAX, reject_redirects: false, official_origin: None, cancelled: None, log: None } }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

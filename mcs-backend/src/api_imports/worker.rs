@@ -138,6 +138,8 @@ impl Coordinator {
             let log_id = id.to_string();
             let options = crate::fetcher::types::ArtifactDownloadOptions {
                 max_bytes: *budget,
+                reject_redirects: false,
+                official_origin: None,
                 cancelled: Some(Arc::new(move || cancel_task.cancelled(&cancel_id))),
                 log: Some(Arc::new(move |message| {
                     let _ = log_task.mutate(&log_id, |r| super::push_log(r, "download", "info", &message));

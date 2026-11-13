@@ -247,6 +247,13 @@ impl Application {
         })
     }
 
+    /// Separate from process reconciliation: filesystem latency must not stall
+    /// lifecycle supervision. All detected changes enter ordinary audited jobs.
+    pub fn spawn_mod_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        crate::api_mods::operations::watch::spawn(Arc::downgrade(self))
+    }
+
+    pub(crate) fn is_closing(&self) -> bool { self.closing.load(Ordering::Acquire) }
     fn writable(&self) -> Result<(), AppError> {
         if self.closing.load(Ordering::Acquire) { Err(AppError::Unavailable) } else { Ok(()) }
     }
@@ -862,8 +869,27 @@ impl Application {
     }
     pub async fn preflight(&self, id: &str) -> Result<crate::instance::preflight::PreflightReport, AppError> {
         let _guard = self.gate.lock().await;
-        self.validate_paths(&self.store.get_instance(id).await?).await?;
+        let instance = self.store.get_instance(id).await?;
+        self.validate_paths(&instance).await?;
+        self.check_mod_additions_before_start(&instance).await?;
         Ok(self.manager.run_preflight(id).await?)
+    }
+
+    /// Called while the lifecycle gate is held. An unreadable or unfinished
+    /// publication journal is not proof that the mods directory is safe to run.
+    async fn check_mod_additions_before_start(&self, instance: &StoredInstance) -> Result<(), AppError> {
+        if self.mod_operations.get().is_some_and(|ops| ops.additions.busy(&instance.metadata.id)) {
+            return Err(AppError::Conflict("请先等待模组新增任务结束，或取消后等待其完全退出".into()));
+        }
+        let dir = instance.metadata.instance_dir.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            crate::api_mods::additions::storage::pending_commit(&dir)
+        }).await.map_err(|_| AppError::Unavailable)?
+            .map_err(AppError::Conflict)?;
+        if pending {
+            return Err(AppError::Conflict("存在未完成的模组发布记录，请先核对并恢复模组操作，暂不能启动实例".into()));
+        }
+        Ok(())
     }
 
     async fn validate_paths(&self, instance: &StoredInstance) -> Result<(), AppError> {
@@ -892,6 +918,7 @@ impl Application {
         if instance.recovery_required || instance.metadata.state != InstanceState::Stopped {
             return Err(AppError::Conflict("Instance is not stopped or requires explicit recovery".into()));
         }
+        self.check_mod_additions_before_start(&instance).await?;
         // The instance is provably stopped here, so the manager's stopped-state
         // bridge install is legal. Best-effort: a missing target/artifact or any
         // install error leaves the instance without a bridge and never fails the
@@ -1094,7 +1121,7 @@ impl Application {
     pub async fn delete(&self, id: &str, delete_files: bool) -> Result<(), AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?; self.reconcile().await?;
-        if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
+        if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id) || ops.additions.busy(id)) {
             return Err(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into()));
         }
         let mut instance = self.store.get_instance(id).await?;
@@ -1292,6 +1319,7 @@ impl Application {
         self.closing.store(true, Ordering::Release);
         if let Some(operations) = self.mod_operations.get() {
             operations.tasks.cancel_all();
+            operations.additions.shutdown().await;
             operations.tasks.wait_idle().await;
         }
         let _guard = self.gate.lock().await;
@@ -1577,6 +1605,81 @@ mod tests {
             .await
             .unwrap();
         (app, temp)
+    }
+
+    #[tokio::test]
+    async fn unfinished_or_unreadable_mod_publication_blocks_preflight_and_start() {
+        for mode in ["unfinished", "malformed", "symlink"] {
+            let (app, _temp) = application_with_bridge_instance().await;
+            let instance = app.get("forge-one").await.unwrap();
+            let storage = instance.metadata.instance_dir.join(".mcs/mod-additions");
+            std::fs::create_dir_all(&storage).unwrap();
+            let journal = storage.join("commit-journal.json");
+            match mode {
+                "unfinished" => std::fs::write(&journal, serde_json::to_vec(&serde_json::json!({
+                    "task_id":"modinstall-1-1", "plan_id":"modplan-1-1", "started_ms":1,
+                    "finished_ms":null, "in_progress":true, "planned_files":["fixture.jar"],
+                    "changed_files":[], "failed_files":[], "refresh_error":null
+                })).unwrap()).unwrap(),
+                "malformed" => std::fs::write(&journal, b"{broken").unwrap(),
+                "symlink" => std::os::unix::fs::symlink("missing-journal", &journal).unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(matches!(app.preflight("forge-one").await, Err(AppError::Conflict(_))), "{mode}");
+            assert!(matches!(app.start("forge-one", "fixture-actor").await, Err(AppError::Conflict(_))), "{mode}");
+            let after = app.get("forge-one").await.unwrap();
+            assert_eq!(after.metadata.state, InstanceState::Stopped);
+            assert!(after.metadata.pid.is_none());
+            assert!(app.runs("forge-one").await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_accept_requires_current_actor_and_inventory_bound_confirmation() {
+        use crate::api_mods::additions::types::RecoveryConfirmRequest;
+        let (app, _temp) = application_with_bridge_instance().await;
+        let instance = app.get("forge-one").await.unwrap();
+        let storage = instance.metadata.instance_dir.join(".mcs/mod-additions");
+        std::fs::create_dir_all(&storage).unwrap();
+        let journal = storage.join("commit-journal.json");
+        std::fs::write(&journal, serde_json::to_vec(&serde_json::json!({
+            "task_id":"modinstall-1-1", "plan_id":"modplan-1-1", "started_ms":1,
+            "finished_ms":null, "in_progress":true, "planned_files":["fixture.jar"],
+            "changed_files":[], "failed_files":[], "refresh_error":null
+        })).unwrap()).unwrap();
+        let service = app.mod_operations().additions.clone();
+        let view = service.get_recovery_status("forge-one", Some("owner")).await.unwrap();
+        let token = view.confirm_token.unwrap();
+        let expires = view.expires_at_ms.unwrap();
+        let request = |action: &str, token: &str, expires_at_ms| RecoveryConfirmRequest {
+            action: action.into(), confirm_token: token.into(), expires_at_ms,
+        };
+        assert!(service.confirm_recovery("forge-one", request("accept", &"0".repeat(64), expires), Some("owner".into())).await.is_err());
+        assert!(journal.exists(), "a random 64-character token must not clear recovery");
+        assert!(service.confirm_recovery("forge-one", request("accept", &token, expires), Some("other".into())).await.is_err());
+        assert!(service.confirm_recovery("forge-one", request("rollback", &token, expires), Some("owner".into())).await.is_err());
+        assert!(service.confirm_recovery("forge-one", request("accept", &token, 0), Some("owner".into())).await.is_err());
+        std::fs::create_dir_all(instance.metadata.instance_dir.join("mods")).unwrap();
+        std::fs::write(instance.metadata.instance_dir.join("mods/new.jar"), b"external change").unwrap();
+        assert!(service.confirm_recovery("forge-one", request("accept", &token, expires), Some("owner".into())).await.is_err());
+        assert!(journal.exists());
+        let current = service.get_recovery_status("forge-one", Some("owner")).await.unwrap();
+        let result = service.confirm_recovery("forge-one", request("accept", current.confirm_token.as_deref().unwrap(), current.expires_at_ms.unwrap()), Some("owner".into())).await.unwrap();
+        assert!(result.cleared_journal);
+        assert!(!journal.exists());
+        assert!(instance.metadata.instance_dir.join("mods/new.jar").is_file(), "recovery acceptance does not delete files");
+        assert!(app.runs("forge-one").await.unwrap().is_empty());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn checking_mod_publication_does_not_create_storage() {
+        let (app, _temp) = application_with_bridge_instance().await;
+        let instance = app.get("forge-one").await.unwrap();
+        let storage = instance.metadata.instance_dir.join(".mcs/mod-additions");
+        assert!(!storage.exists());
+        app.check_mod_additions_before_start(&instance).await.unwrap();
+        assert!(!storage.exists(), "passive journal inspection must not initialize storage");
     }
 
     #[tokio::test]

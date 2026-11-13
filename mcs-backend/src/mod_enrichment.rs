@@ -79,7 +79,7 @@
 //! `installer::staging::ModProviderHints::lookup`). The trait adapter reads
 //! `EnrichmentInput::platform_hint` (of type `Option<PlatformHint>`) and forwards
 //! it, so provider *preference* follows provenance while matching stays
-//! hash-authoritative and both platforms are still queried. [`PlatformHint::from_record`]
+//! hash-authoritative and all enabled platforms are queried. [`PlatformHint::from_record`]
 //! builds one from the installer's raw fields (unknown provider tags return `None`).
 
 use async_trait::async_trait;
@@ -295,7 +295,7 @@ pub struct EnrichInput {
 pub enum EnrichStatus {
     /// At least one provider matched.
     Resolved,
-    /// Both providers authoritatively reported no match.
+    /// The queried, enabled providers authoritatively reported no match.
     NotFound,
     /// A provider could not be reached / returned an error.
     Error,
@@ -648,6 +648,8 @@ pub enum EnrichmentError {
     /// CurseForge needs an API key; without one the request is not attempted.
     #[error("curseforge api key missing")]
     MissingApiKey,
+    #[error("{provider} enrichment disabled by policy")]
+    ProviderDisabled { provider: &'static str },
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +661,9 @@ pub struct EnrichmentConfig {
     /// Master switch. When false, [`EnrichmentService::enrich_batch`] returns
     /// `Skipped` results without any IO.
     pub enabled: bool,
+    /// Independent remote lookup switches; both default true for compatibility.
+    pub modrinth_enabled: bool,
+    pub curseforge_enabled: bool,
     /// Metadata cache directory (default `<data_root>/mod-metadata`).
     pub cache_dir: PathBuf,
     /// Content-addressed asset directory (default `<data_root>/mod-assets`).
@@ -691,6 +696,8 @@ impl EnrichmentConfig {
         let data_root = data_root.into();
         Self {
             enabled: true,
+            modrinth_enabled: true,
+            curseforge_enabled: true,
             cache_dir: data_root.join(MOD_METADATA_DIR),
             assets_dir: data_root.join(MOD_ASSETS_DIR),
             modrinth_base_url: DEFAULT_MODRINTH_BASE_URL.to_string(),
@@ -744,6 +751,18 @@ impl EnrichmentConfig {
         config
     }
 
+    pub fn provider_enabled(&self, provider: Provider) -> bool {
+        self.enabled && match provider {
+            Provider::Modrinth => self.modrinth_enabled,
+            Provider::CurseForge => self.curseforge_enabled,
+        }
+    }
+
+    // Scope of the attempt, NOT proof that either provider matched or succeeded.
+    fn policy_stamp(&self) -> u8 {
+        u8::from(self.provider_enabled(Provider::Modrinth))
+            | (u8::from(self.provider_enabled(Provider::CurseForge)) << 1)
+    }
     fn cache_ttl_ms(&self) -> u64 {
         days_ms(self.ttl_days)
     }
@@ -1116,6 +1135,9 @@ fn extension_for_mime(mime: &str) -> Option<&'static str> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CacheEntry {
+    /// Missing on legacy caches: conservatively recheck under the current policy.
+    #[serde(default)]
+    policy_stamp: Option<u8>,
     #[serde(default)]
     file: FileHashes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1445,7 +1467,9 @@ impl EnrichmentService {
                 };
                 continue;
             };
-            if !self.config.enabled {
+            if (!self.config.provider_enabled(Provider::Modrinth)
+                || ![input.hashes.sha512.as_deref(), input.hashes.sha1.as_deref()].into_iter().flatten().any(|h| !h.is_empty()))
+                && (!self.config.provider_enabled(Provider::CurseForge) || input.hashes.murmur2.is_none()) {
                 results[idx] = Enrichment {
                     key,
                     file: input.hashes.clone(),
@@ -1463,12 +1487,11 @@ impl EnrichmentService {
                     if input.platform_hint.is_some() {
                         entry.preferred = choose_preferred(input.platform_hint.as_ref(), entry.modrinth.as_ref(), entry.curseforge.as_ref());
                     }
-                    let mut enrichment = build_enrichment(key.clone(), input.hashes.clone(), &entry, true);
+                    let mut enrichment = self.build_for_policy(key.clone(), input.hashes.clone(), &entry, true);
                     // Icon TTL and missing/corrupt local files are independent of
                     // metadata TTL; no provider metadata refresh is necessary.
                     self.ensure_icons(&mut enrichment, false, Some(&entry)).await;
-                    entry.modrinth = enrichment.modrinth.clone();
-                    entry.curseforge = enrichment.curseforge.clone();
+                    self.update_visible_icons(&mut entry, &enrichment);
                     self.cache.put_if_newer(key, entry).await;
                     cache_changed = true;
                     results[idx] = enrichment;
@@ -1522,6 +1545,7 @@ impl EnrichmentService {
             let mut entry = previous.clone().unwrap_or_default();
             entry.file = input.hashes.clone();
             entry.last_attempt_ms = now;
+            entry.policy_stamp = Some(self.config.policy_stamp());
 
             let status;
             if any_match {
@@ -1537,15 +1561,15 @@ impl EnrichmentService {
                 entry.data_checked_ms = now;
                 entry.data_expires_ms = now.saturating_add(self.config.cache_ttl_ms());
                 entry.notfound_until_ms = 0;
-                entry.error_until_ms = 0;
+                entry.error_until_ms = if any_failed { now.saturating_add(self.config.error_backoff_ms()) } else { 0 };
                 entry.last_error = [mr.error.clone().map(|e| format!("Modrinth: {e}")), cf.error.clone().map(|e| format!("CurseForge: {e}"))]
                     .into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
                 status = EnrichStatus::Resolved;
             } else if any_not_found && !any_failed {
                 // Authoritative "no match": reset to a short negative cache.
-                entry.modrinth = None;
-                entry.curseforge = None;
-                entry.preferred = None;
+                if mr.not_found { entry.modrinth = None; }
+                if cf.not_found { entry.curseforge = None; }
+                entry.preferred = choose_preferred(input.platform_hint.as_ref(), entry.modrinth.as_ref(), entry.curseforge.as_ref());
                 entry.data_checked_ms = now;
                 entry.data_expires_ms = 0;
                 entry.notfound_until_ms = now.saturating_add(self.config.notfound_ttl_ms());
@@ -1561,7 +1585,7 @@ impl EnrichmentService {
             }
             entry.last_status = status;
 
-            let enrichment = build_enrichment(key.clone(), input.hashes.clone(), &entry, false);
+            let enrichment = self.build_for_policy(key.clone(), input.hashes.clone(), &entry, false);
             icon_jobs.push((idx, key, entry, enrichment, previous));
         }
 
@@ -1569,8 +1593,7 @@ impl EnrichmentService {
         let mut resolved_icons = futures_util::stream::iter(icon_jobs.into_iter().map(
             |(idx, key, mut entry, mut enrichment, previous)| async move {
                 self.ensure_icons(&mut enrichment, force, previous.as_ref()).await;
-                entry.modrinth = enrichment.modrinth.clone();
-                entry.curseforge = enrichment.curseforge.clone();
+                self.update_visible_icons(&mut entry, &enrichment);
                 entry.preferred = enrichment.preferred;
                 (idx, key, entry, enrichment)
             },
@@ -1588,6 +1611,22 @@ impl EnrichmentService {
 
     // -- cache decision ------------------------------------------------------
 
+    // Keep historical associations in the cache, but never expose a disabled
+    // provider as part of this attempt or refresh its icon over HTTP.
+    fn build_for_policy(&self, key: String, file: FileHashes, entry: &CacheEntry, from_cache: bool) -> Enrichment {
+        let mut visible = entry.clone();
+        if !self.config.provider_enabled(Provider::Modrinth) { visible.modrinth = None; }
+        if !self.config.provider_enabled(Provider::CurseForge) { visible.curseforge = None; }
+        if visible.preferred.is_some_and(|p| !self.config.provider_enabled(p)) {
+            visible.preferred = choose_preferred(None, visible.modrinth.as_ref(), visible.curseforge.as_ref());
+        }
+        build_enrichment(key, file, &visible, from_cache)
+    }
+
+    fn update_visible_icons(&self, entry: &mut CacheEntry, enrichment: &Enrichment) {
+        if self.config.provider_enabled(Provider::Modrinth) { entry.modrinth = enrichment.modrinth.clone(); }
+        if self.config.provider_enabled(Provider::CurseForge) { entry.curseforge = enrichment.curseforge.clone(); }
+    }
     fn decide(&self, entry: Option<&CacheEntry>, force: bool, now: u64) -> Decision {
         if force {
             return Decision::Fetch;
@@ -1595,18 +1634,26 @@ impl EnrichmentService {
         let Some(entry) = entry else {
             return Decision::Fetch;
         };
-        let incomplete_graph = [entry.modrinth.as_ref(), entry.curseforge.as_ref()].into_iter().flatten().any(|m| m.dependency_graph.as_ref().is_some_and(|g| !g.complete));
+        if entry.policy_stamp != Some(self.config.policy_stamp()) {
+            return Decision::Fetch;
+        }
+        if entry.last_error.is_some() {
+            return if now < entry.error_until_ms { Decision::Serve } else { Decision::Fetch };
+        }
+        let incomplete_graph = [entry.modrinth.as_ref().filter(|_| self.config.modrinth_enabled), entry.curseforge.as_ref().filter(|_| self.config.curseforge_enabled)].into_iter().flatten().any(|m| m.dependency_graph.as_ref().is_some_and(|g| !g.complete));
         if incomplete_graph && now.saturating_sub(entry.last_attempt_ms) >= self.config.error_backoff_ms().max(120_000) && now >= entry.error_until_ms { return Decision::Fetch }
-        if entry.has_data() && now < entry.data_expires_ms {
+        let has_data = (self.config.modrinth_enabled && entry.modrinth.is_some())
+            || (self.config.curseforge_enabled && entry.curseforge.is_some());
+        if has_data && now < entry.data_expires_ms {
             return Decision::Serve;
         }
-        if !entry.has_data() && entry.last_status == EnrichStatus::NotFound && now < entry.notfound_until_ms {
+        if !has_data && entry.last_status == EnrichStatus::NotFound && now < entry.notfound_until_ms {
             return Decision::Serve;
         }
-        if !entry.has_data() && now < entry.error_until_ms {
+        if !has_data && now < entry.error_until_ms {
             return Decision::Serve;
         }
-        if entry.has_data() && now < entry.error_until_ms {
+        if has_data && now < entry.error_until_ms {
             // Serve the good data while backing off; a re-check is allowed only
             // after the backoff window.
             return Decision::Serve;
@@ -1623,6 +1670,7 @@ impl EnrichmentService {
         inputs: &[EnrichInput],
     ) -> HashMap<usize, LookupResult> {
         let mut out: HashMap<usize, LookupResult> = HashMap::new();
+        if !self.config.provider_enabled(Provider::Modrinth) { return out; }
         if !sha512_group.is_empty() {
             self.modrinth_batch(sha512_group, "sha512", inputs, &mut out).await;
         }
@@ -1875,7 +1923,7 @@ impl EnrichmentService {
         inputs: &[EnrichInput],
     ) -> HashMap<usize, LookupResult> {
         let mut out: HashMap<usize, LookupResult> = HashMap::new();
-        if murmur_group.is_empty() {
+        if !self.config.provider_enabled(Provider::CurseForge) || murmur_group.is_empty() {
             return out;
         }
         let Some(api_key) = self.keys.curseforge_api_key() else {
@@ -2165,6 +2213,7 @@ impl EnrichmentService {
         // Try to (re)fetch an icon for each candidate; stop at the first that
         // yields a stored asset.
         for provider in order {
+            if !self.config.provider_enabled(provider) { continue; }
             let Some(icon_url) = enrichment
                 .match_for(provider)
                 .and_then(|m| m.icon_url.clone())
@@ -2497,6 +2546,9 @@ impl EnrichmentService {
         provider: Provider,
         project_id: &str,
     ) -> Result<ModDescription, EnrichmentError> {
+        if !self.config.provider_enabled(provider) {
+            return Err(EnrichmentError::ProviderDisabled { provider: provider.as_str() });
+        }
         if !is_safe_provider_id(provider, project_id) {
             return Err(EnrichmentError::InvalidProviderId { provider: provider.as_str() });
         }
@@ -2597,6 +2649,7 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
         .map(|p| p.as_str().to_string())
         .or_else(|| matched.map(|m| m.provider.as_str().to_string()));
     crate::mod_scanner::Enrichment {
+        provider_policy: None, // The scanner stamps the adapter's effective policy.
         platforms,
         file_metadata: [enrichment.modrinth.clone(), enrichment.curseforge.clone()].into_iter().flatten().collect(),
         preferred_provider,
@@ -2620,6 +2673,7 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
 #[async_trait]
 impl crate::mod_scanner::ModEnrichment for EnrichmentService {
     fn file_concurrency(&self) -> usize { self.config.concurrency.clamp(2, settings::MAX_FILE_CONCURRENCY) }
+    fn provider_policy(&self) -> Option<u8> { Some(self.config.policy_stamp()) }
     async fn enrich_file(
         &self,
         input: crate::mod_scanner::EnrichmentInput,
@@ -2630,7 +2684,7 @@ impl crate::mod_scanner::ModEnrichment for EnrichmentService {
             murmur2: (input.murmur2 != 0).then_some(input.murmur2),
         };
         // Preference follows the installer's recorded provenance hint (exact
-        // hash only); matching itself remains hash-authoritative and both
+        // hash only); matching itself remains hash-authoritative and enabled
         // platforms are still queried.
         let request = EnrichInput { hashes, platform_hint: input.platform_hint };
         let (enrichment, icon) = self
@@ -3321,6 +3375,187 @@ mod tests {
     }
 
     // -- tests ---------------------------------------------------------------
+    struct ForbiddenKeys;
+    impl ApiKeyProvider for ForbiddenKeys {
+        fn curseforge_api_key(&self) -> Option<String> { panic!("disabled CF must not read credentials") }
+    }
+
+    #[tokio::test]
+    async fn provider_policy_skips_disabled_http_credentials_and_descriptions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        let mut cfg = config(tmp.path());
+        cfg.curseforge_enabled = false;
+        let svc = service(cfg.clone(), transport.clone()).with_api_keys(Arc::new(ForbiddenKeys));
+        let result = svc.enrich_one(input(b"custom jar"), EnrichOptions::default()).await.unwrap();
+        assert_eq!(result.status, EnrichStatus::NotFound);
+        assert!(result.fetch_error.is_none() && !result.has_data());
+        assert_eq!(transport.call_count(), 1);
+        assert!(transport.last_url().unwrap().contains("/version_files"));
+        assert!(matches!(svc.fetch_description(Provider::CurseForge, "123").await,
+            Err(EnrichmentError::ProviderDisabled { .. })));
+        assert_eq!(transport.call_count(), 1);
+
+        cfg.modrinth_enabled = false;
+        let svc = service(cfg.clone(), transport.clone()).with_api_keys(Arc::new(ForbiddenKeys));
+        let result = svc.enrich_one(input(b"custom jar"), EnrichOptions { force: true }).await.unwrap();
+        assert_eq!(result.status, EnrichStatus::Skipped);
+        assert!(result.fetch_error.is_none() && !result.has_data());
+        assert!(matches!(svc.fetch_description(Provider::Modrinth, "project").await,
+            Err(EnrichmentError::ProviderDisabled { .. })));
+        assert_eq!(transport.call_count(), 1);
+
+        cfg.curseforge_enabled = true;
+        transport.clear();
+        transport.rule(HttpMethod::Post, "/fingerprints/432", json_response(200, json!({"data":{"exactMatches":[]}})));
+        let svc = service(cfg.clone(), transport.clone());
+        let result = svc.enrich_one(input(b"cf only"), EnrichOptions::default()).await.unwrap();
+        assert_eq!(result.status, EnrichStatus::NotFound);
+        assert_eq!(transport.call_count(), 1);
+        assert!(transport.last_url().unwrap().contains("/fingerprints/432"));
+        cfg.enabled = false;
+        let svc = service(cfg, transport.clone()).with_api_keys(Arc::new(ForbiddenKeys));
+        assert_eq!(svc.enrich_one(input(b"master off"), EnrichOptions::default()).await.unwrap().status, EnrichStatus::Skipped);
+        assert_eq!(transport.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn policy_change_rechecks_negative_partial_and_legacy_cache_without_force() {
+        for matched in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let transport = Arc::new(MockTransport::new());
+            let request = input(b"policy cache");
+            let response = if matched {
+                modrinth_hash_response(request.hashes.sha512.as_ref().unwrap(), "project", request.hashes.sha1.as_ref().unwrap())
+            } else { json_response(200, json!({})) };
+            transport.rule(HttpMethod::Post, "/version_files", response);
+            transport.rule(HttpMethod::Get, "/project/", json_response(200, json!({"id":"project","title":"test"})));
+            transport.rule(HttpMethod::Post, "/fingerprints/432", json_response(200, json!({"data":{"exactMatches":[]}})));
+            let mut cfg = config(tmp.path());
+            cfg.curseforge_enabled = false;
+            let svc = service(cfg.clone(), transport.clone()).with_api_keys(Arc::new(ForbiddenKeys));
+            let first = svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap();
+            assert_eq!(first.modrinth.is_some(), matched);
+            assert!(first.curseforge.is_none() && first.fetch_error.is_none());
+            assert!(svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap().from_cache);
+            drop(svc);
+
+            cfg.curseforge_enabled = true;
+            let svc = service(cfg.clone(), transport.clone());
+            let refreshed = svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap();
+            assert!(!refreshed.from_cache, "enabling CF must invalidate even a positive MR cache");
+            assert!(refreshed.fetch_error.is_none());
+            assert!(transport.calls.lock().unwrap().iter().any(|call| call.url.contains("/fingerprints/432")));
+            let key = request.hashes.cache_key().unwrap();
+            let mut legacy = svc.cache.get(&key).await.unwrap();
+            legacy.policy_stamp = None;
+            svc.cache.put_if_newer(key, legacy).await;
+            assert!(!svc.enrich_one(request, EnrichOptions::default()).await.unwrap().from_cache);
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_provider_errors_remain_failures_and_policy_removes_old_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        let request = input(b"strict failure");
+        transport.rule(HttpMethod::Post, "/version_files", modrinth_hash_response(request.hashes.sha512.as_ref().unwrap(), "project", request.hashes.sha1.as_ref().unwrap()));
+        transport.rule(HttpMethod::Get, "/project/", json_response(200, json!({"id":"project"})));
+        let cfg = config(tmp.path());
+        let svc = service(cfg.clone(), transport.clone()).with_api_keys(Arc::new(StaticApiKey(None)));
+        let failed = svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap();
+        assert!(failed.modrinth.is_some());
+        assert!(failed.fetch_error.as_deref().unwrap().contains("api key missing"));
+        assert!(!svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap().from_cache,
+            "a partial positive must retry errors after backoff, not wait for positive TTL");
+        drop(svc);
+        let mut cfg = cfg;
+        cfg.curseforge_enabled = false;
+        let svc = service(cfg, transport.clone()).with_api_keys(Arc::new(ForbiddenKeys));
+        let recovered = svc.enrich_one(request, EnrichOptions::default()).await.unwrap();
+        assert!(!recovered.from_cache && recovered.fetch_error.is_none());
+        assert!(recovered.modrinth.is_some() && recovered.curseforge.is_none());
+        transport.clear();
+        transport.rule(HttpMethod::Post, "/version_files", status_response(503));
+        let failed = svc.enrich_one(input(b"mr failure"), EnrichOptions::default()).await.unwrap();
+        assert_eq!(failed.status, EnrichStatus::Error);
+        assert!(failed.fetch_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn disabled_cached_provider_is_hidden_without_refreshing_its_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        let request = input(b"historical CF association");
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        transport.rule(HttpMethod::Post, "/fingerprints/432", curseforge_fp_response(request.hashes.murmur2.unwrap(), 123, 456, request.hashes.sha1.as_ref().unwrap()));
+        transport.rule(HttpMethod::Get, "/mods/123", curseforge_mod_response(123, "https://media.forgecdn.net/cf.png"));
+        transport.rule(HttpMethod::Get, "/cf.png", image_response("image/png", &png()));
+        let mut cfg = config(tmp.path());
+        let svc = service(cfg.clone(), transport.clone());
+        assert!(svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap().curseforge.is_some());
+        drop(svc);
+        transport.clear();
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        cfg.curseforge_enabled = false;
+        let svc = service(cfg, transport.clone()).with_api_keys(Arc::new(ForbiddenKeys));
+        let result = svc.enrich_one(request.clone(), EnrichOptions::default()).await.unwrap();
+        assert_eq!(result.status, EnrichStatus::NotFound);
+        assert!(result.curseforge.is_none() && result.preferred.is_none() && result.fetch_error.is_none());
+        assert_eq!(transport.call_count(), 1, "neither CF metadata nor cached CF icon may refresh");
+        assert!(svc.cache.get(&request.hashes.cache_key().unwrap()).await.unwrap().curseforge.is_some(),
+            "historical association is retained internally, not represented as current verification");
+        assert!(svc.enrich_one(request, EnrichOptions::default()).await.unwrap().from_cache);
+        assert_eq!(transport.call_count(), 1, "hidden history must not invalidate the MR negative TTL");
+    }
+
+    #[tokio::test]
+    async fn local_jar_scan_with_all_providers_disabled_rehashes_and_rechecks_policy() {
+        use crate::mod_scanner::{ModScanner, ScanMode, ScanRequest, ScanTrigger, ScannerConfig};
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("instance");
+        let mods = instance.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let jar = std::fs::File::create(mods.join("custom.jar")).unwrap();
+        let mut zip = zip::ZipWriter::new(jar);
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"{"schemaVersion":1,"id":"custom","version":"1.0","name":"Local Custom"}"#).unwrap();
+        zip.finish().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        let mut cfg = config(tmp.path());
+        cfg.modrinth_enabled = false;
+        cfg.curseforge_enabled = false;
+        let svc = Arc::new(service(cfg.clone(), transport.clone()).with_api_keys(Arc::new(ForbiddenKeys)));
+        let scanner = ModScanner::open(ScannerConfig {
+            db_path: tmp.path().join("scanner.sqlite3"), asset_root: tmp.path().join("assets"),
+            parse_concurrency: 2, global_concurrency: 1, enrich_enabled: true, asset_max_bytes: 512 * 1024,
+        }).with_enrichment(svc);
+        let request = || ScanRequest { loader: None, instance_id: "local".into(), mods_dir: mods.clone(),
+            instance_dir: instance.clone(), mode: ScanMode::Sync, trigger: ScanTrigger::Manual };
+        assert_eq!(scanner.scan_now(request()).await.unwrap().counts.hashed, 1);
+        let rows = scanner.list_files("local").await.unwrap();
+        assert_eq!(rows[0].metadata.mod_id.as_deref(), Some("custom"));
+        let bytes = std::fs::read(mods.join("custom.jar")).unwrap();
+        assert_eq!(rows[0].hashes.sha512, FileHashes::from_bytes(&bytes).sha512.unwrap());
+        assert!(rows[0].enrichment.checked_ms.is_some());
+        assert!(rows[0].enrichment.fetch_error.is_none());
+        assert!(rows[0].enrichment.platforms.is_empty());
+        assert_eq!(rows[0].enrichment.provider_policy, Some(0));
+        assert_eq!(transport.call_count(), 0);
+        let reused = scanner.scan_now(request()).await.unwrap();
+        assert_eq!(reused.counts.hashed, 1);
+        assert_eq!(reused.counts.enriched, 0);
+        cfg.modrinth_enabled = true;
+        transport.rule(HttpMethod::Post, "/version_files", json_response(200, json!({})));
+        let scanner = scanner.with_enrichment(Arc::new(service(cfg, transport.clone()).with_api_keys(Arc::new(ForbiddenKeys))));
+        let refreshed = scanner.scan_now(request()).await.unwrap();
+        assert_eq!(refreshed.counts.hashed, 1);
+        assert_eq!(refreshed.counts.enriched, 1, "unchanged local-only snapshot must be reconsidered");
+        assert_eq!(transport.call_count(), 1);
+        assert_eq!(scanner.list_files("local").await.unwrap()[0].enrichment.provider_policy, Some(1));
+    }
     #[tokio::test]
     async fn metadata_sync_keeps_direct_dependencies_without_fetching_remote_trees() {
         let tmp = tempfile::tempdir().unwrap();

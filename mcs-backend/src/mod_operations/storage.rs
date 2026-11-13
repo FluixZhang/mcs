@@ -13,11 +13,14 @@ pub(crate) struct Directory { file: File }
 
 impl Directory {
     pub fn instance(root: &Path, name: &str, create: bool) -> io::Result<Option<Self>> {
+        Self::instance_with_root(&open_directory_nofollow(root)?, name, create)
+    }
+
+    pub fn instance_with_root(root: &File, name: &str, create: bool) -> io::Result<Option<Self>> {
         if !matches!(name, "mod-metadata" | "mod-diagnostics" | "mod-operations") {
             return Err(io::Error::other("invalid metadata directory"));
         }
-        let root = open_directory_nofollow(root)?;
-        let Some(mcs) = child(&root, ".mcs", create)? else { return Ok(None); };
+        let Some(mcs) = child(root, ".mcs", create)? else { return Ok(None); };
         Ok(child(&mcs, name, create)?.map(|file| Self { file }))
     }
 

@@ -2,6 +2,8 @@
 use super::*;
 pub(super) mod mutations;
 mod dependency_views;
+mod installed_facts;
+pub(crate) mod watch;
 use crate::mod_operations::{self, Backend, Context, Kind, Status, View};
 use crate::mod_operations::storage::Directory;
 use crate::mod_scanner::{EnrichmentInput, EnrichmentOutput, ModEnrichment};
@@ -15,19 +17,22 @@ const REPORT_CAP: usize = 16 * 1024 * 1024;
 
 pub(crate) struct Operations {
     pub tasks: Arc<mod_operations::Service>,
+    pub additions: Arc<crate::api_mods::additions::Service>,
     pub(super) native: Arc<Native>,
 }
 
 impl Operations {
     pub fn new(app: Weak<Application>) -> Arc<Self> {
+        let additions = crate::api_mods::additions::Service::new(app.clone());
         let native = Arc::new(Native {
             app, handles: Mutex::new(HashMap::new()),
             #[cfg(test)]
             progress_write_gate: std::sync::Mutex::new(None),
         });
-        Arc::new(Self { tasks: mod_operations::Service::new(native.clone()), native })
+        Arc::new(Self { tasks: mod_operations::Service::new(native.clone()), native, additions })
     }
     pub(crate) async fn forget_instance(&self, id: &str) {
+        self.additions.forget(id);
         self.tasks.forget(id);
         self.native.handles.lock().await.remove(id);
     }
@@ -81,6 +86,9 @@ impl Native {
         let Some(directory) = prepared else { return Ok(None); };
         let app = self.app()?;
         let mut config = ScannerConfig::from_database_path(&app.config().database_path);
+        // Native sync must record a completed local-only attempt even when the
+        // enrichment master switch is off; the adapter enforces that policy.
+        config.enrich_enabled = true;
         config.db_path = directory.path().join("index.sqlite3");
         config.asset_root = directory.path().join("assets");
         let mut enrich_config = EnrichmentConfig::from_env(directory.path());
@@ -201,7 +209,9 @@ impl Backend for Native {
         let app = self.app()?;
         let ctx = load_context(&app, &context.view().instance_id).await.map_err(|_| "无法读取实例状态".to_string())?;
         let cache = self.cache(&ctx, true).await?.ok_or("模组信息目录不可用")?;
-        let key = app.config_store().get("fetcher", "curseforge_api_key").await.ok().and_then(|v| v.as_str().filter(|v| !v.trim().is_empty()).map(str::to_owned));
+        let key = if cache.enrichment.config().provider_enabled(crate::mod_enrichment::Provider::CurseForge) {
+            app.config_store().get("fetcher", "curseforge_api_key").await.ok().and_then(|v| v.as_str().filter(|v| !v.trim().is_empty()).map(str::to_owned))
+        } else { None };
         *cache.keys.0.write().unwrap_or_else(|e| e.into_inner()) = key;
         let mods = ctx.mods_dir();
         let total = tokio::task::spawn_blocking(move || physical_names(&mods)).await.map_err(|e| e.to_string())??.len();
@@ -238,6 +248,7 @@ impl Backend for Native {
         let app = self.app()?;
         let ctx = load_context(&app, &context.view().instance_id).await.map_err(|_| "无法读取实例状态".to_string())?;
         let cache = self.cache(&ctx, false).await?.ok_or("请先同步模组信息")?;
+        let instance_generation = mutations::generation(&ctx)?;
         let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or("同步快照不存在")?;
         let rows = cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?;
         let mut ctx = ctx;
@@ -297,9 +308,12 @@ impl Backend for Native {
             "issues":row.metadata.server_fact_issues,"dependencies":row.metadata.server_dependencies,
             "provided":row.metadata.server_provided,
             "parse_error":row.metadata.parse_error,
+            "metadata":row.metadata,
             "archive_kind":if modmeta::is_declared_library(&row.metadata) {"loader_library"} else if row.metadata.mod_id.is_some() {"mod"} else {"unknown"},
         })).collect();
-        let report = json!({"schema":1,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":mutations::generation(&ctx)?});
+        if mutations::generation(&ctx)? != instance_generation { return Err("实例世代在分析期间变化，请重新分析".into()); }
+        let report = json!({"schema":1,"graph_schema":2,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
+            "facts_schema":1,"facts_parser_version":crate::mod_scanner::PARSER_VERSION,"facts_context":installed_facts::context_key(&ctx)});
         let root = ctx.dir.clone();
         let write_context = context.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -371,6 +385,7 @@ struct TaskEnrichment { native: Arc<EnrichmentService>, context: Context }
 #[async_trait]
 impl ModEnrichment for TaskEnrichment {
     fn file_concurrency(&self) -> usize { self.native.file_concurrency() }
+    fn provider_policy(&self) -> Option<u8> { self.native.provider_policy() }
     async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
         self.context.checkpoint()?;
         // No Context.report in this cancellable network future. The scanner
@@ -481,7 +496,7 @@ pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): P
     }
     dependency_views::attach(&mut mods, &rows, diagnostic.as_ref());
     let pending = names.len().saturating_sub(mods.len());
-    Ok(Json(json!({"instance_id":id,"mods":mods,"mods_dir_exists":ctx.mods_dir().is_dir(),"counts":{"total":names.len(),"pending":pending,"synced":mods.len(),"enabled":names.iter().filter(|name| name.ends_with(".jar")).count(),"disabled_user":names.iter().filter(|name| name.ends_with(".jar.disabled")).count(),"disabled_platform":names.iter().filter(|name| name.ends_with(".jar.client-only-disabled")).count()},"diagnostic":diagnostic,"syncing_mod_info":ops.tasks.is_syncing(&id)})))
+    Ok(Json(json!({"instance_id":id,"mc_version":ctx.mc_version,"loader":ctx.loader,"loader_version":ctx.loader_version,"mods":mods,"mods_dir_exists":ctx.mods_dir().is_dir(),"counts":{"total":names.len(),"pending":pending,"synced":mods.len(),"enabled":names.iter().filter(|name| name.ends_with(".jar")).count(),"disabled_user":names.iter().filter(|name| name.ends_with(".jar.disabled")).count(),"disabled_platform":names.iter().filter(|name| name.ends_with(".jar.client-only-disabled")).count()},"diagnostic":diagnostic,"syncing_mod_info":ops.tasks.is_syncing(&id)})))
 }
 
 pub(super) async fn asset(State(state): State<Arc<ModsState>>, Path((id, key)): Path<(String, String)>) -> Result<Response, ApiError> {
@@ -524,3 +539,62 @@ pub(super) async fn retired() -> (StatusCode, Json<Value>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod provider_policy_tests {
+    use super::*;
+    use crate::config::ConfigValue;
+    use crate::mod_enrichment::{HttpResponse, HttpTransport, TransportError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PolicyTransport(AtomicUsize);
+    #[async_trait]
+    impl HttpTransport for PolicyTransport {
+        async fn post_json(&self, url: &str, _: &[(String, String)], _: &Value) -> Result<HttpResponse, TransportError> {
+            assert!(url.ends_with("/version_files"), "disabled CF must never be requested");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse { status: 200, headers: vec![], body: b"{}".to_vec() })
+        }
+        async fn get(&self, _: &str, _: &[(String, String)], _: u64) -> Result<HttpResponse, TransportError> {
+            panic!("unmatched local jars must not fetch remote details/icons");
+        }
+    }
+    struct ForbiddenKeys;
+    impl ApiKeyProvider for ForbiddenKeys {
+        fn curseforge_api_key(&self) -> Option<String> { panic!("disabled CF credentials accessed") }
+    }
+
+    #[tokio::test]
+    async fn schema_provider_policy_allows_native_local_sync_and_dependent_diagnosis_without_cf_key() {
+        for mr_enabled in [false, true] {
+            let (_base, app, _store, _temp) = crate::api_mods::tests::http_fixture().await;
+            app.config_store().set("fetcher", "mods_modrinth_enabled", ConfigValue::Boolean(mr_enabled)).await.unwrap();
+            app.config_store().set("fetcher", "mods_curseforge_enabled", ConfigValue::Boolean(false)).await.unwrap();
+            let ctx = load_context(&app, "inst").await.unwrap();
+            let ops = app.mod_operations();
+            let cache = ops.native.cache(&ctx, true).await.unwrap().unwrap();
+            assert_eq!(cache.enrichment.config().modrinth_enabled, mr_enabled);
+            assert!(!cache.enrichment.config().curseforge_enabled);
+            let transport = Arc::new(PolicyTransport(AtomicUsize::new(0)));
+            let enrichment = Arc::new(EnrichmentService::new(cache.enrichment.config().clone()).unwrap()
+                .with_transport(transport.clone()).with_api_keys(Arc::new(ForbiddenKeys)));
+            ops.native.handles.lock().await.insert("inst".into(), Arc::new(Cache {
+                scanner: cache.scanner.clone(), enrichment, keys: cache.keys.clone(), directory: cache.directory.clone(),
+            }));
+            app.request_mod_operation("inst", Kind::Diagnose, "policy-test").await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), ops.tasks.wait_idle()).await.unwrap();
+            let sync = ops.tasks.current("inst", Kind::Sync).unwrap();
+            let diagnosis = ops.tasks.current("inst", Kind::Diagnose).unwrap();
+            assert_eq!(sync.status, Status::Succeeded, "{sync:?}");
+            assert_eq!(diagnosis.status, Status::Succeeded, "{diagnosis:?}");
+            assert_eq!(sync.hashed, 3);
+            assert_eq!(transport.0.load(Ordering::SeqCst), if mr_enabled { 3 } else { 0 });
+            let rows = ops.native.records(&ctx).await.unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row.enrichment.fetch_error.is_none()
+                && row.enrichment.checked_ms.is_some() && row.enrichment.platforms.is_empty()
+                && row.metadata.mod_id.is_some() && !row.hashes.sha512.is_empty()));
+            assert!(ops.native.diagnostic(&ctx).await.unwrap().is_some());
+        }
+    }
+}
