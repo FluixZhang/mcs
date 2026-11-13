@@ -37,8 +37,6 @@ type Operation = { kind: 'file' | 'directory' | 'upload' | 'delete' | 'rename' |
 type Props = { instanceId: string; serverState?: string; recoveryNeeded?: boolean; onGuard: (guard: LeaveGuard | null) => void };
 const sizeLabel = (size?: number) => typeof size !== 'number' || !Number.isFinite(size) ? '—' : size < 1024 ? `${size} B` : size < 1048576 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1048576).toFixed(1)} MB`;
 const isDirectory = (entry: FileEntry) => entry.kind === 'directory';
-// Explicit root contract: only these top-level data directories may be created.
-const ROOT_DIRECTORIES = ['config', 'defaultconfigs', 'data'];
 const UNKNOWN_MUTATION_WARNING = '请求已发出，但提交结果未知，请核对；请勿重复提交';
 
 export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }: Props) {
@@ -46,6 +44,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [path, setPath] = useState('');
   const [treeRevision, setTreeRevision] = useState(0);
   const [previewReason, setPreviewReason] = useState('');
+  const [editorSearchOpen, setEditorSearchOpen] = useState(false);
   const [imagePreview, setImagePreview] = useState(false);
   const [directory, setDirectory] = useState<Directory | null>(null);
   const directoryRef = useRef(directory); directoryRef.current = directory;
@@ -129,7 +128,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     return () => { alive.current = false; window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('dragover', preventFileNavigation); window.removeEventListener('drop', preventFileNavigation); [listRequest, textRequest, searchRequest, metadataRequest].forEach(request => { request.current.controller?.abort(); request.current.sequence++; }); };
   }, []);
 
-  const clearEditor = () => { metadataRequest.current.controller?.abort(); metadataRequest.current.sequence++; textRequest.current.controller?.abort(); textRequest.current.sequence++; setImagePreview(false); setSelected(null); setDocument(null); setValue(''); setEditing(false); setReading(false); setConflict(false); };
+  const clearEditor = () => { metadataRequest.current.controller?.abort(); metadataRequest.current.sequence++; textRequest.current.controller?.abort(); textRequest.current.sequence++; setEditorSearchOpen(false); setImagePreview(false); setSelected(null); setDocument(null); setValue(''); setEditing(false); setReading(false); setConflict(false); };
   const cancelSearch = () => { searchRequest.current.controller?.abort(); searchRequest.current.sequence++; setSearching(false); setResults(null); };
   const loadDirectory = useCallback(async () => {
     const state = listRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
@@ -152,7 +151,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
     const state = textRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
-    setImagePreview(false); setDocument(null); setPreviewReason(''); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
+    setEditorSearchOpen(false); setImagePreview(false); setDocument(null); setPreviewReason(''); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
     void (async () => {
       try {
         const parent = await filesRequest<Directory>(base, `?${new URLSearchParams({ path: parentPath(requestedPath) })}`, 'GET', undefined, controller.signal);
@@ -251,7 +250,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       setOperationError('根目录 server.properties 为受保护核心配置文件，仅供只读查看；修改请前往「服务配置」页面');
       return;
     }
-    setOperationOutcome(null); setVerifiedNavigation(null); setOperation({ kind, entry: source, parent }); setInput(kind === 'rename' ? source?.name || '' : kind === 'move' ? source?.path || '' : kind === 'directory' && !parent.path ? ROOT_DIRECTORIES.find(name => !parent.entries.some(item => item.name === name)) || '' : ''); setConfirmed(false); setOperationError(''); setOperationConflict(false); setUpload(null); setProgress(0); setPicker(false);
+    setOperationOutcome(null); setVerifiedNavigation(null); setOperation({ kind, entry: source, parent }); setInput(kind === 'rename' ? source?.name || '' : kind === 'move' ? source?.path || '' : ''); setConfirmed(false); setOperationError(''); setOperationConflict(false); setUpload(null); setProgress(0); setPicker(false);
   });
 
   useEffect(() => {
@@ -310,7 +309,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       setOperationError('根目录 server.properties 为受保护核心配置文件，仅供只读查看；修改请前往「服务配置」页面');
       return;
     }
-    if (kind !== 'delete' && !destination.includes('/') && ((kind === 'file' || kind === 'upload') || !ROOT_DIRECTORIES.includes(destination) || ((kind === 'move' || kind === 'rename') && !isDirectory(entry!)))) { setOperationError('实例根目录仅允许 config、defaultconfigs、data 数据目录；文件请放入可写子目录'); return; }
     if (kind !== 'delete' && (!validPath(destination) || (kind !== 'move' && kind !== 'upload' && input.includes('/')))) { setOperationError('请输入有效的实例内相对路径，不可使用 / 开头、.. 或反斜杠'); return; }
     if (kind === 'delete' && (!confirmed || input !== entry?.name)) { setOperationError('请输入完整名称并确认不可恢复'); return; }
     if ((kind === 'move' || kind === 'rename') && (!confirmed || destination === entry?.path)) { setOperationError('请核对新路径并确认，目标不可与原路径相同'); return; }
@@ -384,7 +382,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
   const imageSequence = textRequest.current.sequence;
   const ui = (
-    <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`}>
+    <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`} onKeyDown={event => { if (!event.defaultPrevented && document && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); setEditorSearchOpen(true); event.currentTarget.querySelector<HTMLInputElement>('.file-editor-find-input')?.focus(); } }}>
 
       {!writable && <p className="file-hint">实例运行中或状态未就绪，仅可浏览和下载。</p>}
       {error && <p className="file-error" role="alert">{error}</p>}
@@ -542,7 +540,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           {sidebarTab === 'explorer' && directory?.path === path && !listing && directory?.capabilities.create && writable && (
             <>
               <div className="file-toolbar file-create-bar">
-                {path && (
                   <button
                     type="button"
                     className="file-button mc-btn mc-btn-green"
@@ -551,22 +548,14 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                   >
                     + 新建文件
                   </button>
-                )}
                 <button
                   type="button"
                   className="file-button mc-btn mc-btn-green"
-                  disabled={
-                    busy ||
-                    (!path &&
-                      ROOT_DIRECTORIES.every(name =>
-                        directory.entries.some(entry => entry.name === name)
-                      ))
-                  }
+                  disabled={busy}
                   onClick={() => beginOperation('directory')}
                 >
                   + 新建目录
                 </button>
-                {path && (
                   <button
                     type="button"
                     className="file-button mc-btn mc-btn-green"
@@ -576,7 +565,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                     <Upload size={12} />
                     <span>上传</span>
                   </button>
-                )}
               </div>
             </>
           )}
@@ -681,39 +669,19 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               <strong className="file-preview-path font-mono-code">
                 {selected?.path || '文件预览'}
               </strong>
+              {selected?.readonly_reason && <span className="file-readonly-reason">{selected.readonly_reason}</span>}
             </div>
-            {selected && (
-              <button
-                type="button"
-                className="file-button mc-btn mc-btn-gray"
-                disabled={busy}
-                onClick={dismissEditor}
-                aria-label="关闭文件"
-                title="关闭预览"
-              >
-                ×
-              </button>
-            )}
+            {selected && <div className="file-preview-actions">
+              {selected.capabilities.download && <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={download}><Download size={12} />下载</button>}
+              {document && <button type="button" className="file-button mc-btn mc-btn-gray" aria-label="文件内查找" title="查找 (Ctrl/Cmd+F)" aria-expanded={editorSearchOpen} onClick={() => setEditorSearchOpen(open => !open)}><Search size={12} /></button>}
+              <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy || reading} onClick={() => openFile(selected)} title="重新读取文件"><RefreshCw size={12} />重新读取</button>
+              <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={dismissEditor} aria-label="关闭文件" title="关闭预览">×</button>
+            </div>}
           </div>
 
-          {selected && (
+          {selected && (dirty || (writable && (selected.capabilities.move || selected.capabilities.delete))) && (
             <div className="file-preview-meta-bar">
-              <span className="font-mono-code text-[#a8b89e]">
-                {selected.kind === 'restricted' ? '—' : sizeLabel(selected.size)}
-                {document ? ` · ${document.encoding}${document.bom ? ' BOM' : ''} · ${document.newline}` : ''}
-              </span>
               {dirty && <span className="file-warning-badge font-pixel">● 已修改</span>}
-              {selected.capabilities.download && (
-                <button
-                  type="button"
-                  className="file-button mc-btn mc-btn-gray"
-                  disabled={busy}
-                  onClick={() => void download()}
-                >
-                  <Download size={12} />
-                  <span>下载</span>
-                </button>
-              )}
               {selected.capabilities.move && writable && (
                 <>
                   <button
@@ -750,10 +718,11 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           {reading ? (
             <p className="file-empty font-mono-code">读取文件中…</p>
           ) : imagePreview && selected ? (
-            <ImagePreview key={selected.path} base={base} path={selected.path} onFailure={reason => { if (textRequest.current.sequence === imageSequence) { setPreviewReason(reason); setImagePreview(false); } }} />
+            <><ImagePreview key={selected.path} base={base} path={selected.path} onFailure={reason => { if (textRequest.current.sequence === imageSequence) { setPreviewReason(reason); setImagePreview(false); } }} />
+              <div className="file-editor-status font-mono-code"><span>图片预览</span><span>{sizeLabel(selected.size)}</span></div></>
           ) : document ? (
             <>
-              <div className="file-toolbar">
+              {(canEdit || editing || !selected?.readonly_reason) && <div className="file-toolbar">
                 {canEdit && !editing && (
                   <button
                     type="button"
@@ -792,7 +761,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                     </button>
                   </>
                 )}
-                {!canEdit && (
+                {!canEdit && !selected?.readonly_reason && (
                   <span className="file-hint font-mono-code">
                     {mixedNewlines(document)
                       ? '混合换行，仅可查看'
@@ -803,15 +772,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                       : reasonLabel(document.reason)}
                   </span>
                 )}
-                <button
-                  type="button"
-                  className="file-button mc-btn mc-btn-gray"
-                  disabled={busy}
-                  onClick={() => selected && openFile(selected)}
-                >
-                  重新读取
-                </button>
-              </div>
+              </div>}
 
               {conflict && (
                 <div className="file-conflict-panel">
@@ -838,6 +799,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 editable={editing && canEdit && !busy}
                 line={line}
                 onSave={() => void save()}
+                searchOpen={editorSearchOpen}
+                onOpenSearch={() => setEditorSearchOpen(true)}
+                onCloseSearch={() => setEditorSearchOpen(false)}
+                info={`${sizeLabel(selected?.size)} · ${document.encoding} · ${document.bom ? 'BOM' : '无 BOM'} · ${document.newline.toUpperCase()}`}
               />
             </>
           ) : (
@@ -991,28 +956,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                   </>
                 )}
               </>
-            ) : operation.kind === 'directory' && !operation.parent.path ? (
-              <label>
-                顶层数据目录
-                <select
-                  aria-label="顶层数据目录"
-                  value={input}
-                  disabled={busy}
-                  onChange={event => setInput(event.target.value)}
-                >
-                  <option value="" disabled>选择目录</option>
-                  {ROOT_DIRECTORIES.map(name => (
-                    <option
-                      key={name}
-                      value={name}
-                      disabled={operation.parent.entries.some(entry => entry.name === name)}
-                    >
-                      {name}
-                    </option>
-                  ))}
-                </select>
-                <span className="file-hint">仅允许这三个顶层数据目录；已有目录不会覆盖。</span>
-              </label>
             ) : (
               <label>
                 {operation.kind === 'delete'
@@ -1160,12 +1103,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               <button
                 type="button"
                 className="file-button mc-btn mc-btn-green"
-                disabled={
-                  !pickerDirectory?.capabilities.create ||
-                  (!pickerPath &&
-                    (!isDirectory(operation.entry!) ||
-                      !ROOT_DIRECTORIES.includes(operation.entry!.name)))
-                }
+                disabled={!pickerDirectory?.capabilities.create}
                 onClick={() => {
                   setInput(joinPath(pickerPath, operation.entry!.name));
                   setConfirmed(false);

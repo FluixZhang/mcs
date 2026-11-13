@@ -59,6 +59,7 @@ interface ConfigEntry {
   important: boolean;
   sensitive: boolean;
   supported: boolean;
+  read_only: boolean;
   unsupported_reason: string | null;
   requires_restart: boolean;
   bounds: Bounds | null;
@@ -189,6 +190,7 @@ function normalizeEntry(raw: unknown): ConfigEntry | null {
     important: record.important === true,
     sensitive: record.sensitive === true,
     supported: record.supported !== false,
+    read_only: record.read_only === true || key === 'level-name',
     unsupported_reason:
       typeof record.unsupported_reason === 'string' && record.unsupported_reason
         ? record.unsupported_reason
@@ -501,7 +503,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
     const updates: Record<string, string> = {};
     for (const [key, value] of dirty) {
       const entry = entryByKey.get(key);
-      if (!entry || !entry.supported) continue;
+      if (!entry || !entry.supported || entry.read_only) continue;
       updates[key] = value;
     }
     const count = Object.keys(updates).length;
@@ -589,7 +591,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
         setConfirmRawSave(false);
         setRawNotice(
           validated === false
-            ? '已写入 server.properties（服务端未通过 schema 校验：validated=false，请自行确认内容正确）。'
+            ? '已写入 server.properties（已检查格式和固定世界名称；其他已知字段将在启动前校验）。'
             : '已保存 server.properties。',
         );
         return;
@@ -617,7 +619,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
   );
 
   const renderControl = (entry: ConfigEntry) => {
-    const editable = entry.supported && !saving && !transitioning;
+    const editable = entry.supported && !entry.read_only && !saving && !transitioning;
     const value = dirty.get(entry.key) ?? (entry.value ?? '');
 
     if (entry.sensitive) {
@@ -748,7 +750,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 {entry.label || entry.key}
               </span>
               <span className="font-mono-code text-[10px] text-[#8fdf76] break-all">{entry.key}</span>
-              {entry.requires_restart && (
+              {entry.requires_restart && !entry.read_only && (
                 <Badge tone="border-[#5a4a1e] bg-[#241f10] text-[#e5c158]" title="修改后需重启服务生效">
                   <RotateCw size={9} /> 需重启
                 </Badge>
@@ -762,9 +764,9 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               {entry.sensitive && (
                 <Badge tone="border-[#5a4a1e] bg-[#241f10] text-[#e5c158]">敏感</Badge>
               )}
-              {!entry.supported && (
+              {(!entry.supported || entry.read_only) && (
                 <Badge tone="border-[#5a4a1e] bg-[#241f10] text-[#e5c158]">
-                  <Lock size={9} /> 不可编辑
+                  <Lock size={9} /> {entry.read_only ? '固定值' : '不可编辑'}
                 </Badge>
               )}
             </div>
@@ -1053,7 +1055,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 <div className="px-3 py-2 border-b border-[#2a3124] text-[10px] font-mono-code text-[#e5c158] flex items-start gap-1.5">
                   <AlertTriangle size={12} className="shrink-0 mt-0.5" />
                   <span>
-                    直接编辑原始文件会绕过配置项校验（schema），格式错误可能导致服务端无法启动，请谨慎修改。
+                    原始编辑仅检查基本格式和固定的 level-name=world；其他已知字段在启动前检查类型和范围，未收录的模组配置项允许保留。
                   </span>
                 </div>
 
@@ -1169,7 +1171,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             </div>
             <div className="mc-dialog-body space-y-3">
               <p className="text-xs text-[#b8c2b3] font-mono-code leading-relaxed">
-                直接编辑 server.properties 会绕过配置项的 schema 校验，格式错误可能导致服务端无法启动。请确认内容正确后再写入。
+                原始编辑不进行完整 schema 校验，但 level-name 只能缺省或为 world。其他已知配置会在启动前校验，请确认后再写入。
               </p>
               {!rawDirty && (
                 <div className="text-[10px] text-[#e5c158] border border-[#5a4a1e] bg-[#241f10] px-2 py-1">

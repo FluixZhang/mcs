@@ -688,6 +688,8 @@ impl ModpackInstanceManager {
             return Err(InstanceError::NotStopped(id.to_string(), inst.state));
         }
 
+        // Re-check immediately in the common launch path, including direct/vanilla callers.
+        super::preflight::validate_properties(inst).await.map_err(InstanceError::LaunchFailed)?;
         self.snapshots.write().await.insert(id.into(), RuntimeSnapshot::default());
         if !inst.launch_spec.java_path.exists() {
             return Err(InstanceError::JavaNotFound(inst.launch_spec.java_path.clone()));
@@ -2124,6 +2126,52 @@ mod managed_lifecycle_tests {
             modpack_info: None, created_at: String::new(), updated_at: String::new(),
         });
         (manager, root)
+    }
+
+    #[tokio::test]
+    async fn properties_gate_blocks_direct_and_vanilla_spawns_before_creating_a_run() {
+        let (manager, root) = instance("printf spawned > spawned; exec sleep 60").await;
+        for content in ["level-name=DO_NOT_LEAK", "level\\u002dname=DO_NOT_LEAK", "level-name=world ", "server-port=DO_NOT_LEAK", "online-mode=trueevil", "view-distance=0", "difficulty=DO_NOT_LEAK"] {
+            std::fs::write(root.path().join("server.properties"), content).unwrap();
+            for vanilla in [false, true] {
+                let result = if vanilla { manager.start_vanilla("test").await } else { manager.start_instance("test").await };
+                let error = result.unwrap_err().to_string();
+                assert!(!error.contains("DO_NOT_LEAK"));
+                assert_eq!(manager.get_instance("test").await.unwrap().state, InstanceState::Stopped);
+                assert!(manager.processes.read().await.is_empty());
+                assert!(manager.current_run_logs.read().await.is_empty());
+                assert!(!root.path().join("spawned").exists());
+            }
+        }
+        let report = manager.run_preflight("test").await.unwrap();
+        assert!(report.checks.iter().any(|check| check.name == "properties_validation" && check.status == crate::instance::PreflightStatus::Failed));
+        // Missing configuration defaults to world; these are isolated shell fixtures, not game launches.
+        std::fs::remove_file(root.path().join("server.properties")).unwrap();
+        manager.start_vanilla("test").await.unwrap();
+        manager.stop_instance("test").await.unwrap();
+        std::fs::write(root.path().join("server.properties"), "level-name=world\nmod.custom=anything\n").unwrap();
+        manager.start_instance("test").await.unwrap();
+        manager.stop_instance("test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn properties_gate_rejects_links_special_files_and_oversize_without_spawning() {
+        let (manager, root) = instance("exec sleep 60").await;
+        let props = root.path().join("server.properties");
+        let target = root.path().join("target");
+        std::fs::write(&target, "level-name=world").unwrap();
+        std::os::unix::fs::symlink(&target, &props).unwrap();
+        assert!(manager.start_instance("test").await.is_err());
+        std::fs::remove_file(&props).unwrap();
+        std::fs::hard_link(&target, &props).unwrap();
+        assert!(manager.start_instance("test").await.is_err());
+        std::fs::remove_file(&props).unwrap();
+        std::fs::create_dir(&props).unwrap();
+        assert!(manager.start_instance("test").await.is_err());
+        std::fs::remove_dir(&props).unwrap();
+        std::fs::File::create(&props).unwrap().set_len(crate::properties_validation::MAX_BYTES as u64 + 1).unwrap();
+        assert!(manager.start_instance("test").await.is_err());
+        assert!(manager.processes.read().await.is_empty());
     }
 
     #[tokio::test]

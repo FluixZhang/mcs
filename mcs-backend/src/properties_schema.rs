@@ -606,7 +606,7 @@ pub static SCHEMA: &[PropertySpec] = &[
     PropertySpec {
         key: "level-name",
         label: "世界名称",
-        description: "世界存档目录的名称（相对于服务器根目录）。修改后会指向另一个世界目录。",
+        description: "世界名称固定为 world，不允许修改。缺省时也使用 world；其他值会阻止启动，原始配置仅允许恢复为 world。",
         group: PropertyGroup::World,
         ty: PropertyType::String,
         default: "world",

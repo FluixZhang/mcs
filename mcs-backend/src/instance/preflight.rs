@@ -57,6 +57,13 @@ impl PreflightChecker {
     ) -> PreflightReport {
         let mut checks = Vec::new();
 
+        let configuration = validate_properties(instance).await;
+        checks.push(PreflightCheckItem {
+            name: "properties_validation".into(), title: "服务配置校验".into(),
+            status: if configuration.is_ok() { PreflightStatus::Pass } else { PreflightStatus::Failed },
+            message: configuration.err().unwrap_or_else(|| "世界名称固定为 world，已知配置字段类型和范围校验通过".into()),
+            detail: None,
+        });
         // 1. 端口可用性与冲突检测 (server-port 与 rcon.port)
         checks.push(check_port_availability(&instance.instance_dir, other_running_instances).await);
 
@@ -139,25 +146,29 @@ async fn check_port_availability(
     }
 }
 
+/// Also enforced by the actual spawn path; a preflight report alone is not authorization to launch.
+pub(crate) async fn validate_properties(instance: &InstanceMetadata) -> Result<(), String> {
+    match read_config(&instance.instance_dir, "server.properties").await {
+        Ok(content) => crate::properties_validation::validate(&content, &instance.mc_version),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法安全读取 server.properties：{error}")),
+    }
+}
+
 const CONFIG_LIMIT: u64 = 64 * 1024;
 
 async fn read_config(instance_dir: &Path, name: &'static str) -> std::io::Result<String> {
     let directory = instance_dir.to_owned();
     let work = tokio::task::spawn_blocking(move || {
-        use std::io::Read;
+        let limit = if name == "server.properties" { crate::properties_validation::MAX_BYTES as u64 } else { CONFIG_LIMIT };
         use super::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
         let dir = open_directory_nofollow(&directory)?;
-        let file = open_relative(&dir, std::ffi::OsStr::new(name), libc::O_RDONLY)?;
+        let mut file = open_relative(&dir, std::ffi::OsStr::new(name), libc::O_RDONLY)?;
         require_single_link_regular(&file)?;
-        if file.metadata()?.len() > CONFIG_LIMIT {
-            return Err(std::io::Error::other("Configuration exceeds size limit"));
-        }
-        let mut bytes = Vec::new();
-        // The bounded read also handles a file growing after fstat.
-        file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > CONFIG_LIMIT {
-            return Err(std::io::Error::other("Configuration exceeds size limit"));
-        }
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.dev() != dir.metadata()?.dev() { return Err(std::io::Error::other("配置文件跨越文件系统边界")); }
+        let (bytes, _) = crate::instance_files::read_stable_limit(&mut file, limit, "配置文件超过大小限制")
+            .map_err(|error| std::io::Error::other(error.1))?;
         String::from_utf8(bytes).map_err(|_| std::io::Error::other("Configuration is not UTF-8"))
     });
     tokio::time::timeout(std::time::Duration::from_secs(1), work).await
@@ -180,17 +191,8 @@ async fn parse_server_port_from_properties(instance_dir: &Path) -> std::io::Resu
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut port = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(['#', '!']) { continue; }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == "server-port" {
-                port = Some(v.trim().parse::<u16>().map_err(std::io::Error::other)?);
-            }
-        }
-    }
-    Ok(port)
+    let parsed = crate::properties_validation::parse(&content).map_err(std::io::Error::other)?;
+    parsed.get("server-port").map(|value| value.parse::<u16>().map_err(|_| std::io::Error::other("server-port 必须是有效端口整数"))).transpose()
 }
 
 /// 检查 EULA 状态
@@ -590,7 +592,8 @@ mod tests {
             }).await.expect("FIFO must not block open/read");
             std::fs::remove_file(&path).unwrap();
             let file = std::fs::File::create(&path).unwrap();
-            file.set_len(CONFIG_LIMIT + 1).unwrap();
+            let limit = if name == "server.properties" { crate::properties_validation::MAX_BYTES as u64 } else { CONFIG_LIMIT };
+            file.set_len(limit + 1).unwrap();
             assert!(read_config(game.path(), name).await.is_err());
             if name == "eula.txt" {
                 assert_eq!(check_eula_status(game.path()).await.status, PreflightStatus::Failed);

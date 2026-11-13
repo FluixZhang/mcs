@@ -13,7 +13,6 @@ use std::{
 mod image;
 pub const TEXT_LIMIT: u64 = 1024 * 1024;
 pub const UPLOAD_LIMIT: u64 = 64 * 1024 * 1024;
-pub const DOWNLOAD_LIMIT: u64 = 1024 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Error(pub u16, pub &'static str);
 pub type Result<T> = std::result::Result<T, Error>;
@@ -42,53 +41,21 @@ pub fn valid(path: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn protected(path: &str) -> bool {
-    path.split('/').any(|s| {
-        let s = s.to_ascii_lowercase();
-        s.starts_with('.')
-            || s.contains("credential")
-            || s.contains("secret")
-            || s.contains("token")
-            || s.contains("password")
-            || s.contains("bridge")
-            || s == "server.properties"
-            || s.ends_with(".pem")
-            || s.ends_with(".key")
-            || s == "id_rsa"
-            || s == "id_ed25519"
-    })
+/// Business read-only policy, scoped to exact instance-root entries and descendants.
+/// Reading/downloading is independent; filesystem and lifecycle guards still apply.
+pub const READ_ONLY_PATHS: &[(&str, &str)] = &[
+    (".mcs", "平台内部元数据、安装记录和操作审计由系统维护；直接修改会破坏任务状态及文件一致性，请使用对应管理功能。"),
+    ("libraries", "运行依赖由服务端安装器管理；修改或删除可能导致类加载失败，请通过安装或修复流程维护。"),
+    ("mods", "模组文件由模组管理维护，需要依赖检查、Bridge保护及操作审计；请在模组管理页面启用、停用或删除。"),
+    ("world", "世界存档包含区块、玩家和实体数据；直接修改可能损坏存档，请通过世界管理进行备份、恢复或重置。"),
+    ("server.properties", "服务配置需要专用校验；请到服务配置页面修改。世界名称 level-name 固定为 world，启动前会校验配置。"),
+];
+pub fn readonly_reason(path: &str) -> Option<&'static str> {
+    let top = path.split('/').next().unwrap_or("");
+    READ_ONLY_PATHS.iter().find_map(|(name, reason)| (*name == top).then_some(*reason))
 }
-pub fn writable(path: &str) -> bool {
-    let mut c = path.split('/');
-    let top = c.next().unwrap_or("");
-    matches!(top, "config" | "defaultconfigs" | "data")
-        && !protected(path)
-        && path.split('/').all(|s| {
-            let s = s.to_ascii_lowercase();
-            !s.contains(".jar")
-                && !matches!(
-                    s.as_str(),
-                    "mods"
-                        | "libraries"
-                        | "scripts"
-                        | "kubejs"
-                        | "runtime"
-                        | "jvm"
-                        | "bin"
-                        | "user_jvm_args.txt"
-                        | "unix_args.txt"
-                        | "win_args.txt"
-                        | "jvm_args.txt"
-                        | "classpath.txt"
-                )
-                && ![
-                    ".sh", ".bat", ".cmd", ".ps1", ".exe", ".dll", ".so", ".class", ".js", ".py",
-                    ".lua",
-                ]
-                .iter()
-                .any(|x| s.ends_with(x))
-        })
-}
+pub fn protected(path: &str) -> bool { readonly_reason(path).is_some() }
+pub fn writable(path: &str) -> bool { !path.is_empty() && !protected(path) }
 fn cs(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| Error(400, "路径不合法"))
 }
@@ -113,7 +80,6 @@ pub struct Root {
     ino: u64,
     generation: u64,
     scope: String,
-    world: Option<String>,
 }
 impl Root {
     pub fn new(fd: File) -> Result<Self> {
@@ -122,9 +88,7 @@ impl Root {
             return Err(Error(403, "目录不可访问"));
         }
         let generation = pin_generation(&fd)?;
-        let mut root = Self { fd, dev: m.dev(), ino: m.ino(), generation, scope: String::new(), world: None };
-        root.world = root.detect_world();
-        Ok(root)
+        Ok(Self { fd, dev: m.dev(), ino: m.ino(), generation, scope: String::new() })
     }
     pub fn scoped(mut self, id: &str, created_at: &str) -> Self {
         self.scope = format!("{id}:{created_at}");
@@ -132,19 +96,10 @@ impl Root {
     }
     pub fn open(&self, path: &str) -> Result<File> {
         valid(path)?;
-        if protected(path) {
-            return Err(Error(403, "受保护路径"));
-        }
         self.open_internal(path)
     }
-    /// Explicit read-only views; generic downloads, content searches and all
-    /// mutations still use the protected `open`/write policy.
     pub(crate) fn open_view(&self, path: &str) -> Result<File> {
-        valid(path)?;
-        if path != "server.properties" && path != ".mcs" && !path.starts_with(".mcs/") && path != ".mixin.out" && !path.starts_with(".mixin.out/") {
-            return self.open(path);
-        }
-        let file = self.open_internal(path)?;
+        let file = self.open(path)?;
         if path == "server.properties" && !file.metadata()?.is_file() {
             return Err(Error(403, "配置路径不是普通文件"));
         }
@@ -318,9 +273,9 @@ impl Root {
                 let dir = m.is_dir();
                 let write = stopped
                     && self.write_allowed(path)
-                    && (m.mode() & 0o7000 == 0 && (dir || m.mode() & 0o111 == 0));
+                    && m.mode() & 0o7000 == 0;
                 let rev = self.revision(path, &mut f, false).ok();
-                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"preview_image":path!="server.properties"&&!dir&&m.len()<=image::IMAGE_LIMIT,"download":!protected(path)&&!dir&&m.len()<=DOWNLOAD_LIMIT,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":if path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if write{""}else{"只读路径或实例未停止"}})
+                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"readonly_reason":readonly_reason(path),"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"preview_image":path!="server.properties"&&!dir&&m.len()<=image::IMAGE_LIMIT,"download":!dir,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":readonly_reason(path).unwrap_or(if write{""}else{"实例未停止或文件权限不允许修改"})})
             }
             Err(_) => locked(path, name),
         }
@@ -345,62 +300,14 @@ impl Root {
         let mut own = self.entry(path, stopped);
         if path.is_empty() {
             own["capabilities"]["create"] = json!(stopped);
-            own["reason"] = json!("根目录仅允许新建config/defaultconfigs/data目录");
+            own["reason"] = json!(if stopped { "" } else { "实例未停止，仅可查看" });
         }
         Ok(
             json!({"path":path,"revision":rev,"entries":entries,"incomplete":partial,"capabilities":own["capabilities"],"reason":own["reason"]}),
         )
     }
     pub fn write_allowed(&self, path: &str) -> bool {
-        writable(path) && self.world.as_ref().is_some_and(|world| path != world && !path.starts_with(&format!("{world}/")))
-    }
-    fn detect_world(&self) -> Option<String> {
-        let mut file = match self.open_internal("server.properties") {
-            Ok(file) => file, Err(Error(404, _)) => return Some("world".into()), Err(_) => return None,
-        };
-        let (bytes, _) = read_stable(&mut file).ok()?;
-        let content = std::str::from_utf8(&bytes).ok()?;
-        // Java Properties also permits bare CR line endings. Until that grammar
-        // is supported here, reject them instead of guessing a different world.
-        if content.replace("\r\n", "").contains('\r') {
-            return None;
-        }
-        let java_whitespace = |c: char| matches!(c, ' ' | '\t' | '\u{000c}');
-        let mut world = "world".to_string();
-        for physical_line in content.split('\n') {
-            let line = physical_line.strip_suffix('\r').unwrap_or(physical_line);
-            let line = line.trim_start_matches(java_whitespace);
-            if line.is_empty() || line.starts_with(['#', '!']) {
-                continue;
-            }
-            // Escaped keys and continued logical lines are unsupported and
-            // deliberately fail closed. Non-Java Unicode whitespace is data.
-            if line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 != 0 {
-                return None;
-            }
-            let split = line.find(|c: char| c == '=' || c == ':' || java_whitespace(c))
-                .unwrap_or(line.len());
-            let key = &line[..split];
-            if key.contains('\\') {
-                return None;
-            }
-            if key == "level-name" {
-                let remainder = line[split..].trim_start_matches(java_whitespace);
-                // Consume at most ONE separator: subsequent '=' / ':' bytes
-                // belong to the directory name, not to the property grammar.
-                let remainder = remainder.strip_prefix('=')
-                    .or_else(|| remainder.strip_prefix(':'))
-                    .unwrap_or(remainder);
-                let value = remainder.trim_start_matches(java_whitespace);
-                // Trailing whitespace is part of Java's value and must remain
-                // part of the protected prefix (e.g. "data/save ").
-                if value.is_empty() || value.contains('\\') || valid(value).is_err() {
-                    return None;
-                }
-                world = value.to_owned();
-            }
-        }
-        Some(world)
+        writable(path)
     }
     fn ensure_write(&self, path: &str) -> Result<()> {
         valid(path)?;
@@ -426,9 +333,6 @@ impl Root {
         mut source: Option<&mut File>,
     ) -> Result<String> {
         self.ensure_write(path)?;
-        if !path.contains('/') && !directory {
-            return Err(Error(403, "根目录只允许新建数据目录"));
-        }
         let (parent, pp, name) = self.parent(path)?;
         self.check(&pp, expected, false)?;
         let n = cs(&name)?;
@@ -491,9 +395,6 @@ impl Root {
         }
         let f = self.check(path, expected, false)?;
         check_permissions(&f)?;
-        if !to.contains('/') && !f.metadata()?.is_dir() {
-            return Err(Error(403, "根目录仅允许数据目录"));
-        }
         self.empty_dir(path, &f)?;
         let (p, _, n) = self.parent(path)?;
         let (d, dp, dn) = self.parent(to)?;
@@ -521,8 +422,8 @@ impl Root {
         self.ensure_write(path)?;
         validate_text(content)?;
         let old = self.check(path, expected, true)?;
-        if old.metadata()?.mode() & 0o7111 != 0 {
-            return Err(Error(403, "可执行或特殊权限文件只读"));
+        if old.metadata()?.mode() & 0o7000 != 0 {
+            return Err(Error(403, "特殊权限文件只读"));
         }
         let (before, actual_revision) = self.text(path)?;
         if actual_revision != expected {
@@ -542,7 +443,7 @@ impl Root {
         let temp = format!(".mcs-edit-{}", crate::mod_operations::operation_id("f"));
         let mut guard = Temp::new(&p, &temp)?;
         guard.file.write_all(content.as_bytes())?;
-        if unsafe { libc::fchmod(guard.file.as_raw_fd(), old.metadata()?.mode() & 0o666) } != 0 {
+        if unsafe { libc::fchmod(guard.file.as_raw_fd(), old.metadata()?.mode() & 0o777) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         guard.file.sync_all()?;
@@ -658,7 +559,7 @@ impl Root {
         }
         let root = Self {
             fd, dev: metadata.dev(), ino: metadata.ino(), generation: 0,
-            scope: String::new(), world: None,
+            scope: String::new(),
         };
         root.backup_bytes()
     }
@@ -760,7 +661,7 @@ impl Drop for Temp {
 fn read_stable(f: &mut File) -> Result<(Vec<u8>, std::fs::Metadata)> {
     read_stable_limit(f, TEXT_LIMIT, "文本超过1MiB")
 }
-fn read_stable_limit(f: &mut File, limit: u64, too_large: &'static str) -> Result<(Vec<u8>, std::fs::Metadata)> {
+pub(crate) fn read_stable_limit(f: &mut File, limit: u64, too_large: &'static str) -> Result<(Vec<u8>, std::fs::Metadata)> {
     let before = f.metadata()?;
     if !before.is_file() {
         return Err(Error(415, "不是普通文本文件"));
@@ -802,8 +703,8 @@ fn revision_key() -> &'static [u8; 32] {
 }
 fn check_permissions(f: &File) -> Result<()> {
     let m = f.metadata()?;
-    if m.mode() & 0o7000 != 0 || (m.is_file() && m.mode() & 0o111 != 0) {
-        return Err(Error(403, "可执行或特殊权限文件只读"));
+    if m.mode() & 0o7000 != 0 {
+        return Err(Error(403, "特殊权限文件只读"));
     }
     Ok(())
 }

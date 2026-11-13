@@ -1,5 +1,5 @@
 export type Capabilities = { browse?: boolean; read?: boolean; preview_image?: boolean; download?: boolean; editable?: boolean; create?: boolean; delete?: boolean; move?: boolean };
-export type FileEntry = { path: string; name: string; kind: string; size?: number; mtime?: number; revision: string; capabilities: Capabilities; reason?: string };
+export type FileEntry = { path: string; name: string; kind: string; size?: number; mtime?: number; revision: string; capabilities: Capabilities; reason?: string; readonly_reason?: string | null };
 export type Directory = { path: string; revision: string; entries: FileEntry[]; incomplete: boolean; capabilities: Capabilities; reason?: string };
 export type TextDocument = { path: string; content: string; revision: string; encoding: string; bom: boolean; newline: string; editable: boolean; reason?: string; truncated: boolean };
 export type SearchResults = { hits: { path: string; line?: number; snippet?: string }[]; scanned: number; partial: boolean; stop_reason?: string };

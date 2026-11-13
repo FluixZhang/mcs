@@ -31,5 +31,6 @@ pub mod api_properties;
 pub mod api_mods;
 pub mod api_scan_logs;
 pub mod properties_schema;
+pub(crate) mod properties_validation;
 pub(crate) mod instance_files;
 pub mod api_instance_files;

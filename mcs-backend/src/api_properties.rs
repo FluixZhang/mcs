@@ -241,6 +241,7 @@ struct PropertyEntry {
     /// entries whose plaintext is withheld; `false` for the rest.
     has_value: bool,
     supported: bool,
+    read_only: bool,
     unsupported_reason: Option<String>,
     requires_restart: bool,
     /// Present only for `int` entries; `null` otherwise.
@@ -319,6 +320,13 @@ async fn put_properties(
     let snapshot = read_properties(&instance.metadata.instance_dir, MAX_PROPERTIES_BYTES as u64).await?;
     let parsed = ParsedFile::parse(&snapshot.content);
     let updated = apply_updates(&parsed, &normalized);
+    crate::properties_validation::world_is_default(&updated).map_err(ApiError::invalid)?;
+    let effective = crate::properties_validation::parse(&updated).map_err(ApiError::invalid)?;
+    for (key, value) in &normalized {
+        if effective.get(key) != Some(value) {
+            return Err(ApiError::invalid(format!("配置项 {key} 包含无法安全重写的转义键或续行，请使用原始文本编辑")));
+        }
+    }
     write_properties(&instance.metadata.instance_dir, &updated).await?;
     Ok(Json(build_view(&instance).await?))
 }
@@ -552,6 +560,7 @@ fn build_entry(
         sensitive: spec.sensitive,
         has_value,
         supported,
+        read_only: spec.key == "level-name",
         unsupported_reason,
         requires_restart: spec.requires_restart,
         bounds,
@@ -767,6 +776,8 @@ impl ParsedFile {
                 prefix,
             });
         }
+        // Display effective Java values even for escaped keys, alternate separators and continuations.
+        if let Ok(effective) = crate::properties_validation::parse(content) { values = effective.into_iter().collect(); }
         Self { lines, values }
     }
 }
@@ -818,6 +829,10 @@ fn validate_updates(
     let mut errors = Vec::new();
     let mut normalized = Vec::new();
     for (key, raw_value) in updates {
+        if key == "level-name" {
+            errors.push(InvalidEntry { key: key.clone(), reason: "level-name 固定为 world，不允许通过配置控件修改".into() });
+            continue;
+        }
         let Some(spec) = find_spec(key) else {
             errors.push(InvalidEntry {
                 key: key.clone(),
@@ -937,12 +952,12 @@ fn validate_raw_content(content: &str) -> Result<(), ApiError> {
     if content.contains('\0') {
         return Err(ApiError::invalid("内容不能包含 NUL（\\0）字节"));
     }
-    if let Some((line_no, line)) = first_invalid_line(content) {
+    if let Some((line_no, _line)) = first_invalid_line(content) {
         return Err(ApiError::invalid(format!(
-            "第 {line_no} 行不是合法的 key=value 形式：{}",
-            truncate(line, 80)
+            "第 {line_no} 行不是合法的 key=value 形式"
         )));
     }
+    crate::properties_validation::world_is_default(content).map_err(ApiError::invalid)?;
     Ok(())
 }
 
@@ -960,13 +975,6 @@ fn first_invalid_line(content: &str) -> Option<(usize, &str)> {
     None
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
-}
 
 fn line_count(content: &str) -> usize {
     content.lines().count()
@@ -1246,7 +1254,7 @@ mod tests {
             State(state(fixture.app.clone())),
             Path("srv".into()),
             Ok(Json(UpdateRequest {
-                updates: updates(&[("level-type", "bclib:normal"), ("level-name", "a\\b")]),
+                updates: updates(&[("level-type", "bclib:normal"), ("motd", "a\\b")]),
             })),
         )
         .await
@@ -1254,7 +1262,7 @@ mod tests {
         let file = read_file(&fixture.dir);
         // `:` is escaped; a literal backslash is doubled.
         assert!(file.contains("level-type=bclib\\:normal"), "{file}");
-        assert!(file.contains("level-name=a\\\\b"), "{file}");
+        assert!(file.contains("motd=a\\\\b"), "{file}");
     }
 
     /// A logical leading space is written as `\ ` (the String validator trims,
@@ -1936,6 +1944,43 @@ mod tests {
         assert!(!saved.validated);
         assert_eq!(saved.content, "# raw edit\nmax-players=99\n");
         assert_eq!(read_file(&fixture.dir), "# raw edit\nmax-players=99\n");
+    }
+
+    #[tokio::test]
+    async fn world_name_is_locked_in_widgets_and_raw_writes_cannot_bypass_it() {
+        let fixture = fixture("srv", "1.20.4", Some("level-name=world\nmotd=before\n")).await;
+        let Json(view) = get_properties(State(state(fixture.app.clone())), Path("srv".into())).await.unwrap();
+        let entry = view.entries.iter().find(|entry| entry.key == "level-name").unwrap();
+        assert!(entry.read_only);
+        for value in ["world", "other"] {
+            assert!(put_properties(State(state(fixture.app.clone())), Path("srv".into()), Ok(Json(UpdateRequest {
+                updates: updates(&[("level-name", value)]),
+            }))).await.is_err());
+        }
+        for content in ["level-name=DO_NOT_LEAK\n", "level-name=world \n", "level\\u002dname=DO_NOT_LEAK\n", "level-name=world\nlevel\\u002dname=DO_NOT_LEAK\n", "level-name=\n"] {
+            let error = put_raw(State(state(fixture.app.clone())), Path("srv".into()), Ok(Json(RawUpdateRequest { content: content.into() }))).await.unwrap_err();
+            assert!(!format!("{error:?}").contains("DO_NOT_LEAK"));
+            assert_eq!(read_file(&fixture.dir), "level-name=world\nmotd=before\n");
+        }
+        // Explicitly restoring world (including a legacy non-default file) is possible in the raw editor.
+        std::fs::write(fixture.dir.join(PROPERTIES_FILE), "level-name=old-world\n").unwrap();
+        let content = "level-name=world\nmod.custom=anything\nserver-port=invalid\n";
+        let _ = put_raw(State(state(fixture.app.clone())), Path("srv".into()), Ok(Json(RawUpdateRequest { content: content.into() }))).await.unwrap();
+        assert_eq!(read_file(&fixture.dir), content);
+        assert!(crate::properties_validation::validate(content, "1.20.4").is_err());
+    }
+
+    #[tokio::test]
+    async fn effective_escaped_values_are_displayed_and_unsafe_widget_rewrites_are_rejected() {
+        let original = "max-players=20\nmax\\u002dplayers=30\nlevel\\u002dname=world\n";
+        let fixture = fixture("srv", "1.20.4", Some(original)).await;
+        let Json(view) = get_properties(State(state(fixture.app.clone())), Path("srv".into())).await.unwrap();
+        assert_eq!(view.entries.iter().find(|entry| entry.key == "max-players").unwrap().value.as_deref(), Some("30"));
+        assert_eq!(view.entries.iter().find(|entry| entry.key == "level-name").unwrap().value.as_deref(), Some("world"));
+        assert!(put_properties(State(state(fixture.app.clone())), Path("srv".into()), Ok(Json(UpdateRequest {
+            updates: updates(&[("max-players", "40")]),
+        }))).await.is_err());
+        assert_eq!(read_file(&fixture.dir), original);
     }
 
     #[test]

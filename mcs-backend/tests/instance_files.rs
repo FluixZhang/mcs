@@ -166,6 +166,14 @@ impl Fixture {
         )
         .await
     }
+    async fn download(&self, path: &str) -> Vec<u8> {
+        let response = self.send(self.request("GET", &format!("{BASE}/download?path={path}"), Value::Null)).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert!(response.headers()["content-disposition"].to_str().unwrap().starts_with("attachment;"));
+        to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap().to_vec()
+    }
     async fn list(&self, path: &str) -> Value {
         self.json("GET", &format!("?path={path}"), Value::Null, 200)
             .await
@@ -230,7 +238,7 @@ async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
         .find(|entry| entry["path"] == "server.properties").unwrap();
     assert_eq!(entry["kind"], "file");
     assert_eq!(entry["capabilities"]["read"], true);
-    for capability in ["preview_image", "editable", "download", "create", "delete", "move", "browse"] {
+    for capability in ["preview_image", "editable", "create", "delete", "move", "browse"] {
         assert_eq!(entry["capabilities"][capability], false, "{capability}");
     }
     let view = f.json("GET", "/text?path=server.properties", Value::Null, 200).await;
@@ -239,7 +247,9 @@ async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
     assert_eq!(view["bom"], true);
     assert_eq!(view["newline"], "crlf");
     assert!(view["reason"].as_str().unwrap().contains("服务配置"));
-    f.json("GET", "/download?path=server.properties", Value::Null, 403).await;
+    assert_eq!(entry["capabilities"]["download"], true);
+    assert!(entry["readonly_reason"].as_str().unwrap().contains("level-name"));
+    assert_eq!(f.download("server.properties").await, original.as_bytes());
     f.json("PUT", "/text", json!({"path":"server.properties","expected_revision":view["revision"],"content":"changed"}), 403).await;
     f.json("POST", "/delete", json!({"path":"server.properties","expected_revision":entry["revision"],"confirmed":true}), 403).await;
     f.json("POST", "/create", json!({"path":"server.properties","kind":"file","expected_revision":root["revision"]}), 403).await;
@@ -254,7 +264,7 @@ async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
     let hidden = f.json("POST", "/search", json!({"path":"","query":"fixture-private-value","mode":"content","include_logs":true}), 200).await;
     assert_eq!(hidden["hits"], json!([]));
     fs::write(f.dir.join("config/server.properties"), original).unwrap();
-    f.json("GET", "/text?path=config/server.properties", Value::Null, 403).await;
+    f.json("GET", "/text?path=config/server.properties", Value::Null, 200).await;
     assert_eq!(fs::read_to_string(f.dir.join("server.properties")).unwrap(), original);
     fs::remove_file(f.dir.join("server.properties")).unwrap();
     symlink("config/server.properties", f.dir.join("server.properties")).unwrap();
@@ -276,7 +286,7 @@ async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
     assert!(root["entries"].as_array().unwrap().iter().any(|entry| entry["path"] == ".mcs" && entry["capabilities"]["browse"] == true));
     let directory = f.list(".mcs/nested").await;
     let entry = &directory["entries"][0];
-    for cap in ["editable", "download", "create", "delete", "move"] {
+    for cap in ["editable", "create", "delete", "move"] {
         assert_eq!(entry["capabilities"][cap], false);
         assert_eq!(directory["capabilities"][cap], false);
     }
@@ -293,7 +303,9 @@ async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
         req.headers_mut().insert("cookie", "auth_session=reader".parse().unwrap()); f.check(req, 403, false).await;
     }
     f.json("GET", "/text?path=.mcs/binary.zip", Value::Null, 415).await;
-    f.json("GET", &format!("/download?path={path}"), Value::Null, 403).await;
+    assert_eq!(entry["capabilities"]["download"], true);
+    assert_eq!(f.download(path).await, original.as_bytes());
+    assert_eq!(f.download(".mcs/binary.zip").await, [0xff, 0, 0xfe]);
     f.json("PUT", "/text", json!({"path":path,"expected_revision":view["revision"],"content":"changed"}), 403).await;
     f.json("POST", "/delete", json!({"path":path,"expected_revision":entry["revision"],"confirmed":true}), 403).await;
     f.json("POST", "/create", json!({"path":".mcs/nested/new","kind":"file","expected_revision":directory["revision"]}), 403).await;
@@ -326,7 +338,7 @@ async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
 }
 
 #[tokio::test]
-async fn raster_previews_and_mixin_directory_are_authenticated_readonly() {
+async fn raster_previews_and_writable_mixin_directory_keep_authentication() {
     let f = Fixture::new().await;
     f.create("config", "directory").await;
     fs::create_dir_all(f.dir.join(".mixin.out/class")).unwrap();
@@ -338,7 +350,8 @@ async fn raster_previews_and_mixin_directory_are_authenticated_readonly() {
     let entry = root["entries"].as_array().unwrap().iter().find(|entry| entry["path"] == ".mixin.out").unwrap();
     assert_eq!(entry["kind"], "directory"); assert_eq!(entry["capabilities"]["browse"], true);
     let directory = f.list(".mixin.out/class").await;
-    for cap in ["create", "editable", "delete", "move", "download"] { assert_eq!(directory["capabilities"][cap], false); }
+    for cap in ["create", "delete", "move"] { assert_eq!(directory["capabilities"][cap], true); }
+    for cap in ["editable", "download"] { assert_eq!(directory["capabilities"][cap], false); }
     for path in [".mixin.out/class/preview.gif", ".mcs/pack-icon"] {
         let uri = format!("{BASE}/image?path={path}");
         let response = f.send(f.request("GET", &uri, Value::Null)).await;
@@ -352,17 +365,19 @@ async fn raster_previews_and_mixin_directory_are_authenticated_readonly() {
         assert_eq!(&to_bytes(response.into_body(), 1024).await.unwrap()[..], gif);
         let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().remove("cookie"); f.check(req, 401, false).await;
         let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().insert("cookie", "auth_session=reader".parse().unwrap()); f.check(req, 403, false).await;
-        f.json("GET", &format!("/download?path={path}"), Value::Null, 403).await;
+        assert_eq!(f.download(path).await, gif);
     }
-    f.json("POST", "/create", json!({"path":".mixin.out/class/new.txt","kind":"file","expected_revision":directory["revision"]}), 403).await;
-    let revision = f.entry_revision(".mixin.out/class/preview.gif").await;
-    f.json("POST", "/delete", json!({"path":".mixin.out/class/preview.gif","expected_revision":revision,"confirmed":true}), 403).await;
-    f.upload(".mixin.out/class/upload", b"bad", false, 403).await;
+    f.json("POST", "/create", json!({"path":".mixin.out/class/new.txt","kind":"file","expected_revision":directory["revision"]}), 200).await;
+    let revision = f.entry_revision(".mixin.out/class/new.txt").await;
+    f.json("POST", "/delete", json!({"path":".mixin.out/class/new.txt","expected_revision":revision,"confirmed":true}), 200).await;
+    f.upload(".mixin.out/class/upload", b"fixture", false, 200).await;
     fs::write(f.dir.join("config/fake.png"), "<html><script>bad</script></html>").unwrap();
     fs::write(f.dir.join("config/picture.svg"), "<svg onload='bad'/>").unwrap();
     for path in ["config/fake.png", "config/picture.svg"] { f.json("GET", &format!("/image?path={path}"), Value::Null, 415).await; }
     fs::write(f.dir.join("config/credentials.png"), gif).unwrap();
-    f.json("GET", "/image?path=config/credentials.png", Value::Null, 403).await;
+    let response = f.send(f.request("GET", &format!("{BASE}/image?path=config/credentials.png"), Value::Null)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap().as_ref(), gif);
     f.json("GET", "/image?path=server.properties", Value::Null, 403).await;
     fs::write(f.dir.join("config/big.gif"), gif).unwrap();
     fs::OpenOptions::new().write(true).open(f.dir.join("config/big.gif")).unwrap().set_len(1024 * 1024 + 1).unwrap();
@@ -561,15 +576,7 @@ async fn authentication_csrf_and_unsafe_paths_fail_closed() {
         428,
     )
     .await;
-    for path in [
-        "config/server.properties",
-        ".env",
-        ".private/key",
-        "config/credentials.txt",
-        "config/Bridge.txt",
-    ] {
-        f.json("GET", &format!("/text?path={path}"), Value::Null, 403)
-            .await;
+    for path in [".mcs/new", "libraries/new", "mods/new.jar", "world/new", "server.properties"] {
         f.json(
             "POST",
             "/create",
@@ -634,20 +641,55 @@ async fn authentication_csrf_and_unsafe_paths_fail_closed() {
         assert_eq!(entry["capabilities"]["editable"], false);
         assert_eq!(entry["capabilities"]["download"], false);
     }
-    for path in ["config/run.sh", "config/payload.jar", "mods/new.jar"] {
-        f.json(
-            "POST",
-            "/create",
-            json!({"path":path,"kind":"file","expected_revision":"denied"}),
-            403,
-        )
-        .await;
+    f.create(".private", "directory").await;
+    for path in ["config/run.sh", "config/payload.jar", "config/server.properties", "config/credentials.txt", "config/Bridge.txt", ".env", ".private/key", "user_jvm_args.txt", "start.sh"] {
+        f.create(path, "file").await;
+        let view = f.json("GET", &format!("/text?path={path}"), Value::Null, 200).await;
+        assert_eq!(view["editable"], true, "{path}");
+        f.json("PUT", "/text", json!({"path":path,"expected_revision":view["revision"],"content":"ordinary fixture"}), 200).await;
+        assert_eq!(f.download(path).await, b"ordinary fixture");
     }
+    f.upload("root-upload.bin", b"root fixture", false, 200).await;
+    assert_eq!(f.download("root-upload.bin").await, b"root fixture");
     f.upload("config/multiple.txt", b"first", true, 400).await;
     assert!(!f.dir.join("config/multiple.txt").exists());
     f.app.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn first_root_upload_preserves_revision_guards() {
+    let f = Fixture::new().await;
+    let before = f.list("").await["revision"].clone();
+    f.upload("first-root.bin", b"first upload", false, 200).await;
+    assert_eq!(f.download("first-root.bin").await, b"first upload");
+    f.json("POST", "/create", json!({"path":"stale.txt","kind":"file","expected_revision":before}), 409).await;
+    assert!(!f.dir.join("stale.txt").exists());
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn readonly_files_and_large_ordinary_files_remain_downloadable() {
+    let f = Fixture::new().await;
+    for name in ["libraries", "mods", "world"] {
+        fs::create_dir_all(f.dir.join(name)).unwrap();
+        let path = format!("{name}/fixture.bin");
+        fs::write(f.dir.join(&path), b"\0fixture\xff").unwrap();
+        let listing = f.list(name).await;
+        let entry = &listing["entries"][0];
+        assert!(entry["readonly_reason"].as_str().unwrap().len() > 20);
+        assert_eq!(entry["capabilities"]["download"], true);
+        assert_eq!(entry["capabilities"]["delete"], false);
+        assert_eq!(f.download(&path).await, b"\0fixture\xff");
+    }
+    let size = 1024_u64 * 1024 * 1024 + 1;
+    fs::File::create(f.dir.join("large.zip")).unwrap().set_len(size).unwrap();
+    let response = f.send(f.request("GET", &format!("{BASE}/download?path=large.zip"), Value::Null)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-length"].to_str().unwrap(), size.to_string());
+    // Do not materialize the sparse payload; dropping the response releases its FD/read permit.
+    drop(response);
+    f.app.shutdown().await.unwrap();
+}
 #[tokio::test]
 async fn running_and_recovery_instances_refuse_writes() {
     let f = Fixture::new().await;

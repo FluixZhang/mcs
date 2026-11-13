@@ -145,7 +145,7 @@ async fn text(
 ) -> Result<Response, Error> {
     let permit = READ.try_acquire().map_err(|_| Error(429, "读取繁忙"))?;
     let (r, s) = context(&app, &id).await?;
-    let v=tokio::task::spawn_blocking(move||{let _permit=permit;let (content,rev)=r.text(&q.path)?;let mut editable=r.entry(&q.path,s)["capabilities"]["editable"].as_bool().unwrap_or(false);if fs::newline(&content)=="mixed"{editable=false}Ok::<_,Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),"content":content,"revision":rev,"encoding":"utf-8","editable":editable,"reason":if q.path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if editable{""}else{"只读路径、混合换行或实例未停止"},"truncated":false}))}).await.map_err(|_|Error(503,"读取失败"))??;
+    let v=tokio::task::spawn_blocking(move||{let _permit=permit;let (content,rev)=r.text(&q.path)?;let mut editable=r.entry(&q.path,s)["capabilities"]["editable"].as_bool().unwrap_or(false);if fs::newline(&content)=="mixed"{editable=false}Ok::<_,Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),"content":content,"revision":rev,"encoding":"utf-8","editable":editable,"reason":fs::readonly_reason(&q.path).unwrap_or(if editable{""}else{"混合换行、特殊权限或实例未停止，仅可查看"}),"truncated":false}))}).await.map_err(|_|Error(503,"读取失败"))??;
     Ok(value(v))
 }
 async fn image(
@@ -176,9 +176,6 @@ async fn download(
     let m = f.metadata()?;
     if !m.is_file() {
         return Err(Error(415, "只允许下载普通文件"));
-    }
-    if m.len() > fs::DOWNLOAD_LIMIT {
-        return Err(Error(413, "下载超过1GiB"));
     }
     let size = m.len();
     let stream = futures_util::stream::try_unfold(
@@ -411,14 +408,22 @@ async fn upload(
     let path = q.path.clone();
     let expected = q.expected_revision.clone();
     let instance_id = id.clone();
-    let stage_file = a.mod_files_write(&id, &pin, |instance| async move {
+    let (stage_file, commit_revision) = a.mod_files_write(&id, &pin, |instance| async move {
         let root = Root::new(staging_pin)?.scoped(&instance_id, &instance.metadata.created_at);
-        if !path.contains('/') || !root.write_allowed(&path) {
+        if !root.write_allowed(&path) {
             return Err(Error(403, "路径只读"));
         }
         let (_, parent, _) = root.parent(&path)?;
         root.check(&parent, &expected, false)?;
-        root.staging()
+        let initializes_root = parent.is_empty() && matches!(root.open(".mcs"), Err(Error(404, _)));
+        let file = root.staging()?;
+        // The gate still owns the accepted precondition. Creating our private .mcs
+        // directory changes the root revision; checkpoint that known internal change
+        // before releasing the gate or receiving bytes, not after the transfer.
+        let expected = if initializes_root {
+            root.revision("", &mut root.open("")?, false)?
+        } else { expected };
+        Ok::<_, Error>((file, expected))
     }).await?;
     let mut staging = UploadStage {
         file: Some(tokio::fs::File::from_std(stage_file)),
@@ -467,7 +472,7 @@ async fn upload(
     let permit = staging.permit.take().expect("upload permit present");
     let c = Change {
         path: q.path,
-        expected_revision: q.expected_revision,
+        expected_revision: commit_revision,
         content: String::new(),
         kind: String::new(),
         destination: String::new(),
@@ -501,6 +506,7 @@ async fn search(
     }
     let permit = SEARCH.try_acquire().map_err(|_| Error(429, "搜索繁忙"))?;
     let (r, _) = context(&a, &id).await?;
+    if q.mode == "content" && fs::protected(&q.path) { return Err(Error(403, "此范围不参与内容搜索")); }
     if q.mode == "name" { r.open_view(&q.path)?; } else { r.open(&q.path)?; }
     let flag = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(flag.clone());
@@ -564,8 +570,8 @@ async fn search(
                     }
                     continue;
                 }
-                let allowed_log = q.include_logs && (path.starts_with("logs/") || path.starts_with("crash-reports/"));
-                if q.mode != "content" || metadata.len() > fs::TEXT_LIMIT || !(r.write_allowed(&path) || allowed_log) {
+                let is_log = path.starts_with("logs/") || path.starts_with("crash-reports/");
+                if q.mode != "content" || metadata.len() > fs::TEXT_LIMIT || fs::protected(&path) || (is_log && !q.include_logs) {
                     continue;
                 }
                 bytes += metadata.len();

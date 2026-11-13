@@ -18,17 +18,19 @@ fn root_properties_has_a_narrow_readonly_view() {
         let entry = r.entry("server.properties", stopped);
         assert_eq!(entry["kind"], "file");
         assert_eq!(entry["capabilities"]["read"], true);
-        for capability in ["preview_image", "browse", "download", "editable", "create", "delete", "move"] {
+        for capability in ["preview_image", "browse", "editable", "create", "delete", "move"] {
             assert_eq!(entry["capabilities"][capability], false, "{capability}");
         }
     }
-    assert_eq!(r.open("server.properties").unwrap_err().0, 403);
+    assert!(r.open("server.properties").is_ok());
+    assert_eq!(r.entry("server.properties", true)["capabilities"]["download"], true);
     assert_eq!(r.edit("server.properties", &revision, "changed").unwrap_err().0, 403);
     assert_eq!(r.delete("server.properties", &revision).unwrap_err().0, 403);
     assert_eq!(r.move_file("server.properties", "config/moved", &revision, "any").unwrap_err().0, 403);
     assert_eq!(r.create("server.properties", "any", false, None).unwrap_err().0, 403);
     std::fs::write(t.path().join("config/server.properties"), content).unwrap();
-    assert_eq!(r.text("config/server.properties").unwrap_err().0, 403);
+    assert_eq!(r.text("config/server.properties").unwrap().0, content);
+    assert!(r.write_allowed("config/server.properties"));
     std::fs::write(&path, "different").unwrap();
     assert_ne!(r.text("server.properties").unwrap().1, revision);
     std::fs::remove_file(&path).unwrap();
@@ -54,7 +56,7 @@ fn mcs_subtree_is_readonly_and_cannot_escape() {
         let entry = &directory["entries"][0];
         assert_eq!(entry["name"], ".hidden.txt");
         assert_eq!(entry["capabilities"]["read"], true);
-        for capability in ["editable", "download", "create", "delete", "move"] {
+        for capability in ["editable", "create", "delete", "move"] {
             assert_eq!(entry["capabilities"][capability], false);
             assert_eq!(directory["capabilities"][capability], false);
         }
@@ -64,12 +66,13 @@ fn mcs_subtree_is_readonly_and_cannot_escape() {
     assert_eq!(text, "\u{feff}fixture\r\n");
     assert_eq!(r.edit(path, &rev, "changed").unwrap_err().0, 403);
     assert_eq!(r.delete(path, &rev).unwrap_err().0, 403);
-    assert_eq!(r.open(path).unwrap_err().0, 403);
+    assert!(r.open(path).is_ok());
+    assert_eq!(r.entry(path, true)["capabilities"]["download"], true);
     for path in [".mcs/../config", ".mcs//x", ".mcs/./x", ".mcs/../../outside"] {
         assert_eq!(r.open_view(path).unwrap_err().0, 400, "{path}");
     }
     for path in ["config/.mcs/x", ".mcs-other/x", ".MCS/x"] {
-        assert_eq!(r.open_view(path).unwrap_err().0, 403, "{path}");
+        assert_eq!(r.open_view(path).unwrap_err().0, 404, "{path}");
     }
     std::os::unix::fs::symlink("../../config", t.path().join(".mcs/link")).unwrap();
     assert_eq!(r.list(".mcs/link", true).unwrap_err().0, 403);
@@ -84,7 +87,7 @@ fn mcs_subtree_is_readonly_and_cannot_escape() {
 }
 
 #[test]
-fn mixin_output_is_a_readonly_directory_and_images_are_bounded() {
+fn mixin_output_is_a_writable_directory_and_images_are_bounded() {
     let (t, r) = root();
     std::fs::create_dir_all(t.path().join(".mixin.out/class")).unwrap();
     std::fs::write(t.path().join(".mixin.out/class/example.txt"), "debug output").unwrap();
@@ -92,22 +95,23 @@ fn mixin_output_is_a_readonly_directory_and_images_are_bounded() {
         let entry = r.entry(".mixin.out", stopped);
         assert_eq!(entry["kind"], "directory");
         assert_eq!(entry["capabilities"]["browse"], true);
-        for cap in ["create", "editable", "delete", "move", "download"] { assert_eq!(entry["capabilities"][cap], false); }
+        for cap in ["create", "delete", "move"] { assert_eq!(entry["capabilities"][cap], stopped); }
+        for cap in ["editable", "download"] { assert_eq!(entry["capabilities"][cap], false); }
         assert_eq!(r.list(".mixin.out", stopped).unwrap()["entries"][0]["kind"], "directory");
     }
     let (text, revision) = r.text(".mixin.out/class/example.txt").unwrap();
     assert_eq!(text, "debug output");
-    assert_eq!(r.edit(".mixin.out/class/example.txt", &revision, "bad").unwrap_err().0, 403);
-    assert_eq!(r.open(".mixin.out/class/example.txt").unwrap_err().0, 403);
+    r.edit(".mixin.out/class/example.txt", &revision, "changed").unwrap();
+    assert!(r.open(".mixin.out/class/example.txt").is_ok());
     assert_eq!(r.list(".mixin.out/../config", true).unwrap_err().0, 400);
-    assert_eq!(r.list(".mixin.out-other", true).unwrap_err().0, 403);
+    assert_eq!(r.list(".mixin.out-other", true).unwrap_err().0, 404);
     let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xf9\x04\x01\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
     std::fs::write(t.path().join("config/picture.gif"), gif).unwrap();
     assert_eq!(r.image("config/picture.gif").unwrap(), (gif.to_vec(), "image/gif"));
     std::fs::write(t.path().join("config/fake.png"), "<svg onload='bad'/>").unwrap();
     assert_eq!(r.image("config/fake.png").unwrap_err().0, 415);
     std::fs::write(t.path().join("config/credentials.png"), gif).unwrap();
-    assert_eq!(r.image("config/credentials.png").unwrap_err().0, 403);
+    assert_eq!(r.image("config/credentials.png").unwrap(), (gif.to_vec(), "image/gif"));
     File::create(t.path().join("config/large.png")).unwrap().set_len(image::IMAGE_LIMIT + 1).unwrap();
     assert_eq!(r.image("config/large.png").unwrap_err().0, 413);
     std::os::unix::fs::symlink("picture.gif", t.path().join("config/link.png")).unwrap();
@@ -171,23 +175,15 @@ fn operations_and_conflicts() {
 #[test]
 fn protection_and_empty_only() {
     let (t, r) = root();
-    for p in [
-        ".mcs/x",
-        "config/.env",
-        "config/credentials/x",
-        "server.properties",
-        "config/bridge.json",
-    ] {
-        assert!(protected(p))
+    for (name, reason) in READ_ONLY_PATHS {
+        assert!(protected(name));
+        assert_eq!(readonly_reason(&format!("{name}/nested/file")), Some(*reason));
+        assert!(!writable(name));
+        assert!(!writable(&format!("{name}/nested/file")));
     }
-    for p in [
-        "mods/a.jar",
-        "config/a.jar.disabled",
-        "world/a.dat",
-        "libraries/a.txt",
-        "config/start.sh",
-    ] {
-        assert!(!writable(p))
+    for path in ["config/.env", "config/credentials/x", "config/bridge.json", "config/a.jar.disabled", "config/start.sh", "server.jar", "user_jvm_args.txt", "config/mods/x", ".mixin.out/x", "config/server.properties"] {
+        assert!(!protected(path), "{path}");
+        assert!(writable(path), "{path}");
     }
     std::fs::create_dir(t.path().join("config/sub")).unwrap();
     std::fs::write(t.path().join("config/sub/credentials"), "secret").unwrap();
@@ -217,19 +213,20 @@ fn root_identity_and_text_limits() {
 }
 
 #[test]
-fn executable_sources_root_destinations_and_non_utf8_children_are_rejected() {
+fn executable_sources_and_root_destinations_are_allowed_but_nonempty_directories_are_not() {
     use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
     let (temp, root) = root();
     let path = temp.path().join("config/helper");
     std::fs::write(&path, "x").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, revision) = root.text("config/helper").unwrap();
+    root.edit("config/helper", &revision, "updated").unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o755);
     let revision = root.entry("config/helper", true)["revision"].as_str().unwrap().to_owned();
     let parent = root.list("", true).unwrap()["revision"].as_str().unwrap().to_owned();
-    assert_eq!(root.delete("config/helper", &revision).unwrap_err().0, 403);
-    assert_eq!(root.move_file("config/helper", "defaultconfigs", &revision, &parent).unwrap_err().0, 403);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let revision = root.entry("config/helper", true)["revision"].as_str().unwrap().to_owned();
-    assert_eq!(root.move_file("config/helper", "defaultconfigs", &revision, &parent).unwrap_err().0, 403);
+    let moved = root.move_file("config/helper", "helper.sh", &revision, &parent).unwrap();
+    root.delete("helper.sh", &moved).unwrap();
+    assert!(!temp.path().join("helper.sh").exists());
     std::fs::create_dir(temp.path().join("config/nonutf8")).unwrap();
     std::fs::write(temp.path().join("config/nonutf8").join(std::ffi::OsString::from_vec(vec![255])), "x").unwrap();
     let revision = root.entry("config/nonutf8", true)["revision"].as_str().unwrap().to_owned();
@@ -238,7 +235,7 @@ fn executable_sources_root_destinations_and_non_utf8_children_are_rejected() {
 }
 
 #[test]
-fn world_collision_leases_and_registration_generation_fail_closed() {
+fn fixed_readonly_policy_does_not_guess_world_paths_and_registration_revisions_stay_scoped() {
     let (temp, first) = root();
     let same = Root::new(File::open(temp.path()).unwrap()).unwrap();
     assert_eq!(first.generation, same.generation);
@@ -246,80 +243,36 @@ fn world_collision_leases_and_registration_generation_fail_closed() {
     let new = same.scoped("id", "new");
     let revision = old.list("config", true).unwrap()["revision"].as_str().unwrap().to_owned();
     assert_eq!(new.check("config", &revision, false).unwrap_err().0, 409);
-    std::fs::write(temp.path().join("server.properties"), "level-name=config\n").unwrap();
-    let world = Root::new(File::open(temp.path()).unwrap()).unwrap();
-    assert!(!world.write_allowed("config/world.dat"));
-    assert!(world.write_allowed("data/notes.txt"));
-    std::fs::write(temp.path().join("server.properties"), "level-name=\\u0064ata\n").unwrap();
-    let unknown = Root::new(File::open(temp.path()).unwrap()).unwrap();
-    assert!(!unknown.write_allowed("data/a"));
-    assert!(!unknown.write_allowed("config/a"));
-}
-
-#[test]
-fn world_property_java_whitespace_and_separator_semantics_do_not_guess() {
-    let (temp, _) = root();
-    let cases = [
-        ("level-name=data/save \n", Some("data/save ")),
-        ("level-name=data/save  \r\n", Some("data/save  ")),
-        (" \t\u{000c}level-name \t= \u{000c}data/save \n", Some("data/save ")),
-        ("level-name data/save\n", Some("data/save")),
-        ("level-name==data/save\n", Some("=data/save")),
-        ("level-name::data/save\n", Some(":data/save")),
-        ("level-name \t :=data/save\n", Some("=data/save")),
-        ("level-name=data/save\n\u{2003}level-name=config\n", Some("data/save")),
-        ("level-name=data/save\nlevel-name\u{00a0}=config\n", Some("data/save")),
-        ("\u{2003}level-name=data/save\n", Some("world")),
-        ("level-name=\u{2003}data/save\n", Some("\u{2003}data/save")),
-        ("level-name=data/\u{2003}save \n", Some("data/\u{2003}save ")),
-        ("level-name=data/old\nlevel-name=data/new \n", Some("data/new ")),
-        ("level-name=\n", None),
-        ("level-name \t:\u{000c} \n", None),
-        ("level-name\n", None),
-        ("level-name=data/save\rnext=value\n", None),
-        ("level-name=data/save\r", None),
-        ("level-name=data/\\\nsave\n", None),
-        ("level-name=data/\\u0073ave\n", None),
-        ("\\u006cevel-name=data/save\n", None),
-    ];
-    for (properties, expected) in cases {
+    assert_eq!(READ_ONLY_PATHS.len(), 5);
+    for properties in ["level-name=config\n", "level-name=\\u0064ata\n", "level-name=data/save \n", "malformed=\\uXXXX"] {
         std::fs::write(temp.path().join("server.properties"), properties).unwrap();
-        let actual = Root::new(File::open(temp.path()).unwrap()).unwrap();
-        assert_eq!(actual.world.as_deref(), expected, "{properties:?}");
-        match expected {
-            Some(world) => {
-                assert!(!actual.write_allowed(&format!("{world}/level.dat")), "{properties:?}");
-            }
-            None => {
-                assert!(!actual.write_allowed("data/anything"), "{properties:?}");
-                assert!(!actual.write_allowed("config/anything"), "{properties:?}");
-            }
-        }
+        let root = Root::new(File::open(temp.path()).unwrap()).unwrap();
+        assert!(root.write_allowed("config/a"));
+        assert!(root.write_allowed("data/a"));
+        assert!(!root.write_allowed("world/a"));
     }
 }
 
 #[test]
-fn trailing_space_nested_world_is_readable_but_all_generic_mutations_are_rejected() {
-    let (temp, _) = root();
-    std::fs::create_dir_all(temp.path().join("data/save ")).unwrap();
-    std::fs::write(temp.path().join("server.properties"), "level-name=data/save \n").unwrap();
-    std::fs::write(temp.path().join("data/save /level.dat"), "world fixture").unwrap();
-    let root = Root::new(File::open(temp.path()).unwrap()).unwrap();
-    let metadata_revision = root.entry("data/save /level.dat", true)["revision"]
-        .as_str().unwrap().to_owned();
-    assert_eq!(root.entry("data/save /level.dat", true)["capabilities"]["download"], true);
-    assert_eq!(root.entry("data/save /level.dat", true)["capabilities"]["editable"], false);
-    let (_, text_revision) = root.text("data/save /level.dat").unwrap();
-    assert_eq!(root.delete("data/save /level.dat", &metadata_revision).unwrap_err().0, 403);
-    assert_eq!(root.edit("data/save /level.dat", &text_revision, "corruption").unwrap_err().0, 403);
-    let directory_revision = root.list("data/save ", true).unwrap()["revision"]
-        .as_str().unwrap().to_owned();
-    assert_eq!(root.create("data/save /new", &directory_revision, false, None).unwrap_err().0, 403);
-    let data_revision = root.list("data", true).unwrap()["revision"]
-        .as_str().unwrap().to_owned();
-    assert_eq!(root.move_file("data/save /level.dat", "data/moved", &metadata_revision, &data_revision).unwrap_err().0, 403);
-    assert_eq!(std::fs::read_to_string(temp.path().join("data/save /level.dat")).unwrap(), "world fixture");
-    assert!(root.write_allowed("data/save/ordinary.txt"), "no-trailing-space sibling is not this world");
+fn readonly_roots_allow_reads_but_reject_every_mutation_direction() {
+    let (temp, root) = root();
+    std::fs::write(temp.path().join("config/source"), "source").unwrap();
+    for name in [".mcs", "libraries", "mods", "world"] {
+        std::fs::create_dir_all(temp.path().join(name).join("nested")).unwrap();
+        let path = format!("{name}/nested/file.txt");
+        std::fs::write(temp.path().join(&path), "fixture").unwrap();
+        let entry = root.entry(&path, true);
+        assert_eq!(entry["readonly_reason"], readonly_reason(name).unwrap());
+        assert_eq!(entry["capabilities"]["download"], true);
+        let (_, text_rev) = root.text(&path).unwrap();
+        let meta_rev = entry["revision"].as_str().unwrap();
+        assert_eq!(root.edit(&path, &text_rev, "changed").unwrap_err().0, 403);
+        assert_eq!(root.delete(&path, meta_rev).unwrap_err().0, 403);
+        assert_eq!(root.create(&format!("{name}/new"), "any", false, None).unwrap_err().0, 403);
+        assert_eq!(root.move_file(&path, "config/target", meta_rev, "any").unwrap_err().0, 403);
+        assert_eq!(root.move_file("config/source", &format!("{name}/target"), "any", "any").unwrap_err().0, 403);
+        assert_eq!(std::fs::read_to_string(temp.path().join(path)).unwrap(), "fixture");
+    }
 }
 
 #[test]
