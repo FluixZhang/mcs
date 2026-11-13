@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, Power, RefreshCw, Search, Trash2, BookOpen, Play, PowerOff } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, Power, RefreshCw, Search, Trash2, BookOpen, ExternalLink, Play, PowerOff } from 'lucide-react';
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
 import { OperationLog } from './OperationLog';
 import { WorkspaceDialog } from './WorkspaceDialog';
@@ -302,6 +302,14 @@ const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void }> = ({
   const [retry, setRetry] = useState(0);
   const [external, setExternal] = useState<string | null>(null);
   const providers = Array.from(new Set(mod.platforms.map(item => item.provider).filter(source => ['modrinth', 'curseforge'].includes(source))));
+  const website = useMemo(() => {
+    const association = mod.platforms.find(item => item.provider === provider);
+    try {
+      const url = new URL(association?.url || '');
+      const hosts = provider === 'curseforge' ? ['curseforge.com', 'www.curseforge.com'] : provider === 'modrinth' ? ['modrinth.com', 'www.modrinth.com'] : [];
+      return url.protocol === 'https:' && !url.username && !url.password && !url.port && hosts.includes(url.hostname) ? url.href : undefined;
+    } catch { return undefined; }
+  }, [mod.platforms, provider]);
   const openLink = (raw: string) => {
     const url = safeLink(raw);
     if (!url) { setExternal('该链接不受支持，仅允许 HTTP / HTTPS 地址。'); return; }
@@ -342,6 +350,7 @@ const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void }> = ({
         <aside className="order-first min-w-0 border-2 border-black bg-[#1a2017] p-4 sm:p-5 lg:order-last lg:sticky lg:top-6">
           <h4 className="font-pixel text-xs text-[#e5c158]">介绍来源与本地版本</h4>
           <div role="group" aria-label="介绍平台" className="mt-5 flex flex-wrap gap-2">{providers.map(source => <button key={source} aria-pressed={provider === source} className={`${button} ${provider === source ? '!border-[#87cf69] !text-[#c8edb6]' : ''}`} onClick={() => setProvider(source)}>{platformLabel(source)}</button>)}</div>
+          {website ? <a className={`${button} mt-3 w-full`} href={website} target="_blank" rel="noopener noreferrer" title="在新标签页打开对应模组页面"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</a> : <button className={`${button} mt-3 w-full`} disabled title="平台尚未提供有效的对应模组网页链接"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</button>}
           <dl className="mt-5 space-y-3 text-xs">{[['本地版本', mod.version || '未声明'], ['环境', environment(mod.environment)], ['作者', mod.authors?.join('、') || '未提供'], ['文件', mod.file]].map(([label, value]) => <div key={label} className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">{label}</dt><dd className="min-w-0 break-all text-right">{value}</dd></div>)}</dl>
           <button className={`${button} mt-6 w-full`} disabled={loading} onClick={() => setRetry(value => value + 1)}>重新获取介绍</button>
           <button onClick={() => setProvider('')} className={`${button} mt-3 w-full`}>返回模组信息</button>
