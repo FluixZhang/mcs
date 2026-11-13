@@ -20,14 +20,13 @@ const statuses: Record<string, string> = { succeeded: '已完成', failed: '失�
 const button = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-[10px]';
 const environment = (value?: string) => ({ client: '客户端', client_only: '客户端', server: '服务端', server_only: '服务端', both: '通用', client_and_server: '通用', client_or_server: '通用', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
 const diagnosticLabel = (mod: Mod) => {
-  if (!mod.diagnosis && !mod.dependency_relations) return '未分析';
-  const assessment = mod.diagnosis?.metadata_assessment;
+  if (!mod.diagnosis) return '未分析';
+  const assessment = mod.diagnosis.metadata_assessment;
   if (assessment?.required_by?.length) return '依赖保留';
   if (assessment?.filter_deferred) return '待确认';
   if (assessment?.auto_disable) return '仅客户端';
-  if (mod.dependency_relations?.outgoing?.some(rel => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(rel.status))) return '依赖异常';
-  if (mod.diagnosis?.dependencies?.some(dep => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(dep.status))) return '依赖异常';
-  return mod.diagnosis?.compatible === false ? '不兼容' : '已分析';
+  if (mod.diagnosis.dependencies?.some(dep => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(dep.status))) return '依赖异常';
+  return mod.diagnosis.compatible === false ? '不兼容' : '已分析';
 };
 const safeLink = (url?: string) => { try { const parsed = new URL(url || ''); return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : undefined; } catch { return undefined; } };
 async function request<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {

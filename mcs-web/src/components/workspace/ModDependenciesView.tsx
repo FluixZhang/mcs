@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { AlertTriangle, ChevronLeft, ChevronRight, Package, ArrowRight, ArrowLeft, Filter } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, Package, ArrowRight, ArrowLeft, Filter } from 'lucide-react';
 
 export type RelationSource = 'file' | 'modrinth' | 'curseforge';
 
@@ -12,6 +12,15 @@ export type RelationKind =
   | 'include'
   | 'unknown';
 
+export interface RelationEvidence {
+  dependency_id: string;
+  source: RelationSource;
+  status: string;
+  status_label: string;
+  version_range?: string | null;
+  target_version?: string | null;
+}
+
 export interface Relation {
   source_file: string;
   target_file: string | null;
@@ -22,6 +31,7 @@ export interface Relation {
   status_label: string;
   version_range?: string | null;
   target_version?: string | null;
+  evidence?: RelationEvidence[];
 }
 
 export interface DependencyRelations {
@@ -31,6 +41,10 @@ export interface DependencyRelations {
   incoming_total: number;
   outgoing: Relation[];
   incoming: Relation[];
+  outgoing_partial?: boolean;
+  incoming_partial?: boolean;
+  outgoing_issues?: string[];
+  incoming_issues?: string[];
 }
 
 export type Dependency = {
@@ -128,6 +142,8 @@ const statusClass = (status: string) => {
     case 'satisfied':
     case 'no_problem':
       return 'text-[#94c77c]';
+    case 'mixed':
+      return 'text-[#e5c158]';
     case 'disabled':
       return 'text-[#c3ba84]';
     case 'missing':
@@ -139,6 +155,17 @@ const statusClass = (status: string) => {
     default:
       return 'text-[#9cae91]';
   }
+};
+
+const getRelationSources = (rel: Relation): RelationSource[] => {
+  if (rel.evidence && rel.evidence.length > 0) {
+    const set = new Set<RelationSource>();
+    for (const ev of rel.evidence) {
+      if (ev.source) set.add(ev.source);
+    }
+    if (set.size > 0) return Array.from(set);
+  }
+  return rel.source ? [rel.source] : ['file'];
 };
 
 const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModItem) => {
@@ -176,6 +203,12 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
           badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]',
         };
       }
+      if (rel.status === 'mixed') {
+        return {
+          label: '来源状态分歧',
+          badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]',
+        };
+      }
       return {
         label: '未匹配提供方',
         badgeClass: 'border-[#4d5248] bg-[#1d1f1c] text-[#8e9988]',
@@ -202,6 +235,10 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
   }
 };
 
+const isProblemStatus = (status: string) => {
+  return ['missing', 'disabled', 'version_mismatch', 'conflict', 'unknown', 'mixed'].includes(status);
+};
+
 export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
   mod,
   allMods = [],
@@ -211,7 +248,10 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
   const [tab, setTab] = useState<'outgoing' | 'incoming'>('outgoing');
   const [filter, setFilter] = useState<'all' | 'required' | 'problems'>('all');
   const [page, setPage] = useState(0);
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
+  const [evidencePages, setEvidencePages] = useState<Record<string, number>>({});
   const pageSize = compact ? 6 : 8;
+  const evidencePageSize = 8;
 
   const modsByFile = useMemo(() => {
     const map = new Map<string, ModItem>();
@@ -220,6 +260,12 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
     }
     return map;
   }, [allMods]);
+
+  useEffect(() => {
+    setExpandedKeys(new Set());
+    setEvidencePages({});
+    setPage(0);
+  }, [tab, mod.file]);
 
   // Strictly use dependency_relations from backend. Never fake incoming relations from legacy assessment!
   const relations: DependencyRelations | null = useMemo(() => {
@@ -239,7 +285,9 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
         return item.kind === 'required';
       }
       if (filter === 'problems') {
-        return ['missing', 'disabled', 'version_mismatch', 'conflict', 'unknown'].includes(item.status);
+        if (isProblemStatus(item.status)) return true;
+        if (item.evidence && item.evidence.some(e => isProblemStatus(e.status))) return true;
+        return false;
       }
       return true;
     });
@@ -252,6 +300,38 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
   const outgoingTotal = relations?.available ? (relations.outgoing_total ?? relations.outgoing.length) : 0;
   const incomingTotal = relations?.available ? (relations.incoming_total ?? relations.incoming.length) : 0;
 
+  const isOutgoing = tab === 'outgoing';
+  const currentPartial = isOutgoing
+    ? (relations?.outgoing_partial ?? relations?.partial ?? false)
+    : (relations?.incoming_partial ?? relations?.partial ?? false);
+  const currentIssues = isOutgoing
+    ? (relations?.outgoing_issues ?? [])
+    : (relations?.incoming_issues ?? []);
+
+  const toggleExpand = (key: string) => {
+    setExpandedKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+        setEvidencePages(ep => {
+          const nextEp = { ...ep };
+          delete nextEp[key];
+          return nextEp;
+        });
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
+  const setEvidencePage = (key: string, pageNumber: number) => {
+    setEvidencePages(prev => ({
+      ...prev,
+      [key]: Math.max(0, pageNumber),
+    }));
+  };
+
   return (
     <div className="space-y-3">
       {/* Switcher using accessible aria-pressed buttons */}
@@ -260,7 +340,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
           <button
             type="button"
             aria-pressed={tab === 'outgoing'}
-            onClick={() => { setTab('outgoing'); setPage(0); }}
+            onClick={() => { setTab('outgoing'); }}
             className={`mc-btn gap-2 !px-3 !py-1.5 !text-[11px] ${tab === 'outgoing' ? '!border-[#87cf69] !text-[#c8edb6]' : 'mc-btn-gray'}`}
           >
             <ArrowRight size={13} className="shrink-0" />
@@ -269,7 +349,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
           <button
             type="button"
             aria-pressed={tab === 'incoming'}
-            onClick={() => { setTab('incoming'); setPage(0); }}
+            onClick={() => { setTab('incoming'); }}
             className={`mc-btn gap-2 !px-3 !py-1.5 !text-[11px] ${tab === 'incoming' ? '!border-[#87cf69] !text-[#c8edb6]' : 'mc-btn-gray'}`}
           >
             <ArrowLeft size={13} className="shrink-0" />
@@ -287,16 +367,31 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
           >
             <option value="all">全部关系 ({rawList.length} 条)</option>
             <option value="required">仅必需依赖</option>
-            <option value="problems">异常 / 待确认</option>
+            <option value="problems">异常 / 待确认 / 分歧</option>
           </select>
         </div>
       </div>
 
-      {/* Partial warning alert */}
-      {relations?.partial && (
+      {/* Direction-specific partial warning and issues */}
+      {relations?.available && currentPartial && (
         <div role="alert" className="flex items-start gap-2 border border-[#685333] bg-[#2b251a] p-2.5 text-xs text-[#ebd29a]">
           <AlertTriangle size={15} className="mt-0.5 shrink-0 text-[#f2bf79]" />
-          <span>关系信息不完整/已截断，不能据此断言没有其他依赖。</span>
+          <div className="min-w-0 flex-1 leading-5">
+            <p className="font-medium text-[#f2c779]">
+              {isOutgoing ? '正向依赖关系未完整收录' : '反向关系未完整收录'}
+            </p>
+            {currentIssues.length > 0 ? (
+              <ul className="mt-1 list-disc pl-4 space-y-0.5 text-[11px] text-[#dec38c]">
+                {currentIssues.map((issue, idx) => (
+                  <li key={idx}>{issue}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-0.5 text-[11px] text-[#dec38c]">
+                受分析预算或平台信息同步限制，当前方向可能存在部分未收录边缘关系。
+              </p>
+            )}
+          </div>
         </div>
       )}
 
@@ -340,82 +435,200 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
             </thead>
             <tbody>
               {visibleList.map((rel, index) => {
-                const isOutgoing = tab === 'outgoing';
                 const fileRef = isOutgoing ? rel.target_file : rel.source_file;
                 const linkedMod = fileRef ? modsByFile.get(fileRef) : undefined;
                 const displayName = linkedMod?.name || fileRef || rel.dependency_id;
                 const kindMeta = kindConfig[rel.kind] || kindConfig.unknown;
-                const sourceMeta = sourceConfig[rel.source] || sourceConfig.file;
                 const statusBadge = getModStatusBadge(rel, isOutgoing, linkedMod);
+                const sources = getRelationSources(rel);
+                const rowKey = `${rel.source_file}:${rel.target_file ?? 'null'}:${rel.kind}:${rel.dependency_id}:${index}`;
+                const isExpanded = expandedKeys.has(rowKey);
+                const hasEvidence = Boolean(rel.evidence && rel.evidence.length > 0);
+
+                const totalEvidence = rel.evidence?.length ?? 0;
+                const totalEvidencePages = Math.max(1, Math.ceil(totalEvidence / evidencePageSize));
+                const currentEvidencePage = Math.min(evidencePages[rowKey] ?? 0, totalEvidencePages - 1);
+                const visibleEvidence = hasEvidence
+                  ? rel.evidence!.slice(currentEvidencePage * evidencePageSize, (currentEvidencePage + 1) * evidencePageSize)
+                  : [];
 
                 return (
-                  <tr key={`${rel.source_file}:${rel.target_file ?? 'null'}:${rel.dependency_id}:${rel.source}:${index}`} className="border-t border-black hover:bg-[#1f261c]/80 text-[#9cae91]">
-                    <td className="p-2.5">
-                      <div className="flex items-start gap-2.5">
-                        <ModIconSmall iconUrl={linkedMod?.icon_url} />
-                        <div className="min-w-0 flex-1 leading-5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {linkedMod && onSelectMod ? (
-                              <button
-                                type="button"
-                                onClick={() => onSelectMod(linkedMod.file)}
-                                className="break-words font-medium text-[#cad8c2] hover:text-[#87cf69] hover:underline text-left"
-                                title={`切换查看 ${displayName}`}
-                              >
-                                {displayName}
-                              </button>
-                            ) : (
-                              <span className="break-words font-medium text-[#cad8c2]">{displayName}</span>
-                            )}
-                            <span className={`inline-block px-1.5 py-0.2 border text-[10px] ${statusBadge.badgeClass}`}>
-                              {statusBadge.label}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 break-all font-mono-code text-[10px] text-[#7b8a72]">
-                            {isOutgoing ? (
-                              rel.target_file ? (
-                                <>
-                                  文件：{rel.target_file}
-                                  {rel.version_range ? ` · 要求：${rel.version_range}` : ''}
-                                  {rel.target_version ? ` · 实际版本：${rel.target_version}` : linkedMod?.version ? ` · 实际版本：${linkedMod.version}` : ''}
-                                </>
+                  <React.Fragment key={rowKey}>
+                    <tr className="border-t border-black hover:bg-[#1f261c]/80 text-[#9cae91]">
+                      <td className="p-2.5">
+                        <div className="flex items-start gap-2.5">
+                          <ModIconSmall iconUrl={linkedMod?.icon_url} />
+                          <div className="min-w-0 flex-1 leading-5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {linkedMod && onSelectMod ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectMod(linkedMod.file)}
+                                  className="break-words font-medium text-[#cad8c2] hover:text-[#87cf69] hover:underline text-left"
+                                  title={`切换查看 ${displayName}`}
+                                >
+                                  {displayName}
+                                </button>
+                              ) : (
+                                <span className="break-words font-medium text-[#cad8c2]">{displayName}</span>
+                              )}
+                              <span className={`inline-block px-1.5 py-0.2 border text-[10px] ${statusBadge.badgeClass}`}>
+                                {statusBadge.label}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 break-all font-mono-code text-[10px] text-[#7b8a72]">
+                              {isOutgoing ? (
+                                rel.target_file ? (
+                                  <>
+                                    文件：{rel.target_file}
+                                    {rel.version_range ? ` · 要求：${rel.version_range}` : ''}
+                                    {rel.target_version ? ` · 实际版本：${rel.target_version}` : linkedMod?.version ? ` · 实际版本：${linkedMod.version}` : ''}
+                                  </>
+                                ) : (
+                                  <>
+                                    标识：{rel.dependency_id}
+                                    {rel.version_range ? ` · 要求：${rel.version_range}` : ''}
+                                  </>
+                                )
                               ) : (
                                 <>
-                                  标识：{rel.dependency_id}
-                                  {rel.version_range ? ` · 要求：${rel.version_range}` : ''}
+                                  来源文件：{rel.source_file}
+                                  {linkedMod?.version ? ` · 版本：${linkedMod.version}` : ''}
+                                  {rel.dependency_id ? ` · 引用目标：${rel.dependency_id}` : ''}
+                                  {rel.version_range ? ` · 约束要求：${rel.version_range}` : ''}
                                 </>
-                              )
-                            ) : (
-                              <>
-                                来源文件：{rel.source_file}
-                                {linkedMod?.version ? ` · 版本：${linkedMod.version}` : ''}
-                                {rel.dependency_id ? ` · 引用目标：${rel.dependency_id}` : ''}
-                                {rel.version_range ? ` · 约束要求：${rel.version_range}` : ''}
-                              </>
+                              )}
+                            </div>
+                            {hasEvidence && (
+                              <button
+                                type="button"
+                                onClick={() => toggleExpand(rowKey)}
+                                aria-expanded={isExpanded}
+                                className="mc-btn mc-btn-gray !px-2 !py-0.5 !text-[10px] inline-flex items-center gap-1 mt-1 text-[#b5c7ab]"
+                              >
+                                {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                来源证据（{rel.evidence!.length} 条）
+                                {rel.status === 'mixed' && <span className="text-[#e5c158]">（状态分歧）</span>}
+                              </button>
                             )}
                           </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="p-2.5 whitespace-nowrap">
-                      <span className={`inline-block px-2 py-0.5 border text-[10px] ${kindMeta.badgeClass}`}>
-                        {kindMeta.label}
-                      </span>
-                    </td>
-                    <td className="p-2.5 whitespace-nowrap">
-                      <span
-                        className={`inline-block px-2 py-0.5 border text-[10px] cursor-help ${sourceMeta.badgeClass}`}
-                        title={sourceMeta.title}
-                      >
-                        {sourceMeta.label}
-                      </span>
-                    </td>
-                    <td className="p-2.5 whitespace-nowrap">
-                      <span className={`font-medium ${statusClass(rel.status)}`}>
-                        {rel.status_label || rel.status}
-                      </span>
-                    </td>
-                  </tr>
+                      </td>
+                      <td className="p-2.5 whitespace-nowrap">
+                        <span className={`inline-block px-2 py-0.5 border text-[10px] ${kindMeta.badgeClass}`}>
+                          {kindMeta.label}
+                        </span>
+                      </td>
+                      <td className="p-2.5">
+                        <div className="flex flex-wrap gap-1">
+                          {sources.map(src => {
+                            const meta = sourceConfig[src] || sourceConfig.file;
+                            return (
+                              <span
+                                key={src}
+                                className={`inline-block px-1.5 py-0.5 border text-[10px] cursor-help ${meta.badgeClass}`}
+                                title={meta.title}
+                              >
+                                {meta.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td className="p-2.5 whitespace-nowrap">
+                        <span className={`font-medium ${statusClass(rel.status)}`}>
+                          {rel.status_label || rel.status}
+                        </span>
+                      </td>
+                    </tr>
+                    {isExpanded && hasEvidence && (
+                      <tr className="border-t border-[#263121] bg-[#141812]/95">
+                        <td colSpan={4} className="p-3">
+                          <div className="rounded border border-[#35402e] bg-[#0f130e] p-2.5 space-y-2">
+                            <div className="flex items-center justify-between text-[11px] text-[#8ea083] border-b border-[#263121] pb-1.5">
+                              <span className="font-semibold text-[#c8d6bf]">
+                                来源证据列表（共 {totalEvidence} 条{totalEvidencePages > 1 ? ` · 第 ${currentEvidencePage + 1}/${totalEvidencePages} 页` : ''}）
+                              </span>
+                              {rel.status === 'mixed' && (
+                                <span className="text-[#e5c158] font-mono-code text-[10px]">
+                                  ⚠️ 不同平台/来源声明的检查结果存在分歧，请核实版本
+                                </span>
+                              )}
+                            </div>
+                            <div className="space-y-1.5">
+                              {visibleEvidence.map((ev, evIdx) => {
+                                const globalIdx = currentEvidencePage * evidencePageSize + evIdx;
+                                const evSrcMeta = sourceConfig[ev.source] || sourceConfig.file;
+                                return (
+                                  <div
+                                    key={`${ev.source}:${ev.dependency_id}:${globalIdx}`}
+                                    className="flex flex-wrap items-center justify-between gap-2 border border-[#232b1f] bg-[#171d14] px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span
+                                        className={`inline-block px-1.5 py-0.2 border text-[10px] ${evSrcMeta.badgeClass}`}
+                                        title={evSrcMeta.title}
+                                      >
+                                        {evSrcMeta.label}
+                                      </span>
+                                      <span className="font-mono-code text-[#cad8c2] break-all">
+                                        {ev.dependency_id}
+                                      </span>
+                                      {ev.version_range && (
+                                        <span className="font-mono-code text-[#8e9988]">
+                                          约束：{ev.version_range}
+                                        </span>
+                                      )}
+                                      {ev.target_version && (
+                                        <span className="font-mono-code text-[#8e9988]">
+                                          版本：{ev.target_version}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="whitespace-nowrap font-medium">
+                                      <span className={statusClass(ev.status)}>
+                                        {ev.status_label || ev.status}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {totalEvidencePages > 1 && (
+                              <div className="flex items-center justify-between border-t border-[#263121] pt-1.5 text-[10px] text-[#8ea083]">
+                                <span>
+                                  显示第 {currentEvidencePage * evidencePageSize + 1} - {Math.min((currentEvidencePage + 1) * evidencePageSize, totalEvidence)} 条，共 {totalEvidence} 条证据
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={currentEvidencePage === 0}
+                                    onClick={() => setEvidencePage(rowKey, currentEvidencePage - 1)}
+                                    className="mc-btn mc-btn-gray !px-2 !py-0.5 !text-[10px] flex items-center gap-1"
+                                  >
+                                    <ChevronLeft size={11} />
+                                    上一页
+                                  </button>
+                                  <span className="font-mono-code px-1">
+                                    {currentEvidencePage + 1} / {totalEvidencePages}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={currentEvidencePage >= totalEvidencePages - 1}
+                                    onClick={() => setEvidencePage(rowKey, currentEvidencePage + 1)}
+                                    className="mc-btn mc-btn-gray !px-2 !py-0.5 !text-[10px] flex items-center gap-1"
+                                  >
+                                    下一页
+                                    <ChevronRight size={11} />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
                 );
               })}
             </tbody>
@@ -455,11 +668,6 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
           </div>
         </div>
       )}
-
-      {/* Explanatory disclaimer footnote */}
-      <p className="border-t border-[#263121] pt-2 text-[11px] leading-relaxed text-[#7f8e77]">
-        💡 提示：平台文件关系基于文件 SHA 哈希精确匹配，作为依赖与兼容性补充证据；不同来源的声明可能存在差异，应结合来源和版本核对，平台关系不代表本地加载器强制约束。
-      </p>
     </div>
   );
 };

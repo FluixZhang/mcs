@@ -219,6 +219,13 @@ async fn information_exposes_symmetric_readonly_dependency_views_without_network
     let requester = mods.iter().find(|r|r["file"]=="requester.jar").unwrap();
     let library = mods.iter().find(|r|r["file"]=="library.jar").unwrap();
     assert_eq!(requester["dependency_relations"]["available"],true);
+    assert_eq!(requester["dependency_relations"]["outgoing_partial"],false);
+    let report=Directory::instance(&ctx.dir,"mod-diagnostics",false).unwrap().unwrap()
+        .read::<Value>("latest.json",REPORT_CAP as u64).unwrap().unwrap();
+    let facts=report["local_facts"].as_array().unwrap();
+    let facts=facts.iter().find(|f|f["file"]=="requester.jar").unwrap();
+    assert_eq!(facts["complete"],true);
+    assert!(facts["dependencies"].as_array().unwrap().iter().any(|d|d["mod_id"]=="library"));
     let edge = requester["dependency_relations"]["outgoing"].as_array().unwrap().iter().find(|e|e["target_file"]=="library.jar").unwrap();
     assert!(library["dependency_relations"]["incoming"].as_array().unwrap().contains(edge));
     assert_eq!(transport.requests.load(Ordering::SeqCst),requests,"GET cannot fetch or sync dependencies");

@@ -290,7 +290,14 @@ impl Backend for Native {
         tokio::task::spawn_blocking(move || verify_inventory(&mods, &expected)).await.map_err(|e| e.to_string())??;
         context.checkpoint()?;
         let graph = mutations::diagnostic_graph(&ctx, &records)?;
-        let report = json!({"schema":1,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"instance_generation":mutations::generation(&ctx)?});
+        // Persist the result of explicit nested reads; sync deliberately has no
+        // server facts, so absence in the sync cache is not an incomplete read.
+        let local_facts: Vec<_> = records.iter().map(|row| json!({
+            "file":row.file,"complete":row.metadata.server_facts_complete,
+            "issues":row.metadata.server_fact_issues,"dependencies":row.metadata.server_dependencies,
+            "provided":row.metadata.server_provided,
+        })).collect();
+        let report = json!({"schema":1,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":mutations::generation(&ctx)?});
         let root = ctx.dir.clone();
         let write_context = context.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {

@@ -9,6 +9,9 @@ pub(super) struct Facts {
     pub complete: bool,
     pub issues: Vec<String>,
 }
+// Archive payloads include ordinary libraries/models, not just small descriptors.
+// Descriptor reads retain MAX_MOD_METADATA_BYTES (8 MiB).
+const MAX_NESTED_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 struct Budget { unique_bytes: u64, read_bytes: u64, jars: usize, members: usize }
 struct Pending { bytes: Vec<u8>, depth: usize, scope: String }
 
@@ -65,22 +68,57 @@ fn enqueue<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetad
     for path in metadata.nested_jars.iter().collect::<std::collections::BTreeSet<_>>() {
         if budget.members == 0 { issue(out, scope, "嵌套读取次数达到上限"); return }
         budget.members -= 1;
-        let limit = budget.read_bytes.min(8 * 1024 * 1024);
+        let limit = budget.read_bytes.min(MAX_NESTED_ARCHIVE_BYTES);
         let bytes = (|| -> Result<Vec<u8>, String> {
             let file = archive.by_name(path).map_err(|e| format!("找不到嵌套 Jar {path}: {e}"))?;
             if file.size() > limit { return Err(format!("{path} 大小 {} 超过读取上限 {limit}", file.size())) }
-            let mut bytes = Vec::new(); file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("{path} 读取失败: {e}"))?;
-            if bytes.len() as u64 > limit { return Err(format!("{path} 实际字节超过读取上限")) }
-            Ok(bytes)
+            let size = file.size();
+            read_nested_bytes(file, size, &mut budget.read_bytes).map_err(|e| format!("{path} 读取失败: {e}"))
         })();
         let bytes = match bytes { Ok(bytes) => bytes, Err(error) => { issue(out, scope, error); continue } };
-        budget.read_bytes -= bytes.len() as u64;
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         if seen.contains(&hash) { continue }
         if depth >= 8 { issue(out, scope, format!("{path} 超过嵌套深度上限")); continue }
         if budget.jars == 0 || bytes.len() as u64 > budget.unique_bytes { issue(out, scope, format!("{path} 超过唯一嵌套 Jar 的数量/字节预算")); continue }
         budget.jars -= 1; budget.unique_bytes -= bytes.len() as u64; seen.insert(hash);
         queue.push_back(Pending { bytes, depth: depth + 1, scope: format!("{scope}/{path}") });
+    }
+}
+
+// A fixed, declared-size allocation avoids read_to_end's geometric growth and
+// EOF-probe reallocation. The extra byte detects dishonest sizes; even that byte
+// is charged. Failed/CRC-invalid reads do not refund bytes already returned.
+fn read_nested_bytes(mut reader: impl Read, size: u64, remaining: &mut u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    if size > MAX_NESTED_ARCHIVE_BYTES || size > *remaining {
+        return Err(Error::new(ErrorKind::InvalidData, "nested archive exceeds byte budget"));
+    }
+    let mut bytes = vec![0; size as usize + 1];
+    let mut used = 0;
+    loop {
+        if *remaining == 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "nested archive read budget exhausted before EOF"));
+        }
+        let end = bytes.len().min(used + (*remaining).min(bytes.len() as u64) as usize);
+        let count = match reader.read(&mut bytes[used..end]) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            // A decoder may consume bytes before reporting a CRC/error without
+            // returning a count. Charge the entire requested slice conservatively.
+            Err(error) => { *remaining -= (end - used) as u64; return Err(error); }
+            Ok(count) => count,
+        };
+        *remaining -= count as u64;
+        used += count;
+        if used as u64 > size {
+            return Err(Error::new(ErrorKind::InvalidData, "nested archive exceeds declared size"));
+        }
+        if count == 0 {
+            if used as u64 != size {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "truncated nested archive"));
+            }
+            bytes.truncate(used);
+            return Ok(bytes);
+        }
     }
 }
 
@@ -92,6 +130,89 @@ mod tests {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, bytes) in entries { archive.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap(); archive.write_all(bytes).unwrap(); }
         archive.finish().unwrap().into_inner()
+    }
+    fn padded_library(size: usize, descriptor: Option<&[u8]>, marker: u8) -> Vec<u8> {
+        let build = |padding: usize| {
+            let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            if let Some(text) = descriptor {
+                archive.start_file("META-INF/neoforge.mods.toml", options).unwrap();
+                archive.write_all(text).unwrap();
+            }
+            archive.start_file("model.bin", options).unwrap();
+            archive.write_all(&vec![marker; padding]).unwrap();
+            archive.finish().unwrap().into_inner()
+        };
+        let overhead = build(0).len();
+        let bytes = build(size - overhead);
+        assert_eq!(bytes.len(), size);
+        bytes
+    }
+    fn neoforge_facts(children: Vec<(&str, Vec<u8>)>) -> Facts {
+        let declarations: Vec<_> = children.iter().map(|(path, _)| serde_json::json!({"path":path})).collect();
+        let mut entries = vec![
+            ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId=\"oracle_index\"\nversion=\"1\"\n".to_vec()),
+            ("META-INF/jarjar/metadata.json", serde_json::to_vec(&serde_json::json!({"jars":declarations})).unwrap()),
+        ];
+        entries.extend(children);
+        let mut archive = zip::ZipArchive::new(Cursor::new(jar(&entries))).unwrap();
+        let loader = Some(crate::modpack::ModLoaderType::NeoForge);
+        let metadata = parse_archive(&mut archive, Path::new("oracle_index.jar"), loader);
+        collect(&mut archive, &metadata, loader)
+    }
+    #[test]
+    fn atm10_sized_ordinary_library_and_nested_mod_are_both_accepted() {
+        assert_eq!(MAX_MOD_METADATA_BYTES, 8 * 1024 * 1024);
+        for descriptor in [None, Some(&b"[[mods]]\nmodId=\"child\"\nversion=\"1\"\n[[dependencies.child]]\nmodId=\"actual_dependency\"\ntype=\"required\"\nside=\"BOTH\"\n"[..])] {
+            let child = padded_library(16_430_936, descriptor, 0);
+            let facts = neoforge_facts(vec![("langchain4j-embeddings-all-minilm-l6-v2-q-1.0.0-beta5.jar", child)]);
+            assert!(facts.complete, "{:?}", facts.issues);
+            assert_eq!(facts.dependencies.iter().any(|d| d.mod_id == "actual_dependency"), descriptor.is_some());
+            assert_eq!(facts.provided.iter().any(|p| p.id == "child" && p.depth == 2), descriptor.is_some());
+        }
+    }
+    #[test]
+    fn nested_archive_above_32_mib_is_rejected() {
+        let facts = neoforge_facts(vec![("oversized.jar", padded_library(MAX_NESTED_ARCHIVE_BYTES as usize + 1, None, 0))]);
+        assert!(!facts.complete);
+        assert!(facts.issues.iter().any(|s| s.contains("33554433") && s.contains("33554432")), "{:?}", facts.issues);
+    }
+    #[test]
+    fn unique_64_mib_budget_still_rejects_distinct_libraries() {
+        let facts = neoforge_facts((0..3).map(|i| (["a.jar", "b.jar", "c.jar"][i], padded_library(24 * 1024 * 1024, None, i as u8))).collect());
+        assert!(!facts.complete);
+        assert!(facts.issues.iter().any(|s| s.contains("唯一嵌套 Jar")), "{:?}", facts.issues);
+    }
+    #[test]
+    fn repeated_libraries_still_exhaust_128_mib_read_budget() {
+        let child = padded_library(16_430_936, None, 0);
+        let names: Vec<_> = (0..9).map(|i| format!("{i}.jar")).collect();
+        let facts = neoforge_facts(names.iter().map(|name| (name.as_str(), child.clone())).collect());
+        assert!(!facts.complete);
+        assert!(facts.issues.iter().any(|s| s.contains("超过读取上限")), "{:?}", facts.issues);
+        assert!(!facts.issues.iter().any(|s| s.contains("唯一嵌套 Jar")));
+    }
+    #[test]
+    fn failed_reads_charge_delivered_bytes_and_reject_dishonest_sizes() {
+        struct FailsAfterPrefix(bool);
+        impl Read for FailsAfterPrefix {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 { return Err(std::io::Error::other("CRC/read failure")) }
+                self.0 = true;
+                bytes[..3].copy_from_slice(b"abc");
+                Ok(3)
+            }
+        }
+        let mut remaining = 100;
+        assert!(read_nested_bytes(FailsAfterPrefix(false), 10, &mut remaining).is_err());
+        assert_eq!(remaining, 89);
+        assert!(read_nested_bytes(Cursor::new(b"abc"), 2, &mut remaining).is_err());
+        assert_eq!(remaining, 86);
+        assert!(read_nested_bytes(Cursor::new(b"abc"), 4, &mut remaining).is_err());
+        assert_eq!(remaining, 83);
+        let bytes = read_nested_bytes(Cursor::new(b"abc"), 3, &mut remaining).unwrap();
+        assert_eq!(bytes.capacity(), 4);
+        assert_eq!(remaining, 80);
     }
     #[test]
     fn nested_server_dependencies_and_aliases_are_collected_without_client_only_children() {

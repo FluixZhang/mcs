@@ -25,10 +25,12 @@ fn atm10_chipped_athena_direct_platform_facts_survive_jar_fallback_both_directio
     let mods=views(&[chipped.clone(),athena.clone()]);
     let outgoing=mods[0]["dependency_relations"]["outgoing"].as_array().unwrap();
     let incoming=mods[1]["dependency_relations"]["incoming"].as_array().unwrap();
-    assert_eq!(incoming.len(),2);
+    assert_eq!(incoming.len(),1,"one target row, not one row per platform");
+    let edge=outgoing.iter().find(|e|e["target_file"]==athena.file).unwrap();
+    assert_eq!(edge["source_file"],chipped.file); assert_eq!(edge["kind"],"required"); assert!(incoming.contains(edge));
+    assert_eq!(edge["evidence"].as_array().unwrap().len(),2);
     for source in ["modrinth","curseforge"] {
-        let edge=outgoing.iter().find(|e|e["source"]==source&&e["target_file"]==athena.file).unwrap();
-        assert_eq!(edge["source_file"],chipped.file); assert_eq!(edge["kind"],"required"); assert!(incoming.contains(edge));
+        assert!(edge["evidence"].as_array().unwrap().iter().any(|e|e["source"]==source));
     }
     assert!(outgoing.iter().any(|e|e["source"]=="file"&&e["dependency_id"]=="resourcefullib"));
     assert!(chipped.metadata.depends.iter().all(|d|d.mod_id!="athena"),"do not invent a local loader declaration");
@@ -105,4 +107,39 @@ fn version_only_relations_are_indexed_and_nonoverlapping_conflicts_are_not_failu
     assert_eq!(edge["status"],"no_problem");
     let mut graph=Edges::default(); for _ in 0..MAX_WORK { assert!(graph.step()); }
     assert!(!graph.step()); assert!(graph.partial);
+}
+#[test]
+fn explicit_diagnostic_completeness_overrides_intentionally_empty_sync_facts() {
+    let mut a=row("a"); a.metadata.nested_jars=vec!["large-library.jar".into()];
+    let b=row("b"); let mut mods=vec![json!({"file":a.file}),json!({"file":b.file})];
+    let complete=json!({"local_facts":[{"file":"a.jar","complete":true,"dependencies":[{"mod_id":"b","version_range":null}],"provided":[]},{"file":"b.jar","complete":true,"dependencies":[],"provided":[]}],"disable_graph":[]});
+    attach(&mut mods,&[a.clone(),b.clone()],Some(&complete));
+    assert_eq!(mods[0]["dependency_relations"]["outgoing_partial"],false);
+    assert_eq!(mods[1]["dependency_relations"]["incoming_partial"],false);
+    assert_eq!(mods[0]["dependency_relations"]["outgoing_total"],1);
+    assert_eq!(mods[1]["dependency_relations"]["incoming_total"],1);
+    let mut incomplete=complete.clone(); incomplete["local_facts"][0]["complete"]=json!(false);
+    incomplete["local_facts"][0]["issues"]=json!(["actual nested read failure"]);
+    attach(&mut mods,&[a,b],Some(&incomplete));
+    assert_eq!(mods[0]["dependency_relations"]["outgoing_partial"],true);
+    assert_eq!(mods[0]["dependency_relations"]["outgoing_issues"][0],"actual nested read failure");
+    assert_eq!(mods[1]["dependency_relations"]["outgoing_partial"],false,"unrelated forward view is not incomplete");
+    assert_eq!(mods[1]["dependency_relations"]["incoming_partial"],true,"unknown source edges still affect reverse completeness");
+}
+#[test]
+fn grouping_keeps_conflicting_evidence_and_distinct_kinds_and_unmatched_ids() {
+    let t=Target {file:"lib.jar".into(),version:Some("2".into()),enabled:true};
+    let rows=vec![
+        relation("a.jar",Some(&t),"lib","file","required",Some(">=1"),modmeta::RangeMatch::Match),
+        relation("a.jar",Some(&t),"modrinth:lib@v1","modrinth","required",None,modmeta::RangeMatch::NoMatch),
+        relation("a.jar",Some(&t),"lib","file","optional",None,modmeta::RangeMatch::Match),
+        relation("a.jar",None,"modrinth:x","modrinth","required",None,modmeta::RangeMatch::Unknown),
+        relation("a.jar",None,"curseforge:x","curseforge","required",None,modmeta::RangeMatch::Unknown),
+    ];
+    let mut truncated=false; let grouped=grouping::group(&rows,&mut truncated);
+    assert!(!truncated); assert_eq!(grouped.len(),4);
+    assert_eq!(grouped[0]["status"],"mixed"); assert!(grouped[0]["version_range"].is_null());
+    assert_eq!(grouped[0]["evidence"].as_array().unwrap().len(),2);
+    assert_eq!(grouped[0]["evidence"][0]["version_range"],">=1");
+    assert_eq!(grouped[0]["evidence"][1]["status"],"version_mismatch");
 }
