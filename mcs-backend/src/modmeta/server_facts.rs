@@ -40,6 +40,12 @@ fn issue(out: &mut Facts, scope: &str, message: impl AsRef<str>) {
     if out.issues.len() < 8 { out.issues.push(format!("{scope}: {}", message.as_ref()).chars().take(768).collect()); }
 }
 fn declarations<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>, depth: usize, scope: &str, out: &mut Facts) -> bool {
+    if is_declared_library(metadata) {
+        if let Some(error)=&metadata.parse_error { issue(out,scope,error); return false; }
+        // Libraries may contain declared language/mod providers. Traverse them
+        // under the same budgets rather than treating missing mods.toml as failure.
+        return true;
+    }
     if !descriptor_matches_loader(metadata, loader) {
         use crate::modpack::ModLoaderType::*;
         let expected: &[&str] = match loader { Some(Fabric) => &["fabric.mod.json"], Some(Forge) => &["META-INF/mods.toml", "mcmod.info"], Some(NeoForge) => &["META-INF/neoforge.mods.toml", "META-INF/mods.toml"], _ => &[] };

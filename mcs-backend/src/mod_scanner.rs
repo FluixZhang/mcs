@@ -49,7 +49,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 /// Bump to invalidate every cached parse. Rows with an older version are treated
 /// as changed and re-parsed on the next scan.
-pub const PARSER_VERSION: i64 = 5;
+pub const PARSER_VERSION: i64 = 6;
 const DB_SCHEMA_VERSION: i64 = 1;
 const DEFAULT_PARSE_CONCURRENCY: usize = 4;
 const DEFAULT_GLOBAL_CONCURRENCY: usize = 2;

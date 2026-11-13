@@ -1398,24 +1398,70 @@
   margin-left: 2px;
 }
 
-.nbt-pagination-wrap {
+.nbt-pagination-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0 8px;
+}
+
+.nbt-page-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.nbt-page-info {
+  font-size: 11px;
+  color: #98a38f;
+}
+
+.nbt-page-btn {
+  height: 22px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+}
+
+.nbt-page-jump-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nbt-page-jump-input {
+  width: 48px;
+  height: 22px;
+  padding: 1px 4px;
+  font-size: 11px;
+  background: #121610;
+  border: 1px solid #36422d;
+  color: #e2eadd;
+  text-align: center;
+}
+
+.nbt-page-jump-btn {
+  height: 22px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+
+.nbt-page-error-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 0 6px;
+}
+
+.nbt-page-retry-btn {
+  height: 22px;
+  padding: 1px 6px;
+  font-size: 10.5px;
 }
 
 .nbt-page-error {
   color: #e06c75;
   font-size: 11px;
 }
-
-.nbt-load-more-btn {
-  height: 22px;
-  padding: 1px 8px;
-  font-size: 10.5px;
-}
-
 /* Unified Footer Bar */
 .nbt-footer-bar {
   display: flex;

@@ -109,6 +109,11 @@ pub struct ModMetadata {
     pub parse_error: Option<String>,
 }
 
+mod library;
+/// Explicit loader-library metadata, not an inferred mod identity.
+pub fn is_declared_library(meta: &ModMetadata) -> bool {
+    meta.descriptor.as_deref()==Some("META-INF/MANIFEST.MF") && meta.mod_id.is_none()
+}
 mod server_facts;
 /// Read metadata from a jar on disk. Never panics and never returns an error:
 /// an unreadable jar yields a defaulted value with `parse_error` set.
@@ -204,6 +209,7 @@ fn parse_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, jar_path: &Pa
         };
     }
 
+    if let Some(metadata)=library::read(archive,jar_path,loader) { return metadata; }
     fallback(
         jar_path,
         "未找到可识别的模组元数据（fabric.mod.json / mods.toml / neoforge.mods.toml / mcmod.info）".into(),

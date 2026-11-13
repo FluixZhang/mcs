@@ -1,45 +1,48 @@
-//! Bounded Java big-endian NBT; arrays borrow byte ranges rather than creating nodes.
+//! Bounded Java big-endian NBT with a flat preorder index and virtual numeric sequences.
 use crate::instance_files::{Error, Result};
 use serde_json::{json, Value};
 use std::{mem::size_of, ops::Range, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
-const MAX_NODES: usize = 100_000;
+const MAX_NODES: usize = 2_000_000;
+const INDEX_NAME: u8 = 0x80;
 fn malformed() -> Error { Error(415, "不是受支持的 Java 大端 NBT，或数据已损坏") }
-fn budget() -> Error { Error(413, "NBT 深度、节点或大小超过预览预算") }
-
+fn depth_budget() -> Error { Error(413, "NBT 深度超过预览预算") }
+fn count_budget() -> Error { Error(413, "NBT 索引节点数超过预览预算") }
+fn size_budget() -> Error { Error(413, "NBT 解码大小超过预览预算") }
+fn allocation_budget() -> Error { Error(413, "NBT 索引内存分配失败") }
 pub(super) fn check(cancel: &AtomicBool, started: Instant) -> Result<()> {
     if cancel.load(Ordering::Relaxed) { return Err(Error(499, "NBT 读取已取消")); }
     if started.elapsed() >= Duration::from_secs(3) { return Err(Error(408, "NBT 解析超时")); }
     Ok(())
 }
+/// All offsets fit u32 under MAX_BYTES. `next` is the exclusive subtree end;
+/// the first actual child is id + 1. Names of List children encode their index.
 #[derive(Debug)]
-enum Name { Encoded(Range<usize>), Index(usize) }
-#[derive(Debug)]
-struct Node {
-    kind: u8,
-    name: Name,
-    body: Range<usize>,
-    children: Vec<usize>,
-    array_count: usize,
-}
+#[repr(C)]
+struct Node { name: u32, body: u32, end: u32, next: u32, count: u32, name_len: u16, kind: u8, element: u8 }
 impl Node {
-    fn count(&self) -> usize {
-        match self.kind { 7 | 11 | 12 => self.array_count, 9 | 10 => self.children.len(), _ => 0 }
+    fn kind(&self) -> u8 { self.kind & !INDEX_NAME }
+    fn count(&self) -> usize { self.count as usize }
+    fn body(&self) -> Range<usize> { self.body as usize..self.end as usize }
+    fn numeric(&self) -> Option<u8> {
+        match self.kind() { 7 => Some(1), 11 => Some(3), 12 => Some(4),
+            9 if (1..=6).contains(&self.element) => Some(self.element), _ => None }
     }
 }
+fn width(kind: u8) -> usize { match kind { 1 => 1, 2 => 2, 3 | 5 => 4, _ => 8 } }
 pub struct Document { bytes: Vec<u8>, nodes: Vec<Node> }
 impl Document {
     pub fn parse(bytes: Vec<u8>, cancel: &AtomicBool, started: Instant) -> Result<Self> {
         check(cancel, started)?;
-        if bytes.len() > MAX_BYTES { return Err(budget()); }
+        if bytes.len() > MAX_BYTES { return Err(size_budget()); }
         let nodes = {
             let mut p = Parser { bytes: &bytes, position: 0, nodes: Vec::new(), cancel, started };
             if p.byte()? != 10 { return Err(malformed()); }
-            let name = Name::Encoded(p.string()?);
-            let root = p.node(10, name, 1)?;
-            if root != 0 || p.position != bytes.len() { return Err(malformed()); }
+            let name = p.string()?;
+            p.scan(name)?;
+            if p.position != bytes.len() { return Err(malformed()); }
             check(cancel, started)?;
             p.nodes
         };
@@ -53,16 +56,20 @@ impl Document {
         if offset > total { return Err(Error(400, "NBT 分页位置无效")); }
         let end = offset + limit.min(total - offset);
         let mut children = Vec::with_capacity(end - offset);
-        for i in offset..end {
-            check(cancel, started)?;
-            if matches!(n.kind, 7 | 11 | 12) {
-                let (kind, width) = match n.kind { 7 => (1, 1), 11 => (3, 4), _ => (4, 8) };
-                let start = n.body.start + i * width;
+        if let Some(kind) = n.numeric() {
+            for i in offset..end {
+                check(cancel, started)?;
+                let start = n.body as usize + i * width(kind);
                 children.push(json!({"id":null,"name":format!("[{i}]"),"name_truncated":false,
-                    "tag":tag_name(kind),"value":number(kind, &self.bytes[start..start+width])?,
+                    "tag":tag_name(kind),"value":number(kind, &self.bytes[start..start+width(kind)])?,
                     "value_truncated":false,"count":0}));
-            } else {
-                children.push(self.view(n.children[i])?);
+            }
+        } else {
+            let mut child = id + 1;
+            for i in 0..end {
+                check(cancel, started)?;
+                if i >= offset { children.push(self.view(child)?); }
+                child = self.nodes[child].next as usize;
             }
         }
         let value = json!({"node":self.view(id)?,"children":children,"offset":offset,"total":total,
@@ -72,46 +79,49 @@ impl Document {
     }
     fn view(&self, id: usize) -> Result<Value> {
         let n = &self.nodes[id];
-        let (name, name_truncated) = match &n.name {
-            Name::Encoded(r) => display(&self.bytes[r.clone()], 128)?,
-            Name::Index(i) => (format!("[{i}]"), false),
-        };
-        let (value, value_truncated) = match n.kind {
-            1..=6 => (Some(number(n.kind, &self.bytes[n.body.clone()])?), false),
-            8 => { let (s, truncated) = display(&self.bytes[n.body.clone()], 256)?; (Some(s), truncated) }
+        let (name, name_truncated) = if n.kind & INDEX_NAME != 0 { (format!("[{}]", n.name), false) }
+            else { display(&self.bytes[n.name as usize..n.name as usize+n.name_len as usize], 128)? };
+        let (value, value_truncated) = match n.kind() {
+            1..=6 => (Some(number(n.kind(), &self.bytes[n.body()])?), false),
+            8 => { let (s, truncated) = display(&self.bytes[n.body()], 256)?; (Some(s), truncated) }
             _ => (None, false),
         };
-        Ok(json!({"id":id,"name":name,"name_truncated":name_truncated,"tag":tag_name(n.kind),
+        Ok(json!({"id":id,"name":name,"name_truncated":name_truncated,"tag":tag_name(n.kind()),
             "value":value,"value_truncated":value_truncated,"count":n.count()}))
     }
-    /// Allocation capacities; allocator metadata and temporary JSON are not included.
+    /// Retained allocation capacities; excludes allocator metadata and temporary JSON/scan stack.
     pub fn memory_bytes(&self) -> usize {
         size_of::<Self>() + self.bytes.capacity() + self.nodes.capacity() * size_of::<Node>()
-            + self.nodes.iter().map(|n| n.children.capacity() * size_of::<usize>()).sum::<usize>()
     }
-    /// Only exact, unique Int tags; neither duplicate keys nor MC version are guessed.
+    /// Only exact, unique Int tags; a root key (even invalid/duplicate) blocks fallback.
     pub fn data_version(&self) -> Option<String> {
-        fn named<'a>(doc: &'a Document, parent: &'a Node, name: &[u8]) -> Option<&'a Node> {
-            let mut matches = parent.children.iter().map(|i| &doc.nodes[*i]).filter(|n|
-                matches!(&n.name, Name::Encoded(r) if &doc.bytes[r.clone()] == name));
-            let n = matches.next()?;
-            if matches.next().is_some() { None } else { Some(n) }
+        fn named(doc: &Document, parent: usize, name: &[u8]) -> (usize, Option<usize>) {
+            let mut hits = 0; let mut found = None; let mut id = parent + 1;
+            while id < doc.nodes[parent].next as usize {
+                let n = &doc.nodes[id];
+                if n.kind & INDEX_NAME == 0 && &doc.bytes[n.name as usize..n.name as usize+n.name_len as usize] == name {
+                    hits += 1; found = Some(id);
+                }
+                id = n.next as usize;
+            }
+            (hits, if hits == 1 { found } else { None })
         }
-        let root = self.nodes.first()?;
-        let has_root_version = root.children.iter().any(|i|
-            matches!(&self.nodes[*i].name, Name::Encoded(r) if &self.bytes[r.clone()] == b"DataVersion"));
-        let n = if has_root_version { named(self, root, b"DataVersion")? } else {
-            let data = named(self, root, b"Data")?;
-            if data.kind != 10 { return None; }
-            named(self, data, b"DataVersion")?
+        let (hits, root_version) = named(self, 0, b"DataVersion");
+        let id = if hits != 0 { root_version? } else {
+            let data = named(self, 0, b"Data").1?;
+            if self.nodes[data].kind() != 10 { return None; }
+            named(self, data, b"DataVersion").1?
         };
-        if n.kind != 3 { return None; }
-        number(3, &self.bytes[n.body.clone()]).ok()
+        let n = &self.nodes[id];
+        if n.kind() != 3 { return None; }
+        number(3, &self.bytes[n.body()]).ok()
     }
 }
 struct Parser<'a> {
     bytes: &'a [u8], position: usize, nodes: Vec<Node>, cancel: &'a AtomicBool, started: Instant,
 }
+#[derive(Clone, Copy, Default)]
+struct Frame { id: usize, index: u32 }
 impl Parser<'_> {
     fn take(&mut self, count: usize) -> Result<Range<usize>> {
         let end = self.position.checked_add(count).ok_or_else(malformed)?;
@@ -139,52 +149,82 @@ impl Parser<'_> {
         }
         Ok(r)
     }
-    fn node(&mut self, kind: u8, name: Name, depth: usize) -> Result<usize> {
-        check(self.cancel, self.started)?;
-        if !(1..=12).contains(&kind) { return Err(malformed()); }
-        if depth > MAX_DEPTH || self.nodes.len() >= MAX_NODES { return Err(budget()); }
-        let id = self.nodes.len();
-        self.nodes.push(Node { kind, name, body: self.position..self.position, children: Vec::new(), array_count: 0 });
-        match kind {
-            1..=6 => {
-                let width = match kind { 1 => 1, 2 => 2, 3 | 5 => 4, _ => 8 };
-                self.nodes[id].body = self.take(width)?;
-            }
-            7 | 11 | 12 => {
-                let count = self.length()?;
-                let width = match kind { 7 => 1, 11 => 4, _ => 8 };
-                self.nodes[id].body = self.take(count.checked_mul(width).ok_or_else(malformed)?)?;
-                self.nodes[id].array_count = count;
-            }
-            8 => self.nodes[id].body = self.string()?,
-            9 => {
-                let element = self.byte()?;
-                let count = self.length()?;
-                if element > 12 || (element == 0 && count != 0) { return Err(malformed()); }
-                if count > MAX_NODES - self.nodes.len() { return Err(budget()); }
-                let minimum: usize = match element { 0 => 0, 1 | 10 => 1, 2 | 8 => 2, 9 => 5, 4 | 6 => 8, _ => 4 };
-                if count.checked_mul(minimum).ok_or_else(malformed)? > self.bytes.len() - self.position {
-                    return Err(malformed());
-                }
-                self.nodes[id].children.try_reserve_exact(count).map_err(|_| budget())?;
-                for i in 0..count {
-                    let child = self.node(element, Name::Index(i), depth + 1)?;
-                    self.nodes[id].children.push(child);
-                }
-            }
-            10 => loop {
-                check(self.cancel, self.started)?;
-                let child_kind = self.byte()?;
-                if child_kind == 0 { break; }
-                if child_kind > 12 { return Err(malformed()); }
-                let name = Name::Encoded(self.string()?);
-                let child = self.node(child_kind, name, depth + 1)?;
-                self.nodes[id].children.push(child);
-            },
-            _ => return Err(malformed()),
+    fn push(&mut self, node: Node) -> Result<usize> {
+        if self.nodes.len() >= MAX_NODES { return Err(count_budget()); }
+        if self.nodes.len() == self.nodes.capacity() {
+            let target = self.nodes.capacity().saturating_mul(2).max(256).min(MAX_NODES);
+            self.nodes.try_reserve_exact(target - self.nodes.len()).map_err(|_| allocation_budget())?;
         }
-        check(self.cancel, self.started)?;
-        Ok(id)
+        let id = self.nodes.len(); self.nodes.push(node); Ok(id)
+    }
+    // Fixed-size explicit stack: no recursive scanning or per-container allocation.
+    fn scan(&mut self, root_name: Range<usize>) -> Result<()> {
+        let mut stack = [Frame::default(); MAX_DEPTH];
+        let mut depth = 0;
+        let mut pending = Some((10, root_name.start as u32, root_name.len() as u16));
+        loop {
+            check(self.cancel, self.started)?;
+            if let Some((kind, name, name_len)) = pending.take() {
+                if depth == MAX_DEPTH { return Err(depth_budget()); }
+                let k = kind & !INDEX_NAME;
+                let id = self.push(Node { kind, name, name_len, body: self.position as u32,
+                    end: self.position as u32, next: 0, count: 0, element: 0 })?;
+                let mut container = false;
+                let body = match k {
+                    1..=6 => self.take(width(k))?,
+                    7 | 11 | 12 => {
+                        let count = self.length()?;
+                        let element = match k { 7 => 1, 11 => 3, _ => 4 };
+                        let body = self.take(count.checked_mul(width(element)).ok_or_else(malformed)?)?;
+                        self.nodes[id].count = count as u32; body
+                    }
+                    8 => self.string()?,
+                    9 => {
+                        let element = self.byte()?;
+                        let count = self.length()?;
+                        if element > 12 || (element == 0 && count != 0) { return Err(malformed()); }
+                        let minimum = match element { 0 => 0, 1 | 10 => 1, 2 | 8 => 2, 9 => 5, 4 | 6 => 8, _ => 4 };
+                        // Validate available bytes before any count-based allocation/budget check.
+                        let size = count.checked_mul(minimum).ok_or_else(malformed)?;
+                        if size > self.bytes.len() - self.position { return Err(malformed()); }
+                        if count != 0 && depth + 1 == MAX_DEPTH { return Err(depth_budget()); }
+                        self.nodes[id].count = count as u32;
+                        self.nodes[id].element = element;
+                        if (1..=6).contains(&element) { self.take(size)? } else {
+                            if count > MAX_NODES - self.nodes.len() { return Err(count_budget()); }
+                            container = true; self.position..self.position
+                        }
+                    }
+                    10 => { container = true; self.position..self.position }
+                    _ => return Err(malformed()),
+                };
+                self.nodes[id].body = body.start as u32;
+                self.nodes[id].end = body.end as u32;
+                if container { stack[depth] = Frame { id, index: 0 }; depth += 1; }
+                else { self.nodes[id].next = self.nodes.len() as u32; }
+            }
+            if depth == 0 { break; }
+            let frame = &mut stack[depth - 1];
+            let id = frame.id;
+            if self.nodes[id].kind() == 10 {
+                let kind = self.byte()?;
+                if kind != 0 {
+                    if kind > 12 { return Err(malformed()); }
+                    let name = self.string()?;
+                    self.nodes[id].count += 1;
+                    pending = Some((kind, name.start as u32, name.len() as u16));
+                    continue;
+                }
+            } else if frame.index < self.nodes[id].count {
+                pending = Some((self.nodes[id].element | INDEX_NAME, frame.index, 0));
+                frame.index += 1;
+                continue;
+            }
+            self.nodes[id].end = self.position as u32;
+            self.nodes[id].next = self.nodes.len() as u32;
+            depth -= 1;
+        }
+        Ok(())
     }
 }
 fn tag_name(kind: u8) -> &'static str {

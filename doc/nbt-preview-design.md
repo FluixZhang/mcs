@@ -17,7 +17,7 @@
 - 区域区块：区域 snapshot 加 `chunk`（0–1023），返回独立 NBT snapshot。
 - 共同响应：`kind, snapshot, revision, size, mtime, metadata`。
 - NBT：`page: {node, children, offset, total, next_offset}`。
-- NodeView：`{id: number|null, name, name_truncated, tag, value: string|null, value_truncated, count}`。标签为 Byte/Short/Int/Long/Float/Double/ByteArray/String/List/Compound/IntArray/LongArray。数组元素为虚拟节点（id=null）；Long 保持十进制字符串；重复 Compound 键保留顺序及独立编号。
+- NodeView：`{id: number|null, name, name_truncated, tag, value: string|null, value_truncated, count}`。标签为 Byte/Short/Int/Long/Float/Double/ByteArray/String/List/Compound/IntArray/LongArray。数组及数值 List（元素标签 1–6）的元素为虚拟节点（id=null，tag 为实际标量类型）；Long 保持十进制字符串；重复 Compound 键保留顺序及独立编号。
 - Region：`chunks: [{slot,x,z,timestamp,valid,problem?}]`，仅已占用槽位，最多 1024 个。索引有效不等于其负载已验证。
 - metadata：`format, compression?, decoded_bytes?, data_version?, chunk?`；chunk 包含 slot/x/z/world_x?/world_z?/timestamp/external?。world_x/z 是世界**区块**坐标，不是方块坐标；不猜测 MC 版本。
 
@@ -27,11 +27,11 @@
 
 - Java 大端 NBT 根 Compound、标签 1–12；标准 UTF-8/Java modified UTF-8（含 CESU-8 配对代理）。不接受 Bedrock 小端、负长度、尾随垃圾、非法 End/List、非法 Unicode。
 - 单文件/外置压缩输入上限 16 MiB，展开上限 32 MiB；无压缩、GZip、zlib。LZ4/未知压缩明确拒绝，不把任意字节当文本回显。
-- 解析最大 64 层/100000 实际节点；数组不分配逐元素节点。取消检查及每请求 3 秒工作预算；内核阻塞 I/O 不是可强杀的任务，取消后后台读许可必须保持到真正结束。
+- 结构仍完整校验，使用固定64帧迭代栈、24字节 preorder 紧凑索引，最多2000000条实际索引；按需、可失败的容量增长，不预分配全部预算。数组与数值 List 不分配逐元素索引，分页时才生成展示值。深度/索引节点数/解码大小/分配失败分别报错。取消检查及每请求3秒工作预算；内核阻塞 I/O 不是可强杀的任务，取消后后台读许可必须保持到真正结束。
 - 两个全局 NBT 工作许可；解析快照最多 8 项/估算分配容量 128 MiB，5 分钟滑动过期。缓存预算不是进程 RSS 上限；在途输入、解析和 JSON 临时内存另受并发及单次预算约束。
 - mca/mcr 仅先读取 8 KiB 头部，再按需读单区块；检查头部保留扇区、长度、越界、槽位重叠。不得整份加载区域文件。
 - 页面最多 100 项，名字 128 Unicode 字符、值 256 字符，带截断标记；序列化响应硬限 256 KiB。
-- 前端最多 5000 缓存/展示行、64 个缓存分支；单飞请求到 finally 才释放。Abort、代数和挂载身份保护覆盖 fetch、JSON、catch、finally。折叠释放子树；过期清空所有快照与元信息。
+- 前端最多 5000 缓存/展示行、64 个缓存分支；单飞请求到 finally 才释放。Abort、代数和挂载身份保护覆盖 fetch、JSON、catch、finally。每分支固定100项窗口，支持上一页/下一页及整页跳转；成功换页先剪除旧页子孙，再检查5000行预算。失败保留旧页，记录失败偏移，仅显式重试该页。折叠释放子树；过期清空所有快照与元信息。
 - 所有 NBT 基础信息/格式/压缩/DataVersion/区块信息放在底部。只展示实际读取的内容，不承诺完整世界检验。
 
 ## 验证与恢复
@@ -40,6 +40,7 @@
 - 所有文件 API 响应（含鉴权、查询提取失败）统一 no-store/nosniff。NBT 运输超时为 4 秒，但后台任务许可保持至读/解析实际结束。
 - 初次解析错误结束加载状态，显示错误与显式重读；不自动重试。打开目标元信息查询失败也保留可见目标和重试入口。
 - 新前端由 `cpa-fluix / gemini-3.8-flash-high` 直接修改源文件；父代理审查后由同一 Gemini 修复。未运行前端单元测试、TypeScript 检查或浏览器/headless/E2E。
+- 紧凑索引/库识别轮次全量后端755通过、4项忽略（含只读审计 opt-in）；另显式执行了真实 `world/level.dat` 只读审计：解码2539289字节、230486逻辑节点、116506索引节点、最大深度19，索引容量131072条，保留分配容量7340080字节。11369项列表的末页偏移11300，返回69项直到 `[11368]`，无需放松32MiB/64层/时间限制。证据：`/data/srv/mcs/data/verification/nbt-compact-libraries/`。
 
 ## 参考
 

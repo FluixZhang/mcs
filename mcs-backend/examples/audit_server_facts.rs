@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !metadata.server_facts_complete { incomplete += 1; }
         if metadata.server_facts_complete && !single { continue }
         println!("{}", serde_json::json!({"file":path.file_name().unwrap().to_string_lossy(),"complete":metadata.server_facts_complete,
+            "declared_loader_library":modmeta::is_declared_library(&metadata),
             "id":metadata.mod_id,"parse_error":metadata.parse_error,"issues":metadata.server_fact_issues,
             "nested_count":metadata.nested_jars.len(),"dependency_count":metadata.server_dependencies.as_ref().map(Vec::len)}));
     }

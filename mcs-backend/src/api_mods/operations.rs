@@ -296,6 +296,8 @@ impl Backend for Native {
             "file":row.file,"complete":row.metadata.server_facts_complete,
             "issues":row.metadata.server_fact_issues,"dependencies":row.metadata.server_dependencies,
             "provided":row.metadata.server_provided,
+            "parse_error":row.metadata.parse_error,
+            "archive_kind":if modmeta::is_declared_library(&row.metadata) {"loader_library"} else if row.metadata.mod_id.is_some() {"mod"} else {"unknown"},
         })).collect();
         let report = json!({"schema":1,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":mutations::generation(&ctx)?});
         let root = ctx.dir.clone();

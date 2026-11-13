@@ -143,3 +143,23 @@ fn grouping_keeps_conflicting_evidence_and_distinct_kinds_and_unmatched_ids() {
     assert_eq!(grouped[0]["evidence"][0]["version_range"],">=1");
     assert_eq!(grouped[0]["evidence"][1]["status"],"version_mismatch");
 }
+#[test]
+fn verified_diagnostic_library_role_clears_only_stale_sync_display_errors() {
+    let mut library=row("kotlinforforge");
+    library.metadata.parse_error=Some("no ordinary mod descriptor".into());
+    let old=views(&[library.clone()]);
+    assert_eq!(old[0]["dependency_relations"]["outgoing_partial"],true);
+    let mut mods=vec![json!({"file":library.file,"parse_error":library.metadata.parse_error})];
+    let report=json!({"local_facts":[{"file":library.file,"complete":true,"parse_error":null,
+        "archive_kind":"loader_library","dependencies":[],"provided":[],"issues":[]}],"disable_graph":[]});
+    attach(&mut mods,&[library.clone()],Some(&report));
+    assert_eq!(mods[0]["dependency_relations"]["outgoing_partial"],false);
+    assert_eq!(mods[0]["dependency_relations"]["incoming_partial"],false);
+    assert_eq!(mods[0]["archive_kind"],"loader_library"); assert!(mods[0]["parse_error"].is_null());
+    assert!(library.metadata.parse_error.is_some(),"projection must not mutate the sync cache");
+    let mut failed=report.clone(); failed["local_facts"][0]["parse_error"]=json!("invalid library nested manifest");
+    failed["local_facts"][0]["complete"]=json!(false);
+    attach(&mut mods,&[library],Some(&failed));
+    assert_eq!(mods[0]["dependency_relations"]["outgoing_partial"],true);
+    assert_eq!(mods[0]["parse_error"],"invalid library nested manifest");
+}

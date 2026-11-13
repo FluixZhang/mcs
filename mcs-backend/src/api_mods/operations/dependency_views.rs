@@ -135,7 +135,9 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
         }
         for row in &rows {
             if !graph.step() { break; }
-            if row.metadata.parse_error.is_some() { graph.note(&row.file,"本地描述文件读取失败"); }
+            let parse_failed = facts.get(row.file.as_str()).and_then(|f|f.get("parse_error"))
+                .map(|error|!error.is_null()).unwrap_or(row.metadata.parse_error.is_some());
+            if parse_failed { graph.note(&row.file,"本地描述文件读取失败"); }
             if let Some(fact) = facts.get(row.file.as_str()) {
                 if fact["complete"] != true {
                     let message = fact["issues"].as_array().and_then(|a|a.first()).and_then(Value::as_str)
@@ -253,10 +255,17 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
         }
         if out.len()>PER_DIRECTION { out_issues.push(format!("正向共 {} 项，本次仅返回前 {PER_DIRECTION} 项",out.len())); }
         if inc.len()>PER_DIRECTION { in_issues.push(format!("反向共 {} 项，本次仅返回前 {PER_DIRECTION} 项",inc.len())); }
+        let fact=facts.get(file).copied();
         m["dependency_relations"]=json!({"available":available,"partial":!out_issues.is_empty()||!in_issues.is_empty(),
             "outgoing_partial":!out_issues.is_empty(),"incoming_partial":!in_issues.is_empty(),
             "outgoing_issues":out_issues,"incoming_issues":in_issues,
             "outgoing_total":out.len(),"incoming_total":inc.len(),
             "outgoing":out.iter().take(PER_DIRECTION).collect::<Vec<_>>(),"incoming":inc.iter().take(PER_DIRECTION).collect::<Vec<_>>()});
+        // A matching explicit report can have newer parser facts than sync;
+        // update display only, never rewrite the cache or infer a library role.
+        if let Some(fact)=fact {
+            if let Some(error)=fact.get("parse_error") { m["parse_error"]=error.clone(); }
+            if let Some(role)=fact.get("archive_kind") { m["archive_kind"]=role.clone(); }
+        }
     }
 }

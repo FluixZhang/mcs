@@ -5,6 +5,7 @@ import { formatMtime } from './FileVisuals';
 
 const MAX_BRANCHES = 64;
 const MAX_TOTAL_NODES = 5000;
+const PAGE_SIZE = 100;
 
 export const formatBytes = (bytes?: number) => {
   if (bytes === undefined || !Number.isFinite(bytes)) return '—';
@@ -17,8 +18,8 @@ interface Branch {
   children: NbtNode[];
   offset: number;
   total: number;
-  next_offset: number | null;
   loadError?: string;
+  failedOffset?: number;
 }
 
 function countTotalNodes(branches: Map<number, Branch>): number {
@@ -27,6 +28,33 @@ function countTotalNodes(branches: Map<number, Branch>): number {
     count += b.children.length;
   }
   return count;
+}
+
+function collectDescendants(id: number, branches: Map<number, Branch>): Set<number> {
+  const toDelete = new Set<number>();
+  const stack: number[] = [];
+  const branch = branches.get(id);
+  if (branch) {
+    for (const child of branch.children) {
+      if (child.id !== null) {
+        toDelete.add(child.id);
+        stack.push(child.id);
+      }
+    }
+  }
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const curBranch = branches.get(cur);
+    if (curBranch) {
+      for (const child of curBranch.children) {
+        if (child.id !== null && !toDelete.has(child.id)) {
+          toDelete.add(child.id);
+          stack.push(child.id);
+        }
+      }
+    }
+  }
+  return toDelete;
 }
 
 export interface NbtPreviewProps {
@@ -188,7 +216,6 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
               children: nbtRes.page.children,
               offset: nbtRes.page.offset,
               total: nbtRes.page.total,
-              next_offset: nbtRes.page.next_offset,
             });
           }
           setBranchMap(initialMap);
@@ -218,22 +245,8 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
 
   const collapseNode = (nodeId: number) => {
     if (busyRef.current) return;
-    const toDelete = new Set<number>();
+    const toDelete = collectDescendants(nodeId, branchMap);
     toDelete.add(nodeId);
-
-    const stack = [nodeId];
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      const branch = branchMap.get(cur);
-      if (branch) {
-        for (const child of branch.children) {
-          if (child.id !== null) {
-            toDelete.add(child.id);
-            stack.push(child.id);
-          }
-        }
-      }
-    }
 
     const nextBranches = new Map(branchMap);
     const nextExpanded = new Set(expanded);
@@ -306,7 +319,6 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
         children: newChildren,
         offset: data.page.offset,
         total: data.page.total,
-        next_offset: data.page.next_offset,
       });
       const nextExp = new Set(expanded);
       nextExp.add(nodeId);
@@ -315,10 +327,17 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
     });
   };
 
-  const loadMore = (nodeId: number, nextOffset: number) => {
+  const goToOffset = (nodeId: number, targetOffset: number) => {
     if (busyRef.current || staleRef.current) return;
     const existingBranch = branchMap.get(nodeId);
     if (!existingBranch) return;
+    const isValidOffset =
+      Number.isSafeInteger(targetOffset) &&
+      targetOffset >= 0 &&
+      targetOffset % PAGE_SIZE === 0 &&
+      (existingBranch.total === 0 ? targetOffset === 0 : targetOffset < existingBranch.total);
+    if (!isValidOffset) return;
+    if (targetOffset === existingBranch.offset && !existingBranch.loadError) return;
 
     void runRequest(
       async (controller, currentGen) => {
@@ -327,7 +346,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
           expected_revision: revision,
           snapshot,
           node: String(nodeId),
-          offset: String(nextOffset),
+          offset: String(targetOffset),
           limit: '100',
         });
         const res = await fetch(`${base}/nbt?${params}`, {
@@ -351,34 +370,50 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
         if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
 
         const newChildren = data.page.children;
-        if (countTotalNodes(branchMap) + newChildren.length > MAX_TOTAL_NODES) {
-          const nextMap = new Map(branchMap);
-          nextMap.set(nodeId, {
+
+        // 1. Prune all loaded descendants of nodeId from old page
+        const descendants = collectDescendants(nodeId, branchMap);
+        const nextMap = new Map(branchMap);
+        const nextExp = new Set(expanded);
+        for (const dId of descendants) {
+          nextMap.delete(dId);
+          nextExp.delete(dId);
+        }
+
+        // 2. Budget check after pruning: current count minus old page children + new page children
+        const countAfterPrune = countTotalNodes(nextMap) - existingBranch.children.length;
+        if (countAfterPrune + newChildren.length > MAX_TOTAL_NODES) {
+          const rollbackMap = new Map(branchMap);
+          rollbackMap.set(nodeId, {
             ...existingBranch,
             loadError: '超出前端节点缓存上限（5000 节点），请折叠其他分支后再试。',
+            failedOffset: targetOffset,
           });
-          setBranchMap(nextMap);
+          setBranchMap(rollbackMap);
           return;
         }
 
-        const nextMap = new Map(branchMap);
+        // 3. Update branch window to new page (bounded 100 items)
         nextMap.set(nodeId, {
-          children: [...existingBranch.children, ...newChildren],
+          children: newChildren,
           offset: data.page.offset,
           total: data.page.total,
-          next_offset: data.page.next_offset,
           loadError: undefined,
+          failedOffset: undefined,
         });
+
         setBranchMap(nextMap);
+        setExpanded(nextExp);
       },
       (err) => {
-        // Set loadError on branch without collapsing or toggling
+        // Retain current page data, record failed offset for explicit retry
         const currentBranch = branchMap.get(nodeId);
         if (currentBranch) {
           const nextMap = new Map(branchMap);
           nextMap.set(nodeId, {
             ...currentBranch,
-            loadError: err.message || '加载分页失败，点击重试',
+            loadError: err.message || '加载页面失败，点击重试',
+            failedOffset: targetOffset,
           });
           setBranchMap(nextMap);
         }
@@ -426,7 +461,6 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
           children: data.page.children,
           offset: data.page.offset,
           total: data.page.total,
-          next_offset: data.page.next_offset,
         });
       }
       setBranchMap(initialMap);
@@ -591,7 +625,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
               expanded={expanded}
               busy={busy}
               onToggle={toggleNode}
-              onLoadMore={loadMore}
+              onGoToOffset={goToOffset}
             />
           </div>
         </div>
@@ -644,7 +678,7 @@ interface NbtNodeItemProps {
   expanded: Set<number>;
   busy: boolean;
   onToggle: (node: NbtNode) => void;
-  onLoadMore: (nodeId: number, nextOffset: number) => void;
+  onGoToOffset: (nodeId: number, targetOffset: number) => void;
 }
 
 const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
@@ -654,18 +688,19 @@ const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
   expanded,
   busy,
   onToggle,
-  onLoadMore,
+  onGoToOffset,
 }) => {
-  const isExpandable = node.id !== null && node.count > 0;
-  const isExpanded = node.id !== null && expanded.has(node.id);
-  const branch = node.id !== null ? branchMap.get(node.id) : undefined;
+  const isVirtual = node.id === null;
+  const isExpandable = !isVirtual && node.count > 0;
+  const isExpanded = !isVirtual && expanded.has(node.id);
+  const branch = !isVirtual ? branchMap.get(node.id) : undefined;
 
-  const isContainer = ['Compound', 'List', 'ByteArray', 'IntArray', 'LongArray'].includes(node.tag);
+  const isContainer = !isVirtual && ['Compound', 'List', 'ByteArray', 'IntArray', 'LongArray'].includes(node.tag);
   let valueDisplay = '';
-  if (isContainer) {
-    valueDisplay = node.count === 0 ? '0 项' : `${node.count} 项`;
-  } else if (node.value !== null) {
+  if (node.value !== null) {
     valueDisplay = node.value;
+  } else if (isContainer) {
+    valueDisplay = node.count === 0 ? '0 项' : `${node.count} 项`;
   }
 
   return (
@@ -725,28 +760,91 @@ const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
               expanded={expanded}
               busy={busy}
               onToggle={onToggle}
-              onLoadMore={onLoadMore}
+              onGoToOffset={onGoToOffset}
             />
           ))}
 
-          {branch.next_offset !== null && (
+          {branch.total > PAGE_SIZE && (
             <div
-              className="nbt-pagination-wrap"
-              style={{ paddingLeft: `${(depth + 1) * 18 + 26}px` }}
+              className="nbt-pagination-bar"
+              style={{ paddingLeft: `${(depth + 1) * 18 + 6}px` }}
             >
-              {branch.loadError ? (
-                <span className="nbt-page-error font-mono-code">{branch.loadError}</span>
-              ) : null}
-              <button
-                type="button"
-                className="file-button mc-btn mc-btn-gray nbt-load-more-btn"
-                disabled={busy}
-                onClick={() => onLoadMore(node.id!, branch.next_offset!)}
-              >
-                {branch.loadError
-                  ? '重试加载原位置'
-                  : `加载更多 (${branch.children.length} / ${branch.total})`}
-              </button>
+              {branch.loadError && branch.failedOffset !== undefined && (
+                <div className="nbt-page-error-wrap">
+                  <span className="nbt-page-error font-mono-code">{branch.loadError}</span>
+                  <button
+                    type="button"
+                    className="file-button mc-btn mc-btn-gray nbt-page-retry-btn"
+                    disabled={busy}
+                    onClick={() => onGoToOffset(node.id!, branch.failedOffset!)}
+                  >
+                    重试 (偏移 {branch.failedOffset})
+                  </button>
+                </div>
+              )}
+
+              <div className="nbt-page-controls">
+                <button
+                  type="button"
+                  className="file-button mc-btn mc-btn-gray nbt-page-btn"
+                  disabled={busy || branch.offset <= 0}
+                  onClick={() => onGoToOffset(node.id!, Math.max(0, branch.offset - PAGE_SIZE))}
+                  title="上一页"
+                >
+                  上一页
+                </button>
+
+                <span className="nbt-page-info font-mono-code">
+                  {branch.offset + 1}–{branch.offset + branch.children.length} / 共 {branch.total} 项
+                  {' '}(第 {Math.floor(branch.offset / PAGE_SIZE) + 1}/{Math.max(1, Math.ceil(branch.total / PAGE_SIZE))} 页)
+                </span>
+
+                <button
+                  type="button"
+                  className="file-button mc-btn mc-btn-gray nbt-page-btn"
+                  disabled={busy || branch.offset + branch.children.length >= branch.total}
+                  onClick={() => onGoToOffset(node.id!, branch.offset + PAGE_SIZE)}
+                  title="下一页"
+                >
+                  下一页
+                </button>
+
+                <form
+                  className="nbt-page-jump-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const form = e.currentTarget;
+                    const input = form.elements.namedItem('pageJump') as HTMLInputElement | null;
+                    if (!input) return;
+                    const val = input.valueAsNumber;
+                    const totalPages = Math.max(1, Math.ceil(branch.total / PAGE_SIZE));
+                    if (Number.isSafeInteger(val) && val >= 1 && val <= totalPages) {
+                      const targetOffset = (val - 1) * PAGE_SIZE;
+                      if (targetOffset !== branch.offset) {
+                        onGoToOffset(node.id!, targetOffset);
+                      }
+                    }
+                  }}
+                >
+                  <input
+                    type="number"
+                    name="pageJump"
+                    min={1}
+                    max={Math.max(1, Math.ceil(branch.total / PAGE_SIZE))}
+                    placeholder={String(Math.floor(branch.offset / PAGE_SIZE) + 1)}
+                    className="nbt-page-jump-input font-mono-code"
+                    disabled={busy}
+                    aria-label="跳转页码"
+                  />
+                  <button
+                    type="submit"
+                    className="file-button mc-btn mc-btn-gray nbt-page-jump-btn"
+                    disabled={busy}
+                  >
+                    跳转
+                  </button>
+                </form>
+              </div>
             </div>
           )}
         </div>

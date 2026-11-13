@@ -82,6 +82,7 @@ export type ModItem = {
   hashes: { sha1: string; sha512: string };
   synced_ms?: number;
   parse_error?: string;
+  archive_kind?: 'loader_library' | 'mod' | 'unknown';
   dependency_relations?: DependencyRelations;
   diagnosis?: {
     compatible?: boolean;

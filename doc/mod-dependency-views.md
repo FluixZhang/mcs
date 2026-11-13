@@ -48,7 +48,7 @@ type Relation = {
 
 投影最多131072工作计数、8192边、两方向序列化边数据合计2MiB；每模组每方向最多100条。数量表示预算内已构造的已知边，不承诺完整依赖总数。预算耗尽、字段未知、证据校验失败、缓存中嵌套声明不足或方向截断均保留不完整提示。2MiB并非整个 information 响应或进程内存上限。
 
-显式诊断把各文件实际 `complete/issues/dependencies/provided` 写入报告 `local_facts`。同步缓存刻意不遍历服务端嵌套依赖，不能把同步字段为空误判成读取失败。旧报告缺少这些事实时，嵌套状态仍未知，需重新点击「分析模组依赖」，不在 GET 中偷偷重读 JAR。
+显式诊断把各文件实际 `complete/issues/dependencies/provided/parse_error/archive_kind` 写入报告 `local_facts`。同步缓存刻意不遍历服务端嵌套依赖，不能把同步字段为空误判成读取失败。旧报告缺少这些事实时，嵌套状态仍未知，需重新点击「分析模组依赖」，不在 GET 中偷偷重读 JAR。
 
 正向问题仅影响该声明文件；反向若有任意来源未读完，会明确提示来源数量及示例，因为尚未知晓的边可能指向当前模组。全局工作/字节预算耗尽仍影响两方向；各方向100项截断分别提示。前端只显示当前方向的具体原因，不再显示笼统全局告警。关系分页6/8条；证据仅在展开时渲染，每页8条。已删除底部💡平台关系长提示，保留逐项来源。
 
@@ -57,6 +57,14 @@ type Relation = {
 诊断的单个嵌套 JAR 上限从8MiB独立为32MiB；描述文件仍限8MiB。累计唯一字节64MiB、读取128MiB、256个唯一归档、512次成员尝试、深度8保持不变。固定声明大小+1分配避免 Vec 几何扩容；失败读取也保守计费，真实超限仍失败。
 
 `oracle_index-neoforge-1.4.0.jar` 的16,430,936字节模型库已通过只读实际检查，13个嵌套条目、3个依赖、无错误。进一步只读审计 ATM10 全部469个已启用 JAR，嵌套读取不完整为0；未启动游戏或写模组文件。旧诊断日志不会被改写，新结果需重新分析生成。
+
+## 显式加载器运行库
+
+ATM10 的 ScalableCatsForce、kotlinforforge、mezz_config 分别在主 Manifest 中声明 `FMLModType: LIBRARY/LIBRARY/GAMELIBRARY`，并非缺少普通模组描述文件。Forge/NeoForge 下仅识别显式 `LIBRARY/GAMELIBRARY/LANGPROVIDER`；不按文件名/平台空依赖推测，不伪造 mod ID，不掩盖存在但损坏的普通描述文件。Manifest ZIP成员仍限8MiB并验证读取；只解释≤64KiB主节，支持续行，拒绝重复角色字段，忽略签名归档的大量具名摘要节。
+
+加载器库的 jarjar 清单必须合法、安全且≤512项，实际嵌套读取继续遵守原字节/成员/深度预算；错误仍为不完整。实际三文件只读检查均 `parse_error:null`、`complete:true`，Kotlin包11个嵌套声明、Mezz包1个；不是简单吞掉警告。无有效新报告时不清除旧未知状态。
+
+有效显式诊断为 information 投影提供 `archive_kind?: 'loader_library'|'mod'|'unknown'` 与最新 `parse_error`，只更新展示而不改写旧同步缓存。前端仅对 `loader_library` 显示「加载器运行库」。解析器缓存版本升至6，下次显式同步重解析旧行；旧诊断需重新「分析模组依赖」，GET 不暗中扫描。全量后端755通过、4忽略，三文件及全部469个ATM10 JAR只读审计证据位于 `/data/srv/mcs/data/verification/nbt-compact-libraries/`。
 
 ## 验证
 
