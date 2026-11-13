@@ -3,11 +3,12 @@ import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, Power, Refresh
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
 import { OperationLog } from './OperationLog';
 import { WorkspaceDialog } from './WorkspaceDialog';
+import { ModDependenciesView, type DependencyRelations } from './ModDependenciesView';
 
 type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
 type Dependency = { mod_id: string; kind: string; status: string; status_label: string; version_range?: string; provider_file?: string; provider_version?: string | null };
-type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; platforms: { provider: string; project_id: string; url?: string }[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment } | null };
+type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; platforms: { provider: string; project_id: string; url?: string }[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; dependency_relations?: DependencyRelations; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
 type Information = { mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
 type Tasks = { sync?: Task | null; diagnosis?: Task | null };
 type DisablePreview = { report_id: string; revision: unknown; candidate_count: number; cascade_count: number; total_count: number; files: { file: string; reason: 'client_candidate' | 'mandatory_dependency'; causes: { file: string; dependency: string }[] }[]; inventory_hash: string; confirmation_token: string };
@@ -19,13 +20,14 @@ const statuses: Record<string, string> = { succeeded: '已完成', failed: '失�
 const button = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-[10px]';
 const environment = (value?: string) => ({ client: '客户端', client_only: '客户端', server: '服务端', server_only: '服务端', both: '通用', client_and_server: '通用', client_or_server: '通用', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
 const diagnosticLabel = (mod: Mod) => {
-  if (!mod.diagnosis) return '未分析';
-  const assessment = mod.diagnosis.metadata_assessment;
+  if (!mod.diagnosis && !mod.dependency_relations) return '未分析';
+  const assessment = mod.diagnosis?.metadata_assessment;
   if (assessment?.required_by?.length) return '依赖保留';
   if (assessment?.filter_deferred) return '待确认';
   if (assessment?.auto_disable) return '仅客户端';
-  if (mod.diagnosis.dependencies?.some(dep => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(dep.status))) return '依赖异常';
-  return mod.diagnosis.compatible === false ? '不兼容' : '已分析';
+  if (mod.dependency_relations?.outgoing?.some(rel => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(rel.status))) return '依赖异常';
+  if (mod.diagnosis?.dependencies?.some(dep => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(dep.status))) return '依赖异常';
+  return mod.diagnosis?.compatible === false ? '不兼容' : '已分析';
 };
 const safeLink = (url?: string) => { try { const parsed = new URL(url || ''); return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : undefined; } catch { return undefined; } };
 async function request<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -290,11 +292,17 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
       <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={metadataSubmitting.current} onClick={() => setMetadataOpen(false)}>取消</button><button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void clearMetadata()}>{metadataSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在清理…</> : '确认清理'}</button></div>
     </WorkspaceDialog>}
-    {detail && <ModDetails key={`${instanceId}:${detail.file}`} mod={detail} base={base} onClose={() => setSelected(null)} />}
+    {detail && <ModDetails key={`${instanceId}:${detail.file}`} mod={detail} allMods={data?.mods || []} onSelectMod={setSelected} base={base} onClose={() => setSelected(null)} />}
   </section>;
 };
 
-const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void }> = ({ mod, base, onClose }) => {
+const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void; allMods?: Mod[]; onSelectMod?: (file: string) => void }> = ({ mod, base, onClose, allMods = [], onSelectMod }) => {
+  const [detailTab, setDetailTab] = useState<'description' | 'dependencies'>('description');
+  const handleSelectMod = (file: string) => {
+    setProvider('');
+    setExternal(null);
+    onSelectMod?.(file);
+  };
   const [description, setDescription] = useState<{ body: string; format: string } | null>(null);
   const [provider, setProvider] = useState('');
   const [loading, setLoading] = useState(false);
@@ -333,14 +341,12 @@ const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void }> = ({
     </section>
     <div className="mt-5"><button className={button} disabled={!providers.length} title={!providers.length ? '尚未关联平台介绍，请先同步模组信息' : undefined} onClick={() => { setProvider(providers.includes('modrinth') ? 'modrinth' : providers[0]); setRetry(value => value + 1); }}><BookOpen size={16} />模组详细介绍</button></div>
     <section className="mt-5 border-2 border-black bg-[#1a2017] p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3"><h4 className="font-pixel text-xs text-[#c6d6bb]">兼容性与依赖检查</h4><span className="border border-[#46543b] bg-[#1a1e18] px-2 py-1 text-[10px] text-[#b5bc96]">{diagnosticLabel(mod)}</span></div>
-      {mod.diagnosis ? <>
-        {mod.diagnosis.incompatible_reason && <p className="mt-2 text-xs text-[#c4aa8b]">{mod.diagnosis.incompatible_reason}</p>}
-        {!!mod.diagnosis.metadata_assessment?.required_by?.length && <div className="mt-2 break-words text-xs text-[#9cbd8b]">被以下模组必需依赖：{mod.diagnosis.metadata_assessment.required_by.map(item => item.file).join('、')}</div>}
-        <div className="mt-3 overflow-x-auto border-2 border-black"><table className="w-full min-w-[480px] text-left text-xs"><thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">依赖</th><th className="p-3">版本要求</th><th className="p-3">当前版本或提供方</th><th className="p-3">检查结果</th></tr></thead><tbody>
-          {mod.diagnosis.dependencies?.length ? mod.diagnosis.dependencies.map((dependency, index) => <tr key={`${dependency.mod_id}:${index}`} className="border-t border-black text-[#9cae91]"><td className="break-words p-3">{dependency.mod_id}</td><td className="break-words p-3 font-mono-code">{dependency.version_range || '未声明'}</td><td className="break-all p-3">{dependency.provider_version && <div>{dependency.provider_version}</div>}{dependency.provider_file && <div className="mt-1 text-[10px] text-[#829577]">{dependency.provider_file}</div>}{!dependency.provider_version && !dependency.provider_file && '未提供'}</td><td className="p-3 text-[#b5bc96]">{dependency.status_label || '未提供检查结果'}</td></tr>) : <tr><td colSpan={4} className="p-4 text-[#819374]">依赖分析未返回依赖检查项</td></tr>}
-        </tbody></table></div>
-      </> : <p className="mt-2 text-xs text-[#819374]">尚无依赖分析结果，请先分析模组依赖。</p>}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <h4 className="font-pixel text-xs text-[#c6d6bb]">兼容性与模组依赖分析</h4>
+        <span className="border border-[#46543b] bg-[#1a1e18] px-2 py-1 text-[10px] text-[#b5bc96]">{diagnosticLabel(mod)}</span>
+      </div>
+      {mod.diagnosis?.incompatible_reason && <p className="mb-3 text-xs text-[#c4aa8b]">{mod.diagnosis.incompatible_reason}</p>}
+      <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
     </section>
     <details className="mt-5 border-t border-[#2b3b23] pt-3 text-xs text-[#829577]"><summary className="cursor-pointer">文件校验信息</summary><div className="mt-2 break-all font-mono-code">SHA-1: {mod.hashes.sha1}</div><div className="mt-2 break-all font-mono-code">SHA-512: {mod.hashes.sha512}</div>{mod.synced_ms && <div className="mt-2">同步时间：{new Date(mod.synced_ms).toLocaleString()}</div>}{mod.parse_error && <div className="mt-2 text-[#c5ad88]">{mod.parse_error}</div>}</details>
     </WorkspaceDialog>
@@ -353,11 +359,43 @@ const ModDetails: React.FC<{ mod: Mod; base: string; onClose: () => void }> = ({
           {website ? <a className={`${button} mt-3 w-full`} href={website} target="_blank" rel="noopener noreferrer" title="在新标签页打开对应模组页面"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</a> : <button className={`${button} mt-3 w-full`} disabled title="平台尚未提供有效的对应模组网页链接"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</button>}
           <dl className="mt-5 space-y-3 text-xs">{[['本地版本', mod.version || '未声明'], ['环境', environment(mod.environment)], ['作者', mod.authors?.join('、') || '未提供'], ['文件', mod.file]].map(([label, value]) => <div key={label} className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">{label}</dt><dd className="min-w-0 break-all text-right">{value}</dd></div>)}</dl>
           <button className={`${button} mt-6 w-full`} disabled={loading} onClick={() => setRetry(value => value + 1)}>重新获取介绍</button>
+          <button onClick={() => setDetailTab(t => t === 'description' ? 'dependencies' : 'description')} className={`${button} mt-3 w-full`}>{detailTab === 'description' ? '查看模组双向依赖' : '返回详细介绍与玩法'}</button>
           <button onClick={() => setProvider('')} className={`${button} mt-3 w-full`}>返回模组信息</button>
         </aside>
         <main className="min-w-0">
-          <div className="mb-6 border-b-2 border-black"><h4 className="inline-block border-b-2 border-[#87cf69] bg-[#2a3524] px-3 py-3 text-xs text-[#c8edb6] sm:px-5 sm:text-sm">介绍与玩法</h4></div>
-      {loading ? <div role="status" className="flex items-center gap-2 py-12 text-sm text-[#8e9988]"><Loader2 size={18} className="animate-spin" />正在读取平台详细介绍…</div> : error ? <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-sm text-[#edb49a]"><p>{error}</p><button className={`${button} mt-3`} onClick={() => setRetry(value => value + 1)}>重试</button></div> : description && (description.body.trim() ? <div className="break-words text-sm leading-7 text-[#bdc7b7] [&_h1]:my-5 [&_h1]:text-xl [&_h1]:text-white [&_h2]:my-4 [&_h2]:text-lg [&_h2]:text-[#e5c158] [&_h3]:my-3 [&_h3]:text-base [&_p]:my-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:text-[#87cf69] [&_a]:underline [&_img]:max-w-full [&_img]:h-auto [&_pre]:overflow-x-auto [&_pre]:bg-[#141812] [&_pre]:p-3 [&_code]:font-mono-code [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:border-[#35402e] [&_td]:p-2 [&_th]:border [&_th]:border-[#35402e] [&_th]:p-2" onClick={event => { const anchor = (event.target as Element).closest('a'); if (anchor) { event.preventDefault(); openLink(anchor.getAttribute('href') || ''); } }} onAuxClick={event => { if ((event.target as Element).closest('a')) event.preventDefault(); }} dangerouslySetInnerHTML={{ __html: html }} /> : <p className="py-12 text-sm text-[#8e9988]">该模组在平台上暂未提供详细介绍。</p>)}
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b-2 border-black">
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setDetailTab('description')}
+                className={`px-3 py-3 text-xs sm:px-5 sm:text-sm font-medium border-b-2 transition-colors ${
+                  detailTab === 'description'
+                    ? 'border-[#87cf69] bg-[#2a3524] text-[#c8edb6]'
+                    : 'border-transparent text-[#8e9988] hover:text-[#cad8c2]'
+                }`}
+              >
+                介绍与玩法
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetailTab('dependencies')}
+                className={`px-3 py-3 text-xs sm:px-5 sm:text-sm font-medium border-b-2 transition-colors ${
+                  detailTab === 'dependencies'
+                    ? 'border-[#87cf69] bg-[#2a3524] text-[#c8edb6]'
+                    : 'border-transparent text-[#8e9988] hover:text-[#cad8c2]'
+                }`}
+              >
+                模组双向依赖
+              </button>
+            </div>
+          </div>
+          {detailTab === 'dependencies' ? (
+            <div className="border-2 border-black bg-[#1a2017] p-4">
+              <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
+            </div>
+          ) : (
+            loading ? <div role="status" className="flex items-center gap-2 py-12 text-sm text-[#8e9988]"><Loader2 size={18} className="animate-spin" />正在读取平台详细介绍…</div> : error ? <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-sm text-[#edb49a]"><p>{error}</p><button className={`${button} mt-3`} onClick={() => setRetry(value => value + 1)}>重试</button></div> : description && (description.body.trim() ? <div className="break-words text-sm leading-7 text-[#bdc7b7] [&_h1]:my-5 [&_h1]:text-xl [&_h1]:text-white [&_h2]:my-4 [&_h2]:text-lg [&_h2]:text-[#e5c158] [&_h3]:my-3 [&_h3]:text-base [&_p]:my-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:text-[#87cf69] [&_a]:underline [&_img]:max-w-full [&_img]:h-auto [&_pre]:overflow-x-auto [&_pre]:bg-[#141812] [&_pre]:p-3 [&_code]:font-mono-code [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:border-[#35402e] [&_td]:p-2 [&_th]:border [&_th]:border-[#35402e] [&_th]:p-2" onClick={event => { const anchor = (event.target as Element).closest('a'); if (anchor) { event.preventDefault(); openLink(anchor.getAttribute('href') || ''); } }} onAuxClick={event => { if ((event.target as Element).closest('a')) event.preventDefault(); }} dangerouslySetInnerHTML={{ __html: html }} /> : <p className="py-12 text-sm text-[#8e9988]">该模组在平台上暂未提供详细介绍。</p>)
+          )}
         </main>
       </div>
     </WorkspaceDialog>}

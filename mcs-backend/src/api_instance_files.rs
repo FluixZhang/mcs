@@ -30,6 +30,7 @@ use tokio::{
 };
 static SEARCH: Semaphore = Semaphore::const_new(2);
 static READ: Semaphore = Semaphore::const_new(8);
+static NBT: Semaphore = Semaphore::const_new(2);
 static MUTATION: Semaphore = Semaphore::const_new(8);
 static DOWNLOAD: Semaphore = Semaphore::const_new(8);
 static UPLOAD: std::sync::LazyLock<Arc<Semaphore>> =
@@ -93,6 +94,7 @@ pub fn router(
         .route("/api/instances/:id/files/text", get(text).put(edit))
         .route("/api/instances/:id/files/download", get(download))
         .route("/api/instances/:id/files/image", get(image))
+        .route("/api/instances/:id/files/nbt", get(nbt))
         .route("/api/instances/:id/files/search", post(search))
         .route("/api/instances/:id/files/create", post(create))
         .route("/api/instances/:id/files/delete", post(delete))
@@ -103,7 +105,12 @@ pub fn router(
             post(upload).layer(DefaultBodyLimit::max(fs::UPLOAD_LIMIT as usize + 65536)),
         )
         .with_state(app);
-    auth::protected_router(r, authenticator, origin)
+    // Cover extractor/auth/method errors as well as successful handler responses.
+    auth::protected_router(r, authenticator, origin).layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            reply(next.run(request).await)
+        },
+    ))
 }
 #[derive(Deserialize, Default)]
 struct Location {
@@ -145,7 +152,17 @@ async fn text(
 ) -> Result<Response, Error> {
     let permit = READ.try_acquire().map_err(|_| Error(429, "读取繁忙"))?;
     let (r, s) = context(&app, &id).await?;
-    let v=tokio::task::spawn_blocking(move||{let _permit=permit;let (content,rev)=r.text(&q.path)?;let mut editable=r.entry(&q.path,s)["capabilities"]["editable"].as_bool().unwrap_or(false);if fs::newline(&content)=="mixed"{editable=false}Ok::<_,Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),"content":content,"revision":rev,"encoding":"utf-8","editable":editable,"reason":fs::readonly_reason(&q.path).unwrap_or(if editable{""}else{"混合换行、特殊权限或实例未停止，仅可查看"}),"truncated":false}))}).await.map_err(|_|Error(503,"读取失败"))??;
+    let v = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if !q.expected_revision.is_empty() { r.check(&q.path, &q.expected_revision, false)?; }
+        let (content, rev) = r.text(&q.path)?;
+        let mut editable = r.entry(&q.path, s)["capabilities"]["editable"].as_bool().unwrap_or(false);
+        if fs::newline(&content) == "mixed" { editable = false; }
+        if !q.expected_revision.is_empty() { r.check(&q.path, &q.expected_revision, false)?; }
+        Ok::<_, Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),
+            "content":content,"revision":rev,"encoding":"utf-8","editable":editable,
+            "reason":fs::readonly_reason(&q.path).unwrap_or(if editable{""}else{"混合换行、特殊权限或实例未停止，仅可查看"}),"truncated":false}))
+    }).await.map_err(|_| Error(503, "读取失败"))??;
     Ok(value(v))
 }
 async fn image(
@@ -155,7 +172,10 @@ async fn image(
     let (root, _) = context(&app, &id).await?;
     let (bytes, mime) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        root.image(&q.path)
+        if !q.expected_revision.is_empty() { root.check(&q.path, &q.expected_revision, false)?; }
+        let result = root.image(&q.path)?;
+        if !q.expected_revision.is_empty() { root.check(&q.path, &q.expected_revision, false)?; }
+        Ok::<_, Error>(result)
     }).await.map_err(|_| Error(503, "图片读取失败"))??;
     let mut response = reply(bytes.into_response());
     response.headers_mut().insert(header::CONTENT_TYPE, mime.parse().unwrap());
@@ -163,6 +183,24 @@ async fn image(
     response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".parse().unwrap());
     response.headers_mut().insert("cross-origin-resource-policy", "same-origin".parse().unwrap());
     Ok(response)
+}
+
+async fn nbt(
+    State(app): State<Arc<Application>>, Path(id): Path<String>, Query(q): Query<fs::nbt::Query>,
+) -> Result<Response, Error> {
+    let permit = NBT.try_acquire().map_err(|_| Error(429, "NBT 读取繁忙，请稍后重试"))?;
+    let (root, _) = context(&app, &id).await?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel = Cancel(Arc::clone(&cancel));
+    // Cancellation never releases capacity while a blocking read is still running.
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        root.nbt(&q, &cancel, Instant::now())
+    });
+    let result = tokio::time::timeout(Duration::from_secs(4), worker).await
+        .map_err(|_| Error(408, "NBT 读取超时，请稍后手动重试"))?
+        .map_err(|_| Error(503, "NBT 读取失败"))??;
+    Ok(value(result))
 }
 
 async fn download(

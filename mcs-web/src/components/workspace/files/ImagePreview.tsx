@@ -3,7 +3,7 @@ import { FileFailure } from './api';
 
 export const imageCandidate = (path: string) => /\.(png|jpe?g|gif|webp)$/i.test(path) || path === '.mcs/pack-icon';
 
-export function ImagePreview({ base, path, onFailure }: { base: string; path: string; onFailure: (reason: string) => void }) {
+export function ImagePreview({ base, path, revision, onFailure }: { base: string; path: string; revision?: string; onFailure: (reason: string) => void }) {
   const [url, setUrl] = useState('');
   const [fit, setFit] = useState(true);
   const [size, setSize] = useState('');
@@ -17,7 +17,9 @@ export function ImagePreview({ base, path, onFailure }: { base: string; path: st
     setUrl(''); setSize(''); setFit(true);
     void (async () => {
       try {
-        const response = await fetch(`${base}/image?${new URLSearchParams({ path })}`, {
+        const params: Record<string, string> = { path };
+        if (revision) params.expected_revision = revision;
+        const response = await fetch(`${base}/image?${new URLSearchParams(params)}`, {
           credentials: 'same-origin', cache: 'no-store', signal: controller.signal, headers: { 'X-MCS-Request': '1' },
         });
         if (!response.ok) throw new FileFailure(response.status);
@@ -35,7 +37,7 @@ export function ImagePreview({ base, path, onFailure }: { base: string; path: st
       }
     })();
     return () => { controller.abort(); currentUrl.current = ''; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [base, path]);
+  }, [base, path, revision]);
   return <div className="file-image-preview">
     <div className="file-toolbar">
       <button type="button" className="file-button mc-btn mc-btn-gray" onClick={() => setFit(value => !value)}>{fit ? '原始尺寸' : '适应窗口'}</button>

@@ -29,7 +29,10 @@ import {
 import { TextEditor, ChangeComparison, editorText, originalText, mixedNewlines } from './TextEditor';
 import { SearchHitRow, formatMtime } from './FileVisuals';
 import { FileTree, readOnlyEntry } from './FileTree';
-import { ImagePreview, imageCandidate } from './ImagePreview';
+import { ImagePreview } from './ImagePreview';
+import { OpenWith, VIEWER_LABELS } from './OpenWith';
+import { NbtPreview } from './NbtPreview';
+import type { ViewerMode } from './api';
 import './files.css';
 
 export type LeaveGuard = (next: () => void) => boolean;
@@ -45,7 +48,11 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [treeRevision, setTreeRevision] = useState(0);
   const [previewReason, setPreviewReason] = useState('');
   const [editorSearchOpen, setEditorSearchOpen] = useState(false);
-  const [imagePreview, setImagePreview] = useState(false);
+  const [viewerEntry, setViewerEntry] = useState<FileEntry | null>(null);
+  const [viewerMode, setViewerMode] = useState<ViewerMode>('info');
+  const [viewerSequence, setViewerSequence] = useState(0);
+  const [pendingModeConfirm, setPendingModeConfirm] = useState<{ path: string; revision: string; mode: ViewerMode } | null>(null);
+  const [openTarget, setOpenTarget] = useState<string>('');
   const [directory, setDirectory] = useState<Directory | null>(null);
   const directoryRef = useRef(directory); directoryRef.current = directory;
   const [listing, setListing] = useState(false);
@@ -100,7 +107,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const pickerSequence = useRef(0);
   const metadataRequest = useRef<{ controller?: AbortController; sequence: number }>({ sequence: 0 });
   const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
-  const isServerProperties = (selected?.path === 'server.properties') || (document?.path === 'server.properties');
+  const isServerProperties = (viewerEntry?.path === 'server.properties') || (selected?.path === 'server.properties') || (document?.path === 'server.properties');
   const dirty = !!document && value !== editorText(document);
   const canEdit = !isServerProperties && !!document?.editable && !document.truncated && !mixedNewlines(document) && writable;
   const snapshot = useRef({ dirty, operation: false, canEdit });
@@ -128,7 +135,24 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     return () => { alive.current = false; window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('dragover', preventFileNavigation); window.removeEventListener('drop', preventFileNavigation); [listRequest, textRequest, searchRequest, metadataRequest].forEach(request => { request.current.controller?.abort(); request.current.sequence++; }); };
   }, []);
 
-  const clearEditor = () => { metadataRequest.current.controller?.abort(); metadataRequest.current.sequence++; textRequest.current.controller?.abort(); textRequest.current.sequence++; setEditorSearchOpen(false); setImagePreview(false); setSelected(null); setDocument(null); setValue(''); setEditing(false); setReading(false); setConflict(false); };
+  const clearEditor = () => {
+    metadataRequest.current.controller?.abort();
+    metadataRequest.current.sequence++;
+    textRequest.current.controller?.abort();
+    textRequest.current.sequence++;
+    setPendingModeConfirm(null);
+    setOpenTarget('');
+    setEditorSearchOpen(false);
+    setViewerEntry(null);
+    setViewerMode('info');
+    setSelected(null);
+    setDocument(null);
+    setValue('');
+    setEditing(false);
+    setReading(false);
+    setConflict(false);
+    setPreviewReason('');
+  };
   const cancelSearch = () => { searchRequest.current.controller?.abort(); searchRequest.current.sequence++; setSearching(false); setResults(null); };
   const loadDirectory = useCallback(async () => {
     const state = listRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
@@ -147,11 +171,25 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     cancelSearch(); setPath(next); setSidebarTab('explorer'); setMobileView('sidebar');
   };
 
-  const openFile = (entryOrPath: FileEntry | string, hitLine = 1) => guard(() => {
+  const openFile = (entryOrPath: FileEntry | string, hitLine = 1, targetMode?: ViewerMode) => guard(() => {
     setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
     const state = textRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
-    setEditorSearchOpen(false); setImagePreview(false); setDocument(null); setPreviewReason(''); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
+    setPendingModeConfirm(null);
+    setOpenTarget(requestedPath);
+    setViewerSequence(seq => seq + 1);
+    setEditorSearchOpen(false);
+    setDocument(null);
+    setPreviewReason('');
+    setViewerEntry(null);
+    setSelected(typeof entryOrPath === 'string' ? null : entryOrPath);
+    setValue('');
+    setEditing(false);
+    setReading(true);
+    setError('');
+    setNotice('');
+    setConflict(false);
+    setLine(hitLine);
     void (async () => {
       try {
         const parent = await filesRequest<Directory>(base, `?${new URLSearchParams({ path: parentPath(requestedPath) })}`, 'GET', undefined, controller.signal);
@@ -160,25 +198,90 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         if (controller.signal.aborted || sequence !== state.sequence) return;
         if (isDirectory(entry) && entry.capabilities.browse) { setSelected(entry); setReading(false); navigate(entry.path); return; }
         setSelected(entry);
-        if (entry.kind === 'file' && imageCandidate(entry.path)) {
-          if (entry.capabilities.preview_image) setImagePreview(true);
-          else setPreviewReason('图片超过预览限制，可查看文件信息。');
+        setViewerEntry(entry);
+        const defaultMode: ViewerMode = entry.default_viewer || 'info';
+        const effectiveMode: ViewerMode = targetMode || defaultMode;
+        setViewerMode(effectiveMode);
+
+        if (effectiveMode === 'info') {
+          setReading(false);
           return;
         }
-        if (!entry.capabilities.read) { setReading(false); return; }
-        const result = await filesRequest<TextDocument>(base, `/text?${new URLSearchParams({ path: entry.path })}`, 'GET', undefined, controller.signal);
-        if (controller.signal.aborted || sequence !== state.sequence) return;
-        setDocument(result); setValue(editorText(result));
-        if (hitLine > 1) setNotice('搜索行号仅供参考；已重新读取当前文件内容');
+
+        if (effectiveMode === 'image') {
+          const option = entry.viewers?.find(v => v.id === 'image');
+          if (option && !option.available) {
+            setPreviewReason(option.reason || '图片格式、尺寸或路径不支持预览，可查看文件信息。');
+          } else if (!entry.capabilities.preview_image && !option?.available) {
+            setPreviewReason('图片超过预览限制，可查看文件信息。');
+          }
+          setReading(false);
+          return;
+        }
+
+        if (effectiveMode === 'nbt') {
+          const option = entry.viewers?.find(v => v.id === 'nbt');
+          if (option && !option.available) {
+            setPreviewReason(option.reason || '该文件不支持 NBT 预览。');
+          }
+          setReading(false);
+          return;
+        }
+
+        if (effectiveMode === 'text') {
+          const option = entry.viewers?.find(v => v.id === 'text');
+          if (option && !option.available) {
+            setPreviewReason(option.reason || '文件超过文本预览限制，可查看文件信息。');
+            setReading(false);
+            return;
+          }
+          if (!entry.capabilities.read && !option?.available) {
+            setPreviewReason('此文件不提供文本预览。');
+            setReading(false);
+            return;
+          }
+          const result = await filesRequest<TextDocument>(base, `/text?${new URLSearchParams({ path: entry.path, expected_revision: entry.revision })}`, 'GET', undefined, controller.signal);
+          if (controller.signal.aborted || sequence !== state.sequence) return;
+          setDocument(result);
+          setValue(editorText(result));
+          if (hitLine > 1) setNotice('搜索行号仅供参考；已重新读取当前文件内容');
+        }
       } catch (error) {
         if (!controller.signal.aborted && sequence === state.sequence) {
-          if (error instanceof FileFailure && (error.status === 415 || error.status === 413)) setPreviewReason(error.status === 415 ? '当前文件类型或编码无法进行文本预览。' : '文件超过文本预览限制。');
-          else setError(failureMessage(error));
+          const msg = error instanceof FileFailure
+            ? error.status === 413
+              ? '文件超过文本预览限制（1 MiB / 50000 行 / 单行 16 KiB），请下载后使用专用工具。'
+              : error.status === 415
+              ? error.message || '不支持此文件类型或编码（如二进制、非标准 UTF-8）。'
+              : error.status === 409
+              ? '文件版本已变化，请使用右上角重新读取。'
+              : error.message || '读取文件失败。'
+            : '网络中断或请求失败，请重新选择文件重试。';
+          setPreviewReason(msg);
+          setError(msg);
         }
       }
       finally { if (!controller.signal.aborted && sequence === state.sequence) setReading(false); }
     })();
   });
+
+  const handleSelectMode = (targetMode: ViewerMode) => {
+    const entry = viewerEntry || selected;
+    if (!entry) return;
+    if (targetMode === viewerMode) return;
+    const defaultMode: ViewerMode = entry.default_viewer || 'info';
+    if (targetMode !== defaultMode) {
+      setPendingModeConfirm({ path: entry.path, revision: entry.revision, mode: targetMode });
+    } else {
+      openFile(entry, 1, targetMode);
+    }
+  };
+
+  const handleResetDefault = () => {
+    const entry = viewerEntry || selected;
+    if (!entry) return;
+    openFile(entry, 1);
+  };
 
   const refreshSelectedMetadata = async (target: string) => {
     setTreeRevision(value => value + 1);
@@ -362,9 +465,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   };
 
   const download = () => {
-    if (!selected?.capabilities.download || submitting.current) return;
+    const target = viewerEntry || selected;
+    if (!target?.capabilities.download || submitting.current) return;
     const anchor = window.document.createElement('a');
-    anchor.href = `${base}/download?${new URLSearchParams({ path: selected.path })}`;
+    anchor.href = `${base}/download?${new URLSearchParams({ path: target.path })}`;
     anchor.target = '_blank'; anchor.rel = 'noopener noreferrer';
     window.document.body.appendChild(anchor); anchor.click(); anchor.remove();
     setNotice('已交给浏览器处理下载；请查看下载记录，错误响应会在独立页面显示。');
@@ -381,6 +485,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const dismissEditor = () => guard(() => { clearEditor(); setMobileView('sidebar'); });
 
   const imageSequence = textRequest.current.sequence;
+  const activeEntry = viewerEntry || selected;
   const ui = (
     <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`} onKeyDown={event => { if (!event.defaultPrevented && document && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); setEditorSearchOpen(true); event.currentTarget.querySelector<HTMLInputElement>('.file-editor-find-input')?.focus(); } }}>
 
@@ -665,30 +770,53 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           <div className="file-toolbar file-preview-heading">
             <div className="file-preview-title">
               <button type="button" className="file-button mc-btn mc-btn-gray file-mobile-back" onClick={() => setMobileView('sidebar')} aria-label="返回文件列表"><ArrowLeft size={13} />列表</button>
-              {selected && (readOnlyEntry(selected) || !writable) && <span className="file-tree-ro-tag">只读</span>}
+              {activeEntry && (readOnlyEntry(activeEntry) || !writable) && <span className="file-tree-ro-tag">只读</span>}
               <strong className="file-preview-path font-mono-code">
-                {selected?.path || '文件预览'}
+                {activeEntry?.path || openTarget || '文件预览'}
               </strong>
-              {selected?.readonly_reason && <span className="file-readonly-reason">{selected.readonly_reason}</span>}
+              {activeEntry?.readonly_reason && <span className="file-readonly-reason">{activeEntry.readonly_reason}</span>}
             </div>
-            {selected && <div className="file-preview-actions">
-              {selected.capabilities.download && <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={download}><Download size={12} />下载</button>}
-              {document && <button type="button" className="file-button mc-btn mc-btn-gray" aria-label="文件内查找" title="查找 (Ctrl/Cmd+F)" aria-expanded={editorSearchOpen} onClick={() => setEditorSearchOpen(open => !open)}><Search size={12} /></button>}
-              <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy || reading} onClick={() => openFile(selected)} title="重新读取文件"><RefreshCw size={12} />重新读取</button>
-              <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={dismissEditor} aria-label="关闭文件" title="关闭预览">×</button>
-            </div>}
+            {(activeEntry || openTarget) && (
+              <div className="file-preview-actions">
+                {viewerEntry && (
+                  <OpenWith
+                    entry={viewerEntry}
+                    currentMode={viewerMode}
+                    disabled={busy || reading}
+                    onSelectMode={handleSelectMode}
+                    onResetDefault={handleResetDefault}
+                  />
+                )}
+                {activeEntry.capabilities.download && (
+                  <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={download}>
+                    <Download size={12} />下载
+                  </button>
+                )}
+                {document && viewerMode === 'text' && (
+                  <button type="button" className="file-button mc-btn mc-btn-gray" aria-label="文件内查找" title="查找 (Ctrl/Cmd+F)" aria-expanded={editorSearchOpen} onClick={() => setEditorSearchOpen(open => !open)}>
+                    <Search size={12} />
+                  </button>
+                )}
+                <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy || reading} onClick={() => openFile(activeEntry || openTarget, 1, viewerMode)} title="重新读取文件">
+                  <RefreshCw size={12} />重新读取
+                </button>
+                <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={dismissEditor} aria-label="关闭文件" title="关闭预览">
+                  ×
+                </button>
+              </div>
+            )}
           </div>
 
-          {selected && (dirty || (writable && (selected.capabilities.move || selected.capabilities.delete))) && (
+          {activeEntry && (dirty || (writable && (activeEntry.capabilities.move || activeEntry.capabilities.delete))) && (
             <div className="file-preview-meta-bar">
               {dirty && <span className="file-warning-badge font-pixel">● 已修改</span>}
-              {selected.capabilities.move && writable && (
+              {activeEntry.capabilities.move && writable && (
                 <>
                   <button
                     type="button"
                     className="file-button mc-btn mc-btn-gray"
                     disabled={busy}
-                    onClick={() => beginOperation('rename', selected)}
+                    onClick={() => beginOperation('rename', activeEntry)}
                   >
                     重命名
                   </button>
@@ -696,18 +824,18 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                     type="button"
                     className="file-button mc-btn mc-btn-gray"
                     disabled={busy}
-                    onClick={() => beginOperation('move', selected)}
+                    onClick={() => beginOperation('move', activeEntry)}
                   >
                     移动
                   </button>
                 </>
               )}
-              {selected.capabilities.delete && writable && (
+              {activeEntry.capabilities.delete && writable && (
                 <button
                   type="button"
                   className="file-button mc-btn mc-btn-red"
                   disabled={busy}
-                  onClick={() => beginOperation('delete', selected)}
+                  onClick={() => beginOperation('delete', activeEntry)}
                 >
                   删除
                 </button>
@@ -717,62 +845,92 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
           {reading ? (
             <p className="file-empty font-mono-code">读取文件中…</p>
-          ) : imagePreview && selected ? (
-            <><ImagePreview key={selected.path} base={base} path={selected.path} onFailure={reason => { if (textRequest.current.sequence === imageSequence) { setPreviewReason(reason); setImagePreview(false); } }} />
-              <div className="file-editor-status font-mono-code"><span>图片预览</span><span>{sizeLabel(selected.size)}</span></div></>
-          ) : document ? (
+          ) : viewerMode === 'image' && viewerEntry && !previewReason ? (
             <>
-              {(canEdit || editing || !selected?.readonly_reason) && <div className="file-toolbar">
-                {canEdit && !editing && (
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-green"
-                    disabled={busy}
-                    onClick={() => setEditing(true)}
-                  >
-                    编辑
-                  </button>
-                )}
-                {editing && (
-                  <>
-                    <button
-                      type="button"
-                      className="file-button mc-btn mc-btn-gray"
-                      disabled={!dirty || busy}
-                      onClick={() => setCompare(true)}
-                    >
-                      比较改动
-                    </button>
-                    <button
-                      type="button"
-                      className="file-button mc-btn mc-btn-gray"
-                      disabled={busy}
-                      onClick={() => guard(() => setEditing(false))}
-                    >
-                      放弃编辑
-                    </button>
+              <ImagePreview
+                key={`${base}:${viewerEntry.path}:${viewerSequence}`}
+                base={base}
+                path={viewerEntry.path}
+                revision={viewerEntry.revision}
+                onFailure={reason => {
+                  if (textRequest.current.sequence === imageSequence) {
+                    setPreviewReason(reason);
+                  }
+                }}
+              />
+              <div className="file-editor-status font-mono-code">
+                <span>图片预览</span>
+                <span>{sizeLabel(viewerEntry.size)}</span>
+              </div>
+            </>
+          ) : viewerMode === 'nbt' && viewerEntry && !previewReason ? (
+            <NbtPreview
+              key={`${base}:${viewerEntry.path}:${viewerSequence}`}
+              base={base}
+              path={viewerEntry.path}
+              revision={viewerEntry.revision}
+              onReload={() => openFile(viewerEntry, 1, 'nbt')}
+              onFailure={reason => {
+                if (textRequest.current.sequence === imageSequence) {
+                  setPreviewReason(reason);
+                }
+              }}
+            />
+          ) : viewerMode === 'text' && document && !previewReason ? (
+            <>
+              {(canEdit || editing || !activeEntry?.readonly_reason) && (
+                <div className="file-toolbar">
+                  {canEdit && !editing && (
                     <button
                       type="button"
                       className="file-button mc-btn mc-btn-green"
-                      disabled={!dirty || !canEdit || busy || conflict}
-                      onClick={() => void save()}
+                      disabled={busy}
+                      onClick={() => setEditing(true)}
                     >
-                      {busy ? '处理中…' : '保存'}
+                      编辑
                     </button>
-                  </>
-                )}
-                {!canEdit && !selected?.readonly_reason && (
-                  <span className="file-hint font-mono-code">
-                    {mixedNewlines(document)
-                      ? '混合换行，仅可查看'
-                      : document.truncated
-                      ? '内容截断，仅可查看'
-                      : !writable
-                      ? '实例运行中，仅可查看'
-                      : reasonLabel(document.reason)}
-                  </span>
-                )}
-              </div>}
+                  )}
+                  {editing && (
+                    <>
+                      <button
+                        type="button"
+                        className="file-button mc-btn mc-btn-gray"
+                        disabled={!dirty || busy}
+                        onClick={() => setCompare(true)}
+                      >
+                        比较改动
+                      </button>
+                      <button
+                        type="button"
+                        className="file-button mc-btn mc-btn-gray"
+                        disabled={busy}
+                        onClick={() => guard(() => setEditing(false))}
+                      >
+                        放弃编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="file-button mc-btn mc-btn-green"
+                        disabled={!dirty || !canEdit || busy || conflict}
+                        onClick={() => void save()}
+                      >
+                        {busy ? '处理中…' : '保存'}
+                      </button>
+                    </>
+                  )}
+                  {!canEdit && !activeEntry?.readonly_reason && (
+                    <span className="file-hint font-mono-code">
+                      {mixedNewlines(document)
+                        ? '混合换行，仅可查看'
+                        : document.truncated
+                        ? '内容截断，仅可查看'
+                        : !writable
+                        ? '实例运行中，仅可查看'
+                        : reasonLabel(document.reason)}
+                    </span>
+                  )}
+                </div>
+              )}
 
               {conflict && (
                 <div className="file-conflict-panel">
@@ -802,22 +960,50 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 searchOpen={editorSearchOpen}
                 onOpenSearch={() => setEditorSearchOpen(true)}
                 onCloseSearch={() => setEditorSearchOpen(false)}
-                info={`${sizeLabel(selected?.size)} · ${document.encoding} · ${document.bom ? 'BOM' : '无 BOM'} · ${document.newline.toUpperCase()}`}
+                info={`${sizeLabel(viewerEntry?.size || selected?.size)} · ${document.encoding} · ${document.bom ? 'BOM' : '无 BOM'} · ${document.newline.toUpperCase()}`}
               />
             </>
           ) : (
-            selected ? <div className="file-info mc-scrollbar">
-              <h3>文件基本信息</h3>
-              <dl>
-                <dt>名称</dt><dd>{selected.name}</dd>
-                <dt>路径</dt><dd>{selected.path}</dd>
-                <dt>类型</dt><dd>{isDirectory(selected) ? '目录' : selected.kind === 'restricted' ? '受保护项目' : '文件'}</dd>
-                <dt>大小</dt><dd>{selected.kind === 'restricted' ? '—' : sizeLabel(selected.size)}</dd>
-                <dt>修改时间</dt><dd>{formatMtime(selected.mtime)}</dd>
-                <dt>访问</dt><dd>{(readOnlyEntry(selected) || !writable) ? '只读' : '按当前文件权限操作'}</dd>
-              </dl>
-              <p>{previewReason || (selected.reason ? reasonLabel(selected.reason) : '此文件不提供文本预览。')}</p>
-            </div> : <p className="file-empty font-mono-code">从左侧选择文件查看。</p>
+            activeEntry ? (
+              <div className="file-info mc-scrollbar">
+                <h3>文件基本信息</h3>
+                <dl>
+                  <dt>名称</dt><dd>{activeEntry.name}</dd>
+                  <dt>路径</dt><dd>{activeEntry.path}</dd>
+                  <dt>类型</dt><dd>{isDirectory(activeEntry) ? '目录' : activeEntry.kind === 'restricted' ? '受保护项目' : '文件'}</dd>
+                  <dt>大小</dt><dd>{activeEntry.kind === 'restricted' ? '—' : sizeLabel(activeEntry.size)}</dd>
+                  <dt>修改时间</dt><dd>{formatMtime(activeEntry.mtime)}</dd>
+                  <dt>访问</dt><dd>{(readOnlyEntry(activeEntry) || !writable) ? '只读' : '按当前文件权限操作'}</dd>
+                </dl>
+                <p>{previewReason || (activeEntry.reason ? reasonLabel(activeEntry.reason) : (viewerMode === 'info' ? '当前以文件信息模式查看。可在上方选择其他打开方式。' : '此文件不提供文本预览。'))}</p>
+              </div>
+            ) : openTarget && previewReason ? (
+              <div className="file-info mc-scrollbar">
+                <h3>读取文件失败</h3>
+                <dl>
+                  <dt>路径</dt><dd>{openTarget}</dd>
+                </dl>
+                <p className="file-error font-mono-code mt-4">{previewReason}</p>
+                <div className="file-toolbar mt-4">
+                  <button
+                    type="button"
+                    className="file-button mc-btn mc-btn-green"
+                    onClick={() => openFile(openTarget)}
+                  >
+                    <RefreshCw size={12} />重试
+                  </button>
+                  <button
+                    type="button"
+                    className="file-button mc-btn mc-btn-gray"
+                    onClick={dismissEditor}
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="file-empty font-mono-code">从左侧选择文件查看。</p>
+            )
           )}
         </section>
       </div>
@@ -1166,6 +1352,45 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             {pickerDirectory && !pickerDirectory.capabilities.create && (
               <p className="file-hint">此目录不可写；可继续进入允许的子目录。</p>
             )}
+          </div>
+        </WorkspaceDialog>
+      )}
+
+      {pendingModeConfirm && viewerEntry &&
+        pendingModeConfirm.path === viewerEntry.path &&
+        pendingModeConfirm.revision === viewerEntry.revision && (
+        <WorkspaceDialog
+          title="确认打开方式"
+          compact
+          onClose={() => setPendingModeConfirm(null)}
+        >
+          <div className="space-y-3">
+            <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#dce8d3' }}>
+              该文件默认推荐以「<strong style={{ color: '#55ff55' }}>{VIEWER_LABELS[viewerEntry.default_viewer || 'info']}</strong>」打开。
+            </p>
+            <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#ffaaaa' }}>
+              确定要以「<strong style={{ color: '#e5c158' }}>{VIEWER_LABELS[pendingModeConfirm.mode]}</strong>」打开吗？若文件格式不匹配可能无法正常显示。
+            </p>
+            <div className="file-dialog-actions mt-4">
+              <button
+                type="button"
+                className="file-button mc-btn mc-btn-gray"
+                onClick={() => setPendingModeConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="file-button mc-btn mc-btn-green"
+                onClick={() => {
+                  const mode = pendingModeConfirm.mode;
+                  setPendingModeConfirm(null);
+                  openFile(viewerEntry, 1, mode);
+                }}
+              >
+                确认切换
+              </button>
+            </div>
           </div>
         </WorkspaceDialog>
       )}

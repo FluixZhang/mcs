@@ -1085,6 +1085,360 @@
   animation: mc-spin 1s linear infinite;
 }
 
+/* OpenWith Selector & Manual Mode */
+.file-open-with {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.file-open-with-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #a4b29c;
+  cursor: pointer;
+}
+
+.file-open-with-title {
+  white-space: nowrap;
+}
+
+.file-viewer-select {
+  height: 27px;
+  padding: 2px 6px;
+  background: #121610;
+  border: 1px solid #36422d;
+  color: #e2eadd;
+  font-size: 11px;
+}
+
+.file-manual-mode-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.file-manual-badge {
+  font-size: 10px;
+  line-height: 15px;
+  padding: 1px 5px;
+  background: #241d0e;
+  border: 1px solid #4f431f;
+  color: #e5c158;
+}
+
+.file-reset-default-btn {
+  height: 24px;
+  padding: 2px 6px;
+  font-size: 10px;
+}
+
+/* NbtPreview Container & Views */
+.nbt-preview-container {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #141911;
+  position: relative;
+}
+
+.nbt-stale-notice {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  gap: 12px;
+}
+
+.nbt-stale-icon {
+  color: #e5c158;
+}
+
+.nbt-stale-notice h4 {
+  margin: 0;
+  font-size: 14px;
+  color: #dce8d3;
+}
+
+.nbt-stale-notice p {
+  margin: 0;
+  color: #ffaaaa;
+  max-width: 480px;
+}
+
+.nbt-stale-actions {
+  margin-top: 8px;
+}
+
+.nbt-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: #2d1414;
+  border-bottom: 1px solid #5a2626;
+  color: #ff9999;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.nbt-region-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.nbt-region-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: #192015;
+  border-bottom: 1px solid #283321;
+  color: #a4b29c;
+  font-size: 11px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.nbt-summary-divider {
+  color: #46553d;
+}
+
+.nbt-invalid-count {
+  color: #e06c75;
+}
+
+.nbt-region-note {
+  color: #72816b;
+  margin-left: auto;
+  font-size: 10.5px;
+}
+
+.nbt-region-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+  align-content: start;
+}
+
+.nbt-chunk-card {
+  background: #1b2217;
+  border: 1px solid #2b3824;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nbt-chunk-card.is-invalid {
+  border-color: #552727;
+  background: #221717;
+}
+
+.nbt-chunk-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+}
+
+.nbt-chunk-slot {
+  color: #e5c158;
+  font-weight: bold;
+}
+
+.nbt-chunk-coords {
+  color: #8f9d86;
+}
+
+.nbt-chunk-time {
+  font-size: 10px;
+  color: #6e7c66;
+}
+
+.nbt-chunk-btn {
+  margin-top: 4px;
+  width: 100%;
+  font-size: 10.5px;
+  padding: 3px 6px;
+}
+
+.nbt-chunk-problem {
+  margin-top: 4px;
+  font-size: 10px;
+  color: #e06c75;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nbt-tree-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 0;
+}
+
+.nbt-tree-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #192015;
+  border-bottom: 1px solid #283321;
+}
+
+.nbt-chunk-active-title {
+  color: #e5c158;
+  font-size: 12px;
+}
+
+.nbt-tree-root {
+  min-width: 100%;
+  width: max-content;
+}
+
+.nbt-node-container {
+  display: flex;
+  flex-direction: column;
+}
+
+.nbt-node-row {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  gap: 4px;
+  padding-right: 12px;
+  color: #cfd8c7;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.nbt-node-row:hover {
+  background: #1f271a;
+}
+
+.nbt-chevron-btn {
+  background: transparent;
+  border: 0;
+  color: #8f9d86;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.nbt-chevron-btn:hover:not(:disabled) {
+  color: #cfd8c7;
+}
+
+.nbt-chevron-placeholder {
+  width: 16px;
+  height: 16px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.nbt-tag-badge {
+  display: inline-block;
+  font-size: 10px;
+  padding: 0 4px;
+  line-height: 15px;
+  border-radius: 0;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.nbt-tag-compound { background: #1a2936; border-color: #27455e; color: #55ffff; }
+.nbt-tag-list { background: #2f2a15; border-color: #55491f; color: #ffff55; }
+.nbt-tag-string { background: #192b1a; border-color: #254827; color: #55ff55; }
+.nbt-tag-byte, .nbt-tag-short, .nbt-tag-int, .nbt-tag-long, .nbt-tag-float, .nbt-tag-double {
+  background: #2b2216; border-color: #523b1f; color: #ffaa00;
+}
+.nbt-tag-bytearray, .nbt-tag-intarray, .nbt-tag-longarray {
+  background: #2b182a; border-color: #522750; color: #ff55ff;
+}
+.nbt-tag-end { background: #222222; border-color: #444444; color: #aaaaaa; }
+
+.nbt-node-name {
+  color: #dce8d3;
+  margin-left: 2px;
+}
+
+.nbt-colon {
+  color: #6e7c66;
+}
+
+.nbt-node-value {
+  color: #b7c7b0;
+}
+
+.nbt-truncated {
+  color: #e5c158;
+  font-size: 10px;
+  margin-left: 2px;
+}
+
+.nbt-pagination-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 6px;
+}
+
+.nbt-page-error {
+  color: #e06c75;
+  font-size: 11px;
+}
+
+.nbt-load-more-btn {
+  height: 22px;
+  padding: 1px 8px;
+  font-size: 10.5px;
+}
+
+/* Unified Footer Bar */
+.nbt-footer-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  background: #10140e;
+  border-top: 1px solid #283321;
+  font-size: 11px;
+  color: #98a38f;
+  flex-shrink: 0;
+}
+
+.nbt-footer-item strong {
+  color: #cfd8c7;
+  font-weight: 500;
+}
+
+.nbt-footer-divider {
+  color: #3b4533;
+}
+
 .file-mobile-back { display: none !important; }
 @media (max-width: 768px) {
   .file-mobile-back { display: inline-flex !important; }

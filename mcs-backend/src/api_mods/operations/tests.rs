@@ -205,6 +205,27 @@ async fn cancelling_network_work_does_not_publish_a_successful_cache() {
     assert_eq!(physical_names(&ctx.mods_dir()).unwrap().len(), 3);
 }
 
+#[tokio::test]
+async fn information_exposes_symmetric_readonly_dependency_views_without_network_work() {
+    let (base, app, _temp, transport, ctx) = fixture().await;
+    add_jar(&ctx, "requester.jar", br#"{"schemaVersion":1,"id":"requester","version":"1","environment":"*","depends":{"library":"*"}}"#, None);
+    add_jar(&ctx, "library.jar", br#"{"schemaVersion":1,"id":"library","version":"1","environment":"*"}"#, None);
+    let names = physical_names(&ctx.mods_dir()).unwrap();
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap();
+    idle(&app).await;
+    let requests = transport.requests.load(Ordering::SeqCst);
+    let body = info(&base).await;
+    let mods = body["mods"].as_array().unwrap();
+    let requester = mods.iter().find(|r|r["file"]=="requester.jar").unwrap();
+    let library = mods.iter().find(|r|r["file"]=="library.jar").unwrap();
+    assert_eq!(requester["dependency_relations"]["available"],true);
+    let edge = requester["dependency_relations"]["outgoing"].as_array().unwrap().iter().find(|e|e["target_file"]=="library.jar").unwrap();
+    assert!(library["dependency_relations"]["incoming"].as_array().unwrap().contains(edge));
+    assert_eq!(transport.requests.load(Ordering::SeqCst),requests,"GET cannot fetch or sync dependencies");
+    assert_eq!(physical_names(&ctx.mods_dir()).unwrap(),names,"display cannot toggle any mod");
+    app.shutdown().await.unwrap();
+}
+
 fn add_jar(ctx: &ModsContext, name: &str, descriptor: &[u8], icon: Option<&[u8]>) {
     use std::io::Write;
     let mut zip = zip::ZipWriter::new(std::fs::File::create(ctx.mods_dir().join(name)).unwrap());

@@ -1,6 +1,7 @@
 //! Production adapter for the explicit sync -> diagnose workflow.
 use super::*;
 pub(super) mod mutations;
+mod dependency_views;
 use crate::mod_operations::{self, Backend, Context, Kind, Status, View};
 use crate::mod_operations::storage::Directory;
 use crate::mod_scanner::{EnrichmentInput, EnrichmentOutput, ModEnrichment};
@@ -434,7 +435,7 @@ pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): P
     let names = tokio::task::spawn_blocking(move || physical_names(&dir)).await
         .map_err(|error| api_error(error.to_string()))?.map_err(api_error)?;
     let mut mods = Vec::new();
-    for row in rows {
+    for row in &rows {
         if !names.contains(&row.file) || row.enrichment.checked_ms.is_none() || row.enrichment.fetch_error.is_some() { continue; }
         let path = ctx.mods_dir().join(&row.file);
         let stat = match std::fs::symlink_metadata(&path) { Ok(stat) if stat.is_file() && !stat.file_type().is_symlink() => stat, _ => continue };
@@ -469,6 +470,7 @@ pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): P
             "compatible":diagnosis.as_ref().and_then(|value| value.get("compatible")),
         }));
     }
+    dependency_views::attach(&mut mods, &rows, diagnostic.as_ref());
     let pending = names.len().saturating_sub(mods.len());
     Ok(Json(json!({"instance_id":id,"mods":mods,"mods_dir_exists":ctx.mods_dir().is_dir(),"counts":{"total":names.len(),"pending":pending,"synced":mods.len(),"enabled":names.iter().filter(|name| name.ends_with(".jar")).count(),"disabled_user":names.iter().filter(|name| name.ends_with(".jar.disabled")).count(),"disabled_platform":names.iter().filter(|name| name.ends_with(".jar.client-only-disabled")).count()},"diagnostic":diagnostic,"syncing_mod_info":ops.tasks.is_syncing(&id)})))
 }

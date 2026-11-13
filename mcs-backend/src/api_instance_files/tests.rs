@@ -443,3 +443,46 @@ async fn disconnected_staging_drains_before_releasing_capacity() {
     assert_eq!(std::fs::read_dir(f.dir.join(".mcs/file-staging")).unwrap().count(), 0);
     f.app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn nbt_preview_auth_versions_limits_and_open_modes() {
+    let f = fixture().await;
+    std::fs::write(f.dir.join("level.dat"), [10,0,0,3,0,1,b'x',0,0,0,42,0]).unwrap();
+    std::fs::write(f.dir.join("wide.txt"), "a".repeat(16*1024+1)).unwrap();
+    std::fs::write(f.dir.join("unknown.bin"), b"ordinary text").unwrap();
+    let unauth = f.routes.clone().oneshot(axum::http::Request::builder()
+        .uri("/api/instances/test/files/nbt?path=level.dat")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.headers()[header::CACHE_CONTROL], "no-store");
+    let malformed = f.routes.clone().oneshot(axum::http::Request::builder()
+        .uri("/api/instances/test/files/nbt?path=level.dat&limit=invalid")
+        .header("Cookie", "auth_session=test").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(malformed.headers()[header::CACHE_CONTROL], "no-store");
+    let entries = directory(&f, "").await;
+    let entry = entries["entries"].as_array().unwrap().iter().find(|e|e["name"]=="level.dat").unwrap();
+    assert_eq!(entry["default_viewer"], "nbt");
+    assert_eq!(entry["viewers"][2]["available"], true);
+    let unknown = entries["entries"].as_array().unwrap().iter().find(|e|e["name"]=="unknown.bin").unwrap();
+    assert_eq!(unknown["default_viewer"], "info");
+    assert_eq!(request(&f,"GET","/nbt?path=level.dat",None).await.0, StatusCode::PRECONDITION_REQUIRED);
+    let endpoint = format!("/nbt?path=level.dat&expected_revision={}",entry["revision"].as_str().unwrap());
+    let first = ok(&f,"GET",&endpoint,None).await;
+    assert_eq!(first["page"]["children"][0]["value"], "42");
+    let page = format!("{endpoint}&snapshot={}&node=1",first["snapshot"].as_str().unwrap());
+    assert_eq!(ok(&f,"GET",&page,None).await["page"]["node"]["value"], "42");
+    std::fs::write(f.dir.join("level.dat"), [10,0,0,0]).unwrap();
+    assert_eq!(request(&f,"GET",&page,None).await.0, StatusCode::CONFLICT);
+    assert_eq!(request(&f,"GET","/text?path=wide.txt",None).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let text_revision = unknown["revision"].as_str().unwrap();
+    assert_eq!(ok(&f,"GET",&format!("/text?path=unknown.bin&expected_revision={text_revision}"),None).await["content"],"ordinary text");
+    std::fs::write(f.dir.join("unknown.bin"), b"changed").unwrap();
+    assert_eq!(request(&f,"GET",&format!("/text?path=unknown.bin&expected_revision={text_revision}"),None).await.0,StatusCode::CONFLICT);
+    std::os::unix::fs::symlink("level.dat", f.dir.join("link.dat")).unwrap();
+    assert_eq!(request(&f,"GET","/nbt?path=link.dat&expected_revision=x",None).await.0,StatusCode::FORBIDDEN);
+    let permits = NBT.acquire_many(2).await.unwrap();
+    assert_eq!(request(&f,"GET",&endpoint,None).await.0, StatusCode::TOO_MANY_REQUESTS);
+    drop(permits);
+    f.app.shutdown().await.unwrap();
+}

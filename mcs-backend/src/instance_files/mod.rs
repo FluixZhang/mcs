@@ -11,6 +11,8 @@ use std::{
     },
 };
 mod image;
+pub mod nbt;
+mod viewers;
 pub const TEXT_LIMIT: u64 = 1024 * 1024;
 pub const UPLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 #[derive(Debug)]
@@ -193,6 +195,9 @@ impl Root {
         let revision = self.digest(path, &m, Some(&bytes));
         let content = String::from_utf8(bytes).map_err(|_| Error(415, "仅支持UTF-8文本"))?;
         validate_text(&content)?;
+        if content.split('\n').any(|line| line.len() > 16 * 1024) {
+            return Err(Error(413, "单行文本超过 16 KiB，请下载后使用专用工具"));
+        }
         Ok((content, revision))
     }
     pub fn names(&self, path: &str, limit: usize) -> Result<(Vec<String>, bool)> {
@@ -275,7 +280,7 @@ impl Root {
                     && self.write_allowed(path)
                     && m.mode() & 0o7000 == 0;
                 let rev = self.revision(path, &mut f, false).ok();
-                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"readonly_reason":readonly_reason(path),"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"preview_image":path!="server.properties"&&!dir&&m.len()<=image::IMAGE_LIMIT,"download":!dir,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":readonly_reason(path).unwrap_or(if write{""}else{"实例未停止或文件权限不允许修改"})})
+                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"readonly_reason":readonly_reason(path),"default_viewer":if dir{"info"}else{viewers::default_viewer(path)},"viewers":viewers::options(path,m.len(),dir),"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"preview_image":path!="server.properties"&&!dir&&m.len()<=image::IMAGE_LIMIT,"download":!dir,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":readonly_reason(path).unwrap_or(if write{""}else{"实例未停止或文件权限不允许修改"})})
             }
             Err(_) => locked(path, name),
         }

@@ -1,9 +1,96 @@
 export type Capabilities = { browse?: boolean; read?: boolean; preview_image?: boolean; download?: boolean; editable?: boolean; create?: boolean; delete?: boolean; move?: boolean };
-export type FileEntry = { path: string; name: string; kind: string; size?: number; mtime?: number; revision: string; capabilities: Capabilities; reason?: string; readonly_reason?: string | null };
+export type ViewerMode = 'text' | 'image' | 'nbt' | 'info';
+export type ViewerOption = { id: 'text' | 'image' | 'nbt'; available: boolean; reason: string };
+export type FileEntry = {
+  path: string;
+  name: string;
+  kind: string;
+  size?: number;
+  mtime?: number;
+  revision: string;
+  capabilities: Capabilities;
+  reason?: string;
+  readonly_reason?: string | null;
+  default_viewer?: ViewerMode;
+  viewers?: ViewerOption[];
+};
 export type Directory = { path: string; revision: string; entries: FileEntry[]; incomplete: boolean; capabilities: Capabilities; reason?: string };
 export type TextDocument = { path: string; content: string; revision: string; encoding: string; bom: boolean; newline: string; editable: boolean; reason?: string; truncated: boolean };
 export type SearchResults = { hits: { path: string; line?: number; snippet?: string }[]; scanned: number; partial: boolean; stop_reason?: string };
 export type MutationOutcome = { revision: string | null; operation_id?: string; committed: boolean; requires_review: boolean; audit_pending: boolean };
+export type NbtTag =
+  | 'Byte'
+  | 'Short'
+  | 'Int'
+  | 'Long'
+  | 'Float'
+  | 'Double'
+  | 'ByteArray'
+  | 'String'
+  | 'List'
+  | 'Compound'
+  | 'IntArray'
+  | 'LongArray'
+  | 'End';
+export type NbtNode = {
+  id: number | null;
+  name: string;
+  name_truncated?: boolean;
+  tag: NbtTag;
+  value: string | null;
+  value_truncated?: boolean;
+  count: number;
+};
+export type NbtPage = {
+  node: NbtNode;
+  children: NbtNode[];
+  offset: number;
+  total: number;
+  next_offset: number | null;
+};
+export type RegionChunk = {
+  slot: number;
+  x: number;
+  z: number;
+  timestamp: number;
+  valid: boolean;
+  problem?: string;
+};
+export type ChunkMetadata = {
+  slot: number;
+  x: number;
+  z: number;
+  world_x?: number | null;
+  world_z?: number | null;
+  timestamp: number;
+  external?: boolean;
+};
+export type NbtMetadata = {
+  format: string;
+  compression?: string | null;
+  decoded_bytes?: number;
+  data_version?: string | number | null;
+  chunk?: ChunkMetadata;
+};
+export type NbtResponse = {
+  kind: 'nbt';
+  snapshot: string;
+  revision: string;
+  size: number;
+  mtime: number;
+  metadata: NbtMetadata;
+  page: NbtPage;
+};
+export type RegionResponse = {
+  kind: 'region';
+  snapshot: string;
+  revision: string;
+  size: number;
+  mtime: number;
+  metadata: NbtMetadata;
+  chunks: RegionChunk[];
+};
+export type NbtApiResponse = NbtResponse | RegionResponse;
 export function mutationOutcome(status: number, value: unknown): MutationOutcome {
   const body = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {
@@ -16,11 +103,46 @@ export function mutationOutcome(status: number, value: unknown): MutationOutcome
 }
 export const outcomeWarning = (outcome: MutationOutcome) => (outcome.committed ? '已提交但持久化确认异常，请核对；请勿重复提交' : '提交响应缺少完整确认，结果待核对；请勿重复提交') + (outcome.audit_pending ? ' · 操作日志待核对' : '');
 export class FileFailure extends Error {
-  constructor(public status: number) { super(({ 401: '登录已失效，请重新登录', 403: '此项受保护，请使用专用管理入口', 404: '文件或目录已不存在，请刷新', 409: '文件、目录或实例状态已变化。内容已保留，请重新核对后操作', 413: '超过允许的大小或扫描限制', 415: '不支持此文件类型或编码', 428: '缺少版本信息，请刷新后重试', 429: '当前操作繁忙，请稍后重试' } as Record<number, string>)[status] || '请求失败，请稍后重试'); }
+  constructor(public status: number, message?: string) {
+    super(
+      message ||
+      ({
+        401: '登录已失效，请重新登录',
+        403: '此项受保护，请使用专用管理入口',
+        404: '文件或目录已不存在，请刷新',
+        408: '请求超时，请稍后重试',
+        409: '文件、目录或实例状态已变化。内容已保留，请重新核对后操作',
+        410: '快照已过期，请重新读取',
+        413: '超过允许的大小或扫描限制',
+        415: '不支持此文件类型或编码',
+        428: '缺少版本信息，请刷新后重试',
+        429: '当前操作繁忙，请稍后重试',
+      } as Record<number, string>)[status] || '请求失败，请稍后重试'
+    );
+  }
 }
 export async function filesRequest<T>(base: string, route = '', method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(base + route, { method, signal, credentials: 'same-origin', cache: 'no-store', headers: { 'X-MCS-Request': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (!response.ok) throw new FileFailure(response.status);
+  const response = await fetch(base + route, {
+    method,
+    signal,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: {
+      'X-MCS-Request': '1',
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let customMessage: string | undefined;
+    try {
+      const errJson = await response.json();
+      if (errJson && typeof errJson.message === 'string') customMessage = errJson.message;
+    } catch {
+      // ignore
+    }
+    throw new FileFailure(response.status, customMessage);
+  }
   if (method !== 'GET' && route !== '/search') return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
   return response.json();
 }
