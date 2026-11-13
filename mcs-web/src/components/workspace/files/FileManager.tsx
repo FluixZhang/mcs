@@ -29,6 +29,7 @@ import {
 import { TextEditor, ChangeComparison, editorText, originalText, mixedNewlines } from './TextEditor';
 import { SearchHitRow, formatMtime } from './FileVisuals';
 import { FileTree, readOnlyEntry } from './FileTree';
+import { ImagePreview, imageCandidate } from './ImagePreview';
 import './files.css';
 
 export type LeaveGuard = (next: () => void) => boolean;
@@ -45,6 +46,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [path, setPath] = useState('');
   const [treeRevision, setTreeRevision] = useState(0);
   const [previewReason, setPreviewReason] = useState('');
+  const [imagePreview, setImagePreview] = useState(false);
   const [directory, setDirectory] = useState<Directory | null>(null);
   const directoryRef = useRef(directory); directoryRef.current = directory;
   const [listing, setListing] = useState(false);
@@ -127,7 +129,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     return () => { alive.current = false; window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('dragover', preventFileNavigation); window.removeEventListener('drop', preventFileNavigation); [listRequest, textRequest, searchRequest, metadataRequest].forEach(request => { request.current.controller?.abort(); request.current.sequence++; }); };
   }, []);
 
-  const clearEditor = () => { metadataRequest.current.controller?.abort(); metadataRequest.current.sequence++; textRequest.current.controller?.abort(); textRequest.current.sequence++; setSelected(null); setDocument(null); setValue(''); setEditing(false); setReading(false); setConflict(false); };
+  const clearEditor = () => { metadataRequest.current.controller?.abort(); metadataRequest.current.sequence++; textRequest.current.controller?.abort(); textRequest.current.sequence++; setImagePreview(false); setSelected(null); setDocument(null); setValue(''); setEditing(false); setReading(false); setConflict(false); };
   const cancelSearch = () => { searchRequest.current.controller?.abort(); searchRequest.current.sequence++; setSearching(false); setResults(null); };
   const loadDirectory = useCallback(async () => {
     const state = listRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
@@ -150,7 +152,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
     const state = textRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
-    setDocument(null); setPreviewReason(''); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
+    setImagePreview(false); setDocument(null); setPreviewReason(''); setSelected(typeof entryOrPath === 'string' ? null : entryOrPath); setValue(''); setEditing(false); setReading(true); setError(''); setNotice(''); setConflict(false); setLine(hitLine);
     void (async () => {
       try {
         const parent = await filesRequest<Directory>(base, `?${new URLSearchParams({ path: parentPath(requestedPath) })}`, 'GET', undefined, controller.signal);
@@ -159,6 +161,11 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         if (controller.signal.aborted || sequence !== state.sequence) return;
         if (isDirectory(entry) && entry.capabilities.browse) { setSelected(entry); setReading(false); navigate(entry.path); return; }
         setSelected(entry);
+        if (entry.kind === 'file' && imageCandidate(entry.path)) {
+          if (entry.capabilities.preview_image) setImagePreview(true);
+          else setPreviewReason('图片超过预览限制，可查看文件信息。');
+          return;
+        }
         if (!entry.capabilities.read) { setReading(false); return; }
         const result = await filesRequest<TextDocument>(base, `/text?${new URLSearchParams({ path: entry.path })}`, 'GET', undefined, controller.signal);
         if (controller.signal.aborted || sequence !== state.sequence) return;
@@ -375,6 +382,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const closeOperation = () => { if (!submitting.current) { setOperation(null); setPicker(false); if (verifiedNavigation !== null) { clearEditor(); setPath(verifiedNavigation); } else if (operationOutcome) { cancelSearch(); void loadDirectory(); } if (operationOutcome) setTreeRevision(value => value + 1); setOperationOutcome(null); setVerifiedNavigation(null); } };
   const dismissEditor = () => guard(() => { clearEditor(); setMobileView('sidebar'); });
 
+  const imageSequence = textRequest.current.sequence;
   const ui = (
     <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`}>
 
@@ -740,7 +748,9 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           )}
 
           {reading ? (
-            <p className="file-empty font-mono-code">读取文本中…</p>
+            <p className="file-empty font-mono-code">读取文件中…</p>
+          ) : imagePreview && selected ? (
+            <ImagePreview key={selected.path} base={base} path={selected.path} onFailure={reason => { if (textRequest.current.sequence === imageSequence) { setPreviewReason(reason); setImagePreview(false); } }} />
           ) : document ? (
             <>
               <div className="file-toolbar">

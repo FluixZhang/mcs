@@ -230,7 +230,7 @@ async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
         .find(|entry| entry["path"] == "server.properties").unwrap();
     assert_eq!(entry["kind"], "file");
     assert_eq!(entry["capabilities"]["read"], true);
-    for capability in ["editable", "download", "create", "delete", "move", "browse"] {
+    for capability in ["preview_image", "editable", "download", "create", "delete", "move", "browse"] {
         assert_eq!(entry["capabilities"][capability], false, "{capability}");
     }
     let view = f.json("GET", "/text?path=server.properties", Value::Null, 200).await;
@@ -322,6 +322,63 @@ async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
     assert_eq!(fs::read_to_string(f.dir.join(".mcs/nested/.hidden.txt")).unwrap(), original);
     assert!(!f.dir.join(".mcs/nested/new").exists());
     assert!(!f.dir.join(".mcs/nested/upload").exists());
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn raster_previews_and_mixin_directory_are_authenticated_readonly() {
+    let f = Fixture::new().await;
+    f.create("config", "directory").await;
+    fs::create_dir_all(f.dir.join(".mixin.out/class")).unwrap();
+    let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xf9\x04\x01\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    fs::write(f.dir.join(".mixin.out/class/preview.gif"), gif).unwrap();
+    fs::create_dir_all(f.dir.join(".mcs")).unwrap();
+    fs::write(f.dir.join(".mcs/pack-icon"), gif).unwrap();
+    let root = f.list("").await;
+    let entry = root["entries"].as_array().unwrap().iter().find(|entry| entry["path"] == ".mixin.out").unwrap();
+    assert_eq!(entry["kind"], "directory"); assert_eq!(entry["capabilities"]["browse"], true);
+    let directory = f.list(".mixin.out/class").await;
+    for cap in ["create", "editable", "delete", "move", "download"] { assert_eq!(directory["capabilities"][cap], false); }
+    for path in [".mixin.out/class/preview.gif", ".mcs/pack-icon"] {
+        let uri = format!("{BASE}/image?path={path}");
+        let response = f.send(f.request("GET", &uri, Value::Null)).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "image/gif");
+        assert_eq!(response.headers()["content-disposition"], "inline");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(response.headers()["cross-origin-resource-policy"], "same-origin");
+        assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("sandbox"));
+        assert_eq!(&to_bytes(response.into_body(), 1024).await.unwrap()[..], gif);
+        let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().remove("cookie"); f.check(req, 401, false).await;
+        let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().insert("cookie", "auth_session=reader".parse().unwrap()); f.check(req, 403, false).await;
+        f.json("GET", &format!("/download?path={path}"), Value::Null, 403).await;
+    }
+    f.json("POST", "/create", json!({"path":".mixin.out/class/new.txt","kind":"file","expected_revision":directory["revision"]}), 403).await;
+    let revision = f.entry_revision(".mixin.out/class/preview.gif").await;
+    f.json("POST", "/delete", json!({"path":".mixin.out/class/preview.gif","expected_revision":revision,"confirmed":true}), 403).await;
+    f.upload(".mixin.out/class/upload", b"bad", false, 403).await;
+    fs::write(f.dir.join("config/fake.png"), "<html><script>bad</script></html>").unwrap();
+    fs::write(f.dir.join("config/picture.svg"), "<svg onload='bad'/>").unwrap();
+    for path in ["config/fake.png", "config/picture.svg"] { f.json("GET", &format!("/image?path={path}"), Value::Null, 415).await; }
+    fs::write(f.dir.join("config/credentials.png"), gif).unwrap();
+    f.json("GET", "/image?path=config/credentials.png", Value::Null, 403).await;
+    f.json("GET", "/image?path=server.properties", Value::Null, 403).await;
+    fs::write(f.dir.join("config/big.gif"), gif).unwrap();
+    fs::OpenOptions::new().write(true).open(f.dir.join("config/big.gif")).unwrap().set_len(1024 * 1024 + 1).unwrap();
+    let config = f.list("config").await;
+    let big = config["entries"].as_array().unwrap().iter().find(|entry| entry["name"] == "big.gif").unwrap();
+    assert_eq!(big["capabilities"]["read"], false);
+    assert_eq!(big["capabilities"]["preview_image"], true);
+    let response = f.send(f.request("GET", &format!("{BASE}/image?path=config/big.gif"), Value::Null)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap().len(), 1024 * 1024 + 1);
+    f.json("GET", "/image?path=.mixin.out%2F..%2Fconfig%2Ffake.png", Value::Null, 400).await;
+    fs::File::create(f.dir.join("config/large.png")).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    f.json("GET", "/image?path=config/large.png", Value::Null, 413).await;
+    symlink("fake.png", f.dir.join("config/link.png")).unwrap();
+    f.json("GET", "/image?path=config/link.png", Value::Null, 403).await;
+    assert_eq!(fs::read(f.dir.join(".mixin.out/class/preview.gif")).unwrap(), gif);
     f.app.shutdown().await.unwrap();
 }
 

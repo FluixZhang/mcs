@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, File, Folder, FolderOpen, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, File, Lock, Folder, FolderOpen, RefreshCw } from 'lucide-react';
 import { filesRequest, failureMessage, type Directory, type FileEntry } from './api';
 
 type Node = { directory?: Directory; error?: string; loading?: boolean; count: number };
@@ -148,7 +148,7 @@ export function FileTree({ base, selectedPath, revealPath, currentPath, busy, re
       {directory.entries.slice(0, node.count).map(entry => {
         const folder = entry.kind === 'directory' && !!entry.capabilities.browse;
         const open = folder && expanded.has(entry.path);
-        const Icon = folder ? open ? FolderOpen : Folder : File;
+        const Icon = folder ? open ? FolderOpen : Folder : entry.kind === 'restricted' ? Lock : File;
         return <li key={entry.path}>
           <button type="button" className={`file-tree-row ${selectedPath === entry.path ? 'is-selected' : ''} ${folder && currentPath === entry.path ? 'is-current-dir' : ''}`}
             style={{ paddingLeft: Math.min(depth, 32) * 14 + 4, minWidth: Math.min(depth, 32) * 14 + 150 }} title={entry.name} disabled={busy}

@@ -18,7 +18,7 @@ fn root_properties_has_a_narrow_readonly_view() {
         let entry = r.entry("server.properties", stopped);
         assert_eq!(entry["kind"], "file");
         assert_eq!(entry["capabilities"]["read"], true);
-        for capability in ["browse", "download", "editable", "create", "delete", "move"] {
+        for capability in ["preview_image", "browse", "download", "editable", "create", "delete", "move"] {
             assert_eq!(entry["capabilities"][capability], false, "{capability}");
         }
     }
@@ -81,6 +81,39 @@ fn mcs_subtree_is_readonly_and_cannot_escape() {
     std::fs::rename(t.path().join(".mcs"), t.path().join(".mcs.saved")).unwrap();
     std::os::unix::fs::symlink("config", t.path().join(".mcs")).unwrap();
     assert_eq!(r.list(".mcs", true).unwrap_err().0, 403);
+}
+
+#[test]
+fn mixin_output_is_a_readonly_directory_and_images_are_bounded() {
+    let (t, r) = root();
+    std::fs::create_dir_all(t.path().join(".mixin.out/class")).unwrap();
+    std::fs::write(t.path().join(".mixin.out/class/example.txt"), "debug output").unwrap();
+    for stopped in [false, true] {
+        let entry = r.entry(".mixin.out", stopped);
+        assert_eq!(entry["kind"], "directory");
+        assert_eq!(entry["capabilities"]["browse"], true);
+        for cap in ["create", "editable", "delete", "move", "download"] { assert_eq!(entry["capabilities"][cap], false); }
+        assert_eq!(r.list(".mixin.out", stopped).unwrap()["entries"][0]["kind"], "directory");
+    }
+    let (text, revision) = r.text(".mixin.out/class/example.txt").unwrap();
+    assert_eq!(text, "debug output");
+    assert_eq!(r.edit(".mixin.out/class/example.txt", &revision, "bad").unwrap_err().0, 403);
+    assert_eq!(r.open(".mixin.out/class/example.txt").unwrap_err().0, 403);
+    assert_eq!(r.list(".mixin.out/../config", true).unwrap_err().0, 400);
+    assert_eq!(r.list(".mixin.out-other", true).unwrap_err().0, 403);
+    let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xf9\x04\x01\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    std::fs::write(t.path().join("config/picture.gif"), gif).unwrap();
+    assert_eq!(r.image("config/picture.gif").unwrap(), (gif.to_vec(), "image/gif"));
+    std::fs::write(t.path().join("config/fake.png"), "<svg onload='bad'/>").unwrap();
+    assert_eq!(r.image("config/fake.png").unwrap_err().0, 415);
+    std::fs::write(t.path().join("config/credentials.png"), gif).unwrap();
+    assert_eq!(r.image("config/credentials.png").unwrap_err().0, 403);
+    File::create(t.path().join("config/large.png")).unwrap().set_len(image::IMAGE_LIMIT + 1).unwrap();
+    assert_eq!(r.image("config/large.png").unwrap_err().0, 413);
+    std::os::unix::fs::symlink("picture.gif", t.path().join("config/link.png")).unwrap();
+    assert_eq!(r.image("config/link.png").unwrap_err().0, 403);
+    std::fs::hard_link(t.path().join("config/picture.gif"), t.path().join("config/hard.png")).unwrap();
+    assert_eq!(r.image("config/hard.png").unwrap_err().0, 403);
 }
 
 #[test]

@@ -92,6 +92,7 @@ pub fn router(
         .route("/api/instances/:id/files", get(list))
         .route("/api/instances/:id/files/text", get(text).put(edit))
         .route("/api/instances/:id/files/download", get(download))
+        .route("/api/instances/:id/files/image", get(image))
         .route("/api/instances/:id/files/search", post(search))
         .route("/api/instances/:id/files/create", post(create))
         .route("/api/instances/:id/files/delete", post(delete))
@@ -147,6 +148,23 @@ async fn text(
     let v=tokio::task::spawn_blocking(move||{let _permit=permit;let (content,rev)=r.text(&q.path)?;let mut editable=r.entry(&q.path,s)["capabilities"]["editable"].as_bool().unwrap_or(false);if fs::newline(&content)=="mixed"{editable=false}Ok::<_,Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),"content":content,"revision":rev,"encoding":"utf-8","editable":editable,"reason":if q.path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if editable{""}else{"只读路径、混合换行或实例未停止"},"truncated":false}))}).await.map_err(|_|Error(503,"读取失败"))??;
     Ok(value(v))
 }
+async fn image(
+    State(app): State<Arc<Application>>, Path(id): Path<String>, Query(q): Query<Location>,
+) -> Result<Response, Error> {
+    let permit = READ.try_acquire().map_err(|_| Error(429, "读取繁忙"))?;
+    let (root, _) = context(&app, &id).await?;
+    let (bytes, mime) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        root.image(&q.path)
+    }).await.map_err(|_| Error(503, "图片读取失败"))??;
+    let mut response = reply(bytes.into_response());
+    response.headers_mut().insert(header::CONTENT_TYPE, mime.parse().unwrap());
+    response.headers_mut().insert(header::CONTENT_DISPOSITION, "inline".parse().unwrap());
+    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".parse().unwrap());
+    response.headers_mut().insert("cross-origin-resource-policy", "same-origin".parse().unwrap());
+    Ok(response)
+}
+
 async fn download(
     State(app): State<Arc<Application>>,
     Path(id): Path<String>,

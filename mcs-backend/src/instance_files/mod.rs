@@ -10,6 +10,7 @@ use std::{
         unix::fs::MetadataExt,
     },
 };
+mod image;
 pub const TEXT_LIMIT: u64 = 1024 * 1024;
 pub const UPLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 pub const DOWNLOAD_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -140,7 +141,7 @@ impl Root {
     /// mutations still use the protected `open`/write policy.
     pub(crate) fn open_view(&self, path: &str) -> Result<File> {
         valid(path)?;
-        if path != "server.properties" && path != ".mcs" && !path.starts_with(".mcs/") {
+        if path != "server.properties" && path != ".mcs" && !path.starts_with(".mcs/") && path != ".mixin.out" && !path.starts_with(".mixin.out/") {
             return self.open(path);
         }
         let file = self.open_internal(path)?;
@@ -319,7 +320,7 @@ impl Root {
                     && self.write_allowed(path)
                     && (m.mode() & 0o7000 == 0 && (dir || m.mode() & 0o111 == 0));
                 let rev = self.revision(path, &mut f, false).ok();
-                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"download":!protected(path)&&!dir&&m.len()<=DOWNLOAD_LIMIT,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":if path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if write{""}else{"只读路径或实例未停止"}})
+                json!({"path":path,"name":name,"kind":if dir{"directory"}else{"file"},"size":m.len(),"mtime":m.mtime(),"revision":rev,"capabilities":{"browse":dir,"read":!dir&&m.len()<=TEXT_LIMIT,"preview_image":path!="server.properties"&&!dir&&m.len()<=image::IMAGE_LIMIT,"download":!protected(path)&&!dir&&m.len()<=DOWNLOAD_LIMIT,"editable":write&&!dir&&m.len()<=TEXT_LIMIT,"create":write&&dir,"delete":write,"move":write},"reason":if path=="server.properties"{"只读配置文件，请到服务配置页面修改"}else if write{""}else{"只读路径或实例未停止"}})
             }
             Err(_) => locked(path, name),
         }
@@ -714,7 +715,7 @@ pub fn validate_text(s: &str) -> Result<()> {
     Ok(())
 }
 fn locked(p: &str, n: &str) -> Value {
-    json!({"path":p,"name":n,"kind":"restricted","size":0,"revision":null,"capabilities":{"browse":false,"read":false,"download":false,"editable":false,"create":false,"delete":false,"move":false},"reason":"受保护或不可访问"})
+    json!({"path":p,"name":n,"kind":"restricted","size":0,"revision":null,"capabilities":{"browse":false,"read":false,"preview_image":false,"download":false,"editable":false,"create":false,"delete":false,"move":false},"reason":"受保护或不可访问"})
 }
 struct Temp {
     parent: File,
@@ -757,18 +758,21 @@ impl Drop for Temp {
     }
 }
 fn read_stable(f: &mut File) -> Result<(Vec<u8>, std::fs::Metadata)> {
+    read_stable_limit(f, TEXT_LIMIT, "文本超过1MiB")
+}
+fn read_stable_limit(f: &mut File, limit: u64, too_large: &'static str) -> Result<(Vec<u8>, std::fs::Metadata)> {
     let before = f.metadata()?;
     if !before.is_file() {
         return Err(Error(415, "不是普通文本文件"));
     }
-    if before.len() > TEXT_LIMIT {
-        return Err(Error(413, "文本超过1MiB"));
+    if before.len() > limit {
+        return Err(Error(413, too_large));
     }
     f.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
-    (&mut *f).take(TEXT_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > TEXT_LIMIT {
-        return Err(Error(413, "文本超过1MiB"));
+    (&mut *f).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error(413, too_large));
     }
     if stamp(&before) != stamp(&f.metadata()?) || bytes.len() as u64 != before.len() {
         return Err(Error(409, "读取期间文件已变化"));
