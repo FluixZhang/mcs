@@ -35,6 +35,10 @@ const phases: Record<string, string> = {
   downloading: '下载中',
   installing: '安装中',
   plan_ready: '待确认安装',
+  plan_submitted: '已提交安装',
+  plan_expired: '计划已过期',
+  plan_cancelled: '计划已取消',
+  plan_unavailable: '计划已失效',
   staging: '校验文件中',
   staging_candidates: '下载候选文件中',
   finalizing: '更新配置中',
@@ -52,12 +56,30 @@ const taskKindLabel = (kind: string) => {
     default: return '模组任务';
   }
 };
-const taskPhaseSummary = (task: { kind: string; status: string; phase: string; cancel_requested?: boolean }) => {
+const isTaskPlanReady = (
+  task: { status: string; phase: string; plan_expires_at_ms?: number | null },
+  now: number
+) => {
+  if (task.status !== 'succeeded' || task.phase !== 'plan_ready') return false;
+  if (task.plan_expires_at_ms != null && now >= task.plan_expires_at_ms) return false;
+  return true;
+};
+const taskPhaseSummary = (
+  task: { kind: string; status: string; phase: string; cancel_requested?: boolean; plan_expires_at_ms?: number | null },
+  now: number
+) => {
   if (task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') {
     return statuses[task.status];
   }
   if (task.status === 'succeeded') {
-    return task.phase === 'plan_ready' ? '待确认安装' : statuses.succeeded;
+    if (task.phase === 'plan_submitted') return '已提交安装';
+    if (task.phase === 'plan_expired') return '计划已过期';
+    if (task.phase === 'plan_cancelled') return '计划已取消';
+    if (task.phase === 'plan_unavailable') return '计划已失效';
+    if (task.phase === 'plan_ready') {
+      return isTaskPlanReady(task, now) ? '待确认安装' : '有效期已到，状态待核实';
+    }
+    return statuses.succeeded;
   }
   if (task.status === 'queued' || task.status === 'running') {
     if (task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')) {
@@ -157,6 +179,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [log, setLog] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const epoch = useRef(0);
   const loadSequence = useRef(0);
   const autoLog = useRef(true);
@@ -165,7 +188,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
 
   const allTasks = useMemo(() => {
-    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null }> = [];
+    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null; refresh_error?: string | null; plan_expires_at_ms?: number | null }> = [];
     if (tasks.sync) list.push(tasks.sync);
     if (tasks.diagnosis) list.push(tasks.diagnosis);
     for (const t of additionsTasks) {
@@ -183,16 +206,30 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           log_id: t.log_id,
           changed_files: t.changed_files,
           refresh_error: t.refresh_error,
+          plan_expires_at_ms: t.plan?.expires_at_ms ?? t.plan_expires_at_ms ?? null,
         });
       }
     }
     return list;
   }, [tasks, additionsTasks]);
 
-  const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
-  const planReadyTasks = useMemo(() => allTasks.filter(t => t.status === 'succeeded' && t.phase === 'plan_ready'), [allTasks]);
-  const busy = activeTasks.length > 0;
+  useEffect(() => {
+    const now = Date.now();
+    const futureExpiries = allTasks
+      .filter(t => t.status === 'succeeded' && t.phase === 'plan_ready' && t.plan_expires_at_ms != null)
+      .map(t => t.plan_expires_at_ms!)
+      .filter(ms => ms > now);
+    if (futureExpiries.length === 0) return;
+    const earliest = Math.min(...futureExpiries);
+    const timer = setTimeout(() => {
+      setNowMs(Date.now());
+    }, Math.max(0, earliest - Date.now() + 25));
+    return () => clearTimeout(timer);
+  }, [allTasks]);
 
+  const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
+  const planReadyTasks = useMemo(() => allTasks.filter(t => isTaskPlanReady(t, nowMs)), [allTasks, nowMs]);
+  const busy = activeTasks.length > 0;
   // Load the full inventory & diagnosis report on demand
   const loadInformation = useCallback(async (signal?: AbortSignal) => {
     const current = epoch.current;
@@ -218,6 +255,8 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
         request<{ tasks: AdditionTask[] }>(`${base}/additions/tasks`, 'GET', undefined, signal).catch(() => ({ tasks: [] })),
       ]);
       if (current !== epoch.current || signal?.aborted) return;
+      const now = Date.now();
+      setNowMs(now);
       setTasks(operations);
       setAdditionsTasks(additionsResult?.tasks || []);
 
@@ -238,6 +277,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
             cancel_requested: t.cancel_requested ?? false,
             error: t.error,
             log_id: t.log_id,
+            plan_expires_at_ms: t.plan?.expires_at_ms ?? t.plan_expires_at_ms ?? null,
           })),
         ].filter(Boolean);
 
@@ -246,6 +286,24 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           preferred = operations.diagnosis;
         } else if (!preferred && autoLogTarget.current === null) {
           preferred = mergedList.find(task => task && ['queued', 'running'].includes(task.status));
+        }
+
+        if (
+          preferred &&
+          (preferred.kind === 'community_prepare' || preferred.kind === 'upload_inspect') &&
+          !['queued', 'running', 'failed'].includes(preferred.status) &&
+          !isTaskPlanReady(preferred, now)
+        ) {
+          const replacement =
+            mergedList.find(task => task && ['queued', 'running'].includes(task.status)) ||
+            (preferred.phase === 'plan_submitted' ? mergedList.find(task => task && task.kind === 'install') : undefined);
+          if (replacement) {
+            preferred = replacement;
+          } else {
+            preferred = undefined;
+            autoLogTarget.current = null;
+            setLog(null);
+          }
         }
 
         if (preferred) {
@@ -554,10 +612,12 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
 
     {/* All merged active / recent tasks */}
-    {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || (t.status === 'succeeded' && t.phase === 'plan_ready') || (log && (t.id === log || t.log_id === log))).length > 0 && (
+    {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || isTaskPlanReady(t, nowMs) || (log && (t.id === log || t.log_id === log))).length > 0 && (
       <div className="flex flex-wrap gap-3">
-        {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || (t.status === 'succeeded' && t.phase === 'plan_ready') || (log && (t.id === log || t.log_id === log))).map(task => {
+        {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || isTaskPlanReady(t, nowMs) || (log && (t.id === log || t.log_id === log))).map(task => {
           const isActiveTask = ['queued', 'running'].includes(task.status);
+          const isPlanReady = isTaskPlanReady(task, nowMs);
+          const isStalePlan = task.status === 'succeeded' && (task.phase === 'plan_expired' || task.phase === 'plan_unavailable' || task.phase === 'plan_cancelled' || (task.phase === 'plan_ready' && !isPlanReady));
           const isPhaseWaitingOrVerifying = ['waiting_sync', 'waiting_mod_scan', 'draining_mod_scan', 'verifying_inventory'].includes(task.phase);
           const currentFile = isActiveTask && !isPhaseWaitingOrVerifying && task.current_file ? task.current_file : '';
           const detailText = !isActiveTask
@@ -585,20 +645,20 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
               >
                 {isActiveTask ? (
                   <Loader2 size={14} className="animate-spin text-[#87cf69]" />
-                ) : task.status === 'succeeded' ? (
+                ) : task.status === 'succeeded' && !isStalePlan ? (
                   <CheckCircle2 size={14} className="text-[#87cf69]" />
                 ) : (
                   <AlertCircle size={14} className="text-[#edb49a]" />
                 )}
                 <span className="truncate font-medium">
-                  {taskKindLabel(task.kind)} · {taskPhaseSummary(task)}
+                  {taskKindLabel(task.kind)} · {taskPhaseSummary(task, nowMs)}
                 </span>
                 <span className="font-mono-code text-[10px] text-[#718465] shrink-0">
                   #{task.id.slice(0, 8)}
                 </span>
               </button>
               <div className="flex items-center gap-2 shrink-0">
-                {task.status === 'succeeded' && task.phase === 'plan_ready' && (
+                {isPlanReady && (
                   <button
                     type="button"
                     className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"

@@ -147,6 +147,30 @@ impl ProgressWriteGate {
     }
 }
 
+async fn wait_for_blocked_progress(ops: &Operations, _transport: &Transport, gate: &ProgressWriteGate) {
+    // This is fixture startup (hashing + mock enrichment + durable progress),
+    // not a cancellation deadline. Under the complete concurrent suite it can
+    // exceed two seconds. Use the same bounded 10s budget as idle(), retain a
+    // 2s phase diagnostic, and keep waiting on the SAME write-arrival signal.
+    let started = std::time::Instant::now();
+    let diagnostic = || format!("task={:?}; mock_requests={}; completed_writes={:?}",
+        ops.tasks.current("inst", Kind::Sync), _transport.requests.load(Ordering::SeqCst), gate.writes.lock().unwrap());
+    let arrival = gate.began.acquire();
+    tokio::pin!(arrival);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            permit = &mut arrival => permit.unwrap().forget(),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                eprintln!("native write-arrival still pending after 2s: {}", diagnostic());
+                assert!(ops.tasks.current("inst", Kind::Sync).is_some_and(|task| task.active()),
+                    "native task ended before blocked write: {}", diagnostic());
+                arrival.await.unwrap().forget();
+            }
+        }
+    }).await.unwrap_or_else(|error| panic!("native blocked-write arrival timed out: {error}; {}", diagnostic()));
+    eprintln!("native blocked-write signal reached after {:?}; {}", started.elapsed(), diagnostic());
+}
+
 #[tokio::test]
 async fn cancellation_drains_native_blocking_progress_before_terminal_and_lease_release() {
     let (_base, app, _temp, _transport, ctx) = fixture().await;
@@ -162,7 +186,7 @@ async fn cancellation_drains_native_blocking_progress_before_terminal_and_lease_
     let _release = Release(gate.clone());
     *ops.native.progress_write_gate.lock().unwrap() = Some(gate.clone());
     let task = app.request_mod_operation("inst", Kind::Sync, "drain-test").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), gate.began.acquire()).await.unwrap().unwrap().forget();
+    wait_for_blocked_progress(&ops, &_transport, &gate).await;
     ops.tasks.cancel("inst", &task.id).unwrap();
     // The old abort path returned and wrote terminal state while this exact
     // progress write was still paused. Await terminal to distinguish the paths.
@@ -787,27 +811,7 @@ async fn additions_cancel_waits_for_shared_native_real_write_drain_without_cance
     let _release = Release(gate.clone());
     *ops.native.progress_write_gate.lock().unwrap() = Some(gate.clone());
     let native = app.request_mod_operation("inst", Kind::Sync, "manual-owner").await.unwrap();
-    // This is fixture startup (hashing + mock enrichment + durable progress),
-    // not a cancellation deadline. Under the complete concurrent suite it can
-    // exceed two seconds. Use the same bounded 10s budget as idle(), retain a
-    // 2s phase diagnostic, and keep waiting on the SAME write-arrival signal.
-    let started = std::time::Instant::now();
-    let diagnostic = || format!("task={:?}; mock_requests={}; completed_writes={:?}",
-        ops.tasks.current("inst", Kind::Sync), _transport.requests.load(Ordering::SeqCst), gate.writes.lock().unwrap());
-    let arrival = gate.began.acquire();
-    tokio::pin!(arrival);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            permit = &mut arrival => permit.unwrap().forget(),
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                eprintln!("native write-arrival still pending after 2s: {}", diagnostic());
-                assert!(ops.tasks.current("inst", Kind::Sync).is_some_and(|task| task.active()),
-                    "native task ended before blocked write: {}", diagnostic());
-                arrival.await.unwrap().forget();
-            }
-        }
-    }).await.unwrap_or_else(|error| panic!("native blocked-write arrival timed out: {error}; {}", diagnostic()));
-    eprintln!("native blocked-write signal reached after {:?}; {}", started.elapsed(), diagnostic());
+    wait_for_blocked_progress(&ops, &_transport, &gate).await;
     let (task, admission) = ops.additions.reserve_upload_slot("inst").await.unwrap();
     std::fs::write(admission.staging.as_ref().unwrap().file_path("cancelled.jar"), b"not inspected after cancellation").unwrap();
     ops.additions.launch_upload_inspect(admission, "cancelled.jar".into(), 32, "fixture".into(), "fixture".into(), Some("owner".into()));

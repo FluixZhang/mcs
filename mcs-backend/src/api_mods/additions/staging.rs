@@ -197,6 +197,27 @@ impl StagingDir {
     pub fn task_id(&self) -> &str { &self.task_id }
     pub fn descriptor(&self) -> io::Result<File> { self.file.try_clone() }
 
+    /// Read-only availability check for public task projection. Never reopens a
+    /// replacement directory as a lease, creates storage, isolates or hashes files.
+    pub(super) fn available_at(&self, root: &File, files: &[super::types::InternalArtifact]) -> bool {
+        let check = || -> io::Result<bool> {
+            let mut directory = root.try_clone()?;
+            for name in [".mcs", "mod-additions", "staging", self.task_id.as_str()] {
+                let Some(child) = open_or_create_child_dir(&directory, name, false)? else { return Ok(false); };
+                directory = child;
+            }
+            let meta = directory.metadata()?;
+            if (meta.dev(), meta.ino()) != self.identity { return Ok(false); }
+            if files.is_empty() || files.len() > super::types::MAX_PLAN_ITEMS { return Ok(false); }
+            for artifact in files {
+                let file = self.open_read(&artifact.file_name)?;
+                if file.metadata()?.len() != artifact.size_bytes { return Ok(false); }
+            }
+            Ok(true)
+        };
+        check().unwrap_or(false)
+    }
+
     /// Pinned filesystem path pointing to `/proc/self/fd/<raw_fd>`.
     pub fn path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))

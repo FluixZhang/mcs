@@ -85,6 +85,14 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   const abortRef = useRef<AbortController | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const planRevisionRef = useRef(0);
+  const planPollAbortRef = useRef<AbortController | null>(null);
+  const planConflictAbortRef = useRef<AbortController | null>(null);
+  const planPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const planPollInFlightRef = useRef(false);
+  const committingRef = useRef(false);
+  const togglingDepsRef = useRef(false);
+  const commitLockedRef = useRef(false);
 
   // Community catalog context
   const [catalogOpen, setCatalogOpen] = useState(initialMode === 'catalog' || Boolean(initialProject));
@@ -95,6 +103,10 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
   // Plan & Confirmation state
   const [plan, setPlan] = useState<AdditionPlan | null>(null);
+  const [planLifecycle, setPlanLifecycle] = useState<'ready' | 'submitted' | 'expired' | 'cancelled' | 'unavailable'>('ready');
+  const [reverifyRequired, setReverifyRequired] = useState(false);
+  const [planCheckError, setPlanCheckError] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [togglingDeps, setTogglingDeps] = useState(false);
   const [acknowledgedRisks, setAcknowledgedRisks] = useState<Set<string>>(new Set());
   const [commitError, setCommitError] = useState('');
@@ -107,6 +119,28 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const stopPlanPolling = () => {
+    planPollAbortRef.current?.abort();
+    planPollAbortRef.current = null;
+    planPollInFlightRef.current = false;
+    if (planPollTimerRef.current) {
+      clearTimeout(planPollTimerRef.current);
+      planPollTimerRef.current = null;
+    }
+  };
+
+  const transitionToNonReadyPlan = (lifecycle: 'submitted' | 'expired' | 'cancelled' | 'unavailable', errorMsg = '') => {
+    planRevisionRef.current += 1;
+    stopPlanPolling();
+    setPlan(null);
+    setAcknowledgedRisks(new Set());
+    setReverifyRequired(false);
+    setPlanCheckError('');
+    setPlanLifecycle(lifecycle);
+    setCommitError(errorMsg);
+    setView('plan');
+  };
 
   useEffect(() => {
     epoch.current += 1;
@@ -122,6 +156,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       mountedRef.current = false;
       epoch.current += 1;
       abortRef.current?.abort();
+      stopPlanPolling();
+      planConflictAbortRef.current?.abort();
       if (xhrRef.current) {
         xhrRef.current.abort();
         xhrRef.current = null;
@@ -131,8 +167,185 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         pollTimer.current = null;
       }
       busyRef.current = false;
+      committingRef.current = false;
+      togglingDepsRef.current = false;
+      commitLockedRef.current = false;
     };
   }, [initialTaskId, instanceId]);
+
+  // Local TTL expiry timer while plan confirmation window is open
+  useEffect(() => {
+    if (view !== 'plan' || !plan?.expires_at_ms) return;
+    const remaining = plan.expires_at_ms - Date.now();
+    if (remaining <= 0) {
+      setNowMs(Date.now());
+      return;
+    }
+    const timer = setTimeout(() => {
+      setNowMs(Date.now());
+    }, remaining + 25);
+    return () => clearTimeout(timer);
+  }, [view, plan?.plan_id, plan?.expires_at_ms]);
+
+  // Bounded single-flight read-only poll while plan confirmation window is open
+  useEffect(() => {
+    if (
+      view !== 'plan' ||
+      !plan ||
+      !activeTask?.id ||
+      committing ||
+      togglingDeps ||
+      commitLocked
+    ) {
+      stopPlanPolling();
+      return;
+    }
+
+    const taskId = activeTask.id;
+    const expectedEpoch = epoch.current;
+    const expectedRevision = planRevisionRef.current;
+    const expectedToken = plan.confirmation_token;
+    const expectedPlanId = plan.plan_id;
+    const planExpiresAt = plan.expires_at_ms ?? null;
+    let postExpiryPolls = 0;
+
+    const runPoll = async () => {
+      if (
+        !mountedRef.current ||
+        epoch.current !== expectedEpoch ||
+        planRevisionRef.current !== expectedRevision ||
+        busyRef.current ||
+        committingRef.current ||
+        togglingDepsRef.current ||
+        commitLockedRef.current ||
+        planPollInFlightRef.current
+      ) {
+        return;
+      }
+
+      planPollInFlightRef.current = true;
+      const controller = new AbortController();
+      planPollAbortRef.current = controller;
+      let timedOut = false;
+      const requestTimeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 8000);
+
+      try {
+        const latestTask = await requestJson<AdditionTask>(
+          `${base}/tasks/${encodeURIComponent(taskId)}`,
+          'GET',
+          undefined,
+          controller.signal
+        );
+
+        if (
+          controller.signal.aborted ||
+          planPollAbortRef.current !== controller ||
+          !mountedRef.current ||
+          epoch.current !== expectedEpoch ||
+          planRevisionRef.current !== expectedRevision ||
+          busyRef.current ||
+          committingRef.current ||
+          togglingDepsRef.current ||
+          commitLockedRef.current
+        ) {
+          return;
+        }
+
+        setPlanCheckError('');
+        setActiveTask(latestTask);
+        setNowMs(Date.now());
+
+        if (latestTask.phase === 'plan_submitted') {
+          transitionToNonReadyPlan('submitted');
+          return;
+        }
+        if (latestTask.phase === 'plan_expired') {
+          transitionToNonReadyPlan('expired', latestTask.error || '');
+          return;
+        }
+        if (latestTask.phase === 'plan_cancelled') {
+          transitionToNonReadyPlan('cancelled', '计划已取消。');
+          return;
+        }
+        if (
+          latestTask.phase === 'plan_unavailable' ||
+          latestTask.status !== 'succeeded' ||
+          latestTask.phase !== 'plan_ready' ||
+          !latestTask.plan
+        ) {
+          transitionToNonReadyPlan('unavailable', latestTask.error || '');
+          return;
+        }
+
+        if (
+          latestTask.plan.confirmation_token !== expectedToken ||
+          latestTask.plan.plan_id !== expectedPlanId
+        ) {
+          planRevisionRef.current += 1;
+          setPlan(latestTask.plan);
+          setPlanLifecycle('ready');
+          setAcknowledgedRisks(new Set());
+          setReverifyRequired(true);
+          setCommitError('安装计划已在其他窗口更新，已清空原风险勾选，请重新核对计划内容后再确认。');
+          return;
+        }
+      } catch (err) {
+        if (
+          (!timedOut && controller.signal.aborted) ||
+          planPollAbortRef.current !== controller ||
+          !mountedRef.current ||
+          epoch.current !== expectedEpoch ||
+          planRevisionRef.current !== expectedRevision ||
+          busyRef.current ||
+          committingRef.current ||
+          togglingDepsRef.current ||
+          commitLockedRef.current
+        ) {
+          return;
+        }
+        if (err instanceof ApiError && err.status === 410) {
+          transitionToNonReadyPlan('expired', err.message || '该安装计划已超过有效期，已清除失效计划，请重新选择。');
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+          transitionToNonReadyPlan('unavailable', err.message || '当前安装计划已不存在或已失效，请重新选择。');
+          return;
+        }
+        setPlanCheckError('状态核对暂不可用，请稍候或检查网络连接；核对恢复前已暂停提交确认。');
+      } finally {
+        clearTimeout(requestTimeoutId);
+        if (planPollAbortRef.current === controller) {
+          planPollAbortRef.current = null;
+          planPollInFlightRef.current = false;
+          if (
+            (timedOut || !controller.signal.aborted) &&
+            mountedRef.current &&
+            epoch.current === expectedEpoch &&
+            planRevisionRef.current === expectedRevision &&
+            !busyRef.current &&
+            !committingRef.current &&
+            !togglingDepsRef.current &&
+            !commitLockedRef.current
+          ) {
+            if (planExpiresAt != null && Date.now() >= planExpiresAt) {
+              postExpiryPolls += 1;
+              if (postExpiryPolls <= 3) {
+                planPollTimerRef.current = setTimeout(() => void runPoll(), 1500);
+              }
+            } else {
+              planPollTimerRef.current = setTimeout(() => void runPoll(), 3000);
+            }
+          }
+        }
+      }
+    };
+
+    planPollTimerRef.current = setTimeout(() => void runPoll(), 3000);
+    return () => stopPlanPolling();
+  }, [view, plan?.plan_id, plan?.confirmation_token, plan?.expires_at_ms, activeTask?.id, committing, togglingDeps, commitLocked, base]);
 
   // Poll task until plan_ready or terminal
   const pollTask = async (taskId: string, expectedEpoch: number) => {
@@ -146,21 +359,45 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       const task = await requestJson<AdditionTask>(`${base}/tasks/${encodeURIComponent(taskId)}`, 'GET', undefined, controller.signal);
       if (!mountedRef.current || epoch.current !== expectedEpoch) return;
       setActiveTask(task);
+      setNowMs(Date.now());
 
       if (task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') {
         setPrepareError(task.error || '任务处理失败，请查看任务日志');
         return;
       }
 
+      if (task.phase === 'plan_submitted') {
+        transitionToNonReadyPlan('submitted');
+        return;
+      }
+
+      if (task.phase === 'plan_expired') {
+        transitionToNonReadyPlan('expired', task.error || '');
+        return;
+      }
+
+      if (task.phase === 'plan_cancelled') {
+        transitionToNonReadyPlan('cancelled', '计划已取消。');
+        return;
+      }
+      if (task.phase === 'plan_unavailable') {
+        transitionToNonReadyPlan('unavailable', task.error || '');
+        return;
+      }
+
       if (task.status === 'succeeded' && task.phase === 'plan_ready') {
-        if (task.plan) {
-          setPlan(task.plan);
-          setAcknowledgedRisks(new Set());
-          setCommitError('');
-          setView('plan');
-        } else {
-          setPrepareError('任务阶段已就绪，但服务端未返回可用计划对象，请重新获取');
+        if (!task.plan) {
+          transitionToNonReadyPlan('unavailable', task.error || '当前安装计划已失效或不可用，请重新选择。');
+          return;
         }
+        planRevisionRef.current += 1;
+        setPlan(task.plan);
+        setPlanLifecycle('ready');
+        setReverifyRequired(false);
+        setPlanCheckError('');
+        setAcknowledgedRisks(new Set());
+        setCommitError('');
+        setView('plan');
         return;
       }
 
@@ -170,7 +407,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           onClose();
           return;
         }
-        setPrepareError('准备任务已成功结束，但未携带安装计划，请重新发起');
+        transitionToNonReadyPlan('unavailable', task.error || '当前安装计划已失效，请重新选择。');
         return;
       }
 
@@ -193,12 +430,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     const controller = new AbortController();
     abortRef.current = controller;
 
+    stopPlanPolling();
+    planRevisionRef.current += 1;
     setCatalogOpen(false);
     setView('preparing');
     setPrepareError('');
     setActiveTask(null);
     setPlan(null);
-
+    setPlanLifecycle('ready');
+    setReverifyRequired(false);
+    setPlanCheckError('');
     try {
       const task = await requestJson<AdditionTask>(`${base}/prepare`, 'POST', {
         provider: target.provider,
@@ -265,6 +506,13 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
       try {
         const task: AdditionTask = JSON.parse(xhr.responseText);
+        stopPlanPolling();
+        planRevisionRef.current += 1;
+        setPlan(null);
+        setPlanLifecycle('ready');
+        setReverifyRequired(false);
+        setPlanCheckError('');
+        setPrepareError('');
         onTaskStarted(task);
         setActiveTask(task);
         setView('preparing');
@@ -292,10 +540,78 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     xhr.send(formData);
   };
 
+  const handleConflictInvalidation = (err: ApiError, currentEpoch: number) => {
+    const msg = err.message || '';
+    const lower = msg.toLowerCase();
+    if (msg.includes('已提交') || lower.includes('committed') || lower.includes('submitted')) {
+      transitionToNonReadyPlan('submitted');
+    } else if (err.status === 410 || msg.includes('过期') || lower.includes('expired')) {
+      transitionToNonReadyPlan('expired', msg || '安装计划已超过有效期，已清除失效计划，请重新选择。');
+    } else {
+      transitionToNonReadyPlan('unavailable', msg || '安装计划已失效或环境已变化，已清除失效计划，请重新选择。');
+    }
+    if (activeTask?.id) {
+      const checkRev = planRevisionRef.current;
+      const controller = new AbortController();
+      planConflictAbortRef.current?.abort();
+      planConflictAbortRef.current = controller;
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      void requestJson<AdditionTask>(`${base}/tasks/${encodeURIComponent(activeTask.id)}`, 'GET', undefined, controller.signal)
+        .then(latest => {
+          if (
+            controller.signal.aborted ||
+            planConflictAbortRef.current !== controller ||
+            !mountedRef.current ||
+            epoch.current !== currentEpoch ||
+            planRevisionRef.current !== checkRev ||
+            busyRef.current ||
+            committingRef.current ||
+            togglingDepsRef.current ||
+            commitLockedRef.current
+          ) {
+            return;
+          }
+          setActiveTask(latest);
+          if (latest.phase === 'plan_submitted') {
+            setPlanLifecycle('submitted');
+            setCommitError('');
+          } else if (latest.phase === 'plan_expired') {
+            setPlanLifecycle('expired');
+          } else if (latest.phase === 'plan_cancelled') {
+            setPlanLifecycle('cancelled');
+          } else if (latest.phase === 'plan_unavailable') {
+            setPlanLifecycle('unavailable');
+          }
+        })
+        .catch(() => {
+          // Ignore read-only check failure
+        })
+        .finally(() => {
+          clearTimeout(timeout);
+          if (planConflictAbortRef.current === controller) {
+            planConflictAbortRef.current = null;
+          }
+        });
+    }
+  };
+
   // 3. Toggle include_dependencies in plan
   const handleToggleIncludeDeps = async (nextInclude: boolean) => {
-    if (!plan || busyRef.current || togglingDeps || committing) return;
+    if (
+      !plan ||
+      busyRef.current ||
+      togglingDeps ||
+      committing ||
+      commitLocked ||
+      Boolean(planCheckError) ||
+      Boolean(plan.expires_at_ms && Date.now() >= plan.expires_at_ms)
+    ) {
+      return;
+    }
     busyRef.current = true;
+    togglingDepsRef.current = true;
+    planRevisionRef.current += 1;
+    stopPlanPolling();
     const currentEpoch = epoch.current;
 
     abortRef.current?.abort();
@@ -310,19 +626,27 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       }, controller.signal);
 
       if (!mountedRef.current || epoch.current !== currentEpoch) return;
+      planRevisionRef.current += 1;
       setPlan(updatedPlan);
+      setPlanLifecycle('ready');
+      setReverifyRequired(false);
+      setPlanCheckError('');
       setAcknowledgedRisks(new Set());
+      setNowMs(Date.now());
     } catch (err) {
       if (!mountedRef.current || epoch.current !== currentEpoch || controller.signal.aborted) return;
       if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
-        setPlan(null);
-        setCommitError('安装计划已过期或环境已变化，已清除失效计划，请关闭后重新发起。');
+        busyRef.current = false;
+        togglingDepsRef.current = false;
+        setTogglingDeps(false);
+        handleConflictInvalidation(err, currentEpoch);
       } else {
         setCommitError(err instanceof Error ? err.message : '更新依赖选择失败');
       }
     } finally {
       if (mountedRef.current && epoch.current === currentEpoch) {
         busyRef.current = false;
+        togglingDepsRef.current = false;
         setTogglingDeps(false);
       }
     }
@@ -330,12 +654,21 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
   // 4. Commit plan
   const handleCommit = async () => {
-    if (!plan || busyRef.current || committing || commitLocked || plan.blockers.length > 0) return;
+    if (
+      !plan ||
+      busyRef.current ||
+      committing ||
+      commitLocked ||
+      plan.blockers.length > 0 ||
+      reverifyRequired ||
+      Boolean(planCheckError)
+    ) {
+      return;
+    }
 
-    // Check local plan expiry
+    // Local TTL only disables confirmation without fabricating unconsumed expiry
     if (plan.expires_at_ms && Date.now() >= plan.expires_at_ms) {
-      setPlan(null);
-      setCommitError('安装计划已过期，已清除当前失效计划，请关闭后重新发起。');
+      setNowMs(Date.now());
       return;
     }
 
@@ -346,6 +679,9 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     }
 
     busyRef.current = true;
+    committingRef.current = true;
+    planRevisionRef.current += 1;
+    stopPlanPolling();
     const currentEpoch = epoch.current;
 
     abortRef.current?.abort();
@@ -369,16 +705,20 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       if (!mountedRef.current || epoch.current !== currentEpoch) return;
 
       if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
-        // Plan expired or invalidated: clean up plan and allow re-starting
-        setPlan(null);
+        // Plan expired, invalidated, or already submitted in another tab
         busyRef.current = false;
+        committingRef.current = false;
         setCommitting(false);
-        setCommitError('安装计划已过期或环境已变化，已清除失效计划，请关闭后重新发起。');
+        handleConflictInvalidation(err, currentEpoch);
       } else {
         // Unknown outcome (network error, 5xx, or parse failure):
         // Lock duplicate submit to avoid blindly re-submitting!
+        planRevisionRef.current += 1;
+        stopPlanPolling();
         setPlan(null);
+        committingRef.current = false;
         setCommitting(false);
+        commitLockedRef.current = true;
         setCommitLocked(true);
         setCommitError(`提交结果待核实（${err instanceof Error ? err.message : '网络或服务异常'}）。为防重复操作已锁定提交，请前往任务日志查看实际处理状态。`);
       }
@@ -414,6 +754,10 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       if (task.status === 'cancelled') return '已取消';
       if (task.status === 'interrupted') return '已中断';
       if (task.status === 'succeeded') {
+        if (task.phase === 'plan_submitted') return '已提交安装';
+        if (task.phase === 'plan_expired') return '计划已过期';
+        if (task.phase === 'plan_cancelled') return '计划已取消';
+        if (task.phase === 'plan_unavailable') return '计划已失效';
         return task.phase === 'plan_ready' ? '安装计划已就绪' : '已完成';
       }
       if (task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')) {
@@ -542,11 +886,35 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     const optionalDeps = plan
       ? plan.dependencies.filter(d => !isRequiredDep(d) && d.relation === 'optional')
       : [];
-    const isPlanExpired = Boolean(plan?.expires_at_ms && Date.now() >= plan.expires_at_ms);
+    const isPlanSubmitted = !commitLocked && planLifecycle === 'submitted';
+    const isPlanExpired = !commitLocked && !isPlanSubmitted && planLifecycle === 'expired';
+    const unavailableLabel = planLifecycle === 'cancelled' ? '计划已取消' : '计划已失效';
+    const isPlanUnavailable =
+      !commitLocked &&
+      !isPlanSubmitted &&
+      !isPlanExpired &&
+      (planLifecycle === 'unavailable' || !plan);
+    const isLocalTtlElapsed =
+      !commitLocked &&
+      !isPlanSubmitted &&
+      !isPlanExpired &&
+      !isPlanUnavailable &&
+      Boolean(plan?.expires_at_ms && nowMs >= plan.expires_at_ms);
+    const isCheckUnavailable =
+      !commitLocked &&
+      !isPlanSubmitted &&
+      !isPlanExpired &&
+      !isPlanUnavailable &&
+      Boolean(planCheckError);
+    const canReselect =
+      !commitLocked &&
+      (isPlanExpired ||
+        isPlanUnavailable ||
+        (!isPlanSubmitted && !isLocalTtlElapsed && !isCheckUnavailable && Boolean(plan)));
 
     return (
       <WorkspaceDialog
-        title="确认安装模组计划"
+        title={isPlanSubmitted ? '安装计划已提交' : '确认安装模组计划'}
         wide
         onClose={onClose}
         footer={
@@ -554,10 +922,20 @@ export const ModAdditionsDialog: React.FC<Props> = ({
             <div className="text-xs text-[#8e9988]">
               {commitLocked ? (
                 <span className="text-[#e07a5f]">⚠️ 提交结果待核实，已锁定重复提交</span>
-              ) : !plan || isPlanExpired ? (
-                <span className="text-[#e07a5f]">⚠️ 计划已失效，请重新选择</span>
+              ) : isPlanSubmitted ? (
+                <span className="text-[#9bd983]">✓ 已提交安装，请在任务列表中查看进度</span>
+              ) : isPlanExpired ? (
+                <span className="text-[#e07a5f]">⚠️ 计划已过期，请重新选择</span>
+              ) : isPlanUnavailable ? (
+                <span className="text-[#e07a5f]">⚠️ {unavailableLabel}，请重新选择</span>
+              ) : isLocalTtlElapsed ? (
+                <span className="text-[#e5c158]">⚠️ 有效期已到，状态待核实</span>
+              ) : isCheckUnavailable ? (
+                <span className="text-[#e5c158]">⚠️ 状态核对暂不可用，已暂停提交</span>
               ) : hasBlockers ? (
                 <span className="font-medium text-[#f09c9c]">⚠️ 存在阻塞项，无法安装</span>
+              ) : reverifyRequired ? (
+                <span className="text-[#e5aa95]">⚠️ 计划已更新，请先勾选确认已重新核对</span>
               ) : !allRisksChecked ? (
                 <span className="text-[#e5aa95]">⚠️ 尚有未勾选确认的风险事项</span>
               ) : (
@@ -565,12 +943,19 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {!commitLocked && (
+              {canReselect && (
                 <button
                   type="button"
                   disabled={committing || togglingDeps}
                   onClick={() => {
+                    planRevisionRef.current += 1;
+                    stopPlanPolling();
                     setPlan(null);
+                    planRevisionRef.current += 1;
+                    planConflictAbortRef.current?.abort();
+                    setPlanLifecycle('ready');
+                    setReverifyRequired(false);
+                    setPlanCheckError('');
                     setCommitError('');
                     if (initialProject) {
                       setCatalogOpen(true);
@@ -594,7 +979,20 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               </button>
               <button
                 type="button"
-                disabled={!plan || hasBlockers || !allRisksChecked || committing || togglingDeps || commitLocked || isPlanExpired}
+                disabled={
+                  !plan ||
+                  hasBlockers ||
+                  !allRisksChecked ||
+                  reverifyRequired ||
+                  committing ||
+                  togglingDeps ||
+                  commitLocked ||
+                  isPlanSubmitted ||
+                  isPlanExpired ||
+                  isPlanUnavailable ||
+                  isLocalTtlElapsed ||
+                  isCheckUnavailable
+                }
                 onClick={() => void handleCommit()}
                 className="mc-btn mc-btn-green gap-2 !px-4 !py-2 text-xs font-bold"
               >
@@ -605,8 +1003,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   </>
                 ) : commitLocked ? (
                   '提交已锁定'
-                ) : !plan || isPlanExpired ? (
+                ) : isPlanSubmitted ? (
+                  '已提交安装'
+                ) : isPlanExpired ? (
                   '计划已过期'
+                ) : isPlanUnavailable ? (
+                  unavailableLabel
+                ) : isLocalTtlElapsed ? (
+                  '有效期已到，状态待核实'
+                ) : isCheckUnavailable ? (
+                  '状态核对暂不可用'
                 ) : (
                   <>
                     <CheckCircle2 size={14} />
@@ -619,6 +1025,76 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         }
       >
         <div className="space-y-4">
+          {isPlanSubmitted && (
+            <div role="status" className="border-2 border-[#3f6b32] bg-[#182316] p-4 text-xs text-[#c8edb6] space-y-2">
+              <div className="flex items-center gap-2 font-bold text-[#9bd983]">
+                <CheckCircle2 size={16} className="shrink-0" />
+                <span>已提交安装</span>
+              </div>
+              <p className="leading-5 text-[#bdc7b7]">
+                该安装计划已提交给后台安装任务（已提交不代表安装已完成），无需重复确认或重新安装。请关闭此窗口，在模组管理页面的任务列表与日志中查看实际安装进度与结果。
+              </p>
+            </div>
+          )}
+
+          {!plan && isPlanExpired && (
+            <div role="alert" className="border-2 border-[#685333] bg-[#2b251a] p-4 text-xs text-[#ebd29a] space-y-2">
+              <div className="flex items-center gap-2 font-bold text-[#f2bf79]">
+                <AlertTriangle size={16} className="shrink-0" />
+                <span>计划已过期</span>
+              </div>
+              <p className="leading-5 text-[#dec38c]">
+                {commitError || '该安装计划已超过有效期，无法继续确认。请点击下方「重新选择」重新发起模组检查，或关闭窗口。'}
+              </p>
+            </div>
+          )}
+
+          {!plan && isPlanUnavailable && (
+            <div role="alert" className="border-2 border-[#684333] bg-[#2b211a] p-4 text-xs text-[#edb49a] space-y-2">
+              <div className="flex items-center gap-2 font-bold text-[#f7adad]">
+                <AlertCircle size={16} className="shrink-0" />
+                <span>{unavailableLabel}</span>
+              </div>
+              <p className="leading-5 text-[#e8c3b5]">
+                {commitError || '当前计划无法继续使用，请查看任务记录；如仍需添加，可重新选择。'}
+              </p>
+            </div>
+          )}
+
+          {isLocalTtlElapsed && (
+            <div role="status" className="border border-[#685333] bg-[#2b251a] p-3 text-xs text-[#ebd29a]">
+              ⚠️ 有效期已到，状态待核实：本地确认时限已到，正在与服务端核对计划最终状态（确认是否已提交安装）。核对完成前已暂停确认操作，可稍候或关闭窗口查看任务列表。
+            </div>
+          )}
+
+          {isCheckUnavailable && (
+            <div role="alert" className="border border-[#685333] bg-[#2b251a] p-3 text-xs text-[#ebd29a]">
+              ⚠️ {planCheckError}
+            </div>
+          )}
+
+          {plan && reverifyRequired && (
+            <div role="alert" className="border border-[#685333] bg-[#2b251a] p-3 text-xs text-[#ebd29a] space-y-2">
+              <p className="font-medium text-[#f2bf79]">
+                ⚠️ 安装计划已在其他窗口更新，原风险确认已重置。请核对最新依赖与风险事项后勾选下方确认。
+              </p>
+              <label className="flex items-center gap-2 cursor-pointer text-[#cad8c2]">
+                <input
+                  type="checkbox"
+                  checked={!reverifyRequired}
+                  onChange={e => {
+                    if (e.target.checked) {
+                      setReverifyRequired(false);
+                      setCommitError('');
+                    }
+                  }}
+                  className="accent-[#87cf69]"
+                />
+                <span>我已重新核对更新后的安装计划内容</span>
+              </label>
+            </div>
+          )}
+
           {plan && (
             <>
               {/* Target mod card */}
@@ -683,7 +1159,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                       <input
                         type="checkbox"
                         checked={plan.include_dependencies}
-                        disabled={togglingDeps || committing || commitLocked}
+                        disabled={togglingDeps || committing || commitLocked || isLocalTtlElapsed || isCheckUnavailable}
                         onChange={e => void handleToggleIncludeDeps(e.target.checked)}
                         className="accent-[#87cf69]"
                       />
@@ -810,7 +1286,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
             </>
           )}
 
-          {commitError && (
+          {commitError && (plan !== null || commitLocked) && (
             <p role="alert" className="border border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]">
               {commitError}
             </p>

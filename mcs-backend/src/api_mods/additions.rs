@@ -123,23 +123,25 @@ async fn upload(
 /// GET /api/instances/:id/mods/additions/tasks
 async fn list_tasks(
     State(state): State<Arc<super::ModsState>>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<String>,
 ) -> Result<Json<TaskListResponse>, AdditionsError> {
     let instance = state.app.get(&id).await?;
     let additions = state.app.mod_operations().additions.clone();
-    let tasks = additions.list_tasks(&id, &instance.metadata.instance_dir);
+    let tasks = additions.list_tasks_for_actor(&instance, &actor.sub);
     Ok(Json(TaskListResponse { tasks }))
 }
 
 /// GET /api/instances/:id/mods/additions/tasks/:task_id
 async fn get_task(
     State(state): State<Arc<super::ModsState>>,
+    Extension(actor): Extension<Actor>,
     Path((id, task_id)): Path<(String, String)>,
 ) -> Result<Json<Task>, AdditionsError> {
     let instance = state.app.get(&id).await?;
     let additions = state.app.mod_operations().additions.clone();
     let task = additions
-        .get_task(&id, &task_id, &instance.metadata.instance_dir)
+        .get_task_for_actor(&instance, &task_id, &actor.sub)
         .ok_or_else(|| AdditionsError::NotFound("未找到指定的模组任务".into()))?;
 
     Ok(Json(task))

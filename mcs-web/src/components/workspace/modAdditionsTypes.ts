@@ -85,6 +85,7 @@ export interface AdditionTask {
   cancel_requested?: boolean;
   plan?: AdditionPlan | null;
   plan_id?: string | null;
+  plan_expires_at_ms?: number | null;
   changed_files?: string[] | null;
   refresh_error?: string | null;
 }

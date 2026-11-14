@@ -11,6 +11,7 @@
 //! 8. Serialized plan select/commit under `plan_lock` to prevent racing plan resurrection.
 //! 9. Preserves `StagingDir` lease across upload inspection and pending confirmation.
 
+mod task_views;
 use super::community::{run_community_install, run_community_prepare};
 use super::staging::StagingDir;
 use super::storage;
@@ -783,8 +784,10 @@ impl Service {
         if let Some(task_id) = replay_id {
             let active = self.instances.lock().unwrap().get(instance_id)
                 .and_then(|s| s.active_job.as_ref()).map(|j| j.public_view());
-            if let Some(task) = active.filter(|t| t.id == task_id) { return Ok(task); }
-            if let Some(task) = dir.read_json::<Task>(&format!("{task_id}.json"), 128 * 1024).map_err(|e| e.to_string())? {
+            if let Some(mut task) = active.filter(|t| t.id == task_id && t.instance_id == instance_id) { task.plan = None; return Ok(task); }
+            if let Some(mut task) = dir.read_json::<Task>(&format!("{task_id}.json"), 128 * 1024).map_err(|e| e.to_string())? {
+                if task.id != task_id || task.instance_id != instance_id { return Err("任务归属不匹配".into()); }
+                task.plan = None;
                 return Ok(task);
             }
         }
@@ -839,7 +842,7 @@ impl Service {
             status: TaskStatus::Queued, phase: "queued".into(), started_ms: now_ms(),
             finished_ms: None, current_file: None, total: internal.artifacts.len(), completed: 0,
             cancel_requested: false, error: None, log_id: task_id.clone(),
-            plan_id: Some(internal.plan.plan_id.clone()), plan: Some(internal.plan.clone()),
+            plan_id: Some(internal.plan.plan_id.clone()), plan: None,
             changed_files: None, refresh_error: None,
         };
         let job = ActiveJob::new(initial_task.clone());
@@ -922,48 +925,18 @@ impl Service {
     // -----------------------------------------------------------------------
 
     pub fn get_task(&self, instance_id: &str, task_id: &str, instance_dir: &Path) -> Option<Task> {
-        let instances = self.instances.lock().unwrap();
-        if let Some(slot) = instances.get(instance_id) {
-            if let Some(active) = &slot.active_job {
-                let view = active.public_view();
-                if view.id == task_id {
-                    return Some(view);
-                }
-            }
-        }
-        drop(instances);
-
-        storage::load_task(instance_dir, task_id).ok().flatten()
+        self.task_view(instance_id, task_id, instance_dir, None)
     }
 
     pub fn list_tasks(&self, instance_id: &str, instance_dir: &Path) -> Vec<TaskSummary> {
-        let instances = self.instances.lock().unwrap();
-        let mut list = Vec::new();
-        if let Some(slot) = instances.get(instance_id) {
-            if let Some(active) = &slot.active_job {
-                list.push(TaskSummary::from(&active.public_view()));
-            }
-            for rec in &slot.recent {
-                if !list.iter().any(|t| t.id == rec.id) {
-                    list.push(rec.clone());
-                }
-            }
-        }
-        drop(instances);
-
-        if let Ok(Some(latest)) = storage::load_latest_task(instance_dir) {
-            if !list.iter().any(|t| t.id == latest.id) {
-                list.push(TaskSummary::from(&latest));
-            }
-        }
-        list
+        self.task_list_view(instance_id, instance_dir, None)
     }
 
     pub fn cancel_task(&self, instance_id: &str, task_id: &str) -> Result<Task, String> {
         let mut instances = self.instances.lock().unwrap();
         let slot = instances.get_mut(instance_id).ok_or_else(|| "操作不存在".to_string())?;
         if let Some(active) = &slot.active_job {
-            if active.view().id == task_id { return Ok(active.cancel()); }
+            if active.view().id == task_id { active.cancel(); return Ok(active.public_view()); }
         }
         let plan_id = slot.plan_staging.iter().find(|(_, (_, lease))| lease.task_id() == task_id)
             .map(|(id, _)| id.clone()).ok_or_else(|| "操作不存在或已结束".to_string())?;
@@ -971,8 +944,9 @@ impl Service {
         let summary = slot.recent.iter_mut().find(|t| t.id == task_id)
             .ok_or_else(|| "任务记录不存在".to_string())?;
         summary.cancel_requested = true;
-        summary.status = TaskStatus::Cancelled;
-        summary.phase = "cancelled".into();
+        // Cancelling an unconsumed plan does not rewrite successful preparation
+        // history into a failed/cancelled execution. Projection revokes readiness.
+        summary.phase = "plan_cancelled".into();
         Ok(Task {
             id: summary.id.clone(), instance_id: summary.instance_id.clone(), kind: summary.kind,
             status: summary.status, phase: summary.phase.clone(), started_ms: summary.started_ms,
@@ -1098,9 +1072,20 @@ mod lifecycle_tests {
         // These tests explicitly use a current-thread runtime. commit_plan's
         // final spawn cannot poll its worker before this synchronous registration.
         let fault = storage::journal_write_fault::fail_on_write(&task.id,nth_write);
+        let prepared = svc.get_task("instance", "fixture-prepare", &root).unwrap();
+        assert_eq!(prepared.status, TaskStatus::Succeeded);
+        assert_eq!(prepared.phase, "plan_submitted");
+        assert!(prepared.plan.is_none());
+        assert!(task.status.active() && task.plan.is_none(), "consumption is visible before execution polls");
+        assert_eq!(svc.list_tasks("instance", &root).into_iter().find(|t| t.id == "fixture-prepare").unwrap().phase, "plan_submitted");
         let done = wait_for_task(&svc,&task.id,&root).await;
         assert!(fault.triggered(), "must execute the selected real journal write");
         assert_eq!(done.status,TaskStatus::Failed);
+        assert!(done.plan.is_none());
+        let prepared = svc.get_task("instance", "fixture-prepare", &root).unwrap();
+        assert_eq!(prepared.phase, "plan_submitted", "failed/partial execution never resurrects confirmation");
+        assert_eq!(prepared.status, TaskStatus::Succeeded);
+        assert!(prepared.plan.is_none());
         assert!(done.error.as_deref().is_some_and(|error| error.contains("injected journal write failure")),"{:?}",done.error);
         let expected: Vec<String> = files.iter().take(expected_changed).map(|(name,_)| (*name).into()).collect();
         assert_eq!(done.changed_files.as_ref().unwrap(),&expected);
@@ -1554,9 +1539,15 @@ mod lifecycle_tests {
             let slot = instances.entry("instance".into()).or_default();
             slot.plan_staging.insert("first-plan".into(), (now_ms() + 60_000, Arc::new(first)));
             slot.plan_staging.insert("second-plan".into(), (now_ms() + 60_000, Arc::new(second)));
-            slot.recent.push_front(TaskSummary::from(&task("cancel-first")));
+            let mut prepared = task("cancel-first");
+            prepared.status = TaskStatus::Succeeded;
+            prepared.plan_id = Some("first-plan".into());
+            slot.recent.push_front(TaskSummary::from(&prepared));
         }
-        assert_eq!(svc.cancel_task("instance", "cancel-first").unwrap().status, TaskStatus::Cancelled);
+        let cancelled = svc.cancel_task("instance", "cancel-first").unwrap();
+        assert_eq!(cancelled.status, TaskStatus::Succeeded);
+        assert_eq!(cancelled.phase, "plan_cancelled");
+        assert!(cancelled.cancel_requested && cancelled.plan.is_none());
         assert!(!temp.path().join(".mcs/mod-additions/staging/cancel-first").exists());
         assert!(temp.path().join(".mcs/mod-additions/staging/keep-second").exists());
         assert_eq!(svc.instances.lock().unwrap()["instance"].plan_staging.len(), 1);

@@ -147,6 +147,10 @@ pub struct TaskSummary {
     pub log_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    /// Effective confirmation deadline from the authoritative plan/live lease.
+    /// Present only on a currently resumable public plan_ready projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_expires_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,6 +174,7 @@ impl From<&Task> for TaskSummary {
             error: t.error.clone(),
             log_id: t.log_id.clone(),
             plan_id: t.plan_id.clone(),
+            plan_expires_at_ms: None, // Never trust an embedded historical plan.
             changed_files: t.changed_files.clone(),
             refresh_error: t.refresh_error.clone(),
         }

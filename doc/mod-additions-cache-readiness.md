@@ -30,3 +30,18 @@
 隔离回归覆盖冷缓存、错误哈希/解析版本/启停状态、旧分析格式、NeoForge 已同步缓存的一次上传迁移、坏 JAR、非法清单、未完成发布、实例替换、审计失败、共享扫描取消与真实写入收尾，以及文件变化后旧 select/commit 的拒绝。
 
 构建、测试和部署证据归档：`/data/srv/mcs/data/verification/mod-cache-consistency/`。不使用生产凭据，不启动生产游戏或改动生产模组文件。前端只做 Vite 构建和源码复核，不把它表述为浏览器交互验收。
+
+
+## 准备任务历史与当前计划状态
+
+准备成功不表示计划永远可确认。任务 GET/list 在不改写历史、不清理暂存、不启动任务或重新读取 JAR 内容的前提下，按当前权威计划与实际 live lease 投影状态：
+
+- `plan_ready`：允许继续确认流程；detail 返回最新选择及 token，summary 仅携带 `plan_expires_at_ms`。
+- `plan_submitted`：确认已消费，优先于 TTL；不代表安装成功，实际结果由关联安装任务决定。
+- `plan_expired` / `plan_cancelled` / `plan_unavailable`：分别表示未消费计划到期、取消或不可用；均不暴露可提交计划/token。
+
+可确认投影绑定当前实例目录身份、创建世代和 Actor。暂存检查只做有界 nofollow 元数据核对，不克隆会影响 commit 独占取得权的 StagingDir Arc。服务重启后仅有磁盘计划、没有 live lease，不会恢复确认权。真正文件内容/环境校验仍由 select/commit 执行。
+
+页面仅将可确认计划计入待办；已消费记录不会常驻成过期计划。确认窗口用独立、限时、单飞的 GET 同步跨窗口变化，不能中止 POST。其他窗口改变 token 后清除风险勾选并要求重新核对；本地 TTL 仅禁用提交，不能覆盖服务端已提交状态。写入冲突后的单次 GET 使用另一独立控制器；未知提交结果继续锁定，不自动重试写入。
+
+本次补充回归与发布证据：`/data/srv/mcs/data/verification/mod-plan-lifecycle/`。Gemini 4 Argon 完成初稿后额度耗尽，用户明确授权当前模型完成前端收尾；未进行浏览器交互验收。
