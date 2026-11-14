@@ -152,7 +152,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         return;
       }
 
-      if (task.phase === 'plan_ready') {
+      if (task.status === 'succeeded' && task.phase === 'plan_ready') {
         if (task.plan) {
           setPlan(task.plan);
           setAcknowledgedRisks(new Set());
@@ -410,7 +410,22 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   if (view === 'preparing') {
     const additionPhaseText = (task?: AdditionTask | null) => {
       if (!task) return '正在检查模组与依赖…';
+      if (task.status === 'failed') return '准备失败';
+      if (task.status === 'cancelled') return '已取消';
+      if (task.status === 'interrupted') return '已中断';
+      if (task.status === 'succeeded') {
+        return task.phase === 'plan_ready' ? '安装计划已就绪' : '已完成';
+      }
+      if (task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')) {
+        return '正在结束准备，等待扫描完成…';
+      }
+      if (task.cancel_requested) {
+        return '正在结束当前准备任务…';
+      }
       switch (task.phase) {
+        case 'waiting_mod_scan': return '正在等待前置模组扫描与分析完成…';
+        case 'draining_mod_scan': return '正在结束准备，等待扫描完成…';
+        case 'verifying_inventory': return '正在重新核对本地模组文件清单…';
         case 'staging_candidates': return '正在下载候选文件并校验…';
         case 'inspecting': return '正在读取模组信息与校验文件…';
         case 'diagnosing': return '正在检查环境兼容性与依赖关系…';
@@ -471,6 +486,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               <h4 className="font-pixel text-sm text-[#e5c158]">
                 {prepareError
                   ? '准备安装计划未完成'
+                  : activeTask && ['queued', 'running'].includes(activeTask.status) && (activeTask.phase === 'draining_mod_scan' || (activeTask.cancel_requested && activeTask.phase === 'waiting_mod_scan'))
+                  ? '正在结束准备，等待扫描完成…'
                   : activeTask?.kind === 'upload_inspect'
                   ? '正在检查上传模组…'
                   : activeTask?.kind === 'recovery_accept'

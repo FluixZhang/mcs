@@ -22,6 +22,9 @@ const active = (task?: Task | null) => !!task && ['queued', 'running'].includes(
 const phases: Record<string, string> = {
   queued: '准备中',
   waiting_sync: '等待信息同步',
+  waiting_mod_scan: '等待模组扫描完成',
+  draining_mod_scan: '正在结束准备，等待扫描完成',
+  verifying_inventory: '重新核对文件清单',
   hashing: '核对文件',
   syncing: '同步信息',
   diagnosing: '依赖分析中',
@@ -48,6 +51,24 @@ const taskKindLabel = (kind: string) => {
     case 'recovery_accept': return '确认恢复现状';
     default: return '模组任务';
   }
+};
+const taskPhaseSummary = (task: { kind: string; status: string; phase: string; cancel_requested?: boolean }) => {
+  if (task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') {
+    return statuses[task.status];
+  }
+  if (task.status === 'succeeded') {
+    return task.phase === 'plan_ready' ? '待确认安装' : statuses.succeeded;
+  }
+  if (task.status === 'queued' || task.status === 'running') {
+    if (task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')) {
+      return '正在结束准备，等待扫描完成';
+    }
+    if (task.cancel_requested) {
+      return task.kind === 'sync' || task.kind === 'diagnosis' ? '正在取消' : '正在结束准备';
+    }
+    return phases[task.phase] || '处理中';
+  }
+  return statuses[task.status] || '处理中';
 };
 const button = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-[10px]';
 const environment = (value?: string) => ({ client: '客户端', client_only: '客户端', server: '服务端', server_only: '服务端', both: '通用', client_and_server: '通用', client_or_server: '通用', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
@@ -169,7 +190,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   }, [tasks, additionsTasks]);
 
   const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
-  const planReadyTasks = useMemo(() => allTasks.filter(t => t.phase === 'plan_ready'), [allTasks]);
+  const planReadyTasks = useMemo(() => allTasks.filter(t => t.status === 'succeeded' && t.phase === 'plan_ready'), [allTasks]);
   const busy = activeTasks.length > 0;
 
   // Load the full inventory & diagnosis report on demand
@@ -533,9 +554,25 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
 
     {/* All merged active / recent tasks */}
-    {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || t.phase === 'plan_ready' || (log && (t.id === log || t.log_id === log))).length > 0 && (
+    {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || (t.status === 'succeeded' && t.phase === 'plan_ready') || (log && (t.id === log || t.log_id === log))).length > 0 && (
       <div className="flex flex-wrap gap-3">
-        {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || t.phase === 'plan_ready' || (log && (t.id === log || t.log_id === log))).map(task => (
+        {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || (t.status === 'succeeded' && t.phase === 'plan_ready') || (log && (t.id === log || t.log_id === log))).map(task => {
+          const isActiveTask = ['queued', 'running'].includes(task.status);
+          const isPhaseWaitingOrVerifying = ['waiting_sync', 'waiting_mod_scan', 'draining_mod_scan', 'verifying_inventory'].includes(task.phase);
+          const currentFile = isActiveTask && !isPhaseWaitingOrVerifying && task.current_file ? task.current_file : '';
+          const detailText = !isActiveTask
+            ? ''
+            : task.phase === 'waiting_sync'
+            ? '等待前置同步结束'
+            : task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')
+            ? '正在结束准备，等待扫描完成'
+            : task.phase === 'waiting_mod_scan'
+            ? '等待前置模组扫描与分析完成'
+            : task.phase === 'verifying_inventory'
+            ? '正在重新核对本地模组文件清单'
+            : currentFile;
+
+          return (
           <div key={task.id} className="min-w-64 flex-1 mc-panel-sub p-3">
             <div className="flex items-center justify-between gap-3 text-xs">
               <button
@@ -546,7 +583,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                   setLog(task.log_id || task.id);
                 }}
               >
-                {['queued', 'running'].includes(task.status) ? (
+                {isActiveTask ? (
                   <Loader2 size={14} className="animate-spin text-[#87cf69]" />
                 ) : task.status === 'succeeded' ? (
                   <CheckCircle2 size={14} className="text-[#87cf69]" />
@@ -554,14 +591,14 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                   <AlertCircle size={14} className="text-[#edb49a]" />
                 )}
                 <span className="truncate font-medium">
-                  {taskKindLabel(task.kind)} · {task.cancel_requested ? '正在取消' : phases[task.phase] || statuses[task.status] || '处理中'}
+                  {taskKindLabel(task.kind)} · {taskPhaseSummary(task)}
                 </span>
                 <span className="font-mono-code text-[10px] text-[#718465] shrink-0">
                   #{task.id.slice(0, 8)}
                 </span>
               </button>
               <div className="flex items-center gap-2 shrink-0">
-                {task.phase === 'plan_ready' && (
+                {task.status === 'succeeded' && task.phase === 'plan_ready' && (
                   <button
                     type="button"
                     className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
@@ -570,10 +607,10 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                     继续确认计划
                   </button>
                 )}
-                {['queued', 'running'].includes(task.status) && (
+                {isActiveTask && (
                   <button
                     type="button"
-                    disabled={working || task.cancel_requested || ['publishing', 'saving'].includes(task.phase)}
+                    disabled={working || task.cancel_requested || ['publishing', 'saving', 'draining_mod_scan'].includes(task.phase)}
                     className={button}
                     onClick={() => {
                       if (task.kind === 'sync' || task.kind === 'diagnosis') {
@@ -588,7 +625,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 )}
               </div>
             </div>
-            {['queued', 'running'].includes(task.status) && (
+            {isActiveTask && (
               <>
                 <div className="mt-2 h-1 overflow-hidden rounded bg-[#293225]">
                   <div
@@ -600,8 +637,8 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 </div>
                 <div className="mt-2 flex gap-3 text-[11px] text-[#8c9c83]">
                   <span>{task.completed} / {task.total}</span>
-                  <span className="truncate" title={task.current_file || undefined}>
-                    {task.current_file || (task.phase === 'waiting_sync' ? '等待前置同步结束' : '')}
+                  <span className="truncate" title={currentFile || undefined}>
+                    {detailText}
                   </span>
                 </div>
               </>
@@ -618,7 +655,8 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
     )}
 

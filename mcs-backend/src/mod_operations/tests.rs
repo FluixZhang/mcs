@@ -262,3 +262,66 @@ async fn cancellation_cannot_be_accepted_across_atomic_publication() {
     job.cancel().unwrap();
     assert!(context.publication().is_err());
 }
+
+#[tokio::test]
+async fn preparation_lease_retains_exact_tasks_and_does_not_cancel_shared_sync() {
+    let backend = Mock::new(false);
+    let service = Service::new(backend.clone());
+    let manual = service.sync("instance", "manual").unwrap();
+    backend.started().await;
+    let lease = service.prepare_scan("instance", "additions", true).unwrap();
+    assert!(!lease.owned_sync);
+    assert!(lease.owned_diagnostic);
+    assert_eq!(lease.view().depends_on.as_deref(), Some(manual.id.as_str()));
+    let shared = service.prepare_scan("instance", "other-additions", true).unwrap();
+    assert!(!shared.owned_sync && !shared.owned_diagnostic);
+    assert_eq!(shared.view().id, lease.view().id);
+    // Dropping a borrower confers no cancellation rights.
+    drop(shared);
+    assert!(!service.current("instance", Kind::Sync).unwrap().cancel_requested);
+    backend.release.add_permits(1);
+    lease.wait().await.unwrap();
+    // Replace latest slots: the old lease must still wait for its own exact result.
+    let next = service.prepare_scan("instance", "new", true).unwrap();
+    backend.started().await;
+    assert_ne!(next.view().id, lease.view().id);
+    tokio::time::timeout(Duration::from_secs(1), lease.wait()).await.unwrap().unwrap();
+    backend.release.add_permits(1);
+    next.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn preparation_lease_drains_sync_even_when_diagnosis_was_cancelled() {
+    let backend = Mock::new(true);
+    let service = Service::new(backend.clone());
+    let lease = service.prepare_scan("instance", "additions", true).unwrap();
+    backend.started().await;
+    assert!(lease.owned_sync && lease.owned_diagnostic);
+    let sync_id = lease.view().depends_on.unwrap();
+    service.cancel("instance", &lease.view().id).unwrap();
+    service.cancel("instance", &sync_id).unwrap();
+    backend.cancelled.acquire().await.unwrap().forget();
+    terminal(&service, Kind::Diagnose).await;
+    assert!(tokio::time::timeout(Duration::from_millis(30), lease.wait()).await.is_err(), "diagnosis cancellation must not pretend sync drained");
+    backend.release.add_permits(1);
+    assert!(lease.wait().await.unwrap_err().contains(&sync_id));
+    assert!(!service.busy("instance"));
+}
+
+#[tokio::test]
+async fn preparation_facts_only_diagnosis_skips_network_sync_and_propagates_failure() {
+    let backend = Mock::new(false);
+    let service = Service::new(backend.clone());
+    let lease = service.prepare_scan("instance", "facts-only", false).unwrap();
+    assert!(!lease.owned_sync && lease.owned_diagnostic);
+    assert!(lease.view().depends_on.is_none());
+    lease.wait().await.unwrap();
+    assert_eq!(backend.syncs.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.diagnoses.load(Ordering::SeqCst), 1);
+    backend.fail.store(true, Ordering::SeqCst);
+    let failed = service.prepare_scan("instance", "needs-sync", true).unwrap();
+    backend.started().await;
+    backend.release.add_permits(1);
+    assert!(failed.wait().await.unwrap_err().contains("provider unavailable"));
+    assert_eq!(backend.diagnoses.load(Ordering::SeqCst), 1);
+}

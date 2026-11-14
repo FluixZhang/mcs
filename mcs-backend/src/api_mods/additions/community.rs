@@ -57,7 +57,7 @@ pub fn check_cached_inventory(records: &[CachedFile], physical: &HashMap<String,
 /// The application gate binds cache lookup and physical snapshot to the admitted incarnation.
 /// A failed/absent/stale scanner result is never replaced with an empty inventory.
 pub async fn begin_task_audit(app: &Arc<Application>, id: &str, root: &std::fs::File, task: &str, kind: &str, message: String, details: serde_json::Value) -> Result<(), String> {
-    app.mod_metadata_write(id, root, |_| async {
+    app.mod_task_admission(id, root, |_| async {
         app.begin_scan_log(id, task, &format!("{message}\n")).await?;
         app.record_mod_event(id, kind, message, Some(task.into()), details).await
     }).await.map_err(|e| e.to_string())
@@ -76,21 +76,103 @@ fn append_refresh_error(target: &mut Option<String>, error: String) {
     match target { Some(existing) => { existing.push_str("; "); existing.push_str(&error); }, None => *target = Some(error) }
 }
 
-pub async fn verified_snapshot(app: &Arc<Application>, id: &str, root: &std::fs::File)
-    -> Result<(StoredInstance, Vec<CachedFile>, HashMap<String, String>), String> {
-    app.mod_metadata_write(id, root, |instance| async move {
+type Snapshot = (StoredInstance, Vec<CachedFile>, HashMap<String, String>);
+struct ScanNeeded { reason: String, synchronize: bool }
+
+/// Outer errors are admission, cache I/O or physical-inventory failures and are
+/// never repaired speculatively. Inner errors require one explicit native scan.
+async fn snapshot_readiness(app: &Arc<Application>, id: &str, root: &std::fs::File)
+    -> Result<Result<Snapshot, ScanNeeded>, String> {
+    app.mod_task_admission(id, root, |instance| async move {
+        if storage::pending_commit_with_root(root).map_err(AppError::Invalid)? {
+            return Err(AppError::Conflict("实例存在未决提交".into()));
+        }
+        if app.mod_operations().tasks.busy(id) {
+            return Ok(Err(ScanNeeded { reason: "等待正在进行的模组扫描".into(), synchronize: true }));
+        }
         let ctx = crate::api_mods::context_from_instance(instance.clone());
-        let records = app.mod_operations().native.records(&ctx).await.map_err(|e| AppError::Invalid(e.to_string()))?;
+        let records = app.mod_operations().native.records(&ctx).await.map_err(AppError::Invalid)?;
         let pinned = root.try_clone().map_err(|e| AppError::Invalid(e.to_string()))?;
         static READERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
         let permit = READERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))).clone()
             .try_acquire_owned().map_err(|_| AppError::Conflict("物理清单核对繁忙".into()))?;
         let physical = tokio::task::spawn_blocking(move || { let _permit = permit; super::inventory::at_root(&pinned) })
             .await.map_err(|e| AppError::Invalid(e.to_string()))?.map_err(AppError::Invalid)?;
-        check_cached_inventory(&records, &physical).map_err(AppError::Conflict)?;
-        let records = app.mod_operations().native.installed_facts(&ctx, root, records, &physical).await.map_err(AppError::Conflict)?;
-        Ok((instance, records, physical))
+        if let Err(error) = check_cached_inventory(&records, &physical) { return Ok(Err(ScanNeeded { reason: error, synchronize: true })); }
+        match app.mod_operations().native.installed_facts(&ctx, root, records, &physical).await {
+            Ok(records) => Ok(Ok((instance, records, physical))),
+            Err(error) => {
+                let synchronize = !app.mod_operations().native.has_sync_revision(&ctx).await.map_err(AppError::Invalid)?;
+                Ok(Err(ScanNeeded { reason: error, synchronize }))
+            }
+        }
     }).await.map_err(|e| e.to_string())
+}
+
+pub async fn verified_snapshot(app: &Arc<Application>, id: &str, root: &std::fs::File) -> Result<Snapshot, String> {
+    snapshot_readiness(app, id, root).await?.map_err(|needed| needed.reason)
+}
+
+/// Only NEW prepare/upload may refresh. Select/commit continue to call the
+/// strict read-only verifier and can never resurrect an old confirmation.
+pub(super) async fn preparation_snapshot(
+    app: &Arc<Application>, id: &str, root: &std::fs::File, task: &str,
+    mut cancel: watch::Receiver<bool>, updater: &Updater,
+) -> Result<Snapshot, String> {
+    if *cancel.borrow() { return Err("操作已取消".into()); }
+    let needed = match snapshot_readiness(app, id, root).await? {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(reason) => reason,
+    };
+    let reason = needed.reason;
+    let synchronize = needed.synchronize;
+    let scan = app.mod_task_admission(id, root, |_| async {
+        if *cancel.borrow() { return Err(AppError::Conflict("操作已取消".into())); }
+        if storage::pending_commit_with_root(root).map_err(AppError::Invalid)? {
+            return Err(AppError::Conflict("实例存在未决提交".into()));
+        }
+        // Audit failure is fatal, before any new scan is scheduled. The native
+        // source links its own durable Sync/Diagnose events to this actor-bound task.
+        app.append_scan_log(id, task, &[format!("必要扫描：{reason}；补齐必要信息/依赖事实后重新严格核对，仅尝试一次")]).await?;
+        app.record_mod_event(id, "mod_add_required_scan", "准备所需的模组扫描", Some(task.into()),
+            json!({"reason":reason,"source_task":task,"synchronize":synchronize})).await?;
+        app.mod_operations().tasks.prepare_scan(id, task, synchronize).map_err(AppError::Conflict)
+    }).await.map_err(|e| e.to_string())?;
+    let linked = scan.view();
+    let link_audit = app.mod_task_admission(id, root, |_| async {
+        app.append_scan_log(id, task, &[format!("等待 Diagnose {}；Sync {}；新建 Sync={}，新建 Diagnose={}",
+            linked.id, linked.depends_on.as_deref().unwrap_or("无需重新同步"), scan.owned_sync, scan.owned_diagnostic)]).await?;
+        app.record_mod_event(id, "mod_add_scan_link", "等待确切模组扫描任务", Some(task.into()),
+            json!({"diagnose_task":linked.id,"sync_task":linked.depends_on,
+                "owned_sync":scan.owned_sync,"owned_diagnostic":scan.owned_diagnostic})).await
+    }).await.map_err(|e| e.to_string());
+    // Even a failed linking audit must drain jobs already admitted above.
+    updater(Box::new(|t| { t.status = TaskStatus::Running; t.phase = "waiting_mod_scan".into(); t.current_file = None; }));
+    let wait = scan.wait();
+    tokio::pin!(wait);
+    let result = tokio::select! {
+        result = &mut wait => result,
+        _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+            // Borrowing a shared native job does not confer cancellation rights.
+            // Keep the additions admission alive until BOTH exact jobs drain.
+            updater(Box::new(|t| t.phase = "draining_mod_scan".into()));
+            wait.await
+        }
+    };
+    let result = match (result, link_audit) {
+        (Err(scan), Err(audit)) => Err(format!("{scan}；扫描关联审计失败：{audit}")),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(audit)) => Err(format!("扫描关联审计失败：{audit}")),
+        (Ok(()), Ok(())) => Ok(()),
+    };
+    if *cancel.borrow() {
+        return Err(match result { Ok(()) => "操作已取消（必要扫描已结束）".into(),
+            Err(error) => format!("操作已取消；{error}") });
+    }
+    result?;
+    updater(Box::new(|t| { t.phase = "verifying_inventory".into(); t.current_file = None; }));
+    // No retry loop: races, bad archives, incomplete facts and changed roots fail closed.
+    verified_snapshot(app, id, root).await
 }
 
 fn resolver_records(records: &[CachedFile]) -> Vec<InstalledModRecord> {
@@ -225,7 +307,7 @@ pub async fn run_community_prepare(
     begin_task_audit(&app, &instance_id, pinned_root, &task_id, "mod_add_prepare",
         format!("准备社区模组 {}：下载暂存候选不等于安装", req.project_id),
         json!({"provider": req.provider, "project_id": req.project_id, "version_id": req.version_id, "include_dependencies": req.include_dependencies, "actor": actor_sub})).await?;
-    let (instance, records, physical_hashes) = verified_snapshot(&app, &instance_id, pinned_root).await?;
+    let (instance, records, physical_hashes) = preparation_snapshot(&app, &instance_id, pinned_root, &task_id, cancel_rx.clone(), &task_updater).await?;
     let installed = resolver_records(&records);
     task_updater(Box::new(|t| { t.status = TaskStatus::Running; t.phase = "resolving_dependencies".into(); }));
     let resolver = Resolver::new(app.config_store(), &installed, &instance.metadata.mc_version, instance.metadata.loader, cancel_rx.clone());

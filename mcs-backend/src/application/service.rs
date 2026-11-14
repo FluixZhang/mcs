@@ -311,12 +311,24 @@ impl Application {
     /// Local metadata clear/mutation only; no network work may hold this gate.
     /// Validate the pinned incarnation before exposing the lock-local snapshot.
     pub(crate) async fn mod_metadata_write<T, F: std::future::Future<Output = Result<T, AppError>>>(&self, id: &str, pinned: &File, work: impl FnOnce(StoredInstance) -> F) -> Result<T, AppError> {
+        self.mod_task_admission(id, pinned, |instance| async {
+            if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
+                return Err(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into()));
+            }
+            work(instance).await
+        }).await
+    }
+
+    /// Short, incarnation-bound task admission/audit only. Native work and its
+    /// drain must run AFTER this gate is released; this does not authorize files
+    /// publication or reading a cache concurrently with an active native writer.
+    pub(crate) async fn mod_task_admission<T, F: std::future::Future<Output = Result<T, AppError>>>(&self, id: &str, pinned: &File, work: impl FnOnce(StoredInstance) -> F) -> Result<T, AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?;
         let instance = self.store.get_instance(id).await?;
         Self::check_mod_write_instance(&instance, pinned)?;
-        if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id)) {
-            return Err(AppError::Conflict("请先取消正在进行的模组任务，并等待它结束".into()));
+        if instance.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:")) {
+            return Err(AppError::Conflict("实例正在删除".into()));
         }
         work(instance).await
     }
@@ -2633,6 +2645,10 @@ exit 7
         drop(guard);
         assert!(matches!(tokio::time::timeout(Duration::from_secs(2), &mut metadata_write).await.unwrap(), Err(AppError::Conflict(_))));
         assert!(matches!(tokio::time::timeout(Duration::from_secs(2), &mut files_write).await.unwrap(), Err(AppError::Conflict(_))));
+        assert!(matches!(app.mod_task_admission("life", &pinned, |_| async {
+            panic!("stale preparation admission must not execute");
+            #[allow(unreachable_code)] Ok::<(), AppError>(())
+        }).await, Err(AppError::Conflict(_))));
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"new incarnation");
         let fresh = app.pin_mod_write_instance("life").await.unwrap();
         assert_eq!(app.mod_metadata_write("life", &fresh, |current| async move {

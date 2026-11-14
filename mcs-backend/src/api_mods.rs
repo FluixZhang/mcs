@@ -2157,7 +2157,10 @@ mod tests {
     pub(super) async fn http_fixture() -> (String, Arc<crate::application::Application>, Arc<dyn crate::application::ApplicationStore>, tempfile::TempDir) {
         use crate::application::{ApplicationConfig, ApplicationStore, SqliteStore, StoredInstance};
         use crate::installer::types::LaunchSpec;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = match std::env::var_os("MCS_MOD_CACHE_FIXTURE_ROOT") {
+            Some(path) => tempfile::tempdir_in(path).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
         let root = temp.path().canonicalize().unwrap();
         let instances_root = root.join("instances");
         let java_root = root.join("java");

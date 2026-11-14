@@ -65,7 +65,7 @@ pub trait Backend: Send + Sync {
     async fn finish(&self, task: &View) -> Result<(), String>;
     /// Check cancellation before writes; await any blocking writes before return.
     async fn sync(&self, context: &Context) -> Result<(), String>;
-    /// Called only after the prerequisite sync has successfully terminated.
+    /// Called after successful prerequisite sync, or strict preparation verification of a published snapshot.
     async fn diagnose(&self, context: &Context) -> Result<(), String>;
 }
 
@@ -167,6 +167,35 @@ struct Slots {
     diagnose: Option<Arc<Job>>,
 }
 
+/// A borrowed prerequisite, not cancellation ownership. Keep both exact jobs
+/// alive even if later requests replace the service's latest-task slots.
+/// Cancelling an additions request must not cancel a manual/shared native task.
+pub(crate) struct PreparationScan {
+    sync: Option<Arc<Job>>,
+    diagnostic: Arc<Job>,
+    /// Creation ownership is decided atomically with single-flight admission.
+    /// It is NOT exclusive cancellation ownership: later callers may share jobs.
+    pub(crate) owned_sync: bool,
+    pub(crate) owned_diagnostic: bool,
+}
+
+impl PreparationScan {
+    pub(crate) fn view(&self) -> View { self.diagnostic.view() }
+
+    pub(crate) async fn wait(&self) -> Result<(), String> {
+        // A cancelled diagnosis may finish before its sync. Drain BOTH jobs.
+        let sync = match &self.sync { Some(job) => Some(job.terminal().await), None => None };
+        let diagnostic = self.diagnostic.terminal().await;
+        for view in sync.into_iter().chain(std::iter::once(diagnostic)) {
+            if view.status != Status::Succeeded {
+                return Err(format!("必要模组扫描 {} 未成功：{}", view.id,
+                    view.error.as_deref().unwrap_or("任务未成功")));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Service {
     backend: Arc<dyn Backend>,
     instances: Mutex<HashMap<String, Slots>>,
@@ -201,25 +230,37 @@ impl Service {
     /// Atomically reserve both prerequisite and diagnostic slots. A diagnostic
     /// reuses an active sync but never trusts a previous sync without rehashing.
     pub fn diagnose(self: &Arc<Self>, instance: &str, source: &str) -> Result<View, String> {
+        Ok(self.prepare_scan(instance, source, true)?.view())
+    }
+
+    /// `synchronize = false` is only for preparation after strict physical/hash
+    /// verification plus a valid revision. Diagnose still rehashes every file.
+    pub(crate) fn prepare_scan(self: &Arc<Self>, instance: &str, source: &str, synchronize: bool) -> Result<PreparationScan, String> {
         let (sync, diagnostic, new_sync) = {
             let mut instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             let slot = instances.entry(instance.into()).or_default();
             if let Some(job) = slot.diagnose.as_ref().filter(|job| job.view().active()) {
-                return Ok(job.view());
+                let sync = match job.view().depends_on {
+                    Some(id) => Some(slot.sync.as_ref().filter(|sync| sync.view().id == id)
+                        .ok_or("依赖分析的前置同步任务不可用")?.clone()),
+                    None => None,
+                };
+                return Ok(PreparationScan { sync, diagnostic: job.clone(), owned_sync: false, owned_diagnostic: false });
             }
             let (sync, new_sync) = match slot.sync.as_ref().filter(|job| job.view().active()) {
-                Some(job) => (job.clone(), false),
-                None => (Job::new(instance, Kind::Sync, "diagnostic", None), true),
+                Some(job) => (Some(job.clone()), false),
+                None if synchronize => (Some(Job::new(instance, Kind::Sync, source, None)), true),
+                None => (None, false),
             };
-            let diagnostic = Job::new(instance, Kind::Diagnose, source, Some(sync.view().id));
-            slot.sync = Some(sync.clone());
+            let diagnostic = Job::new(instance, Kind::Diagnose, source, sync.as_ref().map(|job| job.view().id));
+            if let Some(sync) = &sync { slot.sync = Some(sync.clone()); }
             slot.diagnose = Some(diagnostic.clone());
             (sync, diagnostic, new_sync)
         };
-        let view = diagnostic.view();
-        if new_sync { self.launch(sync.clone(), None); }
-        self.launch(diagnostic, Some(sync));
-        Ok(view)
+        let lease = PreparationScan { sync: sync.clone(), diagnostic: diagnostic.clone(), owned_sync: new_sync, owned_diagnostic: true };
+        if new_sync { self.launch(sync.as_ref().unwrap().clone(), None); }
+        self.launch(diagnostic, sync);
+        Ok(lease)
     }
 
     pub fn current(&self, instance: &str, kind: Kind) -> Option<View> {
@@ -280,8 +321,8 @@ impl Service {
                 view.phase = "finished".into();
                 view.finished_ms = Some(now_ms());
                 view.error = Some(if error.is_panic() { "模组任务异常终止" } else { "模组任务被中断" }.into());
-                job.change(|state| *state = view.clone());
                 let _ = backend.finish(&view).await;
+                job.change(|state| *state = view.clone());
             }
         });
     }

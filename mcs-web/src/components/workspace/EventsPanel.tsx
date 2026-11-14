@@ -24,6 +24,7 @@ const labels: Record<string, string> = {
   install: '安装', register: '注册', start: '启动', started: '启动', stop: '停止', stopped: '停止', crash: '崩溃', recover: '恢复',
   bridge_install: '安装 Bridge', bridge_replace: '更新 Bridge', bridge_uninstall: '卸载 Bridge',
   mod_sync: '同步模组信息', mod_diagnose: '分析模组依赖', mod_disable_clients: '停用客户端模组', mod_enable: '启用模组', mod_disable: '停用模组', mod_delete: '删除模组', mod_metadata_clear: '清理同步信息',
+  mod_add_required_scan: '新增模组前置扫描', mod_add_scan_link: '模组检查任务关联', mod_add_prepare: '准备新增模组', mod_upload_inspect: '上传模组检验', mod_install: '安装模组', mod_impact_disable: '联动停用模组', mod_impact_delete: '联动删除模组',
   mod_scan: '历史模组扫描', mod_refresh: '历史模组刷新',
 };
 function timestamp(event: InstanceEvent): string {

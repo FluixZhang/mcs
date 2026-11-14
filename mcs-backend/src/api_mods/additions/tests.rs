@@ -440,7 +440,10 @@ pub(super) async fn application_fixture(loader: crate::modpack::ModLoaderType)
         fn ensure_stopped(&self, _: &std::path::Path) -> Result<(), AppError> { Ok(()) }
         fn identity(&self, _: u32) -> Option<String> { None }
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = match std::env::var_os("MCS_MOD_CACHE_FIXTURE_ROOT") {
+        Some(path) => tempfile::tempdir_in(path).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
     let root = temp.path();
     let instances = root.join("instances");
     let instance_dir = instances.join("instance");

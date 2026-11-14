@@ -135,7 +135,7 @@ pub async fn run_upload_inspect(
         task_updater(Box::new(|t| { t.status = TaskStatus::Running; t.phase = "inspecting".into(); }));
         super::community::begin_task_audit(&app, &instance_id, pinned_root, &task_id, "mod_upload_inspect",
             format!("开始校验上传制品 {file_name}"), json!({"sha512": sha512, "actor": actor_sub})).await?;
-        let (instance, records, physical_hashes) = super::community::verified_snapshot(&app, &instance_id, pinned_root).await?;
+        let (instance, records, physical_hashes) = super::community::preparation_snapshot(&app, &instance_id, pinned_root, &task_id, cancel_rx.clone(), &task_updater).await?;
         let artifact = InternalArtifact {
             file_name: file_name.clone(), download_url: None, size_bytes, sha1: Some(sha1.clone()), sha512: Some(sha512.clone()),
             is_dependency: false, relation: None, staged_path: Some(staging_dir.file_path(&file_name)),

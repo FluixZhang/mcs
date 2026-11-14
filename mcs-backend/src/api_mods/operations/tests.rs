@@ -771,3 +771,85 @@ async fn impact_preparation_reuses_created_task_and_unknown_only_requires_ack() 
     assert_eq!(std::fs::read(ctx.mods_dir().join("opaque.jar")).unwrap(), b"not a zip archive");
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn additions_cancel_waits_for_shared_native_real_write_drain_without_cancelling_owner() {
+    use crate::api_mods::additions::types::TaskStatus;
+    let (_base, app, _temp, _transport, ctx) = fixture().await;
+    let ops = app.mod_operations();
+    let gate = Arc::new(ProgressWriteGate {
+        armed: AtomicBool::new(true), began: Semaphore::new(0),
+        released: std::sync::Mutex::new(false), release: std::sync::Condvar::new(),
+        writes: std::sync::Mutex::new(Vec::new()),
+    });
+    struct Release(Arc<ProgressWriteGate>);
+    impl Drop for Release { fn drop(&mut self) { self.0.release(); } }
+    let _release = Release(gate.clone());
+    *ops.native.progress_write_gate.lock().unwrap() = Some(gate.clone());
+    let native = app.request_mod_operation("inst", Kind::Sync, "manual-owner").await.unwrap();
+    // This is fixture startup (hashing + mock enrichment + durable progress),
+    // not a cancellation deadline. Under the complete concurrent suite it can
+    // exceed two seconds. Use the same bounded 10s budget as idle(), retain a
+    // 2s phase diagnostic, and keep waiting on the SAME write-arrival signal.
+    let started = std::time::Instant::now();
+    let diagnostic = || format!("task={:?}; mock_requests={}; completed_writes={:?}",
+        ops.tasks.current("inst", Kind::Sync), _transport.requests.load(Ordering::SeqCst), gate.writes.lock().unwrap());
+    let arrival = gate.began.acquire();
+    tokio::pin!(arrival);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            permit = &mut arrival => permit.unwrap().forget(),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                eprintln!("native write-arrival still pending after 2s: {}", diagnostic());
+                assert!(ops.tasks.current("inst", Kind::Sync).is_some_and(|task| task.active()),
+                    "native task ended before blocked write: {}", diagnostic());
+                arrival.await.unwrap().forget();
+            }
+        }
+    }).await.unwrap_or_else(|error| panic!("native blocked-write arrival timed out: {error}; {}", diagnostic()));
+    eprintln!("native blocked-write signal reached after {:?}; {}", started.elapsed(), diagnostic());
+    let (task, admission) = ops.additions.reserve_upload_slot("inst").await.unwrap();
+    std::fs::write(admission.staging.as_ref().unwrap().file_path("cancelled.jar"), b"not inspected after cancellation").unwrap();
+    ops.additions.launch_upload_inspect(admission, "cancelled.jar".into(), 32, "fixture".into(), "fixture".into(), Some("owner".into()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let current = ops.additions.get_task("inst", &task.id, &ctx.dir).unwrap();
+            assert!(current.status.active(), "{current:?}");
+            if current.phase == "waiting_mod_scan" { assert!(current.current_file.is_none()); break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    ops.additions.cancel_task("inst", &task.id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let current = ops.additions.get_task("inst", &task.id, &ctx.dir).unwrap();
+            assert!(current.status.active(), "cancel must retain additions lease until native drains");
+            if current.phase == "draining_mod_scan" { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let owner = ops.tasks.current("inst", Kind::Sync).unwrap();
+    assert_eq!(owner.id, native.id);
+    assert!(!owner.cancel_requested);
+    assert!(ops.additions.busy("inst"));
+    assert!(ops.additions.reserve_upload_slot("inst").await.is_err());
+    // Waiting for native work must not hold the lifecycle gate.
+    let pinned = tokio::time::timeout(Duration::from_secs(1), app.pin_mod_write_instance("inst")).await.unwrap().unwrap();
+    assert!(app.mod_metadata_write("inst", &pinned, |_| async { Ok(()) }).await.is_err());
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = ops.additions.get_task("inst", &task.id, &ctx.dir).unwrap();
+            if !current.status.active() {
+                assert_eq!(current.status, TaskStatus::Cancelled, "{current:?}");
+                assert!(current.plan.is_none());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(!ops.additions.busy("inst"));
+    assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().status, Status::Succeeded);
+    assert!(!ctx.mods_dir().join("cancelled.jar").exists());
+    app.shutdown().await.unwrap();
+}

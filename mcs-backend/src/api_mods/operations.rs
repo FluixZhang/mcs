@@ -110,6 +110,16 @@ impl Native {
             None => Ok(Vec::new()),
         }
     }
+    /// Used only after the caller verified the complete physical SHA512 inventory.
+    /// A facts-only refresh can reuse a valid published sync revision, not an
+    /// absent/failed snapshot. No provider/network work is performed here.
+    pub async fn has_sync_revision(&self, ctx: &ModsContext) -> Result<bool, String> {
+        let Some(cache) = self.cache(ctx, false).await? else { return Ok(false); };
+        let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?;
+        let latest = self.last_task(ctx, Kind::Sync).await?;
+        Ok(revision.zip(latest).is_some_and(|(revision, task)|
+            task.status == Status::Succeeded && revision["id"].as_str() == Some(task.id.as_str())))
+    }
 
     pub async fn clear(&self, ctx: &ModsContext) -> Result<(), String> {
         // Serialize eviction and filesystem cleanup with every cache initializer,

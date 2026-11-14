@@ -1401,7 +1401,10 @@ impl ModScanner {
             // reuse so every jar is re-parsed (cache repair).
             if !force_all {
                 if let Some(old) = &hashed.old_same_path {
-                    if old.parser_version == PARSER_VERSION && old.hashes.sha512 == hashed.hashes.sha512 {
+                    if old.parser_version == PARSER_VERSION && old.hashes.sha512 == hashed.hashes.sha512
+                        && old.enabled == (hashed.disk.state == FileState::Enabled)
+                        && old.platform == (hashed.disk.state == FileState::DisabledPlatform)
+                        && old.enabled_name == hashed.disk.enabled_name {
                         counts.hash_same += 1;
                         prepared.push(Prepared {
                             disk: hashed.disk.clone(),

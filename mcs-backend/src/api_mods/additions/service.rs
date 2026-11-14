@@ -188,7 +188,7 @@ impl Service {
             let pinned = app.pin_mod_write_instance(instance_id).await.map_err(|e| e.to_string())?;
             // Reuse the application's global lifecycle gate: registration/deletion
             // cannot replace any child instance while the one-time sweep is writing.
-            app.mod_metadata_write(instance_id, &pinned, |_| async {
+            app.mod_task_admission(instance_id, &pinned, |_| async {
                 super::staging::purge_instances(&app.config().instances_root).map_err(AppError::Invalid)
             }).await.map_err(|e| e.to_string())
         }).await.map(|_| ())
