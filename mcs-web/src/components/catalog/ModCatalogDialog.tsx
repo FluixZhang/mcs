@@ -159,10 +159,18 @@ export function ModCatalogDialog({
       {caps?.available && <form className="flex min-w-0 flex-1 gap-2" onSubmit={event => { event.preventDefault(); setKeyword(draft.trim()); setOffset(0); setRevision(value => value + 1); }}><input type="search" aria-label="搜索平台模组" className={`${catalogInput} flex-1 !py-2`} placeholder={`搜索 ${platformLabel(provider)} 模组…`} maxLength={256} value={draft} onChange={event => setDraft(event.target.value)} /><button type="submit" className="mc-btn mc-btn-green gap-2 !px-4 !py-2 !text-xs"><Search size={14} />搜索</button></form>}
       </div>
       {installContext && (
-        <div className="mt-2.5 flex items-center gap-2">
-          <span className="border border-[#46543c] bg-[#141b12] px-2.5 py-1 text-xs text-[#a2de87]">
-            🔒 实例环境已锁定：Minecraft {installContext.mcVersion} · {installContext.loader}
-          </span>
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="border border-[#46543c] bg-[#141b12] px-2.5 py-1 text-[#a2de87]">
+              当前实例环境：Minecraft {installContext.mcVersion} · {installContext.loader}
+            </span>
+            <span className="text-[#8e9988]">
+              点击模组卡片的「选择版本安装」挑选兼容版本
+            </span>
+          </div>
+          <button type="button" className={catalogButton} onClick={onClose}>
+            {installContext.initialProject ? '关闭' : '返回新增方式'}
+          </button>
         </div>
       )}
       {notice && <p role="status" className="mt-3 text-xs leading-6 text-[#d6b893]">{notice}</p>}
@@ -180,7 +188,7 @@ export function ModCatalogDialog({
     </section>
     <main className="p-4 sm:p-6">
       <CatalogStatus loading={result.loading} error={result.error} retry={() => setRevision(value => value + 1)} />
-      {result.data && <><CatalogResults hits={result.data.hits} provider={provider} open={setProject} /><CatalogPagination page={result.data.pagination} provider={provider} offset={offset} setOffset={setOffset} /></>}
+      {result.data && <><CatalogResults hits={result.data.hits} provider={provider} open={setProject} installMode={Boolean(installContext)} /><CatalogPagination page={result.data.pagination} provider={provider} offset={offset} setOffset={setOffset} /></>}
     </main>
     {project && (
       <CatalogDetail

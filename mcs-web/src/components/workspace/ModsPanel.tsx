@@ -31,22 +31,22 @@ const phases: Record<string, string> = {
   inspecting: '检验中',
   downloading: '下载中',
   installing: '安装中',
-  plan_ready: '计划就绪',
-  staging: '暂存检验中',
-  staging_candidates: '下载候选至暂存',
-  finalizing: '收尾持久化中',
-  recovering: '确认恢复中',
+  plan_ready: '待确认安装',
+  staging: '校验文件中',
+  staging_candidates: '下载候选文件中',
+  finalizing: '更新配置中',
+  recovering: '确认恢复状态',
 };
 const statuses: Record<string, string> = { succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 const taskKindLabel = (kind: string) => {
   switch (kind) {
     case 'sync': return '信息同步';
     case 'diagnosis': return '依赖分析';
-    case 'community_prepare': return '社区准备';
-    case 'upload_inspect': return '上传检验';
+    case 'community_prepare': return '社区模组检查';
+    case 'upload_inspect': return '上传模组检查';
     case 'install': return '模组安装';
-    case 'recovery_accept': return '接受恢复现状';
-    default: return kind;
+    case 'recovery_accept': return '确认恢复现状';
+    default: return '模组任务';
   }
 };
 const button = 'mc-btn mc-btn-gray gap-2 !px-3 !py-2 !text-[10px]';
@@ -458,46 +458,52 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {/* Compact task status chip */}
-        <button
-          type="button"
-          onClick={() => {
-            if (log) {
-              setLog(null);
-              autoLog.current = false;
-            } else {
-              const target = activeTasks[0]?.log_id || activeTasks[0]?.id || planReadyTasks[0]?.log_id || planReadyTasks[0]?.id || allTasks[0]?.log_id || allTasks[0]?.id;
-              if (target) {
-                autoLog.current = true;
-                autoLogTarget.current = target;
-                setLog(target);
+        {/* Compact task status chip (only rendered when tasks or logs exist) */}
+        {(activeTasks.length > 0 || planReadyTasks.length > 0 || allTasks.length > 0 || Boolean(log)) && (
+          <button
+            type="button"
+            onClick={() => {
+              if (activeTasks.length === 0 && planReadyTasks.length > 0) {
+                openAdditionsWithTask(planReadyTasks[0].id);
+                return;
               }
-            }
-          }}
-          className="mc-btn mc-btn-gray !px-2.5 !py-2 !text-[10px] flex items-center gap-1.5"
-          title="点击查看/收起任务进度与实时日志"
-        >
-          {activeTasks.length > 0 ? (
-            <>
-              <Loader2 size={13} className="animate-spin text-[#87cf69]" />
-              <span className="text-[#c8edb6] font-medium">
-                {activeTasks.length} 任务进行中 · {taskKindLabel(activeTasks[0].kind)}
-              </span>
-            </>
-          ) : planReadyTasks.length > 0 ? (
-            <>
-              <AlertCircle size={13} className="text-[#e5c158]" />
-              <span className="text-[#e5c158] font-medium">
-                {planReadyTasks.length} 项安装计划待确认
-              </span>
-            </>
-          ) : (
-            <>
-              <CheckCircle2 size={13} className="text-[#8e9988]" />
-              <span className="text-[#8e9988]">任务队列空闲</span>
-            </>
-          )}
-        </button>
+              if (log) {
+                setLog(null);
+                autoLog.current = false;
+              } else {
+                const target = activeTasks[0]?.log_id || activeTasks[0]?.id || planReadyTasks[0]?.log_id || planReadyTasks[0]?.id || allTasks[0]?.log_id || allTasks[0]?.id;
+                if (target) {
+                  autoLog.current = true;
+                  autoLogTarget.current = target;
+                  setLog(target);
+                }
+              }
+            }}
+            className="mc-btn mc-btn-gray !px-2.5 !py-2 !text-[10px] flex items-center gap-1.5"
+            title={activeTasks.length === 0 && planReadyTasks.length > 0 ? '点击打开并确认安装计划' : '点击查看/收起任务进度与实时日志'}
+          >
+            {activeTasks.length > 0 ? (
+              <>
+                <Loader2 size={13} className="animate-spin text-[#87cf69]" />
+                <span className="text-[#c8edb6] font-medium">
+                  {activeTasks.length} 任务进行中 · {taskKindLabel(activeTasks[0].kind)}
+                </span>
+              </>
+            ) : planReadyTasks.length > 0 ? (
+              <>
+                <AlertCircle size={13} className="text-[#e5c158]" />
+                <span className="text-[#e5c158] font-medium">
+                  {planReadyTasks.length} 项安装计划待确认
+                </span>
+              </>
+            ) : (
+              <>
+                <CheckCircle2 size={13} className="text-[#8e9988]" />
+                <span className="text-[#8e9988]">{log ? '收起任务日志' : '查看任务日志'}</span>
+              </>
+            )}
+          </button>
+        )}
 
         {/* Single "新增模组" button */}
         <button
@@ -515,10 +521,10 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           新增模组
         </button>
 
-        <button className="mc-btn mc-btn-green gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void act('/sync')}><RefreshCw size={14} />同步信息</button>
-        <button className={button} disabled={working || active(tasks.diagnosis)} onClick={() => void act('/diagnostics')}><FileSearch size={14} />分析模组依赖</button>
-        <button className={button} disabled={!!disableClientsReason} title={disableClientsReason || undefined} onClick={() => void fetchPreview()}><Power size={14} />停用客户端模组（{candidates.length}）</button>
-        <button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => { setMetadataError(''); setMetadataOpen(true); }}><Trash2 size={14} />清理同步信息</button>
+        <button type="button" className="mc-btn mc-btn-green gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void act('/sync')}><RefreshCw size={14} />同步信息</button>
+        <button type="button" className={button} disabled={working || active(tasks.diagnosis)} onClick={() => void act('/diagnostics')}><FileSearch size={14} />分析模组依赖</button>
+        <button type="button" className={button} disabled={!!disableClientsReason} title={disableClientsReason || undefined} onClick={() => void fetchPreview()}><Power size={14} />停用客户端模组（{candidates.length}）</button>
+        <button type="button" className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => { setMetadataError(''); setMetadataOpen(true); }}><Trash2 size={14} />清理同步信息</button>
       </div>
     </header>
 
@@ -533,7 +539,8 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           <div key={task.id} className="min-w-64 flex-1 mc-panel-sub p-3">
             <div className="flex items-center justify-between gap-3 text-xs">
               <button
-                className="flex min-w-0 items-center gap-2 text-[#b6caaa] text-left"
+                type="button"
+                className="flex min-w-0 items-center gap-2 text-[#b6caaa] text-left hover:text-white"
                 onClick={() => {
                   autoLog.current = false;
                   setLog(task.log_id || task.id);
@@ -546,8 +553,11 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 ) : (
                   <AlertCircle size={14} className="text-[#edb49a]" />
                 )}
-                <span className="truncate">
-                  {taskKindLabel(task.kind)} · {task.cancel_requested ? '正在取消' : phases[task.phase] || task.phase || statuses[task.status] || '处理中'}
+                <span className="truncate font-medium">
+                  {taskKindLabel(task.kind)} · {task.cancel_requested ? '正在取消' : phases[task.phase] || statuses[task.status] || '处理中'}
+                </span>
+                <span className="font-mono-code text-[10px] text-[#718465] shrink-0">
+                  #{task.id.slice(0, 8)}
                 </span>
               </button>
               <div className="flex items-center gap-2 shrink-0">
@@ -562,6 +572,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 )}
                 {['queued', 'running'].includes(task.status) && (
                   <button
+                    type="button"
                     disabled={working || task.cancel_requested || ['publishing', 'saving'].includes(task.phase)}
                     className={button}
                     onClick={() => {
@@ -611,40 +622,87 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       </div>
     )}
 
-    {log && <div><div className="mb-1 flex justify-end"><button className={button} onClick={() => { autoLog.current = false; setLog(null); }}>收起日志</button></div><OperationLog instanceId={instanceId} logId={log} live={active(selectedTask as any)} /></div>}
+    {log && <div><div className="mb-1 flex justify-end"><button type="button" className={button} onClick={() => { autoLog.current = false; setLog(null); }}>收起日志</button></div><OperationLog instanceId={instanceId} logId={log} live={active(selectedTask as any)} /></div>}
 
     <div className="flex flex-wrap items-center gap-3"><label className="flex flex-1 items-center gap-2 border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-[#87997b]"><Search size={14} /><input aria-label="搜索模组" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称、文件或 ID" className="w-full bg-transparent text-xs text-[#c4d2bd] outline-none" /></label><select aria-label="筛选模组" value={filter} onChange={event => setFilter(event.target.value)} className="border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-xs text-[#b4c5aa]"><option value="all">全部</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="problems">依赖分析问题</option></select></div>
     {!data ? <div className="p-10 text-center text-sm text-[#86947b]">正在读取…</div> : !rows.length ? <div className="border-2 border-dashed border-[#46543b] p-10 text-center text-sm text-[#86947b]">{data.counts.pending ? '等待同步模组信息' : data.counts.total ? '没有匹配的模组' : '暂无模组文件'}</div> : <div className="overflow-x-auto border-2 border-black"><table className="w-full text-left text-xs"><thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">模组</th><th className="p-3">状态</th><th className="p-3">环境</th><th className="p-3">依赖分析</th><th className="p-3 text-right">操作</th></tr></thead><tbody>{visible.map(mod => <tr key={mod.file} className="border-t border-black hover:bg-[#1a1e18]/70"><td className="max-w-sm p-3"><button className="group flex w-full items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-[#87cf69]" aria-label={`查看 ${mod.name || mod.file} 的详细介绍与依赖分析`} onClick={() => setSelected(mod.file)}><ModIcon mod={mod} /><span className="min-w-0"><span className="block truncate font-medium text-[#cad8c2]">{mod.name || mod.file}{mod.is_bridge && <span className="ml-2 text-[10px] text-[#84b66d]">托管 Bridge</span>}{mod.archive_kind === 'loader_library' && <span className="ml-2 border border-[#35535c] bg-[#19262b] px-1.5 py-0.2 font-mono-code text-[10px] text-[#93d2df] cursor-help" title="由归档内 FMLModType 声明识别，不是普通 mods.toml 模组">加载器运行库</span>}</span><span className="mt-1 block truncate text-[10px] text-[#7b8a72]" title={mod.file}>{mod.file}{mod.version ? ` · ${mod.version}` : ''}</span><span className="mt-1 flex items-center gap-1 text-[10px] text-[#87cf69] group-hover:underline"><BookOpen size={12} />详细介绍与依赖分析</span></span></button></td><td className="p-3"><span className={mod.enabled ? 'text-[#94c77c]' : 'text-[#87917e]'}>{mod.enabled ? '已启用' : '已停用'}</span></td><td className="p-3 text-[#9cae91]">{environment(mod.environment)}</td><td className="p-3 text-[#b5bc96]">{diagnosticLabel(mod)}</td><td className="p-3"><div className="flex justify-end gap-3"><button className={button} title={!writable ? '需先停止实例' : undefined} disabled={working || busy || !writable || !mod.toggleable} onClick={() => openModAction(mod, mod.enabled ? 'disable' : 'enable')}>{mod.enabled ? <PowerOff size={14} /> : <Play size={14} />}{mod.enabled ? '停用' : '启用'}</button><button className="mc-btn mc-btn-red !px-2 !py-1 !text-[10px]" disabled={working || busy || !writable || !mod.deletable} onClick={() => openModAction(mod, 'delete')}><Trash2 size={14} />删除</button></div></td></tr>)}</tbody></table></div>}
     {pages > 1 && <div className="flex items-center justify-end gap-3 text-xs text-[#8ea181]"><button className={button} disabled={page === 0} onClick={() => setPage(value => value - 1)}>上一页</button><span>{Math.min(page + 1, pages)} / {pages}</span><button className={button} disabled={page >= pages - 1} onClick={() => setPage(value => value + 1)}>下一页</button></div>}
 
-    {previewOpen && <WorkspaceDialog title="确认停用客户端模组" wide onClose={closePreview}>
-      <p className="text-sm leading-7 text-[#bdc7b7]">以下为服务器计算的实际停用清单，包含因必需依赖被停用而受影响的模组。确认后才会执行；文件会保留，但下次启动时不再加载。</p>
-      {previewLoading && <div role="status" className="mt-4 flex items-center gap-2 text-xs text-[#9cae91]"><Loader2 size={16} className="animate-spin" />正在获取实际停用清单…</div>}
-      {previewError && <p role="alert" className="mt-4 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]">{previewError}</p>}
-      {preview && <>
-        <div className="mt-4 flex flex-wrap gap-3 font-pixel text-xs text-[#e5c158]"><span>初始目标 {preview.candidate_count}</span><span>级联停用 {preview.cascade_count}</span><span>合计 {preview.total_count}</span></div>
-        {(['client_candidate', 'mandatory_dependency'] as const).map(reason => <section key={reason} className="mt-5"><h3 className="font-pixel text-xs text-[#c6d6bb]">{reason === 'client_candidate' ? '初始目标 · 客户端模组' : '级联停用 · 必需依赖被停用'}</h3><div className="mt-3 overflow-x-auto border-2 border-black"><table className="w-full min-w-[480px] text-left text-xs"><thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">模组 / 文件</th><th className="p-3">停用原因</th><th className="p-3">关联目标与依赖</th></tr></thead><tbody>{preview.files.filter(item => item.reason === reason).length ? preview.files.filter(item => item.reason === reason).map(item => <tr key={item.file} className="border-t border-black text-[#9cae91]"><td className="p-3"><div className="flex items-start gap-3"><ModIcon mod={data?.mods.find(mod => mod.file === item.file)} /><div className="min-w-0"><div className="break-words text-[#cad8c2]">{data?.mods.find(mod => mod.file === item.file)?.name || item.file}</div><div className="mt-1 break-all font-mono-code text-[10px] text-[#829577]">{item.file}</div></div></div></td><td className="p-3">{item.reason === 'client_candidate' ? '客户端模组' : '必需依赖被停用'}</td><td className="p-3">{item.causes.length ? item.causes.map((cause, index) => {
-          const dependencyMod = data?.mods.find(mod => mod.file === cause.file);
-          return <div key={`${cause.file}:${cause.dependency}:${index}`} className="flex items-start gap-3 py-2 first:pt-0 last:pb-0">
-            <ModIcon mod={dependencyMod} />
-            <div className="min-w-0 leading-6"><p className="break-words text-[#cad8c2]">因必需依赖「{dependencyMod?.name || cause.file}」将被停用，需要一并停用</p><details className="mt-1 text-[10px] text-[#829577]"><summary className="cursor-pointer">技术详情</summary><p className="break-all font-mono-code">文件：{cause.file}</p><p className="break-all font-mono-code">依赖标识：{cause.dependency}</p></details></div>
-          </div>;
-        }) : reason === 'client_candidate' ? '依赖分析中的初始目标' : '服务器未提供具体依赖原因'}</td></tr>) : <tr><td colSpan={3} className="p-3 text-[#819374]">无</td></tr>}</tbody></table></div></section>)}
-      </>}
-      {disableClientsReason && <p className="mt-4 text-xs text-[#86947d]">{disableClientsReason}</p>}
-      <div className="mt-5 flex flex-wrap justify-end gap-3"><button className={button} disabled={batchSubmitting.current} onClick={closePreview}>取消</button><button className={button} disabled={previewLoading || !!disableClientsReason} onClick={() => void fetchPreview()}><RefreshCw size={14} />重新获取清单</button><button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={!preview?.confirmation_token || !preview.total_count || previewLoading || !!disableClientsReason} onClick={() => void submitPreview()}>{batchSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在停用…</> : <><PowerOff size={14} />确认停用 {preview?.total_count ?? 0} 个模组</>}</button></div>
-    </WorkspaceDialog>}
+    {previewOpen && (
+      <WorkspaceDialog
+        title="确认停用客户端模组"
+        wide
+        onClose={closePreview}
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-[#8e9988]">
+              {preview ? `合计将停用 ${preview.total_count} 个模组（含级联 ${preview.cascade_count} 个）` : '正在计算实际停用清单…'}
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" className={button} disabled={batchSubmitting.current} onClick={closePreview}>
+                取消
+              </button>
+              <button type="button" className={button} disabled={previewLoading || !!disableClientsReason} onClick={() => void fetchPreview()}>
+                <RefreshCw size={14} />重新获取清单
+              </button>
+              <button
+                className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]"
+                disabled={!preview?.confirmation_token || !preview.total_count || previewLoading || !!disableClientsReason}
+                onClick={() => void submitPreview()}
+              >
+                {batchSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在停用…</> : <><PowerOff size={14} />确认停用 {preview?.total_count ?? 0} 个模组</>}
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <p className="text-sm leading-7 text-[#bdc7b7]">以下为待停用的客户端模组及受影响的关联模组。停用后保留文件，下次启动不再加载。</p>
+        {previewLoading && <div role="status" className="mt-4 flex items-center gap-2 text-xs text-[#9cae91]"><Loader2 size={16} className="animate-spin" />正在获取实际停用清单…</div>}
+        {previewError && <p role="alert" className="mt-4 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]">{previewError}</p>}
+        {preview && <>
+          <div className="mt-4 flex flex-wrap gap-3 font-pixel text-xs text-[#e5c158]"><span>初始目标 {preview.candidate_count}</span><span>级联停用 {preview.cascade_count}</span><span>合计 {preview.total_count}</span></div>
+          {(['client_candidate', 'mandatory_dependency'] as const).map(reason => <section key={reason} className="mt-5"><h3 className="font-pixel text-xs text-[#c6d6bb]">{reason === 'client_candidate' ? '初始目标 · 客户端模组' : '级联停用 · 必需依赖被停用'}</h3><div className="mt-3 overflow-x-auto border-2 border-black"><table className="w-full min-w-[480px] text-left text-xs"><thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">模组 / 文件</th><th className="p-3">停用原因</th><th className="p-3">关联目标与依赖</th></tr></thead><tbody>{preview.files.filter(item => item.reason === reason).length ? preview.files.filter(item => item.reason === reason).map(item => <tr key={item.file} className="border-t border-black text-[#9cae91]"><td className="p-3"><div className="flex items-start gap-3"><ModIcon mod={data?.mods.find(mod => mod.file === item.file)} /><div className="min-w-0"><div className="break-words text-[#cad8c2]">{data?.mods.find(mod => mod.file === item.file)?.name || item.file}</div><div className="mt-1 break-all font-mono-code text-[10px] text-[#829577]">{item.file}</div></div></div></td><td className="p-3">{item.reason === 'client_candidate' ? '客户端模组' : '必需依赖被停用'}</td><td className="p-3">{item.causes.length ? item.causes.map((cause, index) => {
+            const dependencyMod = data?.mods.find(mod => mod.file === cause.file);
+            return <div key={`${cause.file}:${cause.dependency}:${index}`} className="flex items-start gap-3 py-2 first:pt-0 last:pb-0">
+              <ModIcon mod={dependencyMod} />
+              <div className="min-w-0 leading-6"><p className="break-words text-[#cad8c2]">因必需依赖「{dependencyMod?.name || cause.file}」将被停用，需要一并停用</p><details className="mt-1 text-[10px] text-[#829577]"><summary className="cursor-pointer">技术详情</summary><p className="break-all font-mono-code">文件：{cause.file}</p><p className="break-all font-mono-code">依赖标识：{cause.dependency}</p></details></div>
+            </div>;
+          }) : reason === 'client_candidate' ? '依赖分析中的初始目标' : '服务器未提供具体依赖原因'}</td></tr>) : <tr><td colSpan={3} className="p-3 text-[#819374]">无</td></tr>}</tbody></table></div></section>)}
+        </>}
+        {disableClientsReason && <p className="mt-4 text-xs text-[#86947d]">{disableClientsReason}</p>}
+      </WorkspaceDialog>
+    )}
 
     {/* Enable single mod dialog (force negotiation) */}
-    {modAction && <WorkspaceDialog title={modAction.forceReason ? '强制启用确认' : '启用模组'} compact danger={!!modAction.forceReason} onClose={() => { if (!modSubmitting.current) setModAction(null); }}>
-      <div className="flex items-start gap-4 border-2 border-black bg-[#1d231b] p-4"><ModIcon mod={modAction.mod} /><div className="min-w-0"><h3 className="break-words font-pixel text-sm leading-7 text-[#e5c158]">{modAction.mod.name || modAction.mod.file}</h3><p className="mt-2 break-all font-mono-code text-xs text-[#8e9988]">{modAction.mod.file}</p></div></div>
-      <p className="mt-4 text-sm leading-7 text-[#bdc7b7]">将启用此模组，下次启动时尝试加载；服务端仍会执行兼容性与文件安全检查。</p>
-      {modAction.forceReason && <div role="alert" className="mt-3 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]"><p>{modAction.forceReason}</p><p>强制启用可能导致启动失败或模组不兼容。只有再次确认才会提交强制启用请求。</p></div>}
-      {actionStale && <p role="alert" className="mt-3 text-xs text-[#edb49a]">模组文件或状态已变化，本次确认已过期。请关闭对话框并刷新列表后重新选择。</p>}
-      {modActionError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{modActionError}</p>}
-      {(!writable || busy) && <p className="mt-3 text-xs text-[#86947d]">请先停止实例、解决恢复状态并等待活动任务完成。</p>}
-      <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={modSubmitting.current} onClick={() => { if (!modSubmitting.current) setModAction(null); }}>取消</button><button className={`${modAction.forceReason ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-3 !py-2 !text-[10px]`} disabled={working || busy || !writable || actionStale || !actionMod || !actionMod.toggleable} onClick={() => void submitModAction()}>{modSubmitting.current ? <><Loader2 size={14} className="animate-spin" />提交中…</> : modAction.forceReason ? '确认强制启用' : '确认启用'}</button></div>
-    </WorkspaceDialog>}
+    {modAction && (
+      <WorkspaceDialog
+        title={modAction.forceReason ? '强制启用确认' : '启用模组'}
+        compact
+        danger={!!modAction.forceReason}
+        onClose={() => { if (!modSubmitting.current) setModAction(null); }}
+        footer={
+          <div className="flex w-full justify-end gap-3">
+            <button className={button} disabled={modSubmitting.current} onClick={() => { if (!modSubmitting.current) setModAction(null); }}>
+              取消
+            </button>
+            <button
+              className={`${modAction.forceReason ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-3 !py-2 !text-[10px]`}
+              disabled={working || busy || !writable || actionStale || !actionMod || !actionMod.toggleable}
+              onClick={() => void submitModAction()}
+            >
+              {modSubmitting.current ? <><Loader2 size={14} className="animate-spin" />提交中…</> : modAction.forceReason ? '确认强制启用' : '确认启用'}
+            </button>
+          </div>
+        }
+      >
+        <div className="flex items-start gap-4 border-2 border-black bg-[#1d231b] p-4"><ModIcon mod={modAction.mod} /><div className="min-w-0"><h3 className="break-words font-pixel text-sm leading-7 text-[#e5c158]">{modAction.mod.name || modAction.mod.file}</h3><p className="mt-2 break-all font-mono-code text-xs text-[#8e9988]">{modAction.mod.file}</p></div></div>
+        <p className="mt-4 text-sm leading-7 text-[#bdc7b7]">启用后将在下次启动实例时加载此模组。</p>
+        {modAction.forceReason && <div role="alert" className="mt-3 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]"><p>{modAction.forceReason}</p><p>强制启用可能导致启动失败或模组不兼容。只有再次确认才会提交强制启用请求。</p></div>}
+        {actionStale && <p role="alert" className="mt-3 text-xs text-[#edb49a]">模组文件或状态已变化，本次确认已过期。请关闭对话框并刷新列表后重新选择。</p>}
+        {modActionError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{modActionError}</p>}
+        {(!writable || busy) && <p className="mt-3 text-xs text-[#86947d]">请先停止实例、解决恢复状态并等待活动任务完成。</p>}
+      </WorkspaceDialog>
+    )}
 
     {/* Server-verified Cascade Impact Dialog for Disable / Delete */}
     {impactAction && (
@@ -684,9 +742,11 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           setAdditionsInitialTaskId(undefined);
         }}
         onTaskStarted={(task) => {
-          setAdditionsOpen(false);
-          setAdditionsInitialProject(undefined);
-          setAdditionsInitialTaskId(undefined);
+          if (task.kind === 'install' || task.kind === 'recovery_accept') {
+            setAdditionsOpen(false);
+            setAdditionsInitialProject(undefined);
+            setAdditionsInitialTaskId(undefined);
+          }
           if (task.log_id || task.id) {
             autoLog.current = true;
             autoLogTarget.current = task.log_id || task.id;
@@ -697,12 +757,32 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       />
     )}
 
-    {metadataOpen && <WorkspaceDialog title="清理同步信息" compact danger onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}>
-      <p className="text-sm leading-7 text-[#bdc7b7]">确认清理模组同步信息与依赖分析结果？清理后需要重新同步和依赖分析。</p>
-      <p className="mt-3 border-2 border-[#46543b] bg-[#12170f] p-3 text-xs leading-6 text-[#a8bd99]">不会删除 JAR 文件，也不会删除历史事件日志。</p>
-      {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
-      <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={metadataSubmitting.current} onClick={() => setMetadataOpen(false)}>取消</button><button className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void clearMetadata()}>{metadataSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在清理…</> : '确认清理'}</button></div>
-    </WorkspaceDialog>}
+    {metadataOpen && (
+      <WorkspaceDialog
+        title="清理同步信息"
+        compact
+        danger
+        onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}
+        footer={
+          <div className="flex w-full justify-end gap-3">
+            <button className={button} disabled={metadataSubmitting.current} onClick={() => setMetadataOpen(false)}>
+              取消
+            </button>
+            <button
+              className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]"
+              disabled={working || busy}
+              onClick={() => void clearMetadata()}
+            >
+              {metadataSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在清理…</> : '确认清理'}
+            </button>
+          </div>
+        }
+      >
+        <p className="text-sm leading-7 text-[#bdc7b7]">确认清理模组同步信息与依赖分析结果？清理后需要重新同步和依赖分析。</p>
+        <p className="mt-3 border-2 border-[#46543b] bg-[#12170f] p-3 text-xs leading-6 text-[#a8bd99]">不会删除 JAR 文件，也不会删除历史事件日志。</p>
+        {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
+      </WorkspaceDialog>
+    )}
 
     {detail && (
       <ModDetails
@@ -769,7 +849,20 @@ const ModDetails: React.FC<{
   }, [provider, base, mod.file, retry]);
   const html = useMemo(() => description ? description.format === 'html' ? sanitizeHtmlLinks(description.body) : renderMarkdownToHtml(description.body) : '', [description]);
   return <>
-    <WorkspaceDialog title="模组详情" onClose={onClose}>
+    <WorkspaceDialog
+      title="模组详情"
+      onClose={onClose}
+      footer={
+        <div className="flex w-full items-center justify-between">
+          <span className="font-mono-code text-xs text-[#8e9988] truncate max-w-sm">
+            {mod.file} {mod.version ? `(v${mod.version})` : ''}
+          </span>
+          <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-4 !py-1.5 text-xs">
+            返回模组列表
+          </button>
+        </div>
+      }
+    >
     <section className="border-2 border-black bg-[#1d231b] p-4 sm:p-5"><ModHeading mod={mod} /></section>
     <section className="mt-5 border-2 border-black bg-[#1a2017] p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -805,7 +898,7 @@ const ModDetails: React.FC<{
             }
           }}
         >
-          <Download size={16} />平台版本
+          <Download size={16} />查看平台兼容版本
         </button>
       )}
     </div>
@@ -822,7 +915,7 @@ const ModDetails: React.FC<{
     {provider && <WorkspaceDialog title="模组详细介绍" layout="detail" onClose={() => setProvider('')}>
       <section className="border-b-2 border-black bg-[#1d231b] px-5 py-6 sm:px-8 sm:py-8"><ModHeading mod={mod} provider={provider} /></section>
       <div className="grid items-start gap-6 p-4 sm:p-8 lg:grid-cols-[minmax(0,1fr)_300px] lg:gap-8">
-        <aside className="order-first min-w-0 border-2 border-black bg-[#1a2017] p-4 sm:p-5 lg:order-last lg:sticky lg:top-6">
+        <aside className="order-last min-w-0 border-2 border-black bg-[#1a2017] p-4 sm:p-5 lg:sticky lg:top-6">
           <h4 className="font-pixel text-xs text-[#e5c158]">介绍来源与本地版本</h4>
           <div role="group" aria-label="介绍平台" className="mt-5 flex flex-wrap gap-2">{providers.map(source => <button key={source} aria-pressed={provider === source} className={`${button} ${provider === source ? '!border-[#87cf69] !text-[#c8edb6]' : ''}`} onClick={() => setProvider(source)}>{platformLabel(source)}</button>)}</div>
           {website ? <a className={`${button} mt-3 w-full`} href={website} target="_blank" rel="noopener noreferrer" title="在新标签页打开对应模组页面"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</a> : <button className={`${button} mt-3 w-full`} disabled title="平台尚未提供有效的对应模组网页链接"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</button>}
@@ -836,6 +929,7 @@ const ModDetails: React.FC<{
             <div className="flex gap-2">
               <button
                 type="button"
+                aria-pressed={detailTab === 'description'}
                 onClick={() => setDetailTab('description')}
                 className={`px-3 py-3 text-xs sm:px-5 sm:text-sm font-medium border-b-2 transition-colors ${
                   detailTab === 'description'
@@ -847,6 +941,7 @@ const ModDetails: React.FC<{
               </button>
               <button
                 type="button"
+                aria-pressed={detailTab === 'dependencies'}
                 onClick={() => setDetailTab('dependencies')}
                 className={`px-3 py-3 text-xs sm:px-5 sm:text-sm font-medium border-b-2 transition-colors ${
                   detailTab === 'dependencies'

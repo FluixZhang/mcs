@@ -250,7 +250,7 @@ export const ModImpactDialog: React.FC<Props> = ({
         // Lock duplicate submit to avoid blindly re-submitting!
         setPlan(null);
         setCommitLocked(true);
-        setCommitError(`提交结果未知（${err instanceof Error ? err.message : '网络或服务异常'}）。为避免重复提交，操作已锁定，请关闭弹窗并查看任务日志核实实际状态。`);
+        setCommitError(`提交结果待核实（${err instanceof Error ? err.message : '网络或服务异常'}）。为防重复操作已锁定提交，请前往任务日志查看实际处理状态。`);
       }
     }
   };
@@ -269,8 +269,22 @@ export const ModImpactDialog: React.FC<Props> = ({
           onSuccess(partialResult.changed || [], partialResult.log_id || undefined);
           onClose();
         }}
+        footer={
+          <div className="flex w-full justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                onSuccess(partialResult.changed || [], partialResult.log_id || undefined);
+                onClose();
+              }}
+              className="mc-btn mc-btn-green !px-4 !py-2 text-xs font-bold"
+            >
+              刷新列表并关闭
+            </button>
+          </div>
+        }
       >
-        <div className="p-4 sm:p-5 space-y-4">
+        <div className="space-y-4">
           <div className="border border-[#7a4833] bg-[#291b16] p-4 text-xs text-[#edb49a] space-y-2">
             <div className="flex items-center gap-2 font-bold text-[#f7adad]">
               <AlertTriangle size={18} className="shrink-0 text-[#f2bf79]" />
@@ -297,8 +311,11 @@ export const ModImpactDialog: React.FC<Props> = ({
           {partialResult.log_id && (
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="font-mono-code text-[#8e9988]">
-                  关联操作日志：{partialResult.log_id}
+                <span className="text-[#8e9988]">
+                  操作日志{' '}
+                  <span className="font-mono-code text-[10px] text-[#718465]" title={partialResult.log_id}>
+                    #{partialResult.log_id.slice(0, 8)}
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -315,19 +332,6 @@ export const ModImpactDialog: React.FC<Props> = ({
               )}
             </div>
           )}
-
-          <div className="flex justify-end gap-2 pt-2 border-t border-[#263121]">
-            <button
-              type="button"
-              onClick={() => {
-                onSuccess(partialResult.changed || [], partialResult.log_id || undefined);
-                onClose();
-              }}
-              className="mc-btn mc-btn-green !px-4 !py-2 text-xs font-bold"
-            >
-              刷新列表并关闭
-            </button>
-          </div>
         </div>
       </WorkspaceDialog>
     );
@@ -339,8 +343,72 @@ export const ModImpactDialog: React.FC<Props> = ({
       wide
       danger={isDanger}
       onClose={onClose}
+      footer={
+        <div className="flex w-full flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-[#8e9988]">
+            {commitLocked ? (
+              <span className="text-[#e07a5f]">⚠️ 操作已锁定，请查看任务日志</span>
+            ) : !plan && !loading ? (
+              <span className="text-[#e07a5f]">⚠️ 计划已失效，请重新获取</span>
+            ) : plan?.requires_ack && !acknowledged ? (
+              <span className="text-[#e5aa95]">⚠️ 需先勾选已知晓风险后方可执行</span>
+            ) : selectedCascades.size > 0 ? (
+              <span className="text-[#dec38c]">已选择联动处理 {selectedCascades.size} 个反向依赖模组</span>
+            ) : (
+              <span className="text-[#9bd983]">核对无误后可直接执行</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {!plan && !loading && !commitLocked && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCommitError('');
+                  void fetchPreview(Array.from(selectedCascades));
+                }}
+                className="mc-btn mc-btn-gray !px-3.5 !py-2 text-xs"
+              >
+                重新获取计划
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={committing}
+              onClick={onClose}
+              className="mc-btn mc-btn-gray !px-4 !py-2 text-xs"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              disabled={loading || !plan || committing || commitLocked || (plan.requires_ack && !acknowledged)}
+              onClick={() => void handleCommit()}
+              className={`${isDanger ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-4 !py-2 text-xs font-bold`}
+            >
+              {committing ? (
+                <>
+                  <Loader2 size={14} className="animate-spin" />
+                  正在执行…
+                </>
+              ) : commitLocked ? (
+                '操作已锁定'
+              ) : action === 'delete' ? (
+                <>
+                  <Trash2 size={14} />
+                  确认删除{selectedCascades.size > 0 ? `（含联动 ${selectedCascades.size + 1} 个）` : ''}
+                </>
+              ) : (
+                <>
+                  <PowerOff size={14} />
+                  确认停用{selectedCascades.size > 0 ? `（含联动 ${selectedCascades.size + 1} 个）` : ''}
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      }
     >
-      <div className="p-4 sm:p-5 space-y-4">
+      <div className="space-y-4">
         {/* Target mod card */}
         <div className="border-2 border-black bg-[#1d231b] p-4 flex items-start gap-4">
           <ModIconSmall url={iconUrl} />
@@ -355,15 +423,15 @@ export const ModImpactDialog: React.FC<Props> = ({
         {/* Action description */}
         <p className="text-xs text-[#bdc7b7] leading-6">
           {action === 'delete'
-            ? '将从磁盘永久删除此模组文件。删除操作不可逆；如果其他模组必需此模组，可能会导致游戏启动崩溃。'
-            : '将停用此模组（保留文件，下次启动不再加载）。如果其他模组必需此模组，服务端依赖分析将给出预警。'}
+            ? '将永久删除此模组文件（不可恢复）。如有其他模组依赖它，可勾选一并删除。'
+            : '停用后保留文件，下次启动不再加载。如有其他模组依赖它，可勾选一并停用。'}
         </p>
 
         {/* Loading / Preparing state */}
         {loading && (
           <div className="border border-[#35402e] bg-[#141812] p-4 flex items-center gap-3 text-xs text-[#9cae91]">
             <Loader2 size={18} className="animate-spin text-[#87cf69]" />
-            <span>{isPreparing ? '服务端正在完成依赖同步与全图分析，准备影响计划…' : '正在计算真实反向依赖影响…'}</span>
+            <span>{isPreparing ? '正在同步模组信息并分析依赖关系，请稍候…' : '正在检查反向依赖影响…'}</span>
           </div>
         )}
 
@@ -452,7 +520,7 @@ export const ModImpactDialog: React.FC<Props> = ({
             ) : (
               <div className="border border-[#35402e] bg-[#141812] p-3 text-xs text-[#94c77c] flex items-center gap-2">
                 <CheckCircle2 size={16} />
-                <span>服务端全图分析未发现其他已启用的模组依赖此模组。</span>
+                <span>未发现其他已启用的模组依赖此模组。</span>
               </div>
             )}
 
@@ -506,42 +574,6 @@ export const ModImpactDialog: React.FC<Props> = ({
           </p>
         )}
 
-        {/* Footer actions */}
-        <div className="flex flex-wrap justify-end gap-3 pt-3 border-t border-[#2b3b23]">
-          <button
-            type="button"
-            disabled={committing}
-            onClick={onClose}
-            className="mc-btn mc-btn-gray !px-4 !py-2 text-xs"
-          >
-            关闭
-          </button>
-          <button
-            type="button"
-            disabled={loading || !plan || committing || commitLocked || (plan.requires_ack && !acknowledged)}
-            onClick={() => void handleCommit()}
-            className={`${isDanger ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'} gap-2 !px-4 !py-2 text-xs font-bold`}
-          >
-            {committing ? (
-              <>
-                <Loader2 size={14} className="animate-spin" />
-                正在执行…
-              </>
-            ) : commitLocked ? (
-              '操作已锁定'
-            ) : action === 'delete' ? (
-              <>
-                <Trash2 size={14} />
-                确认删除{selectedCascades.size > 0 ? `（含联动 ${selectedCascades.size + 1} 个）` : ''}
-              </>
-            ) : (
-              <>
-                <PowerOff size={14} />
-                确认停用{selectedCascades.size > 0 ? `（含联动 ${selectedCascades.size + 1} 个）` : ''}
-              </>
-            )}
-          </button>
-        </div>
       </div>
     </WorkspaceDialog>
   );

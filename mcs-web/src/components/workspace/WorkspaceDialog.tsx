@@ -11,6 +11,7 @@ export const WorkspaceDialog: React.FC<{
   layout?: 'default' | 'detail';
   onClose: () => void;
   children: React.ReactNode;
+  footer?: React.ReactNode;
 }> = ({
   title,
   wide = false,
@@ -20,6 +21,7 @@ export const WorkspaceDialog: React.FC<{
   layout = 'default',
   onClose,
   children,
+  footer,
 }) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -84,6 +86,7 @@ export const WorkspaceDialog: React.FC<{
         >
           {children}
         </div>
+        {footer && <footer className="mc-dialog-footer">{footer}</footer>}
       </div>
     </dialog>
   );
