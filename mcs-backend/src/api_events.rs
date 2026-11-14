@@ -65,16 +65,19 @@ impl EventView {
         created_at.trim().parse::<i64>().ok()
     }
 
-    /// Resolve which log endpoint a `log_id` belongs to, never guessing: an
-    /// explicit `details.log_kind` wins; a mod scan/refresh kind implies the
-    /// scan log; everything else stays the historical run-log link.
-    fn log_kind_for(kind: &str, details: &serde_json::Value) -> Option<String> {
+    /// Explicit routing wins. Older mod events omitted it; recognize only
+    /// known operation namespaces with a valid ID, without probing the filesystem.
+    fn log_kind_for(kind: &str, details: &serde_json::Value, id: Option<&str>) -> Option<String> {
         use crate::application::model::{event_kind, log_kind};
         match details.get("log_kind").and_then(serde_json::Value::as_str) {
             Some(value) if !value.is_empty() => Some(value.to_owned()),
             _ if kind == event_kind::MOD_SCAN || kind == event_kind::MOD_REFRESH => {
                 Some(log_kind::SCAN.to_owned())
             }
+            _ if kind.starts_with("mod_") && id.is_some_and(|id| {
+                crate::application::model::valid_scan_log_id(id)
+                    && matches!(id.split('-').next(), Some("scan" | "refresh" | "modadd" | "modupload" | "modinstall" | "modrecover" | "modsync" | "moddiagnose" | "modimpact" | "modchange" | "modclear"))
+            }) => Some(log_kind::SCAN.to_owned()),
             _ => None,
         }
     }
@@ -82,7 +85,7 @@ impl EventView {
 
 impl From<InstanceEvent> for EventView {
     fn from(event: InstanceEvent) -> Self {
-        let log_kind = EventView::log_kind_for(&event.kind, &event.details);
+        let log_kind = EventView::log_kind_for(&event.kind, &event.details, event.log_id.as_deref());
         Self {
             id: event.id,
             kind: event.kind,
@@ -260,6 +263,70 @@ mod tests {
 
     fn state(app: Arc<Application>) -> Arc<EventsState> {
         Arc::new(EventsState { app })
+    }
+
+    #[test]
+    fn legacy_operation_log_routing_is_narrow_and_explicit_metadata_wins() {
+        for prefix in ["modadd", "modupload", "modinstall", "modrecover", "modsync", "moddiagnose", "modimpact", "modchange", "modclear"] {
+            let id = format!("{prefix}-1700000000000-1");
+            assert_eq!(EventView::log_kind_for("mod_install", &json!({}), Some(&id)).as_deref(), Some("scan"));
+            assert_eq!(EventView::log_kind_for("mod_install", &json!({"log_kind":"run"}), Some(&id)).as_deref(), Some("run"));
+            assert_eq!(EventView::log_kind_for("crash", &json!({}), Some(&id)), None);
+        }
+        for id in ["123", "run-1-2", "unknown-1-2", "modinstall-1-2.log", "../modinstall-1-2", "modinstall-1-2/secret"] {
+            assert_eq!(EventView::log_kind_for("mod_install", &json!({}), Some(id)), None, "{id}");
+        }
+        assert_eq!(EventView::log_kind_for("mod_install", &json!({}), None), None);
+    }
+
+    #[tokio::test]
+    async fn addition_events_route_to_real_operation_logs_without_rewriting_history() {
+        let (app, store, _temp) = application_with_instance().await;
+        let mut expected = Vec::new();
+        for (index, (kind, prefix)) in [
+            ("mod_add_prepare", "modadd"), ("mod_upload_inspect", "modupload"),
+            ("mod_install", "modinstall"), ("mod_install_success", "modinstall"),
+            ("mod_recovery_confirmed", "modrecover"),
+        ].into_iter().enumerate() {
+            let id = format!("{prefix}-1700000000000-{index}");
+            app.begin_scan_log("srv", &id, "fixture operation\n").await.unwrap();
+            app.finish_scan_log("srv", &id, &["fixture complete".into()]).await.unwrap();
+            // Legacy producer omitted log_kind. Read must repair routing, not history.
+            store.append_event(event("srv", kind, Some(&id))).await.unwrap();
+            expected.push((kind, id));
+        }
+        let new_id = "modinstall-1700000000000-99";
+        app.begin_scan_log("srv", new_id, "new operation\n").await.unwrap();
+        app.record_mod_event("srv", "mod_install", "new install", Some(new_id.into()), json!({"changed_files":["fixture.jar"]})).await.unwrap();
+        let before = serde_json::to_value(app.events("srv", 100).await.unwrap()).unwrap();
+        assert_eq!(before[0]["details"]["log_kind"], "scan");
+        assert_eq!(before[0]["details"]["changed_files"], json!(["fixture.jar"]));
+        let auth: Arc<dyn Authenticator> = Arc::new(StubAuth);
+        let origin = "http://localhost:3000".to_string();
+        let router = routes(state(app.clone()), auth.clone(), origin.clone())
+            .merge(crate::api_scan_logs::router(app.clone(), auth, origin));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let client = reqwest::Client::new();
+        let response = client.get(format!("{base}/api/instances/srv/events?limit=100"))
+            .header("Cookie", "auth_session=test").send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        for (kind, id) in expected {
+            let row = body["events"].as_array().unwrap().iter().find(|e| e["log_id"] == id).unwrap();
+            assert_eq!(row["kind"], kind);
+            assert_eq!(row["log_kind"], "scan");
+            let url = format!("{base}/api/instances/srv/mod-scans/{id}/log?tail=100");
+            assert_eq!(client.get(&url).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+            let log = client.get(&url).header("Cookie", "auth_session=test").send().await.unwrap();
+            assert_eq!(log.status(), reqwest::StatusCode::OK);
+            let log: serde_json::Value = log.json().await.unwrap();
+            assert!(log["lines"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().contains("fixture complete")));
+        }
+        assert_eq!(serde_json::to_value(app.events("srv", 100).await.unwrap()).unwrap(), before);
+        server.abort();
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]

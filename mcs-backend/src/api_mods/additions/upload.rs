@@ -140,8 +140,8 @@ pub async fn run_upload_inspect(
             file_name: file_name.clone(), download_url: None, size_bytes, sha1: Some(sha1.clone()), sha512: Some(sha512.clone()),
             is_dependency: false, relation: None, staged_path: Some(staging_dir.file_path(&file_name)),
         };
-        let environment_fingerprint = super::community::environment_fingerprint(&instance)?;
-        let results = super::community::validate_staged(staging_dir.descriptor().map_err(|e| e.to_string())?, vec![artifact.clone()], instance.clone(), records, environment_fingerprint.clone(), ()).await?;
+        let environment_fingerprint = super::community::environment_fingerprint(&instance, pinned_root)?;
+        let results = super::community::validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging_dir.descriptor().map_err(|e| e.to_string())?, vec![artifact.clone()], instance.clone(), records, environment_fingerprint.clone(), ()).await?;
         let validated = results.first().ok_or("缺少上传校验结果")?;
         let deps = validated.missing_server_dependencies.iter().map(|id| DependencyView {
             id: id.clone(), name: Some(id.clone()), icon_url: None, version_range: None, relation: "required".into(), required: true,

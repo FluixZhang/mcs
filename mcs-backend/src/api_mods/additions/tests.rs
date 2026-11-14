@@ -432,6 +432,11 @@ pub(super) fn jar_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 pub(super) async fn application_fixture(loader: crate::modpack::ModLoaderType)
     -> (std::sync::Arc<crate::application::Application>, tempfile::TempDir) {
+    application_fixture_with_launch(loader, Vec::new(), None).await
+}
+
+pub(super) async fn application_fixture_with_launch(loader: crate::modpack::ModLoaderType, jvm_args: Vec<String>, versions: Option<(&str, &str)>)
+    -> (std::sync::Arc<crate::application::Application>, tempfile::TempDir) {
     use crate::application::{AppError, Application, ApplicationConfig, ApplicationStore, ProcessInspector, SqliteStore, StoredInstance};
     use crate::instance::{InstanceMetadata, InstanceState};
     use std::sync::Arc;
@@ -456,12 +461,13 @@ pub(super) async fn application_fixture(loader: crate::modpack::ModLoaderType)
     let config = ApplicationConfig { database_path: root.join("state/db.sqlite"), instances_root: instances, java_roots: vec![java_home] };
     let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
     let neo = loader == crate::modpack::ModLoaderType::NeoForge;
+    let (mc_version, loader_version) = versions.unwrap_or(if neo { ("1.21.1", "21.1.1") } else { ("1.20.1", "0.15.11") });
     store.insert_instance(StoredInstance {
         metadata: InstanceMetadata {
-            id: "instance".into(), name: "instance".into(), mc_version: if neo { "1.21.1" } else { "1.20.1" }.into(),
-            loader: Some(loader), loader_version: Some(if neo { "21.1.1" } else { "0.15.11" }.into()),
+            id: "instance".into(), name: "instance".into(), mc_version: mc_version.into(),
+            loader: Some(loader), loader_version: Some(loader_version.into()),
             instance_dir: instance_dir.clone(),
-            launch_spec: crate::installer::types::LaunchSpec { working_dir: instance_dir, java_path: java, jvm_args: vec![], env: Default::default() },
+            launch_spec: crate::installer::types::LaunchSpec { working_dir: instance_dir, java_path: java, jvm_args, env: Default::default() },
             jvm_options: None, state: InstanceState::Stopped, pid: None, modpack_info: None, created_at: "fixture-incarnation".into(), updated_at: "fixture-incarnation".into(),
         }, last_error: None, recovery_required: false,
     }).await.unwrap();

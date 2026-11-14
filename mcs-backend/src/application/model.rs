@@ -33,8 +33,9 @@ pub mod log_kind {
     /// `<instance>/logs/runs/<log_id>.log` — a supervised MC process run log,
     /// served by `GET /api/instances/:id/logs/:log_id`.
     pub const RUN: &str = "run";
-    /// `<instance>/.mcs/scan-logs/<scan_id>.log` — a mod scan/refresh log,
-    /// served by `GET /api/instances/:id/mod-scans/:scan_id/log`.
+    /// `<instance>/.mcs/scan-logs/<operation_id>.log` — a durable mod-operation
+    /// log (sync, diagnose, prepare, install, etc.), served by the legacy
+    /// `GET /api/instances/:id/mod-scans/:operation_id/log` route.
     pub const SCAN: &str = "scan";
 }
 
@@ -49,9 +50,9 @@ pub const SCAN_LOG_LIMIT: u64 = 4 * 1024 * 1024;
 /// Maximum number of scan logs retained per instance (newest by scan id win).
 pub const SCAN_LOG_RETENTION: usize = 50;
 
-/// Whether `id` is a scanner-assigned `<prefix>-<digits>-<digits>` log id
-/// (`scan-…` / `refresh-…`). No path byte is accepted, so an id can never
-/// escape `.mcs/scan-logs/`.
+/// Whether `id` has the operation log's `<lowercase-prefix>-<digits>-<digits>`
+/// shape (for example `scan-…`, `modadd-…`, or `modinstall-…`). This validates
+/// path safety, not event routing or operation-kind membership.
 pub fn valid_scan_log_id(id: &str) -> bool {
     let mut parts = id.split('-');
     let Some(prefix) = parts.next() else { return false; };

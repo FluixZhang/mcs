@@ -193,12 +193,13 @@ pub fn selected_artifacts(plan: &InternalPlan) -> Vec<InternalArtifact> {
     plan.artifacts.iter().filter(|a| !a.is_dependency || plan.plan.include_dependencies).cloned().collect()
 }
 
-fn environment_key(ctx: &crate::api_mods::ModsContext, java_path: &Path) -> Result<String, String> {
-    serde_json::to_string(&(&ctx.mc_version, ctx.loader, &ctx.loader_version, &ctx.java_version, java_path)).map_err(|e| e.to_string())
+fn environment_key(ctx: &crate::api_mods::ModsContext, java_path: &Path, runtime: &str) -> Result<String, String> {
+    serde_json::to_string(&(&ctx.mc_version, ctx.loader, &ctx.loader_version, &ctx.java_version, java_path, runtime)).map_err(|e| e.to_string())
 }
 
-pub fn environment_fingerprint(instance: &StoredInstance) -> Result<String, String> {
-    environment_key(&crate::api_mods::context_from_instance(instance.clone()), &instance.metadata.launch_spec.java_path)
+pub fn environment_fingerprint(instance: &StoredInstance, root: &std::fs::File) -> Result<String, String> {
+    let runtime = super::language_runtime::collect(instance, root)?;
+    environment_key(&crate::api_mods::context_from_instance(instance.clone()), &instance.metadata.launch_spec.java_path, &runtime.fingerprint)
 }
 
 pub(super) fn validator_capacity() -> Arc<tokio::sync::Semaphore> {
@@ -216,7 +217,7 @@ pub(super) async fn lock_validation_fixture() -> tokio::sync::MutexGuard<'static
 }
 
 pub async fn validate_staged<T: Send + 'static>(
-    staging: std::fs::File, artifacts: Vec<InternalArtifact>, instance: StoredInstance, records: Vec<CachedFile>,
+    root: std::fs::File, staging: std::fs::File, artifacts: Vec<InternalArtifact>, instance: StoredInstance, records: Vec<CachedFile>,
     expected_environment: String,
     keep_alive: T,
 ) -> Result<Vec<ArtifactValidation>, String> {
@@ -226,11 +227,14 @@ pub async fn validate_staged<T: Send + 'static>(
         let _keep_alive = keep_alive;
         let _permit = permit;
         let ctx = crate::api_mods::context_from_instance(instance.clone());
-        if environment_key(&ctx, &instance.metadata.launch_spec.java_path)? != expected_environment { return Err("确认环境已变化，请重新准备".into()); }
+        let runtime = super::language_runtime::collect(&instance, &root)?;
+        if environment_key(&ctx, &instance.metadata.launch_spec.java_path, &runtime.fingerprint)? != expected_environment { return Err("确认环境已变化，请重新准备".into()); }
         let paths: Vec<_> = artifacts.iter().map(|a| PathBuf::from(format!("/proc/self/fd/{}", staging.as_raw_fd())).join(&a.file_name)).collect();
         let inputs: Vec<_> = artifacts.iter().zip(&paths).map(|(a, path)| JarArtifact { path, file_name: &a.file_name }).collect();
         let results = validate_jar_batch(&inputs, ValidationEnvironment {
             mc_version: &ctx.mc_version, loader: ctx.loader, loader_version: ctx.loader_version.as_deref(), java_version: ctx.java_version.as_deref(),
+            language_versions: &runtime.versions,
+            language_providers_ambiguous: false,
         }, &records)?;
         for (artifact, result) in artifacts.iter().zip(&results) {
             // Even a malformed archive must not permit a changed staged payload to be confirmed.
@@ -238,7 +242,7 @@ pub async fn validate_staged<T: Send + 'static>(
                 return Err(format!("暂存文件哈希已变化: {}", artifact.file_name));
             }
         }
-        if environment_fingerprint(&instance)? != expected_environment { return Err("校验期间运行环境变化".into()); }
+        if environment_fingerprint(&instance, &root)? != expected_environment { return Err("校验期间运行环境变化".into()); }
         Ok(results)
     }).await.map_err(|e| e.to_string())?
 }
@@ -359,7 +363,7 @@ pub async fn run_community_prepare(
     target.size_bytes = artifacts[0].size_bytes;
     let mut warnings = resolved.warnings;
     warnings.push("准备阶段会下载全部必需依赖候选到私有暂存区（最多 32 项/512 MiB）；下载暂存不等于安装，只有确认时选中的批次会发布。可选依赖不下载。".into());
-    let environment_fingerprint = environment_fingerprint(&instance)?;
+    let environment_fingerprint = environment_fingerprint(&instance, pinned_root)?;
     let mut plan = InternalPlan {
         plan: Plan { plan_id: plan_id.clone(), confirmation_token: super::types::secure_random_token(), expires_at_ms: now_ms() + 600_000,
             include_dependencies: req.include_dependencies, target_mod: target, install_items: Vec::new(), dependencies: resolved.dependencies,
@@ -373,8 +377,8 @@ pub async fn run_community_prepare(
     let metadata = pinned_root.metadata().map_err(|e| e.to_string())?;
     plan.instance_dev = metadata.dev(); plan.instance_ino = metadata.ino();
     // Parse every candidate now; selected-batch resolution below must not inherit unselected providers.
-    validate_staged(staging.descriptor().map_err(|e| e.to_string())?, plan.artifacts.clone(), instance.clone(), records.clone(), plan.environment_fingerprint.clone(), ()).await?;
-    let results = validate_staged(staging.descriptor().map_err(|e| e.to_string())?, selected_artifacts(&plan), instance, records, plan.environment_fingerprint.clone(), ()).await?;
+    validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging.descriptor().map_err(|e| e.to_string())?, plan.artifacts.clone(), instance.clone(), records.clone(), plan.environment_fingerprint.clone(), ()).await?;
+    let results = validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging.descriptor().map_err(|e| e.to_string())?, selected_artifacts(&plan), instance, records, plan.environment_fingerprint.clone(), ()).await?;
     apply_validation(&mut plan, &results);
     if *cancel_rx.borrow() { return Err("操作已取消".into()); }
     let dir = storage::StorageDir::open_with_root(pinned_root, true).map_err(|e| e.to_string())?.ok_or("无法打开计划目录")?;
@@ -407,10 +411,10 @@ pub async fn run_community_install(
         || plan.instance_dev != identity.dev() || plan.instance_ino != identity.ino() || physical != plan.physical_hashes {
         return Err("实例身份或物理清单已变化，请重新准备".into());
     }
-    if environment_fingerprint(&instance)? != plan.environment_fingerprint { return Err("确认环境已变化，请重新准备".into()); }
+    if environment_fingerprint(&instance, pinned_root)? != plan.environment_fingerprint { return Err("确认环境已变化，请重新准备".into()); }
     let mut staging_dir = upload_staging.ok_or("准备期暂存租约已失效，请重新准备")?;
     let selected = selected_artifacts(&plan);
-    let results = validate_staged(staging_dir.descriptor().map_err(|e| e.to_string())?, selected.clone(), instance.clone(), records, plan.environment_fingerprint.clone(), ()).await?;
+    let results = validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging_dir.descriptor().map_err(|e| e.to_string())?, selected.clone(), instance.clone(), records, plan.environment_fingerprint.clone(), ()).await?;
     let mut rechecked = plan.clone();
     apply_validation(&mut rechecked, &results);
     let risk_map = |risks: &[RiskView]| -> std::collections::BTreeMap<String, String> { risks.iter().map(|r| (r.code.clone(), r.message.clone())).collect() };
@@ -454,7 +458,7 @@ pub async fn run_community_install(
     let expires_at_ms = plan.plan.expires_at_ms;
     let commit_result: Result<Vec<String>, (Vec<String>, String)> = app
         .mod_files_write(&instance_id, &pinned_root, move |stored| async move {
-            if environment_fingerprint(&stored).map_err(AppError::Invalid)? != expected_environment {
+            if environment_fingerprint(&stored, &root_for_commit).map_err(AppError::Invalid)? != expected_environment {
                 return Err(AppError::Conflict("运行环境在确认后变化，请重新准备".into()));
             }
             tokio::task::spawn_blocking(move || -> Result<Vec<String>, AppError> {

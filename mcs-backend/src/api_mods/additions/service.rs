@@ -709,7 +709,7 @@ impl Service {
         let (current, records, physical) = super::community::verified_snapshot(&app, instance_id, &root).await?;
         if physical != internal.physical_hashes { return Err("物理模组清单已变化，请重新准备".into()); }
         Self::check_plan_identity(&internal, instance_id, &current.metadata.created_at, &root)?;
-        if super::community::environment_fingerprint(&current)? != internal.environment_fingerprint {
+        if super::community::environment_fingerprint(&current, &root)? != internal.environment_fingerprint {
             return Err("运行环境已变化，请重新 prepare".into());
         }
         internal.plan.include_dependencies = include_dependencies;
@@ -728,7 +728,7 @@ impl Service {
             draining.push(validation_job.clone());
         }
         let descriptor = staging.descriptor().map_err(|e| e.to_string())?;
-        let results = super::community::validate_staged(descriptor, selected, current, records, internal.environment_fingerprint.clone(), (staging, drain)).await?;
+        let results = super::community::validate_staged(root.try_clone().map_err(|e| e.to_string())?, descriptor, selected, current, records, internal.environment_fingerprint.clone(), (staging, drain)).await?;
         if *validation_job.cancel_rx.borrow() { return Err("选项校验已取消".into()); }
         super::community::apply_validation(&mut internal, &results);
         internal.plan.confirmation_token = secure_random_token();
@@ -805,7 +805,7 @@ impl Service {
         let mut internal: super::types::InternalPlan = dir.read_json(&format!("plan-{}.json", req.plan_id), 512 * 1024)
             .map_err(|e| e.to_string())?.ok_or_else(|| "计划不存在或已过期".to_string())?;
         Self::check_plan_identity(&internal, instance_id, &instance.metadata.created_at, &root)?;
-        if super::community::environment_fingerprint(&instance)? != internal.environment_fingerprint {
+        if super::community::environment_fingerprint(&instance, &root)? != internal.environment_fingerprint {
             return Err("运行环境已变化，请重新 prepare".into());
         }
         if internal.plan.plan_id != req.plan_id { return Err("计划标识不匹配".into()); }
@@ -1030,17 +1030,18 @@ mod lifecycle_tests {
             sha1: Some(format!("{:x}", sha1::Sha1::digest(&bytes))), sha512: Some(format!("{:x}", sha2::Sha512::digest(&bytes))),
             is_dependency: false, relation: None, staged_path: Some(staging.file_path("capacity.jar")),
         };
-        let environment = environment_fingerprint(&instance).unwrap();
+        let root = app.pin_mod_write_instance("instance").await.unwrap();
+        let environment = environment_fingerprint(&instance, &root).unwrap();
         let capacity = validator_capacity();
         assert_eq!(capacity.available_permits(), 2);
         let occupied = capacity.clone().try_acquire_many_owned(2).unwrap();
         assert_eq!(validator_capacity().available_permits(), 0);
-        let rejected = validate_staged(staging.descriptor().unwrap(), vec![artifact.clone()], instance.clone(), vec![], environment.clone(), ()).await;
+        let rejected = validate_staged(root.try_clone().unwrap(), staging.descriptor().unwrap(), vec![artifact.clone()], instance.clone(), vec![], environment.clone(), ()).await;
         assert_eq!(rejected.unwrap_err(), "JAR 校验繁忙，请稍后重试");
         assert_eq!(capacity.available_permits(), 0, "rejection must not release another owner's permits");
         drop(occupied);
         assert_eq!(capacity.available_permits(), 2);
-        let accepted = validate_staged(staging.descriptor().unwrap(), vec![artifact], instance, vec![], environment, ()).await.unwrap();
+        let accepted = validate_staged(root.try_clone().unwrap(), staging.descriptor().unwrap(), vec![artifact], instance, vec![], environment, ()).await.unwrap();
         assert_eq!(accepted.len(), 1);
         assert!(accepted[0].blockers.is_empty(), "{:?}", accepted[0].blockers);
         assert_eq!(capacity.available_permits(), 2, "completed validation must return its permit");
@@ -1049,7 +1050,6 @@ mod lifecycle_tests {
     }
 
     async fn assert_real_publication_journal_failure(nth_write: usize, expected_changed: usize) {
-        use crate::application::{ApplicationStore, SqliteStore};
         use std::os::unix::fs::MetadataExt;
         use sha2::Digest;
         let _fixture = super::super::community::lock_validation_fixture().await;
@@ -1059,13 +1059,12 @@ mod lifecycle_tests {
         for provider in ["mods_modrinth_enabled", "mods_curseforge_enabled"] {
             app.config_store().set("fetcher", provider, crate::config::ConfigValue::Boolean(false)).await.unwrap();
         }
-        let mut instance = app.get("instance").await.unwrap();
+        let instance = app.get("instance").await.unwrap();
         let root = instance.metadata.instance_dir.clone();
         // Make path validation genuinely pass, so preflight must reach the
         // pending-publication gate, not fail on an unrelated missing entrypoint.
         std::fs::write(root.join("server.jar"), b"not executed in this test").unwrap();
-        instance.metadata.launch_spec.jvm_args = vec!["-jar".into(), "server.jar".into()];
-        SqliteStore::open(&app.config().database_path).await.unwrap().save_instance(instance).await.unwrap();
+        // The launch args were bound before preparation; changing them here must invalidate the token.
         let svc = app.mod_operations().additions.clone();
         let request = CommitRequest { plan_id:plan.plan_id, confirmation_token:plan.confirmation_token, acknowledge_risks:vec![] };
         let task = svc.commit_plan("instance",request,Some("owner".into())).await.unwrap();
@@ -1146,7 +1145,8 @@ mod lifecycle_tests {
         -> (Arc<Application>, tempfile::TempDir, Plan) {
         use sha2::Digest;
         use std::os::unix::fs::MetadataExt;
-        let (app, temp) = super::super::tests::application_fixture(loader).await;
+        let (app, temp) = super::super::tests::application_fixture_with_launch(loader,
+            vec!["-jar".into(), "server.jar".into()], None).await;
         let svc = app.mod_operations().additions.clone();
         svc.initialize(&app, "instance").await.unwrap();
         let instance = app.get("instance").await.unwrap();
@@ -1163,7 +1163,7 @@ mod lifecycle_tests {
                 relation: (index != 0).then(|| "required".into()), staged_path: Some(staging.file_path(name)),
             });
         }
-        let environment = super::super::community::environment_fingerprint(&instance).unwrap();
+        let environment = super::super::community::environment_fingerprint(&instance, &root).unwrap();
         let mut internal = super::super::types::InternalPlan {
             plan: Plan {
                 plan_id: "fixture-plan".into(), confirmation_token: secure_random_token(), expires_at_ms: now_ms() + 60_000,
@@ -1181,7 +1181,7 @@ mod lifecycle_tests {
             instance_created_at: instance.metadata.created_at.clone(), actor_sub: Some("owner".into()), preparation_blockers: vec![], preparation_risks: vec![],
             environment_fingerprint: environment.clone(), physical_hashes: HashMap::new(), created_at_ms: now_ms(), committed: false, execution_task_id: None,
         };
-        let results = super::super::community::validate_staged(staging.descriptor().unwrap(), super::super::community::selected_artifacts(&internal), instance.clone(), vec![], environment, ()).await.unwrap();
+        let results = super::super::community::validate_staged(root.try_clone().unwrap(), staging.descriptor().unwrap(), super::super::community::selected_artifacts(&internal), instance.clone(), vec![], environment, ()).await.unwrap();
         super::super::community::apply_validation(&mut internal, &results);
         storage::save_plan(&instance.metadata.instance_dir, &internal).unwrap();
         admission.job.update(|t| { t.status = TaskStatus::Succeeded; t.plan_id = Some(internal.plan.plan_id.clone()); t.plan = Some(internal.plan.clone()); });

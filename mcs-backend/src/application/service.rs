@@ -1269,9 +1269,16 @@ impl Application {
         kind: &str,
         message: impl Into<String>,
         log_id: Option<String>,
-        details: serde_json::Value,
+        mut details: serde_json::Value,
     ) -> Result<(), AppError> {
         self.store.get_instance(instance_id).await?;
+        // All logs written by these helpers live in .mcs/scan-logs, not runs.
+        // Persist the routing contract so new operation kinds need no UI guesses.
+        if log_id.as_deref().is_some_and(model::valid_scan_log_id) {
+            if let Some(fields) = details.as_object_mut() {
+                fields.entry("log_kind").or_insert_with(|| json!(model::log_kind::SCAN));
+            }
+        }
         let event = InstanceEvent {
             id: 0,
             instance_id: instance_id.to_owned(),

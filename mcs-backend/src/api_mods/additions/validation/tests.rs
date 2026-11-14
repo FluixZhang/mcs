@@ -16,7 +16,7 @@ fn upload_and_publisher_accept_the_same_safe_names_as_the_resolver() {
 }
 
 fn env() -> ValidationEnvironment<'static> {
-    ValidationEnvironment { mc_version: "1.20.1", loader: Some(ModLoaderType::Fabric), loader_version: Some("0.15.11"), java_version: Some("17.0.10") }
+    ValidationEnvironment { mc_version: "1.20.1", loader: Some(ModLoaderType::Fabric), loader_version: Some("0.15.11"), java_version: Some("17.0.10"), language_versions: &[], language_providers_ambiguous: false }
 }
 fn jar(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -266,7 +266,7 @@ fn forge_language_range_blocks_and_neoforge_language_version_is_not_guessed() {
     let text = b"modLoader=\"javafml\"\nloaderVersion=\"[99,)\"\n[[mods]]\nmodId=\"consumer\"\nversion=\"1\"\n".to_vec();
     let result = batch(&[("consumer.jar", jar(&[("META-INF/mods.toml", text.clone())]))],
         ValidationEnvironment { loader: Some(ModLoaderType::Forge), loader_version: Some("47.2.0"), ..env() }, &[]).remove(0);
-    assert!(result.blockers.iter().any(|b| b.contains("forge_language_javafml")));
+    assert!(result.blockers.iter().any(|b| b.contains("javafml") && b.contains("不兼容")));
     let result = batch(&[("consumer.jar", jar(&[("META-INF/neoforge.mods.toml", text)]))],
         ValidationEnvironment { loader: Some(ModLoaderType::NeoForge), loader_version: Some("20.1.10"), ..env() }, &[]).remove(0);
     assert!(has_risk(&result, "loader_language_version_unknown"));
@@ -294,4 +294,61 @@ fn symlink_input_is_rejected_without_following_it() {
         std::os::unix::fs::symlink(file.path(), &link).unwrap();
         assert!(validate_jar_batch(&[JarArtifact { path: &link, file_name: "link.jar" }], env(), &[]).is_err());
     }
+}
+
+#[test]
+fn hundreds_of_installed_language_requirements_are_grouped_once_and_task_serialization_is_bounded() {
+    let base = cached(fabric(json!({"id":"installed_base","version":"1"})), true);
+    let rows: Vec<_> = (0..600).map(|index| {
+        let mut row = base.clone();
+        row.file = format!("installed-{index:04}-{}.jar", "模组".repeat(60));
+        row.metadata.descriptor = Some("META-INF/neoforge.mods.toml".into());
+        row.metadata.server_language_requirements = Some(vec![if index < 200 { ("javafml".into(), "[2,)".into()) }
+            else if index < 400 { ("javafml".into(), "[99,)".into()) } else { (format!("custom_{index}"), "[1,)".into()) }]);
+        row
+    }).collect();
+    let candidates = || (0..32).map(|index| ArtifactValidation { file_name: format!("candidate-{index}.jar"), ..Default::default() }).collect::<Vec<_>>();
+    let environment = ValidationEnvironment { loader: Some(ModLoaderType::NeoForge), loader_version: Some("21.1.1"), ..env() };
+    let mut unknown = candidates();
+    resolution::resolve(&mut unknown, environment, &rows);
+    let risks: Vec<_> = unknown.iter().flat_map(|r| &r.risks).filter(|r| r.code == "loader_language_version_unknown").collect();
+    assert_eq!(risks.len(), 1, "installed constraints are not repeated for each candidate");
+    assert!(risks[0].message.contains("202 项不同约束") && risks[0].message.contains("600 个文件"), "{}", risks[0].message);
+    assert!(risks[0].message.contains("完整约束见详细分析记录"));
+    assert!(risks[0].message.len() < 8192);
+    let task: super::super::types::Task = serde_json::from_value(json!({
+        "id":"bounded", "instance_id":"instance", "kind":"upload_inspect", "status":"succeeded", "phase":"plan_ready",
+        "started_ms":1, "total":32, "completed":32, "cancel_requested":false, "log_id":"bounded",
+        "plan":{"plan_id":"bounded", "confirmation_token":"token", "expires_at_ms":2, "include_dependencies":true,
+            "target_mod":{"name":"candidate", "file_name":"candidate-0.jar", "size_bytes":1, "game_versions":[]},
+            "install_items":(0..32).map(|i| json!({"file_name":format!("candidate-{i}.jar"),"size_bytes":1,"is_dependency":i!=0})).collect::<Vec<_>>(),
+            "dependencies":[], "risks":risks.iter().map(|r| json!({"code":r.code,"message":r.message})).collect::<Vec<_>>(), "blockers":[], "warnings":[]}
+    })).unwrap();
+    assert!(serde_json::to_vec(&task).unwrap().len() < 16 * 1024, "far below the actual 128 KiB task limit");
+    assert!(unknown[0].ensure_publishable(&[]).is_err());
+    assert!(unknown[0].ensure_publishable(&["loader_language_version_unknown".into()]).is_ok());
+    let known = vec![("javafml".into(), "3.0.45".into())];
+    let mut mixed = candidates();
+    resolution::resolve(&mut mixed, ValidationEnvironment { language_versions: &known, ..environment }, &rows);
+    assert_eq!(mixed.iter().map(|r| r.blockers.len()).sum::<usize>(), 1);
+    assert!(mixed[0].blockers[0].contains("1 项不同约束，影响 200 个文件"));
+    assert_eq!(mixed.iter().flat_map(|r| &r.risks).filter(|r| r.code == "loader_language_version_unknown").count(), 1);
+    assert!(mixed[0].risks[0].message.contains("200 项不同约束，影响 200 个文件"));
+    assert!(mixed[0].ensure_publishable(&["loader_language_version_unknown".into()]).is_err(), "acknowledgement cannot bypass a real incompatibility");
+}
+
+#[test]
+fn installed_or_planned_custom_language_providers_do_not_inherit_the_builtin_version() {
+    let versions = vec![("javafml".into(), "3.0.45".into())];
+    let environment = ValidationEnvironment { loader: Some(ModLoaderType::NeoForge), loader_version: Some("20.6.144"), language_versions: &versions, ..env() };
+    let text = b"modLoader=\"javafml\"\nloaderVersion=\"[2,)\"\n[[mods]]\nmodId=\"consumer\"\nversion=\"1\"\n".to_vec();
+    let candidate = jar(&[("META-INF/neoforge.mods.toml", text)]);
+    let custom = jar(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\nFMLModType: LANGPROVIDER\n\n".to_vec())]);
+    let inspected = batch(&[("consumer.jar", candidate.clone()), ("custom.jar", custom)], environment, &[]);
+    assert!(inspected[1].metadata.server_has_language_providers);
+    assert!(has_risk(&inspected[0], "loader_language_version_unknown"));
+    let mut installed = cached(fabric(json!({"id":"custom","version":"1"})), true);
+    installed.metadata = inspected[1].metadata.clone();
+    let result = batch(&[("consumer.jar", candidate)], environment, &[installed]);
+    assert!(has_risk(&result[0], "loader_language_version_unknown"));
 }

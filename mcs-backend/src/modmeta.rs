@@ -93,6 +93,16 @@ pub struct ModMetadata {
     pub server_dependencies: Option<Vec<ModDependencyRef>>,
     #[serde(default)]
     pub server_provided: Option<Vec<ProvidedId>>,
+    /// Root language declarations; None is legacy/unreadable, Some([]) is known empty.
+    #[serde(default)]
+    pub language_requirements: Option<Vec<(String, String)>>,
+    /// Complete server-visible root and declared nested language requirements.
+    #[serde(default)]
+    pub server_language_requirements: Option<Vec<(String, String)>>,
+    /// A custom/duplicate language provider exists in this root or declared nested jars.
+    /// Its executable name()/version() contract is not inferred from the filename.
+    #[serde(default)]
+    pub server_has_language_providers: bool,
     #[serde(default)]
     pub server_facts_complete: bool,
     #[serde(default)]
@@ -113,6 +123,21 @@ mod library;
 /// Explicit loader-library metadata, not an inferred mod identity.
 pub fn is_declared_library(meta: &ModMetadata) -> bool {
     meta.descriptor.as_deref()==Some("META-INF/MANIFEST.MF") && meta.mod_id.is_none()
+}
+mod module_services;
+/// Inspect actual Module.provides declarations, not ordinary module/API references.
+/// Malformed or unsupported module descriptors remain conservatively unknown.
+pub(crate) fn module_declares_language_provider<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> bool {
+    let modules: Vec<_> = archive.file_names().filter(|name| *name == "module-info.class" || name.starts_with("META-INF/versions/") && name.ends_with("/module-info.class")).map(str::to_owned).collect();
+    if modules.len() > 16 { return true; }
+    for name in modules {
+        let Ok(file) = archive.by_name(&name) else { return true };
+        if file.size() > 64 * 1024 { return true; }
+        let mut bytes = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 { return true; }
+        if module_services::language_provider(&bytes).unwrap_or(true) { return true; }
+    }
+    false
 }
 mod server_facts;
 /// Read metadata from a jar on disk. Never panics and never returns an error:
@@ -146,6 +171,8 @@ pub fn read_mod_metadata_for_loader(jar_path: &Path, loader: Option<crate::modpa
                 let facts = server_facts::collect(&mut archive, &metadata, loader);
                 metadata.server_dependencies = Some(facts.dependencies);
                 metadata.server_provided = Some(facts.provided);
+                metadata.server_language_requirements = Some(facts.languages);
+                metadata.server_has_language_providers = facts.has_language_providers;
                 metadata.server_facts_complete = facts.complete;
                 metadata.server_fact_issues = facts.issues;
             }
@@ -297,6 +324,8 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
         description,
         environment,
         server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
+        language_requirements: Some(Vec::new()), server_language_requirements: None,
+        server_has_language_providers: false,
         depends,
         recommends,
         breaks,
@@ -400,6 +429,19 @@ fn non_empty(text: &str) -> Option<String> {
 // Forge / NeoForge
 // ---------------------------------------------------------------------------
 
+fn forge_language_requirements(value: &toml::Value) -> Result<Vec<(String, String)>, String> {
+    match (value.get("modLoader"), value.get("loaderVersion")) {
+        (None, None) => Ok(Vec::new()),
+        (Some(language), Some(range)) => {
+            let language = language.as_str().filter(|s| !s.trim().is_empty()).ok_or("modLoader 格式无效")?;
+            if language.len() > 128 { return Err("modLoader 声明超过长度预算".into()); }
+            let range = range.as_str().filter(|s| !s.trim().is_empty()).ok_or("loaderVersion 格式无效")?;
+            if range.len() > 1024 { return Err("loaderVersion 声明超过长度预算".into()); }
+            Ok(vec![(language.to_owned(), range.to_owned())])
+        }
+        _ => Err("modLoader/loaderVersion 声明不完整".into()),
+    }
+}
 fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchive<R>) -> ModMetadata {
     let mods = value
         .get("mods")
@@ -466,6 +508,8 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
         description,
         environment: Some(environment),
         server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
+        language_requirements: forge_language_requirements(value).ok(), server_language_requirements: None,
+        server_has_language_providers: false,
         depends,
         recommends,
         breaks,
@@ -473,7 +517,7 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
         nested_jars,
         mc_range,
         loader_range,
-        parse_error: None,
+        parse_error: forge_language_requirements(value).err(),
     }
 }
 
@@ -660,6 +704,8 @@ fn parse_mcmod_info(value: &serde_json::Value) -> ModMetadata {
         description,
         environment: None,
         server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
+        language_requirements: Some(Vec::new()), server_language_requirements: None,
+        server_has_language_providers: false,
         depends,
         recommends: Vec::new(),
         breaks: Vec::new(),

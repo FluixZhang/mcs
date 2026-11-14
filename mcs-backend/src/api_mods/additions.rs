@@ -6,6 +6,7 @@
 
 pub mod community;
 mod inventory;
+mod language_runtime;
 pub mod resolver;
 pub mod service;
 pub mod staging;

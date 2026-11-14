@@ -73,6 +73,9 @@ fn rejects_stale_missing_malformed_or_differently_bound_facts() {
         Box::new(|r| r["local_facts"][0]["file"] = json!("other.jar")),
         Box::new(|r| r["local_facts"][0].as_object_mut().unwrap().remove("metadata").map(|_| ()).unwrap()),
         Box::new(|r| r["local_facts"][0]["metadata"].as_object_mut().unwrap().remove("server_provided").map(|_| ()).unwrap()),
+        Box::new(|r| r["local_facts"][0]["metadata"].as_object_mut().unwrap().remove("language_requirements").map(|_| ()).unwrap()),
+        Box::new(|r| r["local_facts"][0]["metadata"].as_object_mut().unwrap().remove("server_language_requirements").map(|_| ()).unwrap()),
+        Box::new(|r| r["local_facts"][0]["metadata"]["server_language_requirements"] = Value::Null),
         Box::new(|r| r["local_facts"][0]["dependencies"] = json!([])),
         Box::new(|r| { r["local_facts"][0]["complete"] = json!(false); r["local_facts"][0]["metadata"]["server_facts_complete"] = json!(false); }),
     ];

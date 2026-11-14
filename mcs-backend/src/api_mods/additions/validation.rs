@@ -48,6 +48,9 @@ pub struct ValidationEnvironment<'a> {
     pub loader_version: Option<&'a str>,
     /// Actual selected runtime version, not an MC-version-derived guess.
     pub java_version: Option<&'a str>,
+    /// Independently established language runtime versions, never NeoForge's release version.
+    pub language_versions: &'a [(String, String)],
+    pub language_providers_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +160,7 @@ pub fn validate_jar_file(
     installed_inventory: &[InstalledModRecord],
     _plan_artifacts_mod_ids: &[String],
 ) -> Result<ValidatedJar, String> {
-    let environment = ValidationEnvironment { mc_version, loader, loader_version, java_version: None };
+    let environment = ValidationEnvironment { mc_version, loader, loader_version, java_version: None, language_versions: &[], language_providers_ambiguous: false };
     let mut result = validate_jar_batch(&[JarArtifact { path: jar_path, file_name }], environment, &[])?
         .pop().ok_or("缺少校验结果")?;
     for installed in installed_inventory {

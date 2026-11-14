@@ -78,7 +78,7 @@ fn restore(ctx: &ModsContext, generation: &Value, owner: &Value, revision: &Valu
             || fact["issues"] != json!(metadata.server_fact_issues)
             || fact["parse_error"] != json!(metadata.parse_error) { return Err(bad()); }
         if row.enabled && (!metadata.server_facts_complete || metadata.server_dependencies.is_none()
-            || metadata.server_provided.is_none() || metadata.parse_error.is_some() || !metadata.server_fact_issues.is_empty()) {
+            || metadata.server_provided.is_none() || metadata.server_language_requirements.is_none() || metadata.parse_error.is_some() || !metadata.server_fact_issues.is_empty()) {
             return Err(format!("{} 的完整已安装事实不可用，请重新分析并处理解析问题", row.file));
         }
         row.provided = metadata.server_provided.clone().unwrap_or_default();

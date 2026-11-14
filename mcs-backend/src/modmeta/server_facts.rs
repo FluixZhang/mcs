@@ -6,6 +6,8 @@ use std::collections::{HashSet, VecDeque};
 pub(super) struct Facts {
     pub dependencies: Vec<ModDependencyRef>,
     pub provided: Vec<ProvidedId>,
+    pub languages: Vec<(String, String)>,
+    pub has_language_providers: bool,
     pub complete: bool,
     pub issues: Vec<String>,
 }
@@ -16,7 +18,7 @@ struct Budget { unique_bytes: u64, read_bytes: u64, jars: usize, members: usize 
 struct Pending { bytes: Vec<u8>, depth: usize, scope: String }
 
 pub(super) fn collect<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>) -> Facts {
-    let mut out = Facts { dependencies: Vec::new(), provided: Vec::new(), complete: true, issues: Vec::new() };
+    let mut out = Facts { dependencies: Vec::new(), provided: Vec::new(), languages: Vec::new(), has_language_providers: false, complete: true, issues: Vec::new() };
     let mut budget = Budget { unique_bytes: 64 * 1024 * 1024, read_bytes: 128 * 1024 * 1024, jars: 256, members: 512 };
     let mut seen = HashSet::new(); let mut queue = VecDeque::new();
     if declarations(archive, metadata, loader, 0, "root", &mut out) {
@@ -31,6 +33,7 @@ pub(super) fn collect<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata
             enqueue(&mut nested, &child, node.depth, &node.scope, &mut budget, &mut seen, &mut queue, &mut out);
         }
     }
+    out.languages.sort(); out.languages.dedup();
     out.dependencies.sort_by(|a, b| (&a.mod_id, &a.version_range).cmp(&(&b.mod_id, &b.version_range)));
     out.dependencies.dedup(); dedup_provided(&mut out.provided);
     out
@@ -40,6 +43,16 @@ fn issue(out: &mut Facts, scope: &str, message: impl AsRef<str>) {
     if out.issues.len() < 8 { out.issues.push(format!("{scope}: {}", message.as_ref()).chars().take(768).collect()); }
 }
 fn declarations<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>, depth: usize, scope: &str, out: &mut Facts) -> bool {
+    out.has_language_providers |= module_declares_language_provider(archive);
+    out.has_language_providers |= ["META-INF/services/net.neoforged.neoforgespi.language.IModLanguageLoader", "META-INF/services/net.minecraftforge.forgespi.language.IModLanguageProvider"]
+        .iter().any(|name| archive.by_name(name).is_ok());
+    if let Some(bytes) = read_bounded_entry(archive, "META-INF/MANIFEST.MF") {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let main = text.split("\n\n").next().unwrap_or(text).replace("\r", "").replace("\n ", "");
+            out.has_language_providers |= main.lines().take_while(|line| !line.is_empty()).filter_map(|line| line.split_once(':'))
+                .any(|(key, value)| key.eq_ignore_ascii_case("FMLModType") && value.trim() == "LANGPROVIDER");
+        }
+    }
     if is_declared_library(metadata) {
         if let Some(error)=&metadata.parse_error { issue(out,scope,error); return false; }
         // Libraries may contain declared language/mod providers. Traverse them
@@ -53,6 +66,9 @@ fn declarations<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &Mod
         return false;
     }
     if metadata.environment == Some(ModEnvironment::Client) { return false }
+    if let Some(languages) = &metadata.language_requirements {
+        out.languages.extend(languages.iter().cloned());
+    } else { issue(out, scope, "语言 Loader 声明不可用"); }
     if out.dependencies.len() + metadata.depends.len() > 2048 { issue(out, scope, "依赖条目超过2048"); return false }
     out.dependencies.extend(metadata.depends.iter().cloned());
     let descriptor = metadata.descriptor.as_deref().unwrap_or_default();
@@ -288,5 +304,30 @@ side="BOTH"
         std::fs::write(&path, jar(&[("fabric.mod.json", br#"{"id":"root","environment":"both"}"#.to_vec())])).unwrap();
         let metadata = read_mod_metadata_for_loader(&path, Some(crate::modpack::ModLoaderType::Fabric));
         assert!(metadata.parse_error.is_some()); assert!(!metadata.server_facts_complete);
+    }
+    #[test]
+    fn language_declarations_survive_info_full_nested_and_serde_without_turning_legacy_unknown_into_empty() {
+        let language = |id: &str, range: &str| format!("modLoader=\"javafml\"\nloaderVersion=\"{range}\"\n[[mods]]\nmodId=\"{id}\"\nversion=\"1\"\n").into_bytes();
+        let child = jar(&[("META-INF/neoforge.mods.toml", language("child", "[3,)"))]);
+        let root = jar(&[("META-INF/neoforge.mods.toml", language("root", "[2,)")),
+            ("META-INF/jarjar/metadata.json", br#"{"jars":[{"path":"child.jar"}]}"#.to_vec()), ("child.jar", child)]);
+        let temp = tempfile::tempdir().unwrap(); let path = temp.path().join("root.jar");
+        std::fs::write(&path, root).unwrap();
+        let loader = Some(crate::modpack::ModLoaderType::NeoForge);
+        let info = read_mod_info_for_loader(&path, loader);
+        assert_eq!(info.language_requirements, Some(vec![("javafml".into(), "[2,)".into())]));
+        assert!(info.server_language_requirements.is_none());
+        let full = read_mod_metadata_for_loader(&path, loader);
+        assert!(full.server_facts_complete);
+        assert_eq!(full.server_language_requirements, Some(vec![("javafml".into(), "[2,)".into()), ("javafml".into(), "[3,)".into())]));
+        let mut json = serde_json::to_value(&full).unwrap();
+        assert_eq!(serde_json::from_value::<ModMetadata>(json.clone()).unwrap(), full);
+        json.as_object_mut().unwrap().remove("language_requirements");
+        json.as_object_mut().unwrap().remove("server_language_requirements");
+        let legacy: ModMetadata = serde_json::from_value(json).unwrap();
+        assert!(legacy.language_requirements.is_none() && legacy.server_language_requirements.is_none());
+        std::fs::write(&path, jar(&[("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\"\n[[mods]]\nmodId=\"broken\"\n".to_vec())])).unwrap();
+        let malformed = read_mod_metadata_for_loader(&path, loader);
+        assert!(malformed.parse_error.is_some() && !malformed.server_facts_complete);
     }
 }
