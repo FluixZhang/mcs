@@ -179,6 +179,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [log, setLog] = useState<string | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const epoch = useRef(0);
   const loadSequence = useRef(0);
@@ -228,7 +229,6 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   }, [allTasks]);
 
   const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
-  const planReadyTasks = useMemo(() => allTasks.filter(t => isTaskPlanReady(t, nowMs)), [allTasks, nowMs]);
   const busy = activeTasks.length > 0;
   // Load the full inventory & diagnosis report on demand
   const loadInformation = useCallback(async (signal?: AbortSignal) => {
@@ -343,6 +343,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined);
     previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false); setPreviewError(''); batchSubmitting.current = false;
     setReadError(''); autoLog.current = true; autoLogTarget.current = null; setData(null); setTasks({}); setAdditionsTasks([]); setError(''); setSelected(null); setLog(null); setQuery(''); setFilter('all'); setPage(0); setWorking(false);
+    setShowHistory(false);
 
     // Initial full inventory load
     void loadInformation(controller.signal);
@@ -508,6 +509,17 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const hasDiagnostic = !!data?.diagnostic?.operation_id;
   const disableClientsReason = !hasDiagnostic ? '请先完成依赖分析，再预览停用清单' : working || busy ? '请等待当前任务完成' : !writable ? recoveryNeeded ? '请先解决实例恢复状态' : '请先停止实例' : !candidates.length ? '依赖分析未发现可停用的客户端模组' : '';
   const selectedTask = allTasks.find(task => task.id === log || task.log_id === log);
+  // Historical checks may be tucked away; unresolved publication/recovery must not be.
+  const needsAttention = (task: typeof allTasks[number]) =>
+    ['queued', 'running', 'interrupted'].includes(task.status)
+    || isTaskPlanReady(task, nowMs)
+    || task.phase === 'finalizing'
+    || Boolean(task.refresh_error)
+    || (task.status !== 'succeeded' && Boolean(task.changed_files?.length))
+    || (task.status !== 'succeeded' && task.status !== 'cancelled' && ['install', 'recovery_accept'].includes(task.kind));
+  const historyTasks = allTasks.filter(task => !needsAttention(task));
+  const historyFailures = historyTasks.filter(task => task.status === 'failed').length;
+  const visibleTasks = allTasks.filter(task => showHistory || needsAttention(task) || Boolean(log && (task.id === log || task.log_id === log)));
 
   const mcVersion = data?.mc_version || '';
   const loader = data?.loader || '';
@@ -531,59 +543,19 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       <div>
         <h2 className="flex items-center gap-2 font-pixel text-sm text-[#e5c158]"><Package size={19} />模组管理</h2>
         <div className="mt-1 text-xs text-[#8e9988]">
-          已同步 {data?.counts.synced ?? '—'} / {data?.counts.total ?? '—'}
-          {(data?.counts.pending || 0) > 0 && <span className="ml-3 text-[#c3ba84]">等待同步 {data!.counts.pending}</span>}
+          模组文件 {data?.counts.total ?? '—'}
+          {(data?.counts.pending || 0) > 0 && <span className="ml-3 text-[#c3ba84]">信息待完善 {data!.counts.pending}</span>}
           {mcVersion && <span className="ml-3 font-mono-code text-[#96a58c]">MC {mcVersion} · {loader}</span>}
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {/* Compact task status chip (only rendered when tasks or logs exist) */}
-        {(activeTasks.length > 0 || planReadyTasks.length > 0 || allTasks.length > 0 || Boolean(log)) && (
-          <button
-            type="button"
-            onClick={() => {
-              if (activeTasks.length === 0 && planReadyTasks.length > 0) {
-                openAdditionsWithTask(planReadyTasks[0].id);
-                return;
-              }
-              if (log) {
-                setLog(null);
-                autoLog.current = false;
-              } else {
-                const target = activeTasks[0]?.log_id || activeTasks[0]?.id || planReadyTasks[0]?.log_id || planReadyTasks[0]?.id || allTasks[0]?.log_id || allTasks[0]?.id;
-                if (target) {
-                  autoLog.current = true;
-                  autoLogTarget.current = target;
-                  setLog(target);
-                }
-              }
-            }}
-            className="mc-btn mc-btn-gray !px-2.5 !py-2 !text-[10px] flex items-center gap-1.5"
-            title={activeTasks.length === 0 && planReadyTasks.length > 0 ? '点击打开并确认安装计划' : '点击查看/收起任务进度与实时日志'}
-          >
-            {activeTasks.length > 0 ? (
-              <>
-                <Loader2 size={13} className="animate-spin text-[#87cf69]" />
-                <span className="text-[#c8edb6] font-medium">
-                  {activeTasks.length} 任务进行中 · {taskKindLabel(activeTasks[0].kind)}
-                </span>
-              </>
-            ) : planReadyTasks.length > 0 ? (
-              <>
-                <AlertCircle size={13} className="text-[#e5c158]" />
-                <span className="text-[#e5c158] font-medium">
-                  {planReadyTasks.length} 项安装计划待确认
-                </span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 size={13} className="text-[#8e9988]" />
-                <span className="text-[#8e9988]">{log ? '收起任务日志' : '查看任务日志'}</span>
-              </>
-            )}
+        {(historyTasks.length > 0 || showHistory) && (
+          <button type="button" className={button} aria-expanded={showHistory}
+            onClick={() => setShowHistory(value => !value)}>
+            {showHistory ? '收起近期记录' : `近期记录（${historyTasks.length}）`}
+            {historyFailures > 0 && <span className="ml-1 text-[#e5aa95]">含 {historyFailures} 条失败</span>}
           </button>
         )}
-
         {/* Single "新增模组" button */}
         <button
           type="button"
@@ -597,24 +569,33 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           }}
         >
           <Plus size={14} />
-          新增模组
+          添加模组
         </button>
 
-        <button type="button" className="mc-btn mc-btn-green gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => void act('/sync')}><RefreshCw size={14} />同步信息</button>
-        <button type="button" className={button} disabled={working || active(tasks.diagnosis)} onClick={() => void act('/diagnostics')}><FileSearch size={14} />分析模组依赖</button>
-        <button type="button" className={button} disabled={!!disableClientsReason} title={disableClientsReason || undefined} onClick={() => void fetchPreview()}><Power size={14} />停用客户端模组（{candidates.length}）</button>
-        <button type="button" className="mc-btn mc-btn-red gap-2 !px-3 !py-2 !text-[10px]" disabled={working || busy} onClick={() => { setMetadataError(''); setMetadataOpen(true); }}><Trash2 size={14} />清理同步信息</button>
+        <button type="button" className={button} disabled={working || busy} title="自动补齐必要信息并检查依赖，不改动模组文件" onClick={() => void act('/diagnostics')}><FileSearch size={14} />检查模组</button>
+        <details key={instanceId} className="relative">
+          <summary className={`${button} cursor-pointer`}>更多</summary>
+          <div className="mt-2 flex flex-col gap-2 border-2 border-black bg-[#1a2017] p-3 text-xs">
+            <button type="button" className={button} disabled={working || busy} onClick={() => void act('/sync')}><RefreshCw size={14} />仅更新模组信息</button>
+            <button type="button" className={button} disabled={working || busy} onClick={() => { setMetadataError(''); setMetadataOpen(true); }}><Trash2 size={14} />清除识别缓存…</button>
+            <span className="max-w-56 text-[11px] text-[#8e9988]">通常无需手动维护缓存。清除缓存不会删除模组文件。</span>
+          </div>
+        </details>
       </div>
     </header>
 
-    {!hasDiagnostic && <p className="text-xs text-[#8e9988]">依赖分析完成后，可预览并确认停用客户端模组。</p>}
+    {!hasDiagnostic && <p className="text-xs text-[#8e9988]">尚无依赖检查结果。点击“检查模组”即可自动完成必要检查。</p>}
+    {candidates.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 border border-[#46543b] bg-[#1a2017] p-3 text-xs">
+      <span className="text-[#bdc7b7]">发现 {candidates.length} 个建议停用的客户端模组，操作前会核对受影响的依赖。</span>
+      <button type="button" className={button} disabled={!!disableClientsReason} title={disableClientsReason || undefined} onClick={() => void fetchPreview()}>查看建议</button>
+    </div>}
     {!writable && <div className="text-xs text-[#86947d]">{recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}</div>}
     {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
 
     {/* All merged active / recent tasks */}
-    {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || isTaskPlanReady(t, nowMs) || (log && (t.id === log || t.log_id === log))).length > 0 && (
+    {visibleTasks.length > 0 && (
       <div className="flex flex-wrap gap-3">
-        {allTasks.filter(t => ['queued', 'running', 'failed'].includes(t.status) || isTaskPlanReady(t, nowMs) || (log && (t.id === log || t.log_id === log))).map(task => {
+        {visibleTasks.map(task => {
           const isActiveTask = ['queued', 'running'].includes(task.status);
           const isPlanReady = isTaskPlanReady(task, nowMs);
           const isStalePlan = task.status === 'succeeded' && (task.phase === 'plan_expired' || task.phase === 'plan_unavailable' || task.phase === 'plan_cancelled' || (task.phase === 'plan_ready' && !isPlanReady));
@@ -653,9 +634,6 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 <span className="truncate font-medium">
                   {taskKindLabel(task.kind)} · {taskPhaseSummary(task, nowMs)}
                 </span>
-                <span className="font-mono-code text-[10px] text-[#718465] shrink-0">
-                  #{task.id.slice(0, 8)}
-                </span>
               </button>
               <div className="flex items-center gap-2 shrink-0">
                 {isPlanReady && (
@@ -664,7 +642,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                     className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
                     onClick={() => openAdditionsWithTask(task.id)}
                   >
-                    继续确认计划
+                    查看并确认
                   </button>
                 )}
                 {isActiveTask && (
@@ -711,7 +689,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
             )}
             {task.refresh_error && (
               <div className="mt-2 text-xs text-[#e5c158]">
-                ⚠️ 模组变动已写入，但后续依赖分析异常：{task.refresh_error}（可稍后手动点击同步或分析）
+                ⚠️ 模组变动已写入，但后续依赖分析异常：{task.refresh_error}（可稍后点击“检查模组”，不要重复安装）
               </div>
             )}
           </div>
@@ -857,7 +835,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
 
     {metadataOpen && (
       <WorkspaceDialog
-        title="清理同步信息"
+        title="清除识别缓存"
         compact
         danger
         onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}
@@ -876,7 +854,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           </div>
         }
       >
-        <p className="text-sm leading-7 text-[#bdc7b7]">确认清理模组同步信息与依赖分析结果？清理后需要重新同步和依赖分析。</p>
+        <p className="text-sm leading-7 text-[#bdc7b7]">这会清除已识别的模组信息与依赖检查结果，通常只用于排查异常。清除后可点击“检查模组”重新生成。</p>
         <p className="mt-3 border-2 border-[#46543b] bg-[#12170f] p-3 text-xs leading-6 text-[#a8bd99]">不会删除 JAR 文件，也不会删除历史事件日志。</p>
         {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
       </WorkspaceDialog>

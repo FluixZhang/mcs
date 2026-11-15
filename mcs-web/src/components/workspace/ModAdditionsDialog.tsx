@@ -865,6 +865,14 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   if (view === 'plan') {
     const hasBlockers = plan ? plan.blockers.length > 0 : false;
     const allRisksChecked = plan ? plan.risks.every(r => acknowledgedRisks.has(r.code)) : false;
+    // The API acknowledges by code. Render one checkbox for that same scope,
+    // while keeping every distinct message visible rather than hiding details.
+    const riskGroups = new Map<string, string[]>();
+    for (const risk of plan?.risks ?? []) {
+      const messages = riskGroups.get(risk.code) ?? [];
+      if (!messages.includes(risk.message)) messages.push(risk.message);
+      riskGroups.set(risk.code, messages);
+    }
     const isRequiredDep = (d: PlanDependency) => d.required ?? (d.relation === 'required');
     const isMissingDep = (d: PlanDependency) => {
       const s = d.state || d.status;
@@ -914,7 +922,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
     return (
       <WorkspaceDialog
-        title={isPlanSubmitted ? '安装计划已提交' : '确认安装模组计划'}
+        title={isPlanSubmitted ? '安装计划已提交' : '确认安装'}
         wide
         onClose={onClose}
         footer={
@@ -1261,23 +1269,25 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 <div className="border border-[#7a4833] bg-[#291b16] p-4 text-xs space-y-3">
                   <div className="flex items-center gap-2 font-bold text-[#e5aa95]">
                     <AlertCircle size={16} className="shrink-0" />
-                    <span>风险事项确认（请逐一核对并勾选）：</span>
+                    <span>需要你确认的事项（同类合并展示，请核对每组全部说明）：</span>
                   </div>
                   <div className="space-y-2">
-                    {plan.risks.map(risk => (
-                      <label key={risk.code} className="flex items-start gap-2.5 cursor-pointer text-[#e8c3b5]">
+                    {Array.from(riskGroups, ([code, messages]) => (
+                      <label key={code} className="flex items-start gap-2.5 cursor-pointer text-[#e8c3b5]">
                         <input
                           type="checkbox"
-                          checked={acknowledgedRisks.has(risk.code)}
+                          checked={acknowledgedRisks.has(code)}
                           onChange={e => {
                             const next = new Set(acknowledgedRisks);
-                            if (e.target.checked) next.add(risk.code);
-                            else next.delete(risk.code);
+                            if (e.target.checked) next.add(code);
+                            else next.delete(code);
                             setAcknowledgedRisks(next);
                           }}
                           className="mt-0.5 accent-[#e5aa95]"
                         />
-                        <span className="leading-5">{risk.message}</span>
+                        <span className="space-y-1 leading-5">
+                          {messages.map(message => <span key={message} className="block">{message}</span>)}
+                        </span>
                       </label>
                     ))}
                   </div>
