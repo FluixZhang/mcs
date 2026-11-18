@@ -61,11 +61,15 @@ impl Catalog {
     /// Cache-only fixtures: every cache miss is rejected by cooldown before HTTP.
     #[cfg(test)]
     pub(crate) fn acquisition_fixture(rows: &[(&str, Value)]) -> Self {
-        let catalog = Self::new(Arc::new(crate::config::InMemoryConfigStore::new()));
+        Self::acquisition_fixture_for(Provider::Mr, rows)
+    }
+    #[cfg(test)]
+    pub(crate) fn acquisition_fixture_for(provider: Provider, rows: &[(&str, Value)]) -> Self {
+        let catalog = Self::with_secret_store(Arc::new(crate::config::InMemoryConfigStore::new()), Arc::new(TestSecrets(Some("isolated-fixture-not-a-real-key"))));
         {
             let mut memory = catalog.memory.lock().unwrap();
             for (path, value) in rows {
-                let mut url = reqwest::Url::parse(&format!("{}{path}", Provider::Mr.origin())).unwrap();
+                let mut url = reqwest::Url::parse(&format!("{}{path}", provider.origin())).unwrap();
                 url.query_pairs_mut().extend_pairs(std::iter::empty::<(&str, &str)>());
                 memory.cache.insert(url.to_string(), CacheEntry {
                     expires: Instant::now() + Duration::from_secs(3600),
@@ -76,6 +80,13 @@ impl Catalog {
                 memory.cooldown.insert(provider, Instant::now() + Duration::from_secs(3600));
             }
         }
+        catalog
+    }
+    #[cfg(test)]
+    pub(crate) fn acquisition_http_fixture(address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        let mut catalog = Self::with_secret_store(Arc::new(crate::config::InMemoryConfigStore::new()), Arc::new(TestSecrets(Some("isolated-fixture-not-a-real-key"))));
+        catalog.test_origin = Some(format!("http://{address}"));
         catalog
     }
     pub(crate) fn install_version_compatible(

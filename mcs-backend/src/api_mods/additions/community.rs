@@ -315,7 +315,15 @@ pub async fn run_community_prepare(
     let installed = resolver_records(&records);
     task_updater(Box::new(|t| { t.status = TaskStatus::Running; t.phase = "resolving_dependencies".into(); }));
     let resolver = Resolver::new(app.config_store(), &installed, &instance.metadata.mc_version, instance.metadata.loader, cancel_rx.clone());
-    let resolved = resolver.resolve(&req.provider, &req.project_id, &req.version_id, true).await?;
+    let resolved = match resolver.resolve_with_failure(&req.provider, &req.project_id, &req.version_id, true).await {
+        Ok(resolved) => resolved,
+        Err(failure) => {
+            if let Some(details) = failure.community_failure {
+                task_updater(Box::new(move |task| { task.community_failure = Some(details); }));
+            }
+            return Err(failure.message);
+        }
+    };
     let mut artifacts = vec![resolved.target_artifact];
     artifacts.extend(resolved.dependency_artifacts);
     let total = artifacts.iter().try_fold(0u64, |sum, a| sum.checked_add(a.size_bytes)).ok_or("计划大小溢出")?;

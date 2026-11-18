@@ -50,6 +50,7 @@ fn test_public_plan_never_exposes_download_url() {
 #[test]
 fn test_task_summary_strips_plan() {
     let task = Task {
+        community_failure: None,
         id: "modadd-123".into(),
         instance_id: "inst-1".into(),
         kind: TaskKind::CommunityPrepare,

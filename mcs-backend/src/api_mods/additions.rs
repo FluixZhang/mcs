@@ -19,6 +19,8 @@ pub mod validation;
 mod tests;
 #[cfg(test)]
 mod cache_consistency_tests;
+#[cfg(test)]
+mod community_download_tests;
 
 pub use service::Service;
 pub use types::*;

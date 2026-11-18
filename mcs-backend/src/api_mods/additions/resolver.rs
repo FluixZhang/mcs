@@ -31,6 +31,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+mod failure;
+use failure::ResolutionFailure;
+use super::types::CommunityFailureCode;
+// Per-task offline fixture: no global endpoint/credential override and no release hook.
+#[cfg(test)]
+tokio::task_local! { pub(super) static PREPARE_CATALOG_FIXTURE: Catalog; }
 pub const MAX_RECURSION_DEPTH: usize = 8;
 pub const MAX_DEPENDENCY_NODES: usize = 32;
 pub const TOTAL_DEADLINE_SECS: u64 = 30;
@@ -401,6 +407,10 @@ impl<'a> Resolver<'a> {
         loader: Option<ModLoaderType>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Self {
+        #[cfg(test)]
+        if let Ok(catalog) = PREPARE_CATALOG_FIXTURE.try_with(Clone::clone) {
+            return Self::with_catalog(catalog, installed, mc_version, loader, cancel_rx);
+        }
         Self {
             catalog: Catalog::new(config_store),
             installed,
@@ -461,10 +471,15 @@ impl<'a> Resolver<'a> {
         version_id: &str,
         include_dependencies: bool,
     ) -> Result<ResolvedCommunityPlan, String> {
+        self.resolve_with_failure(provider_name, project_id, version_id, include_dependencies).await.map_err(|failure| failure.message)
+    }
+    pub async fn resolve_with_failure(
+        &self, provider_name: &str, project_id: &str, version_id: &str, include_dependencies: bool,
+    ) -> Result<ResolvedCommunityPlan, ResolutionFailure> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(TOTAL_DEADLINE_SECS);
-        bounded_resolution(self.cancel_rx.clone(), deadline, self.resolve_inner(
-            provider_name, project_id, version_id, include_dependencies, deadline,
-        )).await
+        bounded_resolution(self.cancel_rx.clone(), deadline, async {
+            Ok(self.resolve_inner(provider_name, project_id, version_id, include_dependencies, deadline).await)
+        }).await.map_err(ResolutionFailure::from)?
     }
     async fn resolve_inner(
         &self,
@@ -473,7 +488,7 @@ impl<'a> Resolver<'a> {
         version_id: &str,
         include_dependencies: bool,
         deadline: tokio::time::Instant,
-    ) -> Result<ResolvedCommunityPlan, String> {
+    ) -> Result<ResolvedCommunityPlan, ResolutionFailure> {
         if self.is_cancelled() {
             return Err("解析已取消".into());
         }
@@ -487,19 +502,22 @@ impl<'a> Resolver<'a> {
             .catalog
             .raw_project(provider, project_id)
             .await
-            .map_err(|e| format!("获取规范项目 {} 失败 ({}): 请确认项目标识为供方规范ID而非Slug", project_id, e.message))?;
+            .map_err(|e| ResolutionFailure::metadata(provider, project_id, version_id,
+                format!("获取官方项目 {} 元数据失败 ({})，无法确认本次自动安装；请稍后重试或检查平台设置。", project_id, e.message)))?;
 
         let version_val = self
             .catalog
             .raw_install_version(provider, project_id, version_id)
             .await
-            .map_err(|e| format!("获取项目 {} 版本 {} 失败 ({}): 供方版本归属未通过校验", project_id, version_id, e.message))?;
+            .map_err(|e| ResolutionFailure::metadata(provider, project_id, version_id,
+                format!("获取项目 {} 版本 {} 失败 ({}): 供方版本归属未通过校验", project_id, version_id, e.message)))?;
 
         if self.is_cancelled() {
             return Err("解析已取消".into());
         }
 
         let mut blockers = Vec::new();
+        let mut root_failure_code = CommunityFailureCode::CandidateRejected;
         let mut warnings = Vec::new();
         let mut risks = Vec::new();
 
@@ -520,13 +538,14 @@ impl<'a> Resolver<'a> {
                 let raw_filename = primary.get("filename").and_then(Value::as_str).unwrap_or("");
                 validate_safe_mod_filename(raw_filename).map_err(|e| format!("主文件名称非法: {e}"))?;
 
-                let dl_url = primary.get("url").and_then(Value::as_str).map(str::to_string);
+                let dl_url = primary.get("url").and_then(Value::as_str).filter(|url| !url.trim().is_empty()).map(str::to_string);
                 if let Some(ref url) = dl_url {
                     if !is_trusted_cdn_url(Provider::Mr, url) {
                         blockers.push("Modrinth 文件下载 URL 不属于受信任的官方 CDN".into());
                     }
                 } else {
-                    blockers.push(format!("Modrinth 版本未提供有效下载地址: {raw_filename}"));
+                    root_failure_code = CommunityFailureCode::DownloadUnavailable;
+                    blockers.push(format!("Modrinth 未提供文件 {raw_filename} 的有效下载地址，无法自动安装；请前往项目官方页面下载对应版本后上传，或选择其他版本。"));
                 }
 
                 let size = primary.get("size").and_then(Value::as_u64).unwrap_or(0);
@@ -571,20 +590,21 @@ impl<'a> Resolver<'a> {
                 let raw_filename = version_val.get("fileName").and_then(Value::as_str).unwrap_or("");
                 validate_safe_mod_filename(raw_filename).map_err(|e| format!("CurseForge 文件名称非法: {e}"))?;
 
-                let dl_url = version_val.get("downloadUrl").and_then(Value::as_str).map(str::to_string);
-                let mod_name = project_val.get("name").and_then(Value::as_str)
-                    .or_else(|| version_val.get("displayName").and_then(Value::as_str))
-                    .unwrap_or(project_id);
-
+                let dl_url = version_val.get("downloadUrl").and_then(Value::as_str).filter(|url| !url.trim().is_empty()).map(str::to_string);
+                // A missing URL alone does not establish why it is unavailable.
+                // Only the canonical project's explicit false is distribution evidence.
+                let distribution_disabled = project_val.get("allowModDistribution").and_then(Value::as_bool) == Some(false);
+                if distribution_disabled {
+                    root_failure_code = CommunityFailureCode::DistributionRestricted;
+                    blockers.push(format!("CurseForge 明确标记该项目不允许第三方自动分发，无法自动安装文件 {raw_filename}；请前往项目官方页面获取对应版本后上传。"));
+                }
                 if let Some(ref url) = dl_url {
                     if !is_trusted_cdn_url(Provider::Cf, url) {
                         blockers.push("CurseForge 文件下载 URL 不属于受信任的官方 CDN".into());
                     }
-                } else {
-                    blockers.push(format!(
-                        "模组 {} (文件 {}) 供方未提供直接下载地址（作者禁用了第三方分发），请手动下载后上传",
-                        mod_name, raw_filename
-                    ));
+                } else if !distribution_disabled {
+                    root_failure_code = CommunityFailureCode::DownloadUnavailable;
+                    blockers.push(format!("CurseForge 未提供文件 {raw_filename} 的有效下载地址，具体原因未说明；请前往项目官方页面下载对应版本后上传，或选择其他版本。"));
                 }
 
                 let size = version_val.get("fileLength").and_then(Value::as_u64).unwrap_or(0);
@@ -630,6 +650,13 @@ impl<'a> Resolver<'a> {
         }
         if size_bytes == 0 {
             blockers.push("主模组文件大小无效".into());
+        }
+        // Root acquisition failures cannot produce a reviewable installation plan.
+        // Reject BEFORE dependency lookups, staging reservation and any download.
+        // Later required-dependency/selection blockers retain their existing review flow.
+        if !blockers.is_empty() {
+            return Err(ResolutionFailure::root(provider, project_id, version_id, &file_name, &project_val, root_failure_code,
+                format!("无法准备主模组（{} 项目 {}，版本 {}）：{}", provider.name(), project_id, version_id, blockers.join("；"))));
         }
 
         let mod_name = project_val

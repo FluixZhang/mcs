@@ -69,6 +69,68 @@ export interface AdditionPlan {
   blockers: string[];
 }
 
+export type CommunityFailureCode =
+  | 'distribution_restricted'
+  | 'download_unavailable'
+  | 'metadata_unavailable'
+  | 'candidate_rejected';
+
+export interface ManualDownloadGuidance {
+  project_url?: string;
+  file_url?: string;
+}
+
+export interface CommunityFailure {
+  code: CommunityFailureCode;
+  provider: string;
+  project_id: string;
+  version_id: string;
+  file_name?: string;
+  manual_download?: ManualDownloadGuidance;
+}
+
+/**
+ * Strict validator for official upstream web pages.
+ * Enforces HTTPS only, standard port 443, no userinfo,
+ * and exact official host match for curseforge/modrinth.
+ * Rejects arbitrary HTTP, foreign hosts, and CDN URLs.
+ */
+export function isTrustedOfficialWebUrl(provider: string, rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port !== '' && parsed.port !== '443') return null;
+
+    const host = parsed.hostname.toLowerCase();
+    const p = provider.toLowerCase();
+    if (p === 'curseforge' || p === 'cf') {
+      if (host !== 'curseforge.com' && host !== 'www.curseforge.com') return null;
+    } else if (p === 'modrinth' || p === 'mr') {
+      if (host !== 'modrinth.com' && host !== 'www.modrinth.com') return null;
+    } else {
+      return null;
+    }
+
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export function isCommunityManualDownloadEligible(failure?: CommunityFailure | null): boolean {
+  return Boolean(
+    failure &&
+    (failure.code === 'distribution_restricted' || failure.code === 'download_unavailable')
+  );
+}
+
+export function getCommunityFailureLabel(code?: CommunityFailureCode): string {
+  if (code === 'distribution_restricted') return '供方已明确限制分发';
+  if (code === 'download_unavailable') return '供方未提供下载地址';
+  return '准备未通过';
+}
 export interface AdditionTask {
   id: string;
   instance_id: string;
@@ -79,6 +141,7 @@ export interface AdditionTask {
   total: number;
   completed: number;
   error?: string | null;
+  community_failure?: CommunityFailure | null;
   log_id?: string | null;
   started_ms?: number;
   finished_ms?: number | null;

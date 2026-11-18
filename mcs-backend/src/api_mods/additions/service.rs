@@ -379,6 +379,7 @@ impl Service {
         let permit = self.semaphore.clone().try_acquire_owned().map_err(|_| "恢复操作繁忙".to_string())?;
         let op_id = crate::mod_operations::operation_id("modrecover");
         let job = ActiveJob::new(Task {
+            community_failure: None,
             id: op_id.clone(), instance_id: instance_id.into(), kind: TaskKind::RecoveryAccept, status: TaskStatus::Running,
             phase: "recovering".into(), started_ms: now_ms(), finished_ms: None, current_file: None, total: 1, completed: 0,
             cancel_requested: false, error: None, log_id: op_id.clone(), plan_id: None, plan: None, changed_files: None, refresh_error: None,
@@ -477,6 +478,7 @@ impl Service {
 
         let task_id = crate::mod_operations::operation_id("modadd");
         let initial_task = Task {
+            community_failure: None,
             id: task_id.clone(),
             instance_id: instance_id.to_string(),
             kind: TaskKind::CommunityPrepare,
@@ -571,6 +573,7 @@ impl Service {
 
         let task_id = crate::mod_operations::operation_id("modupload");
         let initial_task = Task {
+            community_failure: None,
             id: task_id.clone(),
             instance_id: instance_id.to_string(),
             kind: TaskKind::UploadInspect,
@@ -715,6 +718,7 @@ impl Service {
         internal.plan.include_dependencies = include_dependencies;
         let selected = super::community::selected_artifacts(&internal);
         let validation_job = ActiveJob::new(Task {
+            community_failure: None,
             id: crate::mod_operations::operation_id("modselect"), instance_id: instance_id.into(), kind: TaskKind::CommunityPrepare,
             status: TaskStatus::Running, phase: "validating_selection".into(), started_ms: now_ms(), finished_ms: None,
             current_file: None, total: selected.len(), completed: 0, cancel_requested: false, error: None, log_id: String::new(),
@@ -838,6 +842,7 @@ impl Service {
         let permit = self.semaphore.clone().try_acquire_owned().map_err(|_| "新增任务达到全局并发上限".to_string())?;
         let task_id = crate::mod_operations::operation_id("modinstall");
         let initial_task = Task {
+            community_failure: None,
             id: task_id.clone(), instance_id: instance_id.to_string(), kind: TaskKind::Install,
             status: TaskStatus::Queued, phase: "queued".into(), started_ms: now_ms(),
             finished_ms: None, current_file: None, total: internal.artifacts.len(), completed: 0,
@@ -948,6 +953,7 @@ impl Service {
         // history into a failed/cancelled execution. Projection revokes readiness.
         summary.phase = "plan_cancelled".into();
         Ok(Task {
+            community_failure: summary.community_failure.clone(),
             id: summary.id.clone(), instance_id: summary.instance_id.clone(), kind: summary.kind,
             status: summary.status, phase: summary.phase.clone(), started_ms: summary.started_ms,
             finished_ms: summary.finished_ms, current_file: summary.current_file.clone(),
@@ -1431,6 +1437,7 @@ mod lifecycle_tests {
 
     fn task(id: &str) -> Task {
         Task {
+            community_failure: None,
             id: id.into(), instance_id: "instance".into(), kind: TaskKind::UploadInspect,
             status: TaskStatus::Running, phase: "receiving_upload".into(), started_ms: now_ms(),
             finished_ms: None, current_file: None, total: 1, completed: 0,

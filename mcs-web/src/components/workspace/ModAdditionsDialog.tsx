@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, ChevronRight, Download, FileUp, Loader2, Package, RefreshCw, ShieldAlert, Upload, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, ChevronRight, Download, ExternalLink, FileUp, Loader2, Package, RefreshCw, ShieldAlert, Upload, X } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
 import type { CatalogProvider } from '../catalog/catalog-api';
-import type { AdditionPlan, AdditionTask, PlanDependency } from './modAdditionsTypes';
+import { AdditionPlan, AdditionTask, PlanDependency, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
 
 interface Props {
   instanceId: string;
@@ -420,6 +420,69 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     }
   };
 
+  // Guarded transition to fresh manual upload
+  const handleTransitionToUpload = () => {
+    // Reject transition if there is an active queued/running task (closing is not cancelling)
+    // Status is authoritative: terminal tasks (succeeded/failed/cancelled/interrupted) are never active,
+    // and historical phase/cancel_requested residues must not override terminal status.
+    const isTaskTerminal = Boolean(
+      activeTask && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(activeTask.status)
+    );
+    const isTaskActive = Boolean(
+      activeTask && !isTaskTerminal && ['queued', 'running'].includes(activeTask.status)
+    );
+
+    // Synchronous guards: never allow transitioning if locked by unknown commit/POST,
+    // or if a request or upload is actively in flight, or if an active task is running/draining
+    if (
+      commitLockedRef.current ||
+      commitLocked ||
+      busyRef.current ||
+      committingRef.current ||
+      uploading ||
+      isTaskActive
+    ) {
+      return;
+    }
+
+    // Invalidate in-flight task polling by incrementing epoch
+    epoch.current += 1;
+
+    // Invalidate and cancel any in-flight prepare or plan polling & conflicts
+    planRevisionRef.current += 1;
+    stopPlanPolling();
+    if (planConflictAbortRef.current) {
+      planConflictAbortRef.current.abort();
+      planConflictAbortRef.current = null;
+    }
+    if (pollTimer.current) {
+      clearTimeout(pollTimer.current);
+      pollTimer.current = null;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+
+    // Reset community task / guidance / plan states
+    setActiveTask(null);
+    setPrepareError('');
+    setPlan(null);
+    setPlanLifecycle('ready');
+    setReverifyRequired(false);
+    setPlanCheckError('');
+    setCommitError('');
+    setAcknowledgedRisks(new Set());
+
+    // Reset old upload states & file picker
+    setSelectedFile(null);
+    setUploadError('');
+    setUploadProgress(0);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+
+    // Switch view to upload
+    setView('upload');
+  };
   // 1. Community version selected from catalog
   const handleSelectVersion = async (target: { provider: CatalogProvider; project_id: string; version_id: string }) => {
     if (busyRef.current) return;
@@ -781,6 +844,15 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         default: return '正在检查兼容性，请稍候…';
       }
     };
+    const isFailedCommunityPrepare =
+      !commitLocked &&
+      activeTask?.status === 'failed' &&
+      activeTask?.kind === 'community_prepare';
+    const failure = isFailedCommunityPrepare ? activeTask?.community_failure : null;
+    const isManualGuidanceEligible = isCommunityManualDownloadEligible(failure);
+    const trustedProjectUrl = failure?.manual_download?.project_url
+      ? isTrustedOfficialWebUrl(failure.provider, failure.manual_download.project_url)
+      : null;
 
     return (
       <WorkspaceDialog
@@ -789,22 +861,33 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         onClose={onClose}
         footer={
           prepareError ? (
-            <div className="flex w-full items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setPrepareError('');
-                  if (initialProject) {
-                    setCatalogOpen(true);
-                    setView('catalog');
-                  } else {
-                    setView('menu');
-                  }
-                }}
-                className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs"
-              >
-                返回重选
-              </button>
+            <div className="flex w-full flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrepareError('');
+                    if (initialProject) {
+                      setCatalogOpen(true);
+                      setView('catalog');
+                    } else {
+                      setView('menu');
+                    }
+                  }}
+                  className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs"
+                >
+                  返回重选
+                </button>
+                {isManualGuidanceEligible && (
+                  <button
+                    type="button"
+                    onClick={handleTransitionToUpload}
+                    className="mc-btn mc-btn-green !px-3 !py-1.5 text-xs font-bold"
+                  >
+                    我已下载去上传
+                  </button>
+                )}
+              </div>
               <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
                 关闭
               </button>
@@ -850,6 +933,65 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               )}
             </div>
           </div>
+
+          {isFailedCommunityPrepare && isManualGuidanceEligible && failure && (
+            <div className="space-y-3">
+              {failure.code === 'distribution_restricted' ? (
+                <div className="border border-[#7a4833] bg-[#291b16] p-3 text-xs space-y-2">
+                  <div className="flex items-center gap-2 font-bold text-[#e5aa95]">
+                    <AlertCircle size={15} className="shrink-0" />
+                    <span>供方已明确限制分发</span>
+                  </div>
+                  <p className="text-[#e8c3b5] leading-5">
+                    该模组在 CurseForge 明确标记不允许第三方工具自动分发，服务端无法自动下载该版本。
+                  </p>
+                </div>
+              ) : (
+                <div className="border border-[#685333] bg-[#2b251a] p-3 text-xs space-y-2">
+                  <div className="flex items-center gap-2 font-bold text-[#f2bf79]">
+                    <AlertCircle size={15} className="shrink-0" />
+                    <span>供方未提供有效直接下载地址</span>
+                  </div>
+                  <p className="text-[#ebd29a] leading-5">
+                    供方平台未返回该模组文件的有效直接下载地址（具体原因上游未说明，可能是上游限制、未开放直接下载或文件地址异常）。
+                  </p>
+                </div>
+              )}
+
+              {/* Exact mod identity details for finding file */}
+              <div className="border border-[#46543b] bg-[#1a2017] p-3 text-xs space-y-1.5 text-[#cad8c2]">
+                <div className="font-bold text-[#e5c158]">下载核对指引：</div>
+                <div className="text-[11px] text-[#8e9988]">
+                  请前往官方项目页手动下载对应的模组文件后上传。核对信息如下：
+                </div>
+                <div className="space-y-1 font-mono-code text-[11px] text-[#a8bd99] pt-1">
+                  {failure.file_name && (
+                    <div>文件名称：<span className="text-white select-all">{failure.file_name}</span></div>
+                  )}
+                  <div>版本标识：<span className="text-white select-all">{failure.version_id}</span></div>
+                  {(mcVersion || loader) && (
+                    <div>当前环境：<span className="text-[#e5c158]">MC {mcVersion || '未知'} · {loader || '通用'}</span></div>
+                  )}
+                </div>
+
+                <div className="pt-2 flex flex-wrap items-center gap-3">
+                  {trustedProjectUrl ? (
+                    <a
+                      href={trustedProjectUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 mc-btn mc-btn-green !px-3 !py-1 text-xs font-bold"
+                    >
+                      <ExternalLink size={13} />
+                      <span>官方项目页</span>
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-[#8e9988]">暂无官方项目直达链接，请自行前往平台访问</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           {prepareError && (
             <div role="alert" className="border border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]">
@@ -959,7 +1101,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                     planRevisionRef.current += 1;
                     stopPlanPolling();
                     setPlan(null);
-                    planRevisionRef.current += 1;
                     planConflictAbortRef.current?.abort();
                     setPlanLifecycle('ready');
                     setReverifyRequired(false);
@@ -1355,6 +1496,9 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           <p className="text-xs text-[#bdc7b7] leading-6">
             请选择本地 .jar 模组文件（不超过 256 MiB），检查兼容性与依赖后确认安装。
           </p>
+          <div className="border border-[#46543b] bg-[#1a2017] p-2.5 text-xs text-[#8e9988] leading-5">
+            提示：手动上传为独立的模组安装检查流程。平台无法保证上传文件与原社区版本完全一致，请在上传和确认安装前仔细核对模组名称、版本号与支持的加载器环境。
+          </div>
 
           {/* File picker & drop zone */}
           <div
@@ -1458,7 +1602,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           {/* Card 2: Custom Upload */}
           <button
             type="button"
-            onClick={() => setView('upload')}
+            onClick={handleTransitionToUpload}
             className="group flex flex-col items-start border-2 border-black bg-[#1a2017] hover:bg-[#252f20] hover:border-[#87cf69] p-4 text-left transition-colors"
           >
             <div className="flex items-center gap-2 text-[#87cf69]">

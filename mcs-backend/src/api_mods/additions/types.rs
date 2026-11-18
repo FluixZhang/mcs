@@ -103,6 +103,35 @@ impl TaskStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommunityFailureCode {
+    DistributionRestricted,
+    DownloadUnavailable,
+    MetadataUnavailable,
+    CandidateRejected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualDownloadGuidance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+}
+
+/// Acquisition evidence only, never authority to publish or identify an uploaded JAR.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityFailure {
+    pub code: CommunityFailureCode,
+    pub provider: String,
+    pub project_id: String,
+    pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_download: Option<ManualDownloadGuidance>,
+}
 /// Unified task representation returned to the caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -118,6 +147,8 @@ pub struct Task {
     pub completed: usize,
     pub cancel_requested: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_failure: Option<CommunityFailure>,
     pub log_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
@@ -144,6 +175,8 @@ pub struct TaskSummary {
     pub completed: usize,
     pub cancel_requested: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_failure: Option<CommunityFailure>,
     pub log_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
@@ -172,6 +205,7 @@ impl From<&Task> for TaskSummary {
             completed: t.completed,
             cancel_requested: t.cancel_requested,
             error: t.error.clone(),
+            community_failure: t.community_failure.clone(),
             log_id: t.log_id.clone(),
             plan_id: t.plan_id.clone(),
             plan_expires_at_ms: None, // Never trust an embedded historical plan.

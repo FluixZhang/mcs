@@ -15,6 +15,7 @@
 | [mod-platform-policy.md](mod-platform-policy.md) | 独立同步与诊断、精确平台事实、确认停用与必需依赖保护 |
 | [mod-dependency-views.md](mod-dependency-views.md) | 已安装模组只读正反向关系、来源证据与 ATM10 Athena/Chipped 展示修复 |
 | [mod-language-evidence.md](mod-language-evidence.md) | 语言加载器静态版本证据、完整语言约束、重复风险合并与安装日志修复 |
+| [mod-community-acquisition.md](mod-community-acquisition.md) | 社区候选下载准入、分发限制与地址缺失区分、官方页面及独立手动上传 |
 | [mod-catalog-design.md](mod-catalog-design.md) | 模组只读浏览：CF/MR 搜索条件、平台差异、扩展筛选与 API 边界 |
 | [instance-file-manager-design.md](instance-file-manager-design.md) | 实例文件浏览、搜索和文本编辑设计：交互、文件能力、冲突检测与安全边界（含首期实施说明） |
 | [instance-file-manager-api.md](instance-file-manager-api.md) | 实例文件管理接口与操作边界：上传下载、创建、编辑、删除、移动及冲突语义 |

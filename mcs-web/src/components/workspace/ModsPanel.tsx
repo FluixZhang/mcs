@@ -7,7 +7,7 @@ import { ModDependenciesView, type DependencyRelations } from './ModDependencies
 import { ModAdditionsDialog } from './ModAdditionsDialog';
 import { ModImpactDialog } from './ModImpactDialog';
 import type { CatalogProvider } from '../catalog/catalog-api';
-import type { AdditionTask } from './modAdditionsTypes';
+import { type AdditionTask, type CommunityFailure, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
 
 type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
@@ -165,6 +165,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const [additionsOpen, setAdditionsOpen] = useState(false);
   const [additionsInitialProject, setAdditionsInitialProject] = useState<{ provider: CatalogProvider; project_id: string } | undefined>(undefined);
   const [additionsInitialTaskId, setAdditionsInitialTaskId] = useState<string | undefined>(undefined);
+  const [additionsInitialMode, setAdditionsInitialMode] = useState<'menu' | 'catalog' | 'upload' | undefined>(undefined);
 
   // Disable clients batch preview
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -189,7 +190,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
 
   const allTasks = useMemo(() => {
-    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null; refresh_error?: string | null; plan_expires_at_ms?: number | null }> = [];
+    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null; refresh_error?: string | null; plan_expires_at_ms?: number | null; community_failure?: CommunityFailure | null }> = [];
     if (tasks.sync) list.push(tasks.sync);
     if (tasks.diagnosis) list.push(tasks.diagnosis);
     for (const t of additionsTasks) {
@@ -208,6 +209,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           changed_files: t.changed_files,
           refresh_error: t.refresh_error,
           plan_expires_at_ms: t.plan?.expires_at_ms ?? t.plan_expires_at_ms ?? null,
+          community_failure: t.community_failure,
         });
       }
     }
@@ -340,7 +342,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     setMetadataOpen(false); setMetadataError(''); metadataSubmitting.current = false;
     setModAction(null); setModActionError(''); modSubmitting.current = false;
     setImpactAction(null);
-    setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined);
+    setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined);
     previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false); setPreviewError(''); batchSubmitting.current = false;
     setReadError(''); autoLog.current = true; autoLogTarget.current = null; setData(null); setTasks({}); setAdditionsTasks([]); setError(''); setSelected(null); setLog(null); setQuery(''); setFilter('all'); setPage(0); setWorking(false);
     setShowHistory(false);
@@ -443,8 +445,10 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   };
 
   const openAdditionsWithTask = (taskId: string) => {
+    if (additionsOpen) return;
     setAdditionsInitialProject(undefined);
     setAdditionsInitialTaskId(taskId);
+    setAdditionsInitialMode(undefined);
     setAdditionsOpen(true);
   };
 
@@ -538,6 +542,14 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     ? unsupportedLoaderReason
     : undefined;
 
+  const openAdditionsWithUpload = () => {
+    if (addDisabled || additionsOpen) return;
+    setAdditionsInitialProject(undefined);
+    setAdditionsInitialTaskId(undefined);
+    setAdditionsInitialMode('upload');
+    setAdditionsOpen(true);
+  };
+
   return <section className="mc-panel space-y-4 p-4 sm:p-5">
     <header className="flex flex-wrap items-center justify-between gap-3">
       <div>
@@ -565,6 +577,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           onClick={() => {
             setAdditionsInitialProject(undefined);
             setAdditionsInitialTaskId(undefined);
+            setAdditionsInitialMode(undefined);
             setAdditionsOpen(true);
           }}
         >
@@ -681,6 +694,53 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 </div>
               </>
             )}
+            {task.kind === 'community_prepare' && task.status === 'failed' && task.community_failure && (() => {
+              const cf = task.community_failure;
+              if (!isCommunityManualDownloadEligible(cf)) {
+                return null;
+              }
+              const trustedProjectUrl = cf.manual_download?.project_url
+                ? isTrustedOfficialWebUrl(cf.provider, cf.manual_download.project_url)
+                : null;
+              return (
+                <div className="mt-2 space-y-1.5 border border-[#593d31] bg-[#211713] p-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-bold text-[#e5aa95]">
+                      {getCommunityFailureLabel(cf.code)}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {trustedProjectUrl ? (
+                        <a
+                          href={trustedProjectUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] text-[#87cf69] hover:underline"
+                        >
+                          <ExternalLink size={11} />
+                          <span>官方项目页</span>
+                        </a>
+                      ) : (
+                        <span className="text-[10px] text-[#8e9988]">暂无直达链接</span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={addDisabled || additionsOpen}
+                        title={addDisabled ? addTitle : additionsOpen ? '添加模组窗口已打开' : undefined}
+                        onClick={openAdditionsWithUpload}
+                        className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        我已下载去上传
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-0.5 font-mono-code text-[10px] text-[#bda79e]">
+                    {cf.file_name && <div>文件：{cf.file_name}</div>}
+                    <div>版本：{cf.version_id}</div>
+                    {(mcVersion || loader) && <div>环境：MC {mcVersion || '未知'} · {loader || '通用'}</div>}
+                  </div>
+                </div>
+              );
+            })()}
             {task.error && <div className="mt-2 text-xs text-[#deae95]">{task.error}</div>}
             {task.changed_files && task.changed_files.length > 0 && (
               <div className="mt-2 text-xs text-[#d6b893]">
@@ -810,18 +870,21 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
         instanceId={instanceId}
         mcVersion={mcVersion}
         loader={loader}
+        initialMode={additionsInitialMode}
         initialProject={additionsInitialProject}
         initialTaskId={additionsInitialTaskId}
         onClose={() => {
           setAdditionsOpen(false);
           setAdditionsInitialProject(undefined);
           setAdditionsInitialTaskId(undefined);
+          setAdditionsInitialMode(undefined);
         }}
         onTaskStarted={(task) => {
           if (task.kind === 'install' || task.kind === 'recovery_accept') {
             setAdditionsOpen(false);
             setAdditionsInitialProject(undefined);
             setAdditionsInitialTaskId(undefined);
+            setAdditionsInitialMode(undefined);
           }
           if (task.log_id || task.id) {
             autoLog.current = true;
