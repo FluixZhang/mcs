@@ -34,6 +34,8 @@
 //! `MCS_MODS_SCANNER_DB`). The instance intent file (`.mcs/mods-state.json`) is
 //! never touched: user state lives outside the derived cache.
 
+mod dependency_names;
+
 use crate::api_mods::{split_state, FileState, BRIDGE_COMPANION};
 use crate::modmeta::{self, ModMetadata, ProvidedId};
 use async_trait::async_trait;
@@ -267,6 +269,8 @@ pub trait ModEnrichment: Send + Sync {
     fn policy_changed(&self, enrichment: &Enrichment) -> bool {
         self.provider_policy().is_some_and(|policy| enrichment.provider_policy != Some(policy))
     }
+    /// One bounded, non-recursive display pass per explicit Sync (not per file).
+    async fn enrich_dependency_names(&self, _projects: Vec<crate::mod_enrichment::ProjectName>) -> Result<Vec<crate::mod_enrichment::ProjectName>, String> { Ok(Vec::new()) }
     async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String>;
     async fn enrich_files(
         &self,
@@ -1706,6 +1710,9 @@ impl ModScanner {
         if plan.counts.unstable > 0 {
             return Err(ScanError::Invalid("文件在扫描期间变化，缓存未发布；请重试".into()));
         }
+        if req.mode == ScanMode::Sync {
+            self.sync_dependency_names(&mut all, &cached).await?;
+        }
         // Re-stat after all parsing/network activity. Never publish a mixed snapshot.
         let expected: Vec<_> = all.iter().map(|item| (item.disk.file.clone(), item.disk.stat.clone())).collect();
         let dir = req.mods_dir.clone();
@@ -2759,6 +2766,7 @@ fn new_id(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod dependency_names;
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;

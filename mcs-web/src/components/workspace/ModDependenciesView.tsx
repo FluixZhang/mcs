@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, Package, ArrowRight, ArrowLeft, Filter } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, Package, ArrowRight, ArrowLeft, Filter, ExternalLink } from 'lucide-react';
 
 export type RelationSource = 'file' | 'modrinth' | 'curseforge';
 
@@ -19,6 +19,8 @@ export interface RelationEvidence {
   status_label: string;
   version_range?: string | null;
   target_version?: string | null;
+  dependency_name?: string | null;
+  dependency_url?: string | null;
 }
 
 export interface Relation {
@@ -31,6 +33,8 @@ export interface Relation {
   status_label: string;
   version_range?: string | null;
   target_version?: string | null;
+  dependency_name?: string | null;
+  dependency_url?: string | null;
   evidence?: RelationEvidence[];
 }
 
@@ -169,6 +173,176 @@ const getRelationSources = (rel: Relation): RelationSource[] => {
   return rel.source ? [rel.source] : ['file'];
 };
 
+const RUNTIME_MOD_IDS = new Set(['minecraft', 'java', 'fabricloader', 'forge', 'neoforge']);
+
+/**
+ * Strict validator for official upstream project URLs.
+ * Enforces HTTPS only, standard port 443, no userinfo,
+ * exact official host match for curseforge/modrinth,
+ * and rejects CDN or direct artifact download addresses.
+ */
+export function isTrustedProjectUrl(source: string, rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl);
+    // 1. MUST be HTTPS
+    if (parsed.protocol !== 'https:') return null;
+    // 2. MUST have NO userinfo
+    if (parsed.username || parsed.password) return null;
+    // 3. MUST be standard 443 port
+    if (parsed.port !== '' && parsed.port !== '443') return null;
+    // 4. MUST have NO query or fragment
+    if (parsed.search !== '' || parsed.hash !== '') return null;
+
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname;
+
+    if (source === 'curseforge') {
+      if (host !== 'curseforge.com' && host !== 'www.curseforge.com') return null;
+      // Canonical CurseForge project route: /projects/<canonical_numeric_id> with optional trailing slash
+      if (!/^\/projects\/[1-9]\d{0,15}\/?$/.test(pathname)) return null;
+      return parsed.href;
+    }
+
+    if (source === 'modrinth') {
+      if (host !== 'modrinth.com' && host !== 'www.modrinth.com') return null;
+      // Canonical Modrinth project route: /mod/<canonical_id> with optional trailing slash
+      if (!/^\/mod\/[A-Za-z0-9_-]{1,64}\/?$/.test(pathname)) return null;
+      return parsed.href;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+interface FormattedPlatformId {
+  title: string;
+  isPlatform: boolean;
+}
+
+export function formatFriendlyPlatformId(source: string, rawId: string): FormattedPlatformId | null {
+  if (!rawId || typeof rawId !== 'string') return null;
+
+  if (source === 'curseforge') {
+    // Case 1: version-only reference -> "curseforge:version@<file_id>"
+    const versionMatch = /^curseforge:version@([1-9]\d{0,15})$/.exec(rawId);
+    if (versionMatch) {
+      return {
+        title: `CurseForge 文件 #${versionMatch[1]}`,
+        isPlatform: true,
+      };
+    }
+
+    // Case 2: project with version -> "curseforge:<project_id>@<file_id>"
+    const projVerMatch = /^curseforge:([1-9]\d{0,15})@([1-9]\d{0,15})$/.exec(rawId);
+    if (projVerMatch) {
+      return {
+        title: `CurseForge 项目 #${projVerMatch[1]}（文件 #${projVerMatch[2]}）`,
+        isPlatform: true,
+      };
+    }
+
+    // Case 3: project-only reference -> "curseforge:<project_id>"
+    const projMatch = /^curseforge:([1-9]\d{0,15})$/.exec(rawId);
+    if (projMatch) {
+      return {
+        title: `CurseForge 项目 #${projMatch[1]}`,
+        isPlatform: true,
+      };
+    }
+
+    return null;
+  }
+
+  if (source === 'modrinth') {
+    // Case 1: version-only reference -> "modrinth:version@<version_id>"
+    const versionMatch = /^modrinth:version@([A-Za-z0-9_-]{1,64})$/.exec(rawId);
+    if (versionMatch) {
+      return {
+        title: `Modrinth 版本 ${versionMatch[1]}`,
+        isPlatform: true,
+      };
+    }
+
+    // Case 2: project with version -> "modrinth:<project_id>@<version_id>"
+    const projVerMatch = /^modrinth:([A-Za-z0-9_-]{1,64})@([A-Za-z0-9_-]{1,64})$/.exec(rawId);
+    if (projVerMatch) {
+      return {
+        title: `Modrinth 项目 ${projVerMatch[1]}（版本 ${projVerMatch[2]}）`,
+        isPlatform: true,
+      };
+    }
+
+    // Case 3: project-only reference -> "modrinth:<project_id>"
+    const projMatch = /^modrinth:([A-Za-z0-9_-]{1,64})$/.exec(rawId);
+    if (projMatch) {
+      return {
+        title: `Modrinth 项目 ${projMatch[1]}`,
+        isPlatform: true,
+      };
+    }
+
+    return null;
+  }
+
+  return null;
+}
+
+
+interface DependencyTitleInfo {
+  title: string;
+  hasTrustedName: boolean;
+  isPlatformUnresolved: boolean;
+}
+
+function resolveDependencyTitle(
+  rel: Relation,
+  isOutgoing: boolean,
+  linkedMod?: ModItem
+): DependencyTitleInfo {
+  // Reverse view (Incoming): row subject MUST strictly be the declaring source_file mod!
+  if (!isOutgoing) {
+    if (linkedMod?.name) {
+      return { title: linkedMod.name, hasTrustedName: true, isPlatformUnresolved: false };
+    }
+    return { title: rel.source_file, hasTrustedName: false, isPlatformUnresolved: false };
+  }
+
+  // Outgoing view: row subject is the dependency target.
+  // Priority 1: Linked local installed mod's name
+  if (linkedMod?.name) {
+    return { title: linkedMod.name, hasTrustedName: true, isPlatformUnresolved: false };
+  }
+
+  // Priority 2: Trusted dependency name supplied by backend
+  if (rel.dependency_name && rel.dependency_name.trim().length > 0) {
+    return { title: rel.dependency_name.trim(), hasTrustedName: true, isPlatformUnresolved: false };
+  }
+
+  // Priority 3: Local matched file (installed but without recognized name)
+  if (rel.target_file) {
+    return { title: rel.target_file, hasTrustedName: false, isPlatformUnresolved: false };
+  }
+
+  // Priority 4: Platform dependency without name -> Strict friendly platform ID + "暂无名称"
+  const friendlyPlatform = formatFriendlyPlatformId(rel.source, rel.dependency_id);
+  if (friendlyPlatform) {
+    return {
+      title: friendlyPlatform.title,
+      hasTrustedName: false,
+      isPlatformUnresolved: true,
+    };
+  }
+
+  // Priority 5: Local descriptor ID (e.g. "jei", "cloth-config")
+  return {
+    title: rel.dependency_id,
+    hasTrustedName: false,
+    isPlatformUnresolved: false,
+  };
+}
 const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModItem) => {
   if (isOutgoing) {
     if (linkedMod) {
@@ -180,38 +354,41 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
       };
     }
     if (!rel.target_file) {
-      if (rel.status === 'missing') {
-        return {
-          label: '缺少提供方',
-          badgeClass: 'border-[#6d3333] bg-[#271515] text-[#e08e8e]',
-        };
-      }
-      if (rel.status === 'satisfied' || rel.status === 'no_problem') {
+      const isFileRuntime =
+        rel.source === 'file' &&
+        RUNTIME_MOD_IDS.has(rel.dependency_id.toLowerCase()) &&
+        (rel.status === 'satisfied' || rel.status === 'no_problem');
+
+      if (isFileRuntime) {
         return {
           label: '运行环境',
           badgeClass: 'border-[#33566b] bg-[#162732] text-[#86c5e8]',
         };
       }
-      if (rel.status === 'unknown') {
+
+      if (rel.status === 'missing') {
         return {
-          label: '待确认/可能嵌入',
-          badgeClass: 'border-[#4d5248] bg-[#1d1f1c] text-[#b4c5aa]',
+          label: '缺少依赖',
+          badgeClass: 'border-[#6d3333] bg-[#271515] text-[#e08e8e]',
         };
       }
+
       if (rel.status === 'disabled') {
         return {
-          label: '提供方已停用',
+          label: '已停用',
           badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]',
         };
       }
-      if (rel.status === 'mixed') {
+
+      if (rel.status === 'unknown' || rel.status === 'mixed') {
         return {
-          label: '来源状态分歧',
+          label: '待确认',
           badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]',
         };
       }
+
       return {
-        label: '未匹配提供方',
+        label: '未匹配',
         badgeClass: 'border-[#4d5248] bg-[#1d1f1c] text-[#8e9988]',
       };
     }
@@ -409,9 +586,9 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
         <div className="border border-dashed border-[#46543b] p-6 text-center text-xs text-[#86947b]">
           {tab === 'outgoing'
             ? mod.diagnosis
-              ? '依赖关系投影暂不可用，请重新运行模组依赖分析以生成双向关系。'
-              : '尚无依赖分析结果，请先点击「分析模组依赖」。'
-            : '未生成反向关系数据；既有报告请重新运行「分析模组依赖」以生成双向关系投影。'}
+              ? '依赖关系投影暂不可用，请重新点击「检查模组」以生成双向关系。'
+              : '尚无依赖检查结果，请先点击「检查模组」。'
+            : '未生成反向关系数据；既有报告请重新点击「检查模组」以生成双向关系投影。'}
         </div>
       ) : filteredList.length === 0 ? (
         <div className="border border-dashed border-[#46543b] p-6 text-center text-xs text-[#86947b]">
@@ -428,7 +605,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
           <table className="w-full min-w-[540px] text-left text-xs">
             <thead className="bg-[#1a1e18] text-[#8ea083]">
               <tr>
-                <th className="p-2.5">{tab === 'outgoing' ? '依赖目标 / 提供方' : '关系声明发起方（来源模组）'}</th>
+                <th className="p-2.5">{tab === 'outgoing' ? '依赖目标' : '关系声明发起方（来源模组）'}</th>
                 <th className="p-2.5">关系类型</th>
                 <th className="p-2.5">声明来源</th>
                 <th className="p-2.5">检查状态</th>
@@ -438,7 +615,8 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
               {visibleList.map((rel, index) => {
                 const fileRef = isOutgoing ? rel.target_file : rel.source_file;
                 const linkedMod = fileRef ? modsByFile.get(fileRef) : undefined;
-                const displayName = linkedMod?.name || fileRef || rel.dependency_id;
+                const titleInfo = resolveDependencyTitle(rel, isOutgoing, linkedMod);
+                const trustedUrl = isOutgoing ? isTrustedProjectUrl(rel.source, rel.dependency_url) : null;
                 const kindMeta = kindConfig[rel.kind] || kindConfig.unknown;
                 const statusBadge = getModStatusBadge(rel, isOutgoing, linkedMod);
                 const sources = getRelationSources(rel);
@@ -466,12 +644,29 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                                   type="button"
                                   onClick={() => onSelectMod(linkedMod.file)}
                                   className="break-words font-medium text-[#cad8c2] hover:text-[#87cf69] hover:underline text-left"
-                                  title={`切换查看 ${displayName}`}
+                                  title={`切换查看 ${titleInfo.title}`}
                                 >
-                                  {displayName}
+                                  {titleInfo.title}
                                 </button>
                               ) : (
-                                <span className="break-words font-medium text-[#cad8c2]">{displayName}</span>
+                                <span className="break-words font-medium text-[#cad8c2]">{titleInfo.title}</span>
+                              )}
+                              {titleInfo.isPlatformUnresolved && (
+                                <span className="text-[11px] font-normal text-[#8e9988]">
+                                  （暂无名称）
+                                </span>
+                              )}
+                              {trustedUrl && (
+                                <a
+                                  href={trustedUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#87cf69] hover:underline"
+                                  title="在新窗口打开官方项目页面（项目详情，非直接下载链接）"
+                                >
+                                  <ExternalLink size={11} />
+                                  <span>官方项目页</span>
+                                </a>
                               )}
                               <span className={`inline-block px-1.5 py-0.2 border text-[10px] ${statusBadge.badgeClass}`}>
                                 {statusBadge.label}
@@ -560,6 +755,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                               {visibleEvidence.map((ev, evIdx) => {
                                 const globalIdx = currentEvidencePage * evidencePageSize + evIdx;
                                 const evSrcMeta = sourceConfig[ev.source] || sourceConfig.file;
+                                const evTrustedUrl = isTrustedProjectUrl(ev.source, ev.dependency_url);
                                 return (
                                   <div
                                     key={`${ev.source}:${ev.dependency_id}:${globalIdx}`}
@@ -572,9 +768,32 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                                       >
                                         {evSrcMeta.label}
                                       </span>
-                                      <span className="font-mono-code text-[#cad8c2] break-all">
-                                        {ev.dependency_id}
-                                      </span>
+                                      {ev.dependency_name ? (
+                                        <>
+                                          <span className="font-medium text-[#cad8c2]">
+                                            {ev.dependency_name}
+                                          </span>
+                                          <span className="font-mono-code text-[#7b8a72] text-[10px]">
+                                            ({ev.dependency_id})
+                                          </span>
+                                        </>
+                                      ) : (
+                                        <span className="font-mono-code text-[#cad8c2] break-all">
+                                          {ev.dependency_id}
+                                        </span>
+                                      )}
+                                      {evTrustedUrl && (
+                                        <a
+                                          href={evTrustedUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 text-[10px] text-[#87cf69] hover:underline"
+                                          title="在新窗口打开官方项目页面（项目详情，非直接下载链接）"
+                                        >
+                                          <ExternalLink size={10} />
+                                          <span>官方项目页</span>
+                                        </a>
+                                      )}
                                       {ev.version_range && (
                                         <span className="font-mono-code text-[#8e9988]">
                                           约束：{ev.version_range}

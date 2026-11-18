@@ -396,6 +396,14 @@ struct TaskEnrichment { native: Arc<EnrichmentService>, context: Context }
 impl ModEnrichment for TaskEnrichment {
     fn file_concurrency(&self) -> usize { self.native.file_concurrency() }
     fn provider_policy(&self) -> Option<u8> { self.native.provider_policy() }
+    async fn enrich_dependency_names(&self, projects: Vec<crate::mod_enrichment::ProjectName>) -> Result<Vec<crate::mod_enrichment::ProjectName>, String> {
+        self.context.checkpoint()?;
+        tokio::select! {
+            biased;
+            _ = self.context.cancelled() => Err("操作已取消".into()),
+            result = self.native.enrich_dependency_names(projects) => result,
+        }
+    }
     async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String> {
         self.context.checkpoint()?;
         // No Context.report in this cancellable network future. The scanner

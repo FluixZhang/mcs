@@ -374,6 +374,9 @@ impl IconState {
     }
 }
 
+mod project_names;
+pub use project_names::ProjectName;
+pub(crate) use project_names::{MAX_PROJECT_NAMES, MAX_NAMES_PER_FILE};
 /// A verified provider match for one physical file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderMatch {
@@ -385,6 +388,9 @@ pub struct ProviderMatch {
     pub exact_file: Option<crate::mod_platform::ExactFileMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_graph: Option<crate::platform_dependencies::Graph>,
+    /// Direct project display cache only; never graph, compatibility or identity evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_names: Vec<ProjectName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -853,6 +859,13 @@ pub trait HttpTransport: Send + Sync {
         body: &Value,
     ) -> Result<HttpResponse, TransportError>;
 
+    /// Bounded POST response. Production overrides with streaming enforcement;
+    /// custom/mock transports also get a defensive returned-body check.
+    async fn post_json_bounded(&self, url: &str, headers: &[(String,String)], body: &Value, max_bytes: u64) -> Result<HttpResponse, TransportError> {
+        let response=self.post_json(url,headers,body).await?;
+        if response.body.len() as u64 > max_bytes { return Err(TransportError::TooLarge); }
+        Ok(response)
+    }
     async fn get(
         &self,
         url: &str,
@@ -916,6 +929,21 @@ impl HttpTransport for ReqwestTransport {
         Ok(HttpResponse { status, headers, body })
     }
 
+    async fn post_json_bounded(&self, url: &str, headers: &[(String,String)], body: &Value, max_bytes: u64) -> Result<HttpResponse, TransportError> {
+        let mut request=self.client.post(url);
+        for (name,value) in headers { request=request.header(name.as_str(),value.as_str()); }
+        let response=request.json(body).send().await.map_err(map_reqwest_error)?;
+        let status=response.status().as_u16();
+        let headers=Self::collect_headers(response.headers());
+        if response.content_length().is_some_and(|length| length > max_bytes) { return Err(TransportError::TooLarge); }
+        let mut stream=response.bytes_stream(); let mut buffer=Vec::new();
+        while let Some(chunk)=stream.next().await {
+            let chunk=chunk.map_err(map_reqwest_error)?;
+            if buffer.len() as u64 + chunk.len() as u64 > max_bytes { return Err(TransportError::TooLarge); }
+            buffer.extend_from_slice(&chunk);
+        }
+        Ok(HttpResponse {status,headers,body:buffer})
+    }
     async fn get(
         &self,
         url: &str,
@@ -2674,6 +2702,9 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
 impl crate::mod_scanner::ModEnrichment for EnrichmentService {
     fn file_concurrency(&self) -> usize { self.config.concurrency.clamp(2, settings::MAX_FILE_CONCURRENCY) }
     fn provider_policy(&self) -> Option<u8> { Some(self.config.policy_stamp()) }
+    async fn enrich_dependency_names(&self, projects: Vec<ProjectName>) -> Result<Vec<ProjectName>, String> {
+        Ok(self.direct_project_names(projects).await)
+    }
     async fn enrich_file(
         &self,
         input: crate::mod_scanner::EnrichmentInput,
@@ -2920,6 +2951,7 @@ fn build_modrinth_match(
         project_id: project_id.to_string(),
         exact_file: None, // Bound to the requested content hash by the batch caller.
         dependency_graph: None,
+        dependency_names: Vec::new(),
         environment: version.get("environment").and_then(Value::as_str).map(str::to_string),
         client_side: detail.and_then(|d| d.get("client_side")).and_then(Value::as_str).map(str::to_string),
         server_side: detail.and_then(|d| d.get("server_side")).and_then(Value::as_str).map(str::to_string),
@@ -2985,6 +3017,7 @@ fn build_curseforge_match(
         project_id: mod_id.to_string(),
         exact_file: Some(crate::mod_platform::curseforge_file_facts(file)),
         dependency_graph: None,
+        dependency_names: Vec::new(),
         environment: None, client_side: None, server_side: None,
         project_url,
         version_id: None,

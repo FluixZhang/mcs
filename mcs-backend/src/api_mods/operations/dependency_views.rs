@@ -52,15 +52,18 @@ fn relation(from: &str, target: Option<&Target>, id: &str, source: &str, kind: &
     range: Option<&str>, verdict: modmeta::RangeMatch) -> Value {
     use modmeta::RangeMatch::*;
     let (status,label) = match target {
-        None if matches!(kind,"optional"|"embedded"|"tool"|"include"|"incompatible") => ("no_problem","未匹配已安装提供者；非必需关系"),
-        None => ("unknown","未匹配已安装提供者；可能嵌入或信息不全"),
-        Some(_) if kind == "unknown" => ("unknown","关系类型不明"),
-        Some(_) if verdict == Unknown => ("unknown","存在提供者，版本是否满足尚不确定"),
-        Some(_) if kind == "incompatible" && verdict == NoMatch => ("no_problem","提供者不在声明的不兼容版本范围内"),
-        Some(_) if verdict == NoMatch => ("version_mismatch","存在提供者，但声明的版本不匹配"),
-        Some(t) if kind == "incompatible" && t.enabled => ("conflict","声明与该已启用提供者不兼容"),
-        Some(t) if !t.enabled => ("disabled","已匹配提供者，但当前已停用"),
-        Some(_) => ("satisfied","已匹配已安装提供者（不代表兼容性已确认）"),
+        None if kind == "optional" => ("no_problem","暂未找到对应模组，此项为可选依赖"),
+        None if kind == "incompatible" => ("no_problem","暂未匹配到声明的冲突对象"),
+        None if matches!(kind,"embedded"|"include") => ("no_problem","未匹配到独立文件，是否随包提供尚未确认"),
+        None if kind == "tool" => ("no_problem","暂未匹配到对应工具文件"),
+        None => ("unknown","暂未找到对应模组，是否已提供尚不确定"),
+        Some(_) if kind == "unknown" => ("unknown","依赖关系类型尚不明确"),
+        Some(_) if verdict == Unknown => ("unknown","已找到对应模组，版本是否符合要求尚不确定"),
+        Some(_) if kind == "incompatible" && verdict == NoMatch => ("no_problem","对应模组的版本不在声明的冲突范围内"),
+        Some(_) if verdict == NoMatch => ("version_mismatch","已找到对应模组，但版本不符合要求"),
+        Some(t) if kind == "incompatible" && t.enabled => ("conflict","与已启用的对应模组存在声明冲突"),
+        Some(t) if !t.enabled => ("disabled","已找到对应模组，但当前已停用"),
+        Some(_) => ("satisfied","已找到对应模组，实际兼容性仍需核对"),
     };
     json!({"source_file":from,"target_file":target.map(|t|&t.file),"dependency_id":id,"source":source,
         "kind":kind,"status":status,"status_label":label,"version_range":range,"target_version":target.and_then(|t|t.version.as_deref())})
@@ -71,6 +74,7 @@ fn verdict(range: Option<&str>, version: Option<&str>) -> modmeta::RangeMatch {
 }
 fn runtime(id: &str) -> bool { matches!(id.to_ascii_lowercase().as_str(),"minecraft"|"java"|"fabricloader"|"forge"|"neoforge") }
 mod grouping;
+mod names;
 #[cfg(test)]
 mod tests;
 
@@ -78,6 +82,7 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
     let available = report.is_some();
     let visible: BTreeSet<String> = mods.iter().filter_map(|m|m["file"].as_str().map(str::to_owned)).collect();
     let mut graph = Edges::default();
+    let mut names = names::Names::default();
     let mut local: BTreeMap<String,Vec<Target>> = BTreeMap::new();
     let mut projects: BTreeMap<(String,String),Vec<PlatformTarget>> = BTreeMap::new();
     let mut versions: BTreeMap<(String,String),Vec<PlatformTarget>> = BTreeMap::new();
@@ -104,6 +109,7 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
             for matched in &row.enrichment.file_metadata {
                 if !graph.step() { break; }
                 if verified_file_facts(matched,&row.hashes.sha1,&row.hashes.sha512,row.size).is_none() { graph.note(&row.file,"平台文件证据未通过校验，相关匹配待确认"); continue; }
+                names.verified_match(matched,&mut graph);
                 let target = PlatformTarget {
                     target:Target {file:row.file.clone(),version:row.metadata.version.clone(),enabled:row.enabled},
                     project:matched.project_id.clone(),version:matched.version_id.clone(),file_id:matched.file_id.clone() };
@@ -191,13 +197,13 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
                     } else {
                         dep.version_id.as_ref().and_then(|id|versions.get(&(source.into(),id.clone()))).into_iter().flatten().collect()
                     };
-                    if candidates.is_empty() { graph.add(relation(&row.file,None,&id,source,k,None,modmeta::RangeMatch::Unknown)); }
+                    if candidates.is_empty() { graph.add(names.annotate(relation(&row.file,None,&id,source,k,None,modmeta::RangeMatch::Unknown),source,dep)); }
                     for t in candidates {
                         if !graph.step() { break; }
                         if t.target.file==row.file { continue; }
                         let valid = dep.project_id.as_ref().is_none_or(|p|p==&t.project) && dep.version_id.as_ref().is_none_or(|v|t.version.as_ref()==Some(v)||(source=="curseforge"&&t.file_id.as_ref()==Some(v)));
-                        graph.add(relation(&row.file,Some(&t.target),&id,source,k,None,
-                            if valid {modmeta::RangeMatch::Match} else {modmeta::RangeMatch::NoMatch}));
+                        graph.add(names.annotate(relation(&row.file,Some(&t.target),&id,source,k,None,
+                            if valid {modmeta::RangeMatch::Match} else {modmeta::RangeMatch::NoMatch}),source,dep));
                     }
                 }
             }

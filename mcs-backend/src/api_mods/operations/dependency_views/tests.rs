@@ -163,3 +163,180 @@ fn verified_diagnostic_library_role_clears_only_stale_sync_display_errors() {
     assert_eq!(mods[0]["dependency_relations"]["outgoing_partial"],true);
     assert_eq!(mods[0]["parse_error"],"invalid library nested manifest");
 }
+
+fn named_graph_consumer() -> CachedFile {
+    use crate::platform_dependencies::{Graph,Key,Node};
+    let mut consumer = row("consumer");
+    let mut source = matched(Provider::CurseForge,"100","200",Some("300"));
+    source.title = Some("Consumer title".into());
+    source.exact_file.as_mut().unwrap().dependencies.as_mut().unwrap()[0].kind = DependencyKind::Optional;
+    source.dependency_graph = Some(Graph {nodes:vec![Node::from_match(&source).unwrap(), Node {
+        key:Key {provider:"curseforge".into(),kind:"project".into(),id:"300".into()}, project_id:Some("300".into()),
+        version_id:None,file_id:None,title:Some("Optional Library".into()),dependencies:None,status:"project_only".into(),error:None,
+    }],complete:false,..Default::default()});
+    consumer.enrichment.file_metadata = vec![source];
+    consumer
+}
+
+#[test]
+fn canonical_cached_names_do_not_turn_named_projects_into_installed_targets() {
+    let consumer = named_graph_consumer();
+    let mut unrelated = row("same_display_name");
+    let mut other = matched(Provider::CurseForge,"301","401",None);
+    other.title = Some("Optional Library".into());
+    unrelated.enrichment.file_metadata = vec![other];
+    let result = views(&[consumer,unrelated]);
+    let edge = &result[0]["dependency_relations"]["outgoing"][0];
+    assert_eq!(edge["dependency_name"],"Optional Library");
+    assert_eq!(edge["dependency_url"],"https://www.curseforge.com/projects/300");
+    assert!(edge["target_file"].is_null());
+    assert_eq!(edge["kind"],"optional"); assert_eq!(edge["status"],"no_problem");
+    assert_eq!(edge["status_label"],"暂未找到对应模组，此项为可选依赖");
+    assert_eq!(edge["evidence"][0]["dependency_name"],"Optional Library");
+    assert_eq!(result[1]["dependency_relations"]["incoming_total"],0,"same display name is not identity evidence");
+}
+
+#[test]
+fn failed_foreign_misbound_and_conflicting_graph_names_remain_unknown() {
+    for case in ["missing_root","wrong_root","wrong_project","wrong_provider","failed","unknown_status","conflict"] {
+        let mut consumer = named_graph_consumer();
+        let graph = consumer.enrichment.file_metadata[0].dependency_graph.as_mut().unwrap();
+        match case {
+            "missing_root" => { graph.nodes.remove(0); }
+            "wrong_root" => { graph.nodes[0].key.id = "201".into(); graph.nodes[0].file_id = Some("201".into()); graph.nodes[0].version_id = Some("201".into()); }
+            "wrong_project" => graph.nodes[1].project_id = Some("301".into()),
+            "wrong_provider" => graph.nodes[1].key.provider = "modrinth".into(),
+            "failed" => graph.nodes[1].error = Some("failed lookup".into()),
+            "unknown_status" => graph.nodes[1].status = "unavailable".into(),
+            _ => { let mut conflicting=graph.nodes[1].clone(); conflicting.title=Some("Another title".into()); graph.nodes.push(conflicting); }
+        }
+        let result = views(&[consumer]); let edge=&result[0]["dependency_relations"]["outgoing"][0];
+        assert!(edge["dependency_name"].is_null(),"{case}: {edge}");
+        assert!(edge["target_file"].is_null()); assert_eq!(edge["status"],"no_problem");
+    }
+}
+
+#[test]
+fn verified_file_titles_survive_grouping_without_swapping_reverse_direction() {
+    let mut consumer = row("consumer"); let mut library = row("library");
+    consumer.enrichment.file_metadata = vec![matched(Provider::CurseForge,"100","200",Some("300")),matched(Provider::Modrinth,"Root","RootV",Some("Lib"))];
+    library.enrichment.file_metadata = vec![matched(Provider::CurseForge,"300","400",None),matched(Provider::Modrinth,"Lib","LibV",None)];
+    for m in &mut consumer.enrichment.file_metadata { m.title = Some("Consumer title".into()); }
+    for m in &mut library.enrichment.file_metadata { m.title = Some("Library title".into()); }
+    let result=views(&[consumer.clone(),library.clone()]);
+    let outgoing=&result[0]["dependency_relations"]["outgoing"][0];
+    let incoming=&result[1]["dependency_relations"]["incoming"][0];
+    assert_eq!(outgoing,incoming,"both views keep the same directed edge");
+    assert_eq!(incoming["source_file"],"consumer.jar"); assert_eq!(incoming["target_file"],"library.jar");
+    assert_eq!(incoming["dependency_name"],"Library title","this is the target name, never a reverse source heading");
+    assert!(incoming["dependency_url"].is_null(),"mixed platforms must not arbitrarily choose one project URL");
+    let evidence=incoming["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(),2);
+    assert!(evidence.iter().all(|e| e["dependency_name"] == "Library title"));
+    assert!(evidence.iter().any(|e| e["dependency_url"] == "https://www.curseforge.com/projects/300"));
+    assert!(evidence.iter().any(|e| e["dependency_url"] == "https://modrinth.com/mod/Lib"));
+    library.enrichment.file_metadata[0].exact_file.as_mut().unwrap().sha1=Some("b".repeat(40));
+    library.enrichment.file_metadata[1].provider=Provider::CurseForge;
+    let result=views(&[consumer,library]);
+    assert!(result[0]["dependency_relations"]["outgoing"].as_array().unwrap().iter().all(|e|e["dependency_name"].is_null() && e["target_file"].is_null()));
+}
+
+#[test]
+fn version_only_display_requires_unique_canonical_parent_without_installing_it() {
+    let mut consumer = named_graph_consumer();
+    let source=&mut consumer.enrichment.file_metadata[0];
+    source.exact_file.as_mut().unwrap().dependencies = Some(vec![PlatformDependency {project_id:None,version_id:Some("400".into()),kind:DependencyKind::Required}]);
+    let node=&mut source.dependency_graph.as_mut().unwrap().nodes[1];
+    node.key.kind="file".into(); node.key.id="400".into(); node.file_id=Some("400".into()); node.status="resolved".into();
+    let result=views(&[consumer.clone()]); let edge=&result[0]["dependency_relations"]["outgoing"][0];
+    assert_eq!(edge["dependency_name"],"Optional Library");
+    assert!(edge["target_file"].is_null()); assert_eq!(edge["status"],"unknown");
+    let graph=consumer.enrichment.file_metadata[0].dependency_graph.as_mut().unwrap();
+    let mut conflicting=graph.nodes[1].clone(); conflicting.project_id=Some("301".into()); graph.nodes.push(conflicting);
+    let result=views(&[consumer]); let edge=&result[0]["dependency_relations"]["outgoing"][0];
+    assert!(edge["dependency_name"].is_null() && edge["dependency_url"].is_null());
+    assert!(edge["target_file"].is_null()); assert_eq!(edge["status"],"unknown");
+}
+
+#[test]
+fn angel_ring_optional_ids_without_cached_titles_stay_unknown_names_not_missing_requirements() {
+    let mut consumer=row("angelring");
+    let mut source=matched(Provider::CurseForge,"333396","6891800",None);
+    source.exact_file.as_mut().unwrap().dependencies=Some(["1315611","938917"].into_iter().map(|id|PlatformDependency {project_id:Some(id.into()),version_id:None,kind:DependencyKind::Optional}).collect());
+    consumer.enrichment.file_metadata=vec![source];
+    let result=views(&[consumer]); let outgoing=result[0]["dependency_relations"]["outgoing"].as_array().unwrap();
+    assert_eq!(outgoing.len(),2);
+    for edge in outgoing {
+        assert!(edge["dependency_name"].is_null() && edge["target_file"].is_null());
+        assert_eq!(edge["status"],"no_problem"); assert_eq!(edge["kind"],"optional");
+        assert_eq!(edge["status_label"],"暂未找到对应模组，此项为可选依赖");
+        assert!(edge["dependency_url"].as_str().unwrap().starts_with("https://www.curseforge.com/projects/"));
+    }
+    for (kind,label) in [("incompatible","暂未匹配到声明的冲突对象"),("embedded","未匹配到独立文件，是否随包提供尚未确认"),
+        ("include","未匹配到独立文件，是否随包提供尚未确认"),("tool","暂未匹配到对应工具文件")] {
+        let edge=relation("a.jar",None,"anything","curseforge",kind,None,modmeta::RangeMatch::Unknown);
+        assert_eq!(edge["status"],"no_problem"); assert_eq!(edge["status_label"],label);
+    }
+    for kind in ["required","unknown"] { assert_eq!(relation("a",None,"x","file",kind,None,modmeta::RangeMatch::Unknown)["status"],"unknown"); }
+}
+
+#[test]
+fn display_name_and_url_budgets_do_not_admit_unsafe_or_unbounded_metadata() {
+    let mut labels=names::Names::default(); let mut graph=Edges::default();
+    for n in 1..=2050 {
+        let mut m=matched(Provider::CurseForge,&n.to_string(),&(n+3000).to_string(),None);
+        m.title=Some(format!("Title {n}")); labels.verified_match(&m,&mut graph);
+    }
+    assert!(graph.partial,"bounded display index must mark partial scope");
+    let dep=|id:&str|PlatformDependency {project_id:Some(id.into()),version_id:None,kind:DependencyKind::Optional};
+    for id in ["../evil","1?query=secret","https://evil.invalid","001","0"] {
+        let edge=labels.annotate(json!({}),"curseforge",&dep(id));
+        assert!(edge["dependency_name"].is_null() && edge["dependency_url"].is_null());
+    }
+    for title in ["x".repeat(513),"unsafe\nlabel".into(),"   ".into()] {
+        let mut m=matched(Provider::CurseForge,"3000","7000",None); m.title=Some(title);
+        let mut labels=names::Names::default(); labels.verified_match(&m,&mut Edges::default());
+        assert!(labels.annotate(json!({}),"curseforge",&dep("3000"))["dependency_name"].is_null());
+    }
+    let mut consumer=named_graph_consumer();
+    let node=consumer.enrichment.file_metadata[0].dependency_graph.as_ref().unwrap().nodes[1].clone();
+    consumer.enrichment.file_metadata[0].dependency_graph.as_mut().unwrap().nodes.extend(std::iter::repeat_n(node,100));
+    let result=views(&[consumer]); assert_eq!(result[0]["dependency_relations"]["partial"],true);
+    assert!(serde_json::to_vec(&result).unwrap().len() < MAX_BYTES);
+}
+
+#[test]
+fn sync_project_labels_remain_display_only_for_optional_unmatched_dependencies() {
+    use crate::mod_enrichment::ProjectName;
+    let mut root=row("angelring");
+    let mut m=matched(Provider::CurseForge,"333396","6891800",Some("1315611"));
+    m.exact_file.as_mut().unwrap().dependencies.as_mut().unwrap()[0].kind=DependencyKind::Optional;
+    m.dependency_names=vec![ProjectName {provider:Provider::CurseForge,project_id:"1315611".into(),name:Some("display_only_id".into()),checked_ms:1,retry_after_ms:2}];
+    root.enrichment.file_metadata=vec![m];
+    // A coincidentally equal local loader ID/name is not platform identity.
+    let unrelated=row("display_only_id");
+    let result=views(&[root.clone(),unrelated.clone()]);
+    let edge=&result[0]["dependency_relations"]["outgoing"][0];
+    assert_eq!(edge["dependency_name"],"display_only_id");
+    assert_eq!(edge["dependency_url"],"https://www.curseforge.com/projects/1315611");
+    assert_eq!(edge["status"],"no_problem");assert!(edge["target_file"].is_null());
+    assert_eq!(result[1]["dependency_relations"]["incoming_total"],0);
+    let mut no_names=root.clone();no_names.enrichment.file_metadata[0].dependency_names.clear();
+    let old=views(&[no_names,unrelated]);
+    for field in ["status","status_label","kind","dependency_id","target_file","source_file"] {assert_eq!(edge[field],old[0]["dependency_relations"]["outgoing"][0][field]);}
+    assert!(root.enrichment.file_metadata[0].dependency_graph.is_none());
+    for variant in 0..5 {
+        let mut changed=root.clone();let m=&mut changed.enrichment.file_metadata[0];
+        match variant {
+            0=>m.dependency_names[0].provider=Provider::Modrinth,
+            1=>m.dependency_names[0].project_id="938917".into(),
+            2=>m.version_id=Some("6891801".into()),
+            3=>{let dep=&mut m.exact_file.as_mut().unwrap().dependencies.as_mut().unwrap()[0];dep.project_id=None;dep.version_id=Some("1315611".into());},
+            _=>m.dependency_names.push(ProjectName {name:Some("conflicting".into()),..m.dependency_names[0].clone()}),
+        }
+        let result=views(&[changed]);
+        assert!(result[0]["dependency_relations"]["outgoing"][0]["dependency_name"].is_null(),"variant {variant}");
+    }
+    let mut changed=root;changed.enrichment.file_metadata[0].exact_file.as_mut().unwrap().sha1=Some("b".repeat(40));
+    assert_eq!(views(&[changed])[0]["dependency_relations"]["outgoing_total"],0);
+}
