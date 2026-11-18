@@ -82,6 +82,7 @@ pub struct InstalledModRecord {
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     CommunityPrepare,
+    CommunityBatch,
     UploadInspect,
     Install,
     RecoveryAccept,
@@ -149,6 +150,8 @@ pub struct Task {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_failure: Option<CommunityFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     pub log_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
@@ -177,6 +180,8 @@ pub struct TaskSummary {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_failure: Option<CommunityFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     pub log_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
@@ -206,6 +211,7 @@ impl From<&Task> for TaskSummary {
             cancel_requested: t.cancel_requested,
             error: t.error.clone(),
             community_failure: t.community_failure.clone(),
+            batch_id: t.batch_id.clone(),
             log_id: t.log_id.clone(),
             plan_id: t.plan_id.clone(),
             plan_expires_at_ms: None, // Never trust an embedded historical plan.
@@ -302,6 +308,9 @@ pub struct InternalArtifact {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalPlan {
     pub plan: Plan,
+    /// v2 closed selection cannot be changed through the legacy boolean select API.
+    #[serde(default)]
+    pub source_batch_id: Option<String>,
     pub artifacts: Vec<InternalArtifact>,
     pub instance_id: String,
     pub instance_dev: u64,

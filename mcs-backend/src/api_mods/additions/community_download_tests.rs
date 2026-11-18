@@ -144,6 +144,7 @@ async fn community_download_blocked_roots_never_stage_download_create_plan_or_pu
             let task_id = crate::mod_operations::operation_id("modadd");
             let task = Arc::new(Mutex::new(Task {
                 community_failure: None,
+                batch_id: None,
                 id:task_id.clone(), instance_id:"instance".into(), kind:TaskKind::CommunityPrepare, status:TaskStatus::Queued,
                 phase:"queued".into(), started_ms:0, finished_ms:None, current_file:None, total:0, completed:0,
                 cancel_requested:false, error:None, log_id:task_id.clone(), plan_id:None, plan:None, changed_files:None, refresh_error:None,

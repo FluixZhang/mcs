@@ -1,7 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, ChevronRight, Download, ExternalLink, FileUp, Loader2, Package, RefreshCw, ShieldAlert, Upload, X } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
+import { useAdditionBatch, type InstancePendingRequests } from './additions/useAdditionBatch';
+import type { BatchView } from './additions/batchTypes';
+import { BatchSelectionStage } from './additions/BatchSelectionStage';
+import { BatchAcquiringStage } from './additions/BatchAcquiringStage';
+import { BatchAwaitingFilesStage } from './additions/BatchAwaitingFilesStage';
+import { BatchUnavailableState } from './additions/BatchUnavailableState';
 import type { CatalogProvider } from '../catalog/catalog-api';
 import { AdditionPlan, AdditionTask, PlanDependency, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
 
@@ -14,6 +20,9 @@ interface Props {
   initialMode?: 'menu' | 'catalog' | 'upload';
   initialProject?: { provider: CatalogProvider; project_id: string };
   initialTaskId?: string;
+  initialBatchId?: string;
+  initialPendingLocks?: InstancePendingRequests;
+  onPendingLocksChange?: (locks: InstancePendingRequests) => void;
 }
 
 class ApiError extends Error {
@@ -72,11 +81,52 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   initialMode = 'menu',
   initialProject,
   initialTaskId,
+  initialBatchId,
+  initialPendingLocks,
+  onPendingLocksChange,
 }) => {
   const base = `/api/instances/${encodeURIComponent(instanceId)}/mods/additions`;
-  const [view, setView] = useState<'menu' | 'catalog' | 'upload' | 'preparing' | 'plan'>(
-    initialTaskId ? 'preparing' : initialProject ? 'catalog' : initialMode
+  // Capture the initial recovery seed ONCE per instance scope mount.
+  // Never re-derive dynamically from live in-flight mutation updates in this session!
+  const lastSeedInstanceIdRef = useRef<string | null>(null);
+  const initialRecoverySeedRef = useRef<{
+    batchId?: string;
+    hasLocks: boolean;
+  }>({ hasLocks: false });
+
+  if (lastSeedInstanceIdRef.current !== instanceId) {
+    lastSeedInstanceIdRef.current = instanceId;
+    const isMatchingScope = !initialPendingLocks?.instanceId || initialPendingLocks.instanceId === instanceId;
+    const seedHasLocks = Boolean(
+      isMatchingScope &&
+      (initialPendingLocks?.postRequestId ||
+        initialPendingLocks?.cancelRequestId ||
+        initialPendingLocks?.postBatchId ||
+        initialPendingLocks?.cancelBatchId)
+    );
+    // Any pending seed strictly prioritizes its own pending scope!
+    // If pending locks exist, only load its pending batchId (if any); if it's an unknown create with no batchId,
+    // seedBatchId is undefined so we only recover the receipt, never loading unrelated initialBatchId B!
+    const pendingBatchId = isMatchingScope
+      ? initialPendingLocks?.postBatchId || initialPendingLocks?.cancelBatchId || undefined
+      : undefined;
+    const seedBatchId = seedHasLocks ? pendingBatchId : initialBatchId;
+    initialRecoverySeedRef.current = {
+      batchId: seedBatchId,
+      hasLocks: seedHasLocks,
+    };
+  }
+
+  const [view, setView] = useState<'menu' | 'catalog' | 'upload' | 'preparing' | 'plan' | 'batch'>(
+    initialBatchId || initialRecoverySeedRef.current.hasLocks
+      ? 'batch'
+      : initialTaskId
+      ? 'preparing'
+      : initialProject
+      ? 'catalog'
+      : initialMode
   );
+
 
   // Synchronous guards & cancellation refs
   const busyRef = useRef(false);
@@ -142,6 +192,114 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     setView('plan');
   };
 
+  const planSourceRef = useRef<'batch' | 'upload' | null>(null);
+  const planRef = useRef<AdditionPlan | null>(null);
+  const successfullyLoadedBatchIdRef = useRef<string | null>(null);
+
+  const handleBatchUpdated = useCallback((updatedBatch: BatchView) => {
+    // 1. If in upload view, or preparing from upload inspect, or legacy upload plan: ignore batch updates!
+    if (view === 'upload' || (view === 'preparing' && activeTask?.kind === 'upload_inspect') || planSourceRef.current === 'upload') {
+      return;
+    }
+
+    // 2. Handle non-ready or terminal batch phases: revoke plan and update lifecycle, but keep view === 'batch'
+    // so BatchUnavailableState or batch completion card actually renders!
+    const nonReadyPhases = ['submitted', 'completed', 'expired', 'stale', 'cancelled', 'unavailable', 'failed', 'recovery_required'];
+    if (nonReadyPhases.includes(updatedBatch.phase)) {
+      planRevisionRef.current += 1;
+      stopPlanPolling();
+      setPlan(null);
+      planRef.current = null;
+      setAcknowledgedRisks(new Set());
+      setReverifyRequired(false);
+
+      if (updatedBatch.phase === 'submitted' || updatedBatch.phase === 'completed') {
+        setPlanLifecycle('submitted');
+      } else if (updatedBatch.phase === 'expired') {
+        setPlanLifecycle('expired');
+      } else if (updatedBatch.phase === 'cancelled') {
+        setPlanLifecycle('cancelled');
+      } else {
+        setPlanLifecycle('unavailable');
+      }
+
+      // Keep view in 'batch' so that the rich BatchUnavailableState and completion cards render!
+      setView('batch');
+      return;
+    }
+
+    // 4. Batch reached final_review with an authoritative plan
+    if (updatedBatch.phase === 'final_review' && updatedBatch.plan) {
+      if (commitLockedRef.current || commitLocked) {
+        setNowMs(Date.now());
+        return;
+      }
+      const newPlan = updatedBatch.plan;
+      const currentPlan = planRef.current;
+
+      // Same token & plan_id: do NOT reset acknowledged risks or increment revision every tick!
+      if (
+        currentPlan &&
+        currentPlan.plan_id === newPlan.plan_id &&
+        currentPlan.confirmation_token === newPlan.confirmation_token
+      ) {
+        setPlan(newPlan);
+        planRef.current = newPlan;
+        setNowMs(Date.now());
+        if (view !== 'plan') {
+          setView('plan');
+        }
+        return;
+      }
+
+      // Identity or token changed: increment revision, reset risk acknowledgments, require re-verification!
+      planRevisionRef.current += 1;
+      stopPlanPolling();
+      planSourceRef.current = 'batch';
+      setPlan(newPlan);
+      planRef.current = newPlan;
+      setPlanLifecycle('ready');
+      setAcknowledgedRisks(new Set());
+      setReverifyRequired(Boolean(currentPlan));
+      if (currentPlan) {
+        setCommitError('安装计划已在其他窗口或批次中更新，原风险确认已重置，请重新核对计划内容。');
+      } else {
+        setCommitError('');
+      }
+      setView('plan');
+    }
+  }, [view, commitLocked, activeTask]);
+
+  const {
+    batch,
+    loading: batchLoading,
+    actionError: batchActionError,
+    inFlightAction: batchInFlightAction,
+    unknownPostLocked,
+    unknownPostRequestId,
+    unknownCancelLocked,
+    unknownCancelRequestId,
+    createBatch,
+    loadBatchById,
+    selectOptional,
+    startAcquisition,
+    retryFiles,
+    syncModrinth,
+    uploadSingleFile,
+    cancelBatch,
+    resolveUnknownPost,
+    setActionError: setBatchActionError,
+    stopPolling: stopBatchPolling,
+  } = useAdditionBatch({
+    instanceId,
+    initialPendingLocks,
+    onPendingLocksChange,
+    onBatchUpdated: handleBatchUpdated,
+  });
+
+  const isBatchUnknownLocked = unknownPostLocked || unknownCancelLocked;
+  const activeUnknownRequestId = unknownCancelRequestId || unknownPostRequestId;
+
   useEffect(() => {
     epoch.current += 1;
     const currentEpoch = epoch.current;
@@ -173,6 +331,27 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     };
   }, [initialTaskId, instanceId]);
 
+  useEffect(() => {
+    const seedBatchId = initialRecoverySeedRef.current.batchId;
+    if (!seedBatchId) return;
+
+    let active = true;
+    if (successfullyLoadedBatchIdRef.current !== seedBatchId) {
+      setView('batch');
+      stopPlanPolling();
+      planSourceRef.current = 'batch';
+      void loadBatchById(seedBatchId).then(() => {
+        if (active) {
+          successfullyLoadedBatchIdRef.current = seedBatchId;
+        }
+      });
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [instanceId, loadBatchById]);
+
   // Local TTL expiry timer while plan confirmation window is open
   useEffect(() => {
     if (view !== 'plan' || !plan?.expires_at_ms) return;
@@ -192,6 +371,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     if (
       view !== 'plan' ||
       !plan ||
+      planSourceRef.current === 'batch' ||
       !activeTask?.id ||
       committing ||
       togglingDeps ||
@@ -360,6 +540,9 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       if (!mountedRef.current || epoch.current !== expectedEpoch) return;
       setActiveTask(task);
       setNowMs(Date.now());
+      if (task.kind === 'upload_inspect') {
+        planSourceRef.current = 'upload';
+      }
 
       if (task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') {
         setPrepareError(task.error || '任务处理失败，请查看任务日志');
@@ -390,8 +573,12 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           transitionToNonReadyPlan('unavailable', task.error || '当前安装计划已失效或不可用，请重新选择。');
           return;
         }
+        if (task.kind === 'upload_inspect') {
+          planSourceRef.current = 'upload';
+        }
         planRevisionRef.current += 1;
         setPlan(task.plan);
+        planRef.current = task.plan;
         setPlanLifecycle('ready');
         setReverifyRequired(false);
         setPlanCheckError('');
@@ -439,11 +626,27 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       commitLocked ||
       busyRef.current ||
       committingRef.current ||
+      committing ||
       uploading ||
+      batchInFlightAction !== null ||
+      isBatchUnknownLocked ||
       isTaskActive
     ) {
       return;
     }
+
+    if (
+      batch &&
+      ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+    ) {
+      setBatchActionError('当前已有未结束的批次，请先处理完成或显式取消当前批次，再进行独立上传');
+      setView('batch');
+      return;
+    }
+
+    // Invalidate plan source
+    planSourceRef.current = null;
+    stopBatchPolling();
 
     // Invalidate in-flight task polling by incrementing epoch
     epoch.current += 1;
@@ -485,52 +688,64 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   };
   // 1. Community version selected from catalog
   const handleSelectVersion = async (target: { provider: CatalogProvider; project_id: string; version_id: string }) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    const currentEpoch = epoch.current;
-
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    stopPlanPolling();
-    planRevisionRef.current += 1;
-    setCatalogOpen(false);
-    setView('preparing');
-    setPrepareError('');
-    setActiveTask(null);
-    setPlan(null);
-    setPlanLifecycle('ready');
-    setReverifyRequired(false);
-    setPlanCheckError('');
-    try {
-      const task = await requestJson<AdditionTask>(`${base}/prepare`, 'POST', {
-        provider: target.provider,
-        project_id: target.project_id,
-        version_id: target.version_id,
-        include_dependencies: true,
-      }, controller.signal);
-
-      if (!mountedRef.current || epoch.current !== currentEpoch) return;
-
-      // Notify parent immediately when task is returned!
-      onTaskStarted(task);
-      setActiveTask(task);
-      void pollTask(task.id, currentEpoch);
-    } catch (err) {
-      if (!mountedRef.current || epoch.current !== currentEpoch || controller.signal.aborted) return;
-      setPrepareError(err instanceof Error ? err.message : '发起准备任务失败');
-    } finally {
-      if (mountedRef.current && epoch.current === currentEpoch) {
-        busyRef.current = false;
-      }
+    if (
+      commitLockedRef.current ||
+      commitLocked ||
+      committingRef.current ||
+      committing ||
+      busyRef.current ||
+      uploading ||
+      batchInFlightAction !== null ||
+      isBatchUnknownLocked
+    ) {
+      return;
     }
+
+    if (
+      batch &&
+      ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+    ) {
+      setBatchActionError('当前已有未结束的批次，请先处理完成或显式取消当前批次，再选择新模组');
+      setView('batch');
+      return;
+    }
+
+    setCatalogOpen(false);
+    setView('batch');
+    stopPlanPolling();
+    planSourceRef.current = 'batch';
+    void createBatch(target.provider, target.project_id, target.version_id);
   };
 
   // 2. Upload file selected
   const handleUploadSubmit = () => {
-    if (!selectedFile || busyRef.current || uploading) return;
+    if (
+      !selectedFile ||
+      busyRef.current ||
+      uploading ||
+      committingRef.current ||
+      committing ||
+      commitLockedRef.current ||
+      commitLocked ||
+      togglingDepsRef.current ||
+      togglingDeps ||
+      isBatchUnknownLocked ||
+      batchInFlightAction !== null
+    ) {
+      return;
+    }
+
+    if (
+      batch &&
+      ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+    ) {
+      setBatchActionError('当前已有未结束的批次，请先处理完成或显式取消当前批次，再进行独立上传');
+      setView('batch');
+      return;
+    }
+
     busyRef.current = true;
+    planSourceRef.current = 'upload';
     const currentEpoch = epoch.current;
 
     setUploading(true);
@@ -572,6 +787,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         stopPlanPolling();
         planRevisionRef.current += 1;
         setPlan(null);
+        planRef.current = null;
+        planSourceRef.current = 'upload';
         setPlanLifecycle('ready');
         setReverifyRequired(false);
         setPlanCheckError('');
@@ -660,6 +877,9 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
   // 3. Toggle include_dependencies in plan
   const handleToggleIncludeDeps = async (nextInclude: boolean) => {
+    if (planSourceRef.current === 'batch') {
+      return;
+    }
     if (
       !plan ||
       busyRef.current ||
@@ -717,11 +937,22 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
   // 4. Commit plan
   const handleCommit = async () => {
+    const isBatchCommitBlocked =
+      planSourceRef.current === 'batch' &&
+      (!batch ||
+        batch.phase !== 'final_review' ||
+        !batch.capabilities.can_commit ||
+        !batch.plan ||
+        batch.plan.plan_id !== plan?.plan_id ||
+        batch.plan.confirmation_token !== plan?.confirmation_token);
+
     if (
       !plan ||
       busyRef.current ||
       committing ||
       commitLocked ||
+      isBatchUnknownLocked ||
+      isBatchCommitBlocked ||
       plan.blockers.length > 0 ||
       reverifyRequired ||
       Boolean(planCheckError)
@@ -806,6 +1037,248 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           initialProject,
         }}
       />
+    );
+  }
+
+  // Batch workflow view (v2 selection, download, manual files, inspection)
+  if (view === 'batch') {
+    const batchPhaseTitle = () => {
+      if (!batch) return '创建模组批次';
+      switch (batch.phase) {
+        case 'resolving_metadata': return '解析模组依赖';
+        case 'selection_ready': return '选择模组与依赖';
+        case 'acquiring': return '下载与暂存候选';
+        case 'awaiting_files': return '人工补齐受限文件';
+        case 'inspecting': return '校验暂存模组';
+        case 'final_review': return '确认安装';
+        case 'submitted':
+        case 'completed': return '已提交安装';
+        case 'expired':
+        case 'stale': return '安装批次已过期';
+        case 'cancelled': return '安装批次已取消';
+        case 'recovery_required': return '实例需先恢复状态';
+        case 'unavailable':
+        default: return '模组批次状态';
+      }
+    };
+
+    const isDynamic = Boolean(batch && ['resolving_metadata', 'acquiring', 'inspecting'].includes(batch.phase));
+
+    return (
+      <WorkspaceDialog
+        title={batchPhaseTitle()}
+        wide={batch?.phase === 'selection_ready' || batch?.phase === 'awaiting_files'}
+        compact={!batch || isDynamic}
+        onClose={onClose}
+        footer={
+          <div className="flex w-full items-center justify-between text-xs text-[#8e9988]">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={
+                  batchInFlightAction !== null ||
+                  isBatchUnknownLocked ||
+                  Boolean(batch && ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase))
+                }
+                title={
+                  batch && ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+                    ? '当前批次尚未结束，如需重新选择请先取消当前批次'
+                    : undefined
+                }
+                onClick={() => {
+                  stopBatchPolling();
+                  if (initialProject) {
+                    setCatalogOpen(true);
+                    setView('catalog');
+                  } else {
+                    setView('menu');
+                  }
+                }}
+                className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                返回重新选择
+              </button>
+              {batch && batch.capabilities.can_cancel && ['selection_ready', 'resolving_metadata', 'inspecting'].includes(batch.phase) && (
+                <button
+                  type="button"
+                  disabled={batchInFlightAction === 'cancel'}
+                  onClick={cancelBatch}
+                  className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs text-[#e07a5f] hover:text-white"
+                >
+                  {batchInFlightAction === 'cancel' ? '正在取消…' : '取消批次'}
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <span>关闭窗口不会取消后台任务</span>
+              <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
+                在后台运行
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          {isBatchUnknownLocked && (
+            <div
+              role="alert"
+              className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={16} className="shrink-0 text-[#f7adad]" />
+                <span>
+                  {unknownCancelLocked ? '取消批次' : '提交操作'}
+                  结果待核实（请求 {activeUnknownRequestId} 网络超时或中断），为防重复操作已暂停写操作。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={resolveUnknownPost}
+                className="mc-btn mc-btn-green !px-3 !py-1 text-xs font-bold shrink-0"
+              >
+                核实状态
+              </button>
+            </div>
+          )}
+          {batchLoading && !batch && (
+            <div className="flex items-center gap-3 py-6 text-xs text-[#cad8c2]">
+              <Loader2 size={20} className="animate-spin text-[#87cf69]" />
+              <span>正在建立模组批次与解析元数据…</span>
+            </div>
+          )}
+
+          {batchActionError && (
+            <div role="alert" className="border border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]">
+              {batchActionError}
+            </div>
+          )}
+
+          {batch && batch.phase === 'resolving_metadata' && (
+            <div className="flex items-center gap-3 py-6 text-xs text-[#cad8c2]">
+              <Loader2 size={20} className="animate-spin text-[#87cf69]" />
+              <div>
+                <div className="font-bold text-sm text-[#e5c158]">正在解析模组依赖元数据…</div>
+                <div className="text-[11px] text-[#8e9988] mt-1">
+                  正在读取供方项目与版本声明，此阶段不下载任何文件。
+                </div>
+              </div>
+            </div>
+          )}
+
+          {batch && batch.phase === 'selection_ready' && (
+            <BatchSelectionStage
+              batch={batch}
+              onToggleOptional={selectOptional}
+              onConfirmAcquire={startAcquisition}
+              isSubmitting={batchInFlightAction !== null}
+            />
+          )}
+
+          {batch && batch.phase === 'acquiring' && (
+            <BatchAcquiringStage
+              batch={batch}
+              onCancel={cancelBatch}
+              isCancelling={batchInFlightAction === 'cancel'}
+            />
+          )}
+
+          {batch && batch.phase === 'awaiting_files' && (
+            <BatchAwaitingFilesStage
+              batch={batch}
+              onUploadFile={uploadSingleFile}
+              onSyncModrinth={syncModrinth}
+              onRetryFiles={retryFiles}
+              onCancel={cancelBatch}
+              isCancelling={batchInFlightAction === 'cancel'}
+              inFlightAction={batchInFlightAction}
+              unknownPostLocked={isBatchUnknownLocked}
+              onResolveUnknownPost={resolveUnknownPost}
+            />
+          )}
+
+          {batch && batch.phase === 'inspecting' && (
+            <div className="flex items-center gap-3 py-6 text-xs text-[#cad8c2]">
+              <Loader2 size={20} className="animate-spin text-[#87cf69]" />
+              <div>
+                <div className="font-bold text-sm text-[#e5c158]">正在校验暂存文件完整性…</div>
+                <div className="text-[11px] text-[#8e9988] mt-1">
+                  核对已获取文件的结构、兼容性与哈希特征，即将生成安装计划。
+                </div>
+              </div>
+            </div>
+          )}
+
+          {batch && (batch.phase === 'submitted' || batch.phase === 'completed') && (
+            <div className="space-y-4 py-3 text-xs">
+              <div role="status" className="border-2 border-[#3f6b32] bg-[#182316] p-4 text-xs text-[#c8edb6] space-y-2.5">
+                <div className="flex items-center gap-2 font-bold text-sm text-[#9bd983]">
+                  <CheckCircle2 size={18} className="shrink-0" />
+                  <span>{batch.phase === 'completed' ? '模组批次处理完毕' : '安装批次已提交'}</span>
+                </div>
+                <p className="leading-5 text-[11px] text-[#bdc7b7]">
+                  {batch.phase === 'completed'
+                    ? batch.changed_files && batch.changed_files.length > 0
+                      ? '所选模组及依赖文件已成功写入实例模组目录。'
+                      : batch.issues.some(i => i.code === 'already_satisfied')
+                      ? '无需新增文件；未执行安装。'
+                      : '批次已处理完毕，未报告新增或修改文件。'
+                    : '安装计划已提交后台执行，请在模组管理面板的任务列表与日志中查看实际进度。'}
+                </p>
+
+                {batch.changed_files && batch.changed_files.length > 0 && (
+                  <div className="border border-[#2d4d24] bg-[#141d12] p-2.5 space-y-1">
+                    <div className="font-bold text-[#87cf69]">实际写入文件：</div>
+                    <div className="font-mono-code text-[11px] text-[#a4bd9b]">
+                      {batch.changed_files.join('、')}
+                    </div>
+                  </div>
+                )}
+
+                {batch.refresh_error && (
+                  <div className="border border-[#685333] bg-[#2b251a] p-2.5 text-[#ebd29a] space-y-1">
+                    <div className="font-bold text-[#f2bf79]">⚠️ 依赖分析后续提示：</div>
+                    <div className="text-[11px] text-[#dec38c]">{batch.refresh_error}</div>
+                    <div className="text-[10px] text-[#8e9988]">文件已就绪，但后续分析未完成。可稍后在模组管理点击“检查模组”。</div>
+                  </div>
+                )}
+
+                {batch.issues.length > 0 && (
+                  <div className="border-t border-[#2d4d24] pt-2 space-y-1 text-[11px]">
+                    <div className="font-bold text-[#9bd983]">批次提示说明：</div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-[#a4bd9b]">
+                      {batch.issues.map((issue, idx) => (
+                        <li key={idx}>{issue.message}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="mc-btn mc-btn-gray !px-4 !py-2 text-xs"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          )}
+
+          {batch && ['unavailable', 'expired', 'stale', 'cancelled', 'failed', 'recovery_required'].includes(batch.phase) && (
+            <BatchUnavailableState
+              batch={batch}
+              onReset={() => {
+                stopBatchPolling();
+                setCatalogOpen(true);
+                setView('catalog');
+              }}
+              onClose={onClose}
+            />
+          )}
+        </div>
+      </WorkspaceDialog>
     );
   }
 
@@ -1140,7 +1613,17 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   isPlanExpired ||
                   isPlanUnavailable ||
                   isLocalTtlElapsed ||
-                  isCheckUnavailable
+                  isCheckUnavailable ||
+                  Boolean(
+                    planSourceRef.current === 'batch' &&
+                      (!batch ||
+                        batch.phase !== 'final_review' ||
+                        !batch.capabilities.can_commit ||
+                        !batch.plan ||
+                        batch.plan.plan_id !== plan.plan_id ||
+                        batch.plan.confirmation_token !== plan.confirmation_token)
+                  ) ||
+                  isBatchUnknownLocked
                 }
                 onClick={() => void handleCommit()}
                 className="mc-btn mc-btn-green gap-2 !px-4 !py-2 text-xs font-bold"
@@ -1174,6 +1657,27 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         }
       >
         <div className="space-y-4">
+          {isBatchUnknownLocked && (
+            <div
+              role="alert"
+              className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={16} className="shrink-0 text-[#f7adad]" />
+                <span>
+                  {unknownCancelLocked ? '取消批次' : '提交操作'}
+                  结果待核实（请求 {activeUnknownRequestId} 网络超时或中断），为防重复操作已暂停写操作。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={resolveUnknownPost}
+                className="mc-btn mc-btn-green !px-3 !py-1 text-xs font-bold shrink-0"
+              >
+                核实状态
+              </button>
+            </div>
+          )}
           {isPlanSubmitted && (
             <div role="status" className="border-2 border-[#3f6b32] bg-[#182316] p-4 text-xs text-[#c8edb6] space-y-2">
               <div className="flex items-center gap-2 font-bold text-[#9bd983]">
@@ -1282,20 +1786,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Warnings */}
-              {plan.warnings.length > 0 && (
-                <div role="status" className="border border-[#685333] bg-[#2b251a] p-3 text-xs text-[#ebd29a] space-y-1.5">
-                  <div className="flex items-center gap-2 font-medium text-[#f2bf79]">
-                    <AlertTriangle size={15} className="shrink-0" />
-                    <span>安装注意事项</span>
-                  </div>
-                  <ul className="list-disc pl-5 space-y-0.5 text-[11px] text-[#dec38c]">
-                    {plan.warnings.map((w, idx) => (
-                      <li key={idx}>{w}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
 
               {/* Dependencies Section */}
               <div className="border-2 border-black bg-[#1a2017] p-4 space-y-3">
@@ -1303,7 +1793,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   <h4 className="font-pixel text-xs text-[#c6d6bb]">
                     关联依赖分析（共 {plan.dependencies.length} 项）
                   </h4>
-                  {downloadableMissingDeps.length > 0 && (
+                  {planSourceRef.current !== 'batch' && downloadableMissingDeps.length > 0 && (
                     <label className="flex items-center gap-2 text-xs text-[#cad8c2] cursor-pointer">
                       <input
                         type="checkbox"
@@ -1481,9 +1971,26 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               </button>
               <button
                 type="button"
-                disabled={!selectedFile || uploading}
+                disabled={
+                  !selectedFile ||
+                  uploading ||
+                  commitLocked ||
+                  isBatchUnknownLocked ||
+                  batchInFlightAction !== null ||
+                  Boolean(
+                    batch &&
+                    ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+                  )
+                }
                 onClick={handleUploadSubmit}
-                className="mc-btn mc-btn-green gap-2 !px-4 !py-1.5 text-xs font-bold"
+                className="mc-btn mc-btn-green gap-2 !px-4 !py-1.5 text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+                title={
+                  isBatchUnknownLocked
+                    ? '存在未确认完成的处理请求，为防重复操作已暂停上传，请先核实状态'
+                    : batch && ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+                    ? '当前已有未结束的批次，请先处理完成或显式取消当前批次，再进行独立上传'
+                    : undefined
+                }
               >
                 {uploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
                 上传并检查
@@ -1493,6 +2000,42 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         }
       >
         <div className="space-y-4">
+          {isBatchUnknownLocked && (
+            <div
+              role="alert"
+              className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={16} className="shrink-0 text-[#f7adad]" />
+                <span>
+                  {unknownCancelLocked ? '取消批次' : '提交操作'}
+                  结果待核实（请求 {activeUnknownRequestId} 网络超时或中断），为防重复操作已暂停上传。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setView('batch')}
+                className="mc-btn mc-btn-green !px-3 !py-1 text-xs font-bold shrink-0"
+              >
+                前往核实
+              </button>
+            </div>
+          )}
+          {batch && ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase) && (
+            <div
+              role="alert"
+              className="border border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a] flex flex-wrap items-center justify-between gap-3"
+            >
+              <span>当前已有未结束的模组批次，请先处理完成或显式取消当前批次，再进行独立上传。</span>
+              <button
+                type="button"
+                onClick={() => setView('batch')}
+                className="mc-btn mc-btn-gray !px-3 !py-1 text-xs shrink-0"
+              >
+                前往批次
+              </button>
+            </div>
+          )}
           <p className="text-xs text-[#bdc7b7] leading-6">
             请选择本地 .jar 模组文件（不超过 256 MiB），检查兼容性与依赖后确认安装。
           </p>
@@ -1578,6 +2121,42 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       }
     >
       <div className="space-y-4">
+        {isBatchUnknownLocked && (
+          <div
+            role="alert"
+            className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle size={16} className="shrink-0 text-[#f7adad]" />
+              <span>
+                {unknownCancelLocked ? '取消批次' : '提交操作'}
+                结果待核实（请求 {activeUnknownRequestId} 网络超时或中断），为防重复操作已暂停新增。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setView('batch')}
+              className="mc-btn mc-btn-green !px-3 !py-1 text-xs font-bold shrink-0"
+            >
+              前往核实
+            </button>
+          </div>
+        )}
+        {batch && ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase) && (
+          <div
+            role="alert"
+            className="border border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a] flex flex-wrap items-center justify-between gap-3"
+          >
+            <span>当前已有进行中的模组批次，请先处理完成或显式取消当前批次，再新增模组。</span>
+            <button
+              type="button"
+              onClick={() => setView('batch')}
+              className="mc-btn mc-btn-gray !px-3 !py-1 text-xs shrink-0"
+            >
+              前往批次
+            </button>
+          </div>
+        )}
         <p className="text-xs text-[#bdc7b7] leading-6">
           当前环境：<span className="font-mono-code text-[#a2de87]">Minecraft {mcVersion} · {loader}</span>
           <br />选择版本或上传文件后，将先检查兼容性与依赖，检查完成后确认安装。
@@ -1587,8 +2166,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           {/* Card 1: Community Download */}
           <button
             type="button"
+            disabled={
+              isBatchUnknownLocked ||
+              batchInFlightAction !== null ||
+              Boolean(
+                batch &&
+                ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+              )
+            }
             onClick={() => setView('catalog')}
-            className="group flex flex-col items-start border-2 border-black bg-[#1a2017] hover:bg-[#252f20] hover:border-[#87cf69] p-4 text-left transition-colors"
+            className="group flex flex-col items-start border-2 border-black bg-[#1a2017] hover:bg-[#252f20] hover:border-[#87cf69] p-4 text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <div className="flex items-center gap-2 text-[#87cf69]">
               <Download size={18} />
@@ -1602,8 +2189,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           {/* Card 2: Custom Upload */}
           <button
             type="button"
+            disabled={
+              isBatchUnknownLocked ||
+              batchInFlightAction !== null ||
+              Boolean(
+                batch &&
+                ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batch.phase)
+              )
+            }
             onClick={handleTransitionToUpload}
-            className="group flex flex-col items-start border-2 border-black bg-[#1a2017] hover:bg-[#252f20] hover:border-[#87cf69] p-4 text-left transition-colors"
+            className="group flex flex-col items-start border-2 border-black bg-[#1a2017] hover:bg-[#252f20] hover:border-[#87cf69] p-4 text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <div className="flex items-center gap-2 text-[#87cf69]">
               <Upload size={18} />

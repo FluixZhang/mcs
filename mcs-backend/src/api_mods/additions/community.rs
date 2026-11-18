@@ -282,7 +282,7 @@ pub fn apply_validation(plan: &mut InternalPlan, results: &[ArtifactValidation])
     }
 }
 
-fn staged_hashes(file: std::fs::File) -> Result<(u64, String, String), String> {
+pub(super) fn staged_hashes(file: std::fs::File) -> Result<(u64, String, String), String> {
     use sha2::Digest;
     use std::io::Read;
     let mut reader = file.take(MAX_SINGLE_FILE_BYTES + 1);
@@ -369,10 +369,10 @@ pub async fn run_community_prepare(
     let mut target = resolved.target_mod;
     target.sha512 = artifacts[0].sha512.clone();
     target.size_bytes = artifacts[0].size_bytes;
-    let mut warnings = resolved.warnings;
-    warnings.push("准备阶段会下载全部必需依赖候选到私有暂存区（最多 32 项/512 MiB）；下载暂存不等于安装，只有确认时选中的批次会发布。可选依赖不下载。".into());
+    let warnings = resolved.warnings;
     let environment_fingerprint = environment_fingerprint(&instance, pinned_root)?;
     let mut plan = InternalPlan {
+        source_batch_id: None,
         plan: Plan { plan_id: plan_id.clone(), confirmation_token: super::types::secure_random_token(), expires_at_ms: now_ms() + 600_000,
             include_dependencies: req.include_dependencies, target_mod: target, install_items: Vec::new(), dependencies: resolved.dependencies,
             risks: Vec::new(), warnings, blockers: Vec::new() },

@@ -37,6 +37,12 @@ pub(super) fn response(provider: Provider, path: &str, value: &Value) -> Result<
         (Provider::Cf, ["mods", id, "files"]) => valid_rows(&value["data"], |row| {
             same_id(&row["modId"], id) && version_shape(provider, row)
         }),
+        (Provider::Mr, ["version_file", hash]) => {
+            hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && stable_id(provider, &value["project_id"]) && version_shape(provider, value)
+                && value["files"].as_array().is_some_and(|files| files.iter().any(|file|
+                    file.pointer("/hashes/sha1").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(hash))))
+        }
         (Provider::Mr, ["version", id]) => {
             value["id"] == *id && stable_id(provider, &value["project_id"])
                 && version_shape(provider, value)

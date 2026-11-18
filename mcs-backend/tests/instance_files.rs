@@ -31,6 +31,11 @@ use tower::ServiceExt;
 const BASE: &str = "/api/instances/files-test/files";
 const ORIGIN: &str = "http://files.test";
 const ACTOR: &str = "user:files-admin";
+// Independent HTTP fixtures still share process-wide file-operation quotas.
+// These tests assert authentication/path/revision semantics, not saturation;
+// keep unrelated fixtures from consuming upload admission before those checks.
+// Production limits and exact status assertions remain unchanged.
+static SHARED_FILE_LIMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct FakeAuth;
 #[async_trait]
 impl Authenticator for FakeAuth {
@@ -71,9 +76,11 @@ struct Fixture {
     store: Arc<SqliteStore>,
     router: Router,
     busy: Arc<AtomicBool>,
+    _shared_file_limits: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Fixture {
     async fn new() -> Self {
+        let shared_file_limits = SHARED_FILE_LIMITS.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let config = ApplicationConfig {
@@ -112,6 +119,7 @@ impl Fixture {
             store,
             router,
             busy,
+            _shared_file_limits: shared_file_limits,
         };
         let req = f.request("POST", "/api/instances", json!({"id":"files-test","name":"Files fixture","mc_version":"1.20.4","loader":null,"instance_dir":f.dir,"java_path":java,"entrypoint":{"kind":"jar","path":"server.jar"},"min_memory_mb":128,"max_memory_mb":256}));
         f.check(req, 201, false).await;

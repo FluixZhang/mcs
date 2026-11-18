@@ -59,6 +59,7 @@ impl Catalog {
                 if cached.expires > Instant::now() {
                     // Cache accounting uses the exact stored bytes, not an estimate
                     // of serde_json::Value's substantially larger heap footprint.
+                    if let Some(budget) = &self.acquisition_budget { budget.charge(0, cached.bytes.len())?; }
                     return serde_json::from_slice(&cached.bytes).map_err(|_| Error::upstream());
                 }
             }
@@ -72,6 +73,7 @@ impl Catalog {
         let user_agent = self.ua().await;
         let (value, bytes) = tokio::time::timeout(timeout, async {
             for attempt in 0..=retries {
+                if let Some(budget) = &self.acquisition_budget { budget.charge(1, 0)?; }
                 let mut request = self.client.get(url.clone()).header("User-Agent", &user_agent);
                 if let Some(key) = &key {
                     request = request.header("x-api-key", key);
@@ -97,6 +99,7 @@ impl Catalog {
                 }
                 let mut body = Vec::new();
                 while let Some(chunk) = response.chunk().await.map_err(|_| Error::upstream())? {
+                    if let Some(budget) = &self.acquisition_budget { budget.charge(0, chunk.len())?; }
                     if body.len() + chunk.len() > METADATA_MAX_BYTES {
                         return Err(Error {
                             status: StatusCode::BAD_GATEWAY,

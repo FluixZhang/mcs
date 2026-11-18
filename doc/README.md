@@ -17,6 +17,7 @@
 | [mod-dependency-labels.md](mod-dependency-labels.md) | 依赖名称、自然状态文案、Angel Ring 可选项目及展示与兼容性证据边界 |
 | [mod-language-evidence.md](mod-language-evidence.md) | 语言加载器静态版本证据、完整语言约束、重复风险合并与安装日志修复 |
 | [mod-community-acquisition.md](mod-community-acquisition.md) | 社区候选下载准入、分发限制与地址缺失区分、官方页面及独立手动上传 |
+| [mod-install-selection.md](mod-install-selection.md) | 社区安装 v2 合同：先选主项与依赖，再获取冻结文件、精确补齐及独立最终提交（交付状态见文首） |
 | [mod-catalog-design.md](mod-catalog-design.md) | 模组只读浏览：CF/MR 搜索条件、平台差异、扩展筛选与 API 边界 |
 | [instance-file-manager-design.md](instance-file-manager-design.md) | 实例文件浏览、搜索和文本编辑设计：交互、文件能力、冲突检测与安全边界（含首期实施说明） |
 | [instance-file-manager-api.md](instance-file-manager-api.md) | 实例文件管理接口与操作边界：上传下载、创建、编辑、删除、移动及冲突语义 |

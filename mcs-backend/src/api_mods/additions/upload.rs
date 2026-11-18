@@ -151,6 +151,7 @@ pub async fn run_upload_inspect(
         use std::os::unix::fs::MetadataExt;
         let metadata = pinned_root.metadata().map_err(|e| e.to_string())?;
         let mut internal = InternalPlan {
+            source_batch_id: None,
             plan: Plan {
                 plan_id: plan_id.clone(), confirmation_token: secure_random_token(), expires_at_ms: now_ms() + 600_000,
                 include_dependencies: false,

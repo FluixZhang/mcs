@@ -84,22 +84,12 @@ impl IntoResponse for AdditionsError {
 // ---------------------------------------------------------------------------
 
 /// POST /api/instances/:id/mods/additions/prepare
-async fn prepare(
-    State(state): State<Arc<super::ModsState>>,
-    Extension(actor): Extension<Actor>,
-    Path(id): Path<String>,
-    Json(req): Json<PrepareRequest>,
-) -> Result<(StatusCode, Json<Task>), AdditionsError> {
-    if req.project_id.trim().is_empty() || req.version_id.trim().is_empty() {
-        return Err(AdditionsError::BadRequest("缺少项目标识或版本标识".into()));
-    }
-    let additions = state.app.mod_operations().additions.clone();
-    let task = additions
-        .start_community_prepare(&id, req, Some(actor.sub))
-        .await
-        .map_err(AdditionsError::Conflict)?;
-
-    Ok((StatusCode::ACCEPTED, Json(task)))
+async fn prepare(Extension(_actor): Extension<Actor>) -> Response {
+    // Cutover boundary: no service admission, metadata resolution or staging.
+    (StatusCode::CONFLICT, Json(json!({
+        "error": "community_flow_upgrade_required",
+        "message": "社区安装流程已更新，请刷新页面后先选择需要获取的文件"
+    }))).into_response()
 }
 
 /// POST /api/instances/:id/mods/additions/upload
@@ -242,6 +232,7 @@ async fn confirm_recovery(
 /// `.with_state(mods_state)`.
 pub(super) fn routes() -> Router<Arc<super::ModsState>> {
     Router::new()
+        .merge(service::batches::routes())
         .route("/api/instances/:id/mods/additions/prepare", post(prepare))
         .route(
             "/api/instances/:id/mods/additions/upload",

@@ -58,6 +58,28 @@ fn canonical_version(provider: Provider, value: &Value, project_id: &str) -> boo
         && id.as_deref().is_some_and(|id| query::id(provider, id).is_ok())
 }
 impl Catalog {
+    /// Explicit acquisition only: discover by SHA-1, then verify canonical version
+    /// membership before returning the exact official URL. Does not download bytes.
+    pub(crate) async fn raw_modrinth_exact_file(&self, sha1: &str, size: u64) -> Result<(String, String, String)> {
+        if sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) || size == 0 {
+            return Err(Error::bad("invalid_exact_file_identity"));
+        }
+        let sha1 = sha1.to_ascii_lowercase();
+        let raw = self.get(Provider::Mr, &format!("/version_file/{sha1}"), &[("algorithm".into(), "sha1".into())], false).await?;
+        let project = raw["project_id"].as_str().ok_or_else(Error::upstream)?;
+        let version = raw["id"].as_str().ok_or_else(Error::upstream)?;
+        query::id(Provider::Mr, project)?; query::id(Provider::Mr, version)?;
+        let canonical = self.raw_install_version(Provider::Mr, project, version).await?;
+        let files = canonical["files"].as_array().ok_or_else(Error::upstream)?;
+        let matches: Vec<_> = files.iter().filter(|f| f["size"].as_u64() == Some(size)
+            && f.pointer("/hashes/sha1").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(&sha1))).collect();
+        if matches.len() != 1 { return Err(Error::bad("exact_file_not_found_or_ambiguous")); }
+        let url = matches[0]["url"].as_str().ok_or_else(Error::upstream)?;
+        if url.len() > 4096 || !crate::api_mods::additions::resolver::is_trusted_cdn_url(Provider::Mr, url) {
+            return Err(Error::bad("exact_file_untrusted_origin"));
+        }
+        Ok((project.into(), version.into(), url.into()))
+    }
     /// Cache-only fixtures: every cache miss is rejected by cooldown before HTTP.
     #[cfg(test)]
     pub(crate) fn acquisition_fixture(rows: &[(&str, Value)]) -> Self {

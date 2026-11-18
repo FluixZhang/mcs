@@ -271,7 +271,7 @@ fn dependency_rows(provider: Provider, value: &Value) -> Result<&Vec<Value>, Str
         .ok_or_else(|| format!("{} 缺失或无效的 dependencies 字段，依赖完整性无法证明", provider.name()))
 }
 
-fn parse_dependency(provider: Provider, value: &Value) -> Result<(&'static str, Option<String>, Option<String>), String> {
+pub(super) fn parse_dependency(provider: Provider, value: &Value) -> Result<(&'static str, Option<String>, Option<String>), String> {
     let (relation, project, version) = match provider {
         Provider::Mr => {
             let relation = match value["dependency_type"].as_str() {

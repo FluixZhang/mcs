@@ -11,6 +11,7 @@
 //! 8. Serialized plan select/commit under `plan_lock` to prevent racing plan resurrection.
 //! 9. Preserves `StagingDir` lease across upload inspection and pending confirmation.
 
+pub(crate) mod batches;
 mod task_views;
 use super::community::{run_community_install, run_community_prepare};
 use super::staging::StagingDir;
@@ -130,9 +131,11 @@ impl Drop for Admission {
                 t.finished_ms = Some(now_ms());
             }
         });
+        self.svc.batch_execution_finished(&task, &self.root);
         if let Ok(Some(dir)) = storage::StorageDir::open_with_root(&self.root, true) {
-            let _ = dir.write_json(&format!("{}.json", task.id), &task, 128 * 1024);
-            let _ = dir.write_json("latest-task.json", &task, 128 * 1024);
+            let task_cap = if task.kind == TaskKind::CommunityBatch { 16 * 1024 } else { 128 * 1024 };
+            let _ = dir.write_json(&format!("{}.json", task.id), &task, task_cap);
+            let _ = dir.write_json("latest-task.json", &task, task_cap);
         }
         let mut instances = self.svc.instances.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = instances.get_mut(&task.instance_id) {
@@ -164,6 +167,7 @@ pub struct Service {
     plan_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     initialized: tokio::sync::OnceCell<()>,
     closing: std::sync::atomic::AtomicBool,
+    batches: batches::Registry,
 }
 
 impl Service {
@@ -177,6 +181,7 @@ impl Service {
             plan_locks: Mutex::new(HashMap::new()),
             initialized: tokio::sync::OnceCell::new(),
             closing: std::sync::atomic::AtomicBool::new(false),
+            batches: batches::Registry::default(),
         })
     }
 
@@ -205,7 +210,7 @@ impl Service {
         let task = job.view();
         let mut instances = self.instances.lock().unwrap();
         let slot = instances.get_mut(&task.instance_id).ok_or("实例已遗忘")?;
-        if *job.cancel_rx.borrow() || !slot.active_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, job)) {
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) || *job.cancel_rx.borrow() || !slot.active_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, job)) {
             return Err("任务已取消或实例已重建".into());
         }
         if slot.plan_staging.len() >= MAX_RECENT_TASKS || slot.plan_staging.contains_key(&plan.plan_id) { return Err("待确认计划达到上限或标识冲突".into()); }
@@ -380,6 +385,7 @@ impl Service {
         let op_id = crate::mod_operations::operation_id("modrecover");
         let job = ActiveJob::new(Task {
             community_failure: None,
+            batch_id: None,
             id: op_id.clone(), instance_id: instance_id.into(), kind: TaskKind::RecoveryAccept, status: TaskStatus::Running,
             phase: "recovering".into(), started_ms: now_ms(), finished_ms: None, current_file: None, total: 1, completed: 0,
             cancel_requested: false, error: None, log_id: op_id.clone(), plan_id: None, plan: None, changed_files: None, refresh_error: None,
@@ -479,6 +485,7 @@ impl Service {
         let task_id = crate::mod_operations::operation_id("modadd");
         let initial_task = Task {
             community_failure: None,
+            batch_id: None,
             id: task_id.clone(),
             instance_id: instance_id.to_string(),
             kind: TaskKind::CommunityPrepare,
@@ -574,6 +581,7 @@ impl Service {
         let task_id = crate::mod_operations::operation_id("modupload");
         let initial_task = Task {
             community_failure: None,
+            batch_id: None,
             id: task_id.clone(),
             instance_id: instance_id.to_string(),
             kind: TaskKind::UploadInspect,
@@ -699,6 +707,9 @@ impl Service {
             return Err("只有计划创建者可以修改该计划选项".into());
         }
 
+        if internal.source_batch_id.is_some() {
+            return Err("此计划的主模组和必需闭包已冻结，不能通过旧选项接口修改；请创建新的选择批次".into());
+        }
         let staging = {
             let instances = self.instances.lock().unwrap();
             let slot = instances.get(instance_id).ok_or("暂存会话已失效，请重新准备")?;
@@ -719,6 +730,7 @@ impl Service {
         let selected = super::community::selected_artifacts(&internal);
         let validation_job = ActiveJob::new(Task {
             community_failure: None,
+            batch_id: None,
             id: crate::mod_operations::operation_id("modselect"), instance_id: instance_id.into(), kind: TaskKind::CommunityPrepare,
             status: TaskStatus::Running, phase: "validating_selection".into(), started_ms: now_ms(), finished_ms: None,
             current_file: None, total: selected.len(), completed: 0, cancel_requested: false, error: None, log_id: String::new(),
@@ -843,6 +855,7 @@ impl Service {
         let task_id = crate::mod_operations::operation_id("modinstall");
         let initial_task = Task {
             community_failure: None,
+            batch_id: internal.source_batch_id.clone(),
             id: task_id.clone(), instance_id: instance_id.to_string(), kind: TaskKind::Install,
             status: TaskStatus::Queued, phase: "queued".into(), started_ms: now_ms(),
             finished_ms: None, current_file: None, total: internal.artifacts.len(), completed: 0,
@@ -891,6 +904,7 @@ impl Service {
             }
             return Err(e.to_string());
         }
+        self.batch_submitted(&internal, &admission.root)?;
         self.commits.lock().unwrap().insert(commit_key, task_id.clone());
         let app_clone = Arc::clone(&app);
         let inst_id = instance_id.to_string();
@@ -954,6 +968,7 @@ impl Service {
         summary.phase = "plan_cancelled".into();
         Ok(Task {
             community_failure: summary.community_failure.clone(),
+            batch_id: summary.batch_id.clone(),
             id: summary.id.clone(), instance_id: summary.instance_id.clone(), kind: summary.kind,
             status: summary.status, phase: summary.phase.clone(), started_ms: summary.started_ms,
             finished_ms: summary.finished_ms, current_file: summary.current_file.clone(),
@@ -972,6 +987,7 @@ impl Service {
     /// MUST NOT `.await` drain because the caller may already hold the application gate.
     /// Retains active jobs in `draining_jobs` so `shutdown()` will still await their completion!
     pub fn forget(&self, id: &str) {
+        self.forget_batches(Some(id));
         let mut instances = self.instances.lock().unwrap();
         if let Some(mut slot) = instances.remove(id) {
             if let Some(active) = slot.active_job.take() {
@@ -991,6 +1007,7 @@ impl Service {
     /// Cancels all active tasks (including forgotten draining tasks) and awaits their termination.
     pub async fn shutdown(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.forget_batches(None);
         let jobs: Vec<Arc<ActiveJob>> = {
             let mut instances = self.instances.lock().unwrap();
             let mut all_jobs: Vec<Arc<ActiveJob>> = instances
@@ -1171,6 +1188,7 @@ mod lifecycle_tests {
         }
         let environment = super::super::community::environment_fingerprint(&instance, &root).unwrap();
         let mut internal = super::super::types::InternalPlan {
+            source_batch_id: None,
             plan: Plan {
                 plan_id: "fixture-plan".into(), confirmation_token: secure_random_token(), expires_at_ms: now_ms() + 60_000,
                 include_dependencies: include, target_mod: super::super::types::TargetModView {
@@ -1438,6 +1456,7 @@ mod lifecycle_tests {
     fn task(id: &str) -> Task {
         Task {
             community_failure: None,
+            batch_id: None,
             id: id.into(), instance_id: "instance".into(), kind: TaskKind::UploadInspect,
             status: TaskStatus::Running, phase: "receiving_upload".into(), started_ms: now_ms(),
             finished_ms: None, current_file: None, total: 1, completed: 0,

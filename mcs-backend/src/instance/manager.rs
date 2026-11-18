@@ -2303,20 +2303,81 @@ mod managed_lifecycle_tests {
         );
     }
 
+    fn stdin_pipe_has_no_readers(stdin: &tokio::process::ChildStdin) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd { fd: stdin.as_raw_fd(), events: 0, revents: 0 };
+        // Only inspect this fixture-owned pipe. POLLERR on a pipe's write end
+        // means all read ends are closed; child.wait() alone cannot prove that
+        // while another concurrent fork temporarily retains an inherited reader.
+        let result = unsafe { libc::poll(&mut fd, 1, 0) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "poll fixture stdin: {error}");
+            return false;
+        }
+        assert_eq!(fd.revents & libc::POLLNVAL, 0, "fixture stdin descriptor became invalid");
+        fd.revents & libc::POLLERR != 0
+    }
+
+    async fn wait_for_closed_stdin(stdin: &tokio::process::ChildStdin) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !stdin_pipe_has_no_readers(stdin) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }).await.expect("fixture child exited but its stdin pipe still has a reader");
+    }
+
+    async fn exited_child_stdin() -> tokio::process::ChildStdin {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c").arg("exit 0").kill_on_drop(true)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await.expect("fixture child did not exit").expect("reap fixture child");
+        assert!(status.success(), "fixture child exited unexpectedly: {status}");
+        wait_for_closed_stdin(&stdin).await;
+        stdin
+    }
+
+    #[tokio::test]
+    async fn closed_stdin_fixture_waits_for_the_last_reader_not_just_child_exit() {
+        let (manager, _root) = instance("exec sleep 60").await;
+        let (reader, writer) = std::io::pipe().unwrap();
+        let writer: std::os::fd::OwnedFd = writer.into();
+        let stdin = tokio::process::ChildStdin::from_std(std::process::ChildStdin::from(writer)).unwrap();
+        // Deliberately retain a duplicate reader to model concurrent inheritance.
+        // Even a successfully reaped child is insufficient until this closes.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c").arg("exit 0").kill_on_drop(true)
+            .stdin(reader.try_clone().unwrap())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.unwrap().unwrap();
+        assert!(status.success());
+        assert!(!stdin_pipe_has_no_readers(&stdin));
+        {
+            let ready = wait_for_closed_stdin(&stdin);
+            tokio::pin!(ready);
+            tokio::select! {
+                biased;
+                _ = &mut ready => panic!("exit alone must not satisfy the closed-pipe fixture"),
+                _ = std::future::ready(()) => (),
+            }
+            drop(reader);
+            ready.await;
+        }
+        manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
+        manager.stdin_handles.write().await.insert("test".into(), stdin);
+        let error = manager.send_command("test", "list").await.unwrap_err();
+        assert!(matches!(error, InstanceError::LaunchFailed(ref message) if message.starts_with(CONSOLE_UNAVAILABLE)), "got {error:?}");
+    }
+
     #[tokio::test]
     async fn console_command_write_to_a_dead_child_reports_not_running() {
         let (manager, _root) = instance("exec sleep 60").await;
-        // Spawn an unrelated child, then reap it so its stdin pipe has no reader.
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exit 0")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let _ = child.wait().await;
+        let stdin = exited_child_stdin().await;
         // Present the dead child's stdin as if the instance were still Running.
         manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
         manager.stdin_handles.write().await.insert("test".into(), stdin);
@@ -2334,16 +2395,7 @@ mod managed_lifecycle_tests {
     #[tokio::test]
     async fn console_command_failed_stdin_write_never_falls_back_to_the_bridge() {
         let (manager, root) = instance("exec sleep 60").await;
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exit 0")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let _ = child.wait().await;
+        let stdin = exited_child_stdin().await;
         manager.set_instance_state_for_test("test", InstanceState::Running, None).await;
         manager.stdin_handles.write().await.insert("test".into(), stdin);
         let (runtime, _companion) = connected_bridge(&root.path().join("runtime")).await;

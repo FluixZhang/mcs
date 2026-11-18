@@ -60,6 +60,10 @@ fn project(summary: &TaskSummary, slot: Option<&InstanceSlot>, root: Option<&Fil
     Some(Projection { phase: "plan_ready", expires_at_ms: Some(internal.plan.expires_at_ms.min(*expiry)), plan: Some(internal.plan) })
 }
 
+fn orphaned_batch_stage(summary: &TaskSummary, slot: Option<&InstanceSlot>) -> bool {
+    summary.kind == TaskKind::CommunityBatch && summary.batch_id.is_some() && summary.status.active()
+        && !slot.and_then(|s| s.active_job.as_ref()).is_some_and(|j| j.view().id == summary.id)
+}
 impl Service {
     pub fn get_task_for_actor(&self, instance: &StoredInstance, task_id: &str, actor: &str) -> Option<Task> {
         self.task_view(&instance.metadata.id, task_id, &instance.metadata.instance_dir,
@@ -81,6 +85,7 @@ impl Service {
         let slot = instances.get(instance_id);
         let mut task = slot.and_then(|slot| slot.active_job.as_ref()).map(|job| job.public_view())
             .filter(|task| task.id == task_id)
+            .or_else(|| self.draining_install(instance_id, task_id))
             .or_else(|| dir.as_ref()?.read_json::<Task>(&format!("{task_id}.json"), 128 * 1024).ok().flatten())?;
         if task.instance_id != instance_id || task.id != task_id { return None; }
         // Install tasks, failures and still-draining workers never expose an
@@ -94,6 +99,17 @@ impl Service {
             task.plan = projection.plan;
             if task.phase == "plan_cancelled" { task.cancel_requested = true; }
         }
+        if orphaned_batch_stage(&TaskSummary::from(&task), slot) {
+            task.status = TaskStatus::Failed;
+            task.phase = "batch_unavailable".into();
+            task.error = Some("获取阶段的运行进程已结束，授权未恢复；发布结果仍以提交任务和恢复记录为准".into());
+        }
+        if task.kind == TaskKind::Install && task.batch_id.is_some() && task.status.active()
+            && !slot.and_then(|s| s.active_job.as_ref()).is_some_and(|j| j.view().id == task.id) && self.draining_install(instance_id, &task.id).is_none() {
+            let projection = self.orphaned_batch_install(&TaskSummary::from(&task), root.as_ref(), identity);
+            task.status = TaskStatus::Failed; task.phase = projection.task_phase().into();
+            task.changed_files = Some(projection.changed_files); task.error = projection.message.map(str::to_owned);
+        }
         Some(task)
     }
 
@@ -102,6 +118,14 @@ impl Service {
         let root = crate::instance::manager::open_directory_nofollow(instance_dir).ok();
         let latest = root.as_ref().and_then(|root| storage::StorageDir::open_with_root(root, false).ok().flatten())
             .and_then(|dir| dir.read_json::<Task>("latest-task.json", 128 * 1024).ok().flatten());
+        // Include every valid waiting batch even if its last stage aged out of
+        // the ordinary recent-task ring. Borrow batch owners before slot locking.
+        let reopen = root.as_ref().map(|root| self.reopen_batch_tasks(instance_id, root, identity)
+            .into_iter().filter_map(|(batch, id)| {
+                let dir = storage::StorageDir::open_with_root(root, false).ok()??;
+                let task: Task = dir.read_json(&format!("{id}.json"), 128 * 1024).ok()??;
+                (task.instance_id == instance_id && task.batch_id.as_ref() == Some(&batch)).then(|| TaskSummary::from(&task))
+            }).collect::<Vec<_>>()).unwrap_or_default();
         let instances = self.instances.lock().unwrap();
         let slot = instances.get(instance_id);
         let mut list = Vec::new();
@@ -114,6 +138,9 @@ impl Service {
         if let Some(latest) = latest {
             if !list.iter().any(|item| item.id == latest.id) { list.push(TaskSummary::from(&latest)); }
         }
+        for summary in reopen {
+            if !list.iter().any(|item| item.id == summary.id) { list.push(summary); }
+        }
         list.retain(|item| item.instance_id == instance_id);
         for summary in &mut list {
             summary.plan_expires_at_ms = None;
@@ -121,6 +148,16 @@ impl Service {
                 summary.phase = projection.phase.into();
                 summary.plan_expires_at_ms = projection.expires_at_ms;
                 if summary.phase == "plan_cancelled" { summary.cancel_requested = true; }
+            }
+            if orphaned_batch_stage(summary, slot) {
+                summary.status = TaskStatus::Failed; summary.phase = "batch_unavailable".into();
+                summary.error = Some("获取阶段的运行进程已结束，授权未恢复；发布结果仍以提交任务和恢复记录为准".into());
+            }
+            if summary.kind == TaskKind::Install && summary.batch_id.is_some() && summary.status.active()
+                && !slot.and_then(|s| s.active_job.as_ref()).is_some_and(|j| j.view().id == summary.id) && self.draining_install(instance_id, &summary.id).is_none() {
+                let projection = self.orphaned_batch_install(summary, root.as_ref(), identity);
+                summary.status = TaskStatus::Failed; summary.phase = projection.task_phase().into();
+                summary.changed_files = Some(projection.changed_files); summary.error = projection.message.map(str::to_owned);
             }
         }
         list

@@ -1,6 +1,6 @@
 import type { CatalogProvider } from '../catalog/catalog-api';
 
-export type AdditionTaskKind = 'community_prepare' | 'upload_inspect' | 'install' | 'recovery_accept';
+export type AdditionTaskKind = 'community_prepare' | 'upload_inspect' | 'install' | 'recovery_accept' | 'community_batch';
 
 export type AdditionTaskStatus =
   | 'queued'
@@ -148,6 +148,7 @@ export interface AdditionTask {
   cancel_requested?: boolean;
   plan?: AdditionPlan | null;
   plan_id?: string | null;
+  batch_id?: string | null;
   plan_expires_at_ms?: number | null;
   changed_files?: string[] | null;
   refresh_error?: string | null;

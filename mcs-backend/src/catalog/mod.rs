@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod budget;
 mod acquisition;
 mod assets;
 mod http;
@@ -98,6 +99,7 @@ pub struct Catalog {
     client: reqwest::Client,
     memory: Arc<Mutex<Memory>>,
     active: Arc<AtomicUsize>,
+    acquisition_budget: Option<budget::AcquisitionBudget>,
     #[cfg(test)]
     test_origin: Option<String>,
 }
@@ -130,6 +132,7 @@ impl Catalog {
                 .expect("catalog HTTP client"),
             memory: Default::default(),
             active: Default::default(),
+            acquisition_budget: None,
             #[cfg(test)]
             test_origin: None,
         }

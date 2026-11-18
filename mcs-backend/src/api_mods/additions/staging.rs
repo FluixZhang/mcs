@@ -199,6 +199,18 @@ impl StagingDir {
 
     /// Read-only availability check for public task projection. Never reopens a
     /// replacement directory as a lease, creates storage, isolates or hashes files.
+    pub(super) fn directory_available_at(&self, root: &File) -> bool {
+        let check = || -> io::Result<bool> {
+            let mut directory = root.try_clone()?;
+            for name in [".mcs", "mod-additions", "staging", self.task_id.as_str()] {
+                let Some(child) = open_or_create_child_dir(&directory, name, false)? else { return Ok(false); };
+                directory = child;
+            }
+            let meta = directory.metadata()?;
+            Ok((meta.dev(), meta.ino()) == self.identity)
+        };
+        check().unwrap_or(false)
+    }
     pub(super) fn available_at(&self, root: &File, files: &[super::types::InternalArtifact]) -> bool {
         let check = || -> io::Result<bool> {
             let mut directory = root.try_clone()?;

@@ -8,6 +8,30 @@ import { ModAdditionsDialog } from './ModAdditionsDialog';
 import { ModImpactDialog } from './ModImpactDialog';
 import type { CatalogProvider } from '../catalog/catalog-api';
 import { type AdditionTask, type CommunityFailure, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
+import type { InstancePendingRequests } from './additions/useAdditionBatch';
+
+function createMergedSignal(signals: (AbortSignal | undefined)[]): { signal: AbortSignal; cleanup: () => void } {
+  const active = signals.filter((s): s is AbortSignal => Boolean(s));
+  const controller = new AbortController();
+  const cleanups: (() => void)[] = [];
+
+  for (const s of active) {
+    if (s.aborted) {
+      controller.abort();
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    const handler = () => controller.abort();
+    s.addEventListener('abort', handler, { once: true });
+    cleanups.push(() => s.removeEventListener('abort', handler));
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const c of cleanups) c();
+    },
+  };
+}
 
 type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
@@ -43,6 +67,17 @@ const phases: Record<string, string> = {
   staging_candidates: '下载候选文件中',
   finalizing: '更新配置中',
   recovering: '确认恢复状态',
+  resolving_metadata: '解析依赖中',
+  selection_ready: '待选择依赖',
+  acquiring: '下载候选文件中',
+  awaiting_files: '待补齐文件',
+  final_review: '待确认安装',
+  submitted: '已提交安装',
+  completed: '已完成安装',
+  expired: '批次已过期',
+  stale: '批次已失效',
+  unavailable: '批次不可用',
+  recovery_required: '需恢复状态',
 };
 const statuses: Record<string, string> = { succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 const taskKindLabel = (kind: string) => {
@@ -50,6 +85,7 @@ const taskKindLabel = (kind: string) => {
     case 'sync': return '信息同步';
     case 'diagnosis': return '依赖分析';
     case 'community_prepare': return '社区模组检查';
+    case 'community_batch': return '社区模组添加';
     case 'upload_inspect': return '上传模组检查';
     case 'install': return '模组安装';
     case 'recovery_accept': return '确认恢复现状';
@@ -72,10 +108,14 @@ const taskPhaseSummary = (
     return statuses[task.status];
   }
   if (task.status === 'succeeded') {
-    if (task.phase === 'plan_submitted') return '已提交安装';
-    if (task.phase === 'plan_expired') return '计划已过期';
-    if (task.phase === 'plan_cancelled') return '计划已取消';
-    if (task.phase === 'plan_unavailable') return '计划已失效';
+    if (task.phase === 'plan_submitted' || task.phase === 'submitted') return '已提交安装';
+    if (task.phase === 'plan_expired' || task.phase === 'expired') return '计划已过期';
+    if (task.phase === 'plan_cancelled' || task.phase === 'cancelled') return '计划已取消';
+    if (task.phase === 'plan_unavailable' || task.phase === 'unavailable' || task.phase === 'stale') return '计划已失效';
+    if (task.phase === 'selection_ready') return '待选择依赖';
+    if (task.phase === 'awaiting_files') return '待补齐文件';
+    if (task.phase === 'final_review') return '待确认安装';
+    if (task.phase === 'completed') return '已完成安装';
     if (task.phase === 'plan_ready') {
       return isTaskPlanReady(task, now) ? '待确认安装' : '有效期已到，状态待核实';
     }
@@ -166,6 +206,33 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const [additionsInitialProject, setAdditionsInitialProject] = useState<{ provider: CatalogProvider; project_id: string } | undefined>(undefined);
   const [additionsInitialTaskId, setAdditionsInitialTaskId] = useState<string | undefined>(undefined);
   const [additionsInitialMode, setAdditionsInitialMode] = useState<'menu' | 'catalog' | 'upload' | undefined>(undefined);
+  const [additionsInitialBatchId, setAdditionsInitialBatchId] = useState<string | undefined>(undefined);
+  const [batchViews, setBatchViews] = useState<Record<string, { phase: string; revision: number; expires_at_ms: number }>>({});
+  const batchViewsRef = useRef<Record<string, { phase: string; revision: number; expires_at_ms: number }>>({});
+  const batchQueryInFlightRef = useRef(false);
+  const batchCursorRef = useRef(0);
+  // Pending locks indexed by instanceId to strictly prevent cross-instance lock leakage
+  const [pendingLocksByInstance, setPendingLocksByInstance] = useState<Record<string, InstancePendingRequests>>({});
+  const instancePendingLocks = useMemo(
+    () => pendingLocksByInstance[instanceId] || {},
+    [pendingLocksByInstance, instanceId]
+  );
+  const handlePendingLocksChange = useCallback(
+    (locks: InstancePendingRequests) => {
+      setPendingLocksByInstance(prev => ({
+        ...prev,
+        [instanceId]: {
+          ...locks,
+          instanceId,
+        },
+      }));
+    },
+    [instanceId]
+  );
+  const batchQueryTicketRef = useRef(0);
+  const batchUnknownCursorRef = useRef(0);
+  const batchActiveCursorRef = useRef(0);
+  const batchOtherCursorRef = useRef(0);
 
   // Disable clients batch preview
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -190,7 +257,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
 
   const allTasks = useMemo(() => {
-    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null; refresh_error?: string | null; plan_expires_at_ms?: number | null; community_failure?: CommunityFailure | null }> = [];
+    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null; refresh_error?: string | null; plan_expires_at_ms?: number | null; community_failure?: CommunityFailure | null; batch_id?: string | null }> = [];
     if (tasks.sync) list.push(tasks.sync);
     if (tasks.diagnosis) list.push(tasks.diagnosis);
     for (const t of additionsTasks) {
@@ -210,6 +277,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           refresh_error: t.refresh_error,
           plan_expires_at_ms: t.plan?.expires_at_ms ?? t.plan_expires_at_ms ?? null,
           community_failure: t.community_failure,
+          batch_id: t.batch_id,
         });
       }
     }
@@ -261,6 +329,118 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       setNowMs(now);
       setTasks(operations);
       setAdditionsTasks(additionsResult?.tasks || []);
+
+      // Controlled, bounded, starvation-free batch inquiry
+      if (!batchQueryInFlightRef.current) {
+        const currentRecentBatchIds = new Set(
+          (additionsResult?.tasks || []).map(t => t.batch_id).filter((id): id is string => Boolean(id))
+        );
+
+        // Cache hygiene: evict batch IDs no longer in recent tasks list
+        for (const cachedId of Object.keys(batchViewsRef.current)) {
+          if (!currentRecentBatchIds.has(cachedId)) {
+            delete batchViewsRef.current[cachedId];
+          }
+        }
+
+        const allCandidateBatchIds = Array.from(currentRecentBatchIds);
+
+        if (allCandidateBatchIds.length > 0) {
+          const unknownIds = allCandidateBatchIds.filter(id => !batchViewsRef.current[id]);
+          const activeIds = allCandidateBatchIds.filter(id => {
+            const cached = batchViewsRef.current[id];
+            return (
+              cached &&
+              ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(
+                cached.phase
+              )
+            );
+          });
+          const otherIds = allCandidateBatchIds.filter(id => !unknownIds.includes(id) && !activeIds.includes(id));
+
+          // Fair round-robin across categories to prevent starvation from persistent 404s
+          const queryTargets: string[] = [];
+
+          if (unknownIds.length > 0) {
+            const start = batchUnknownCursorRef.current % unknownIds.length;
+            const count = Math.min(2, unknownIds.length);
+            for (let i = 0; i < count; i++) {
+              queryTargets.push(unknownIds[(start + i) % unknownIds.length]);
+            }
+            batchUnknownCursorRef.current = (start + count) % unknownIds.length;
+          }
+
+          if (activeIds.length > 0) {
+            const remainingQuota = 4 - queryTargets.length;
+            const count = Math.min(Math.min(2, activeIds.length), remainingQuota);
+            const start = batchActiveCursorRef.current % activeIds.length;
+            for (let i = 0; i < count; i++) {
+              queryTargets.push(activeIds[(start + i) % activeIds.length]);
+            }
+            batchActiveCursorRef.current = (start + count) % activeIds.length;
+          }
+
+          if (queryTargets.length < 4 && otherIds.length > 0) {
+            const needed = 4 - queryTargets.length;
+            const start = batchOtherCursorRef.current % otherIds.length;
+            for (let i = 0; i < Math.min(needed, otherIds.length); i++) {
+              queryTargets.push(otherIds[(start + i) % otherIds.length]);
+            }
+            batchOtherCursorRef.current = (start + needed) % otherIds.length;
+          }
+
+          if (queryTargets.length > 0) {
+            batchQueryInFlightRef.current = true;
+            const thisTicket = ++batchQueryTicketRef.current;
+            const bqTimeoutController = new AbortController();
+            const bqTimer = setTimeout(() => bqTimeoutController.abort(), 9000);
+            const { signal: mergedBqSignal, cleanup: cleanupBqSignal } = createMergedSignal([signal, bqTimeoutController.signal]);
+
+            try {
+              const results = await Promise.all(
+                queryTargets.map(async bId => {
+                  try {
+                    const b = await request<{ batch_id: string; phase: string; revision: number; expires_at_ms: number }>(
+                      `${base}/additions/batches/${encodeURIComponent(bId)}`,
+                      'GET',
+                      undefined,
+                      mergedBqSignal
+                    );
+                    return b;
+                  } catch {
+                    return null;
+                  }
+                })
+              );
+
+              if (current === epoch.current && !signal?.aborted && batchQueryTicketRef.current === thisTicket) {
+                setBatchViews(prev => {
+                  const next = { ...prev };
+                  for (const b of results) {
+                    if (!b) continue;
+                    const existing = next[b.batch_id];
+                    // Monotonic revision check: reject older responses
+                    if (existing && b.revision < existing.revision) continue;
+                    next[b.batch_id] = {
+                      phase: b.phase,
+                      revision: b.revision,
+                      expires_at_ms: b.expires_at_ms,
+                    };
+                  }
+                  batchViewsRef.current = next;
+                  return next;
+                });
+              }
+            } finally {
+              clearTimeout(bqTimer);
+              cleanupBqSignal();
+              if (batchQueryTicketRef.current === thisTicket) {
+                batchQueryInFlightRef.current = false;
+              }
+            }
+          }
+        }
+      }
 
       if (autoLog.current) {
         const mergedList = [
@@ -342,7 +522,8 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     setMetadataOpen(false); setMetadataError(''); metadataSubmitting.current = false;
     setModAction(null); setModActionError(''); modSubmitting.current = false;
     setImpactAction(null);
-    setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined);
+    setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined); setAdditionsInitialBatchId(undefined);
+    batchViewsRef.current = {}; batchCursorRef.current = 0; batchQueryInFlightRef.current = false; setBatchViews({});
     previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false); setPreviewError(''); batchSubmitting.current = false;
     setReadError(''); autoLog.current = true; autoLogTarget.current = null; setData(null); setTasks({}); setAdditionsTasks([]); setError(''); setSelected(null); setLog(null); setQuery(''); setFilter('all'); setPage(0); setWorking(false);
     setShowHistory(false);
@@ -452,6 +633,15 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     setAdditionsOpen(true);
   };
 
+  const openAdditionsWithBatch = (batchId: string) => {
+    if (additionsOpen) return;
+    setAdditionsInitialProject(undefined);
+    setAdditionsInitialTaskId(undefined);
+    setAdditionsInitialMode(undefined);
+    setAdditionsInitialBatchId(batchId);
+    setAdditionsOpen(true);
+  };
+
   const actionMod = data?.mods.find(mod => mod.file === modAction?.mod.file);
   const actionStale = !!modAction && (!actionMod || actionMod.enabled !== modAction.mod.enabled || actionMod.hashes.sha1 !== modAction.mod.hashes.sha1 || actionMod.hashes.sha512 !== modAction.mod.hashes.sha512);
 
@@ -515,7 +705,9 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const selectedTask = allTasks.find(task => task.id === log || task.log_id === log);
   // Historical checks may be tucked away; unresolved publication/recovery must not be.
   const needsAttention = (task: typeof allTasks[number]) =>
-    ['queued', 'running', 'interrupted'].includes(task.status)
+    Boolean(task.batch_id && (!batchViews[task.batch_id] || ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batchViews[task.batch_id]?.phase)))
+    || Boolean(task.batch_id && (instancePendingLocks.postBatchId === task.batch_id || instancePendingLocks.cancelBatchId === task.batch_id))
+    || ['queued', 'running', 'interrupted'].includes(task.status)
     || isTaskPlanReady(task, nowMs)
     || task.phase === 'finalizing'
     || Boolean(task.refresh_error)
@@ -649,7 +841,57 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 </span>
               </button>
               <div className="flex items-center gap-2 shrink-0">
-                {isPlanReady && (
+                {task.batch_id && (
+                  (() => {
+                    const bp = batchViews[task.batch_id]?.phase;
+                    if (bp === 'selection_ready') {
+                      return (
+                        <button
+                          type="button"
+                          className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
+                          onClick={() => openAdditionsWithBatch(task.batch_id!)}
+                        >
+                          继续选择依赖
+                        </button>
+                      );
+                    }
+                    if (bp === 'awaiting_files') {
+                      return (
+                        <button
+                          type="button"
+                          className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
+                          onClick={() => openAdditionsWithBatch(task.batch_id!)}
+                        >
+                          前往补齐文件
+                        </button>
+                      );
+                    }
+                    if (bp === 'final_review') {
+                      return (
+                        <button
+                          type="button"
+                          className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
+                          onClick={() => openAdditionsWithBatch(task.batch_id!)}
+                        >
+                          查看并确认
+                        </button>
+                      );
+                    }
+                    if (bp === 'submitted' || bp === 'completed' || bp === 'cancelled') {
+                      return null;
+                    }
+                    return (
+                      <button
+                        type="button"
+                        className="mc-btn mc-btn-gray !px-2 !py-0.5 !text-[10px] text-[#b6caaa]"
+                        onClick={() => openAdditionsWithBatch(task.batch_id!)}
+                      >
+                        查看批次
+                      </button>
+                    );
+                  })()
+                )}
+                {!task.batch_id && isPlanReady && (
                   <button
                     type="button"
                     className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
@@ -873,11 +1115,15 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
         initialMode={additionsInitialMode}
         initialProject={additionsInitialProject}
         initialTaskId={additionsInitialTaskId}
+        initialBatchId={additionsInitialBatchId}
+        initialPendingLocks={instancePendingLocks}
+        onPendingLocksChange={handlePendingLocksChange}
         onClose={() => {
           setAdditionsOpen(false);
           setAdditionsInitialProject(undefined);
           setAdditionsInitialTaskId(undefined);
           setAdditionsInitialMode(undefined);
+          setAdditionsInitialBatchId(undefined);
         }}
         onTaskStarted={(task) => {
           if (task.kind === 'install' || task.kind === 'recovery_accept') {
@@ -885,6 +1131,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
             setAdditionsInitialProject(undefined);
             setAdditionsInitialTaskId(undefined);
             setAdditionsInitialMode(undefined);
+            setAdditionsInitialBatchId(undefined);
           }
           if (task.log_id || task.id) {
             autoLog.current = true;
