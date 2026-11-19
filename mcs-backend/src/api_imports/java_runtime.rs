@@ -95,7 +95,7 @@ mod short_operation_tests {
         let coordinator = &harness.coordinator;
         let id = register_fixture(coordinator).await;
         let view = coordinator.app.launch_parameters(&id).await.unwrap();
-        apply(State(coordinator.clone()), Path(id.clone()), Ok(Json(Apply { revision: view.revision }))).await.unwrap();
+        let Json(_) = apply(State(coordinator.clone()), Path(id.clone()), Ok(Json(Apply { revision: view.revision }))).await.unwrap();
         let rows = coordinator.app.operations(crate::application::OperationQuery { instance_id: Some(id), ..Default::default() }).await.unwrap().items;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "java_runtime");

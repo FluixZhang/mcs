@@ -14,12 +14,14 @@
 pub(crate) mod batches;
 mod task_views;
 mod local_operations;
-use super::community::{run_community_install, run_community_prepare};
+use super::community::run_community_install;
+#[cfg(test)]
+use super::{community::run_community_prepare, types::PrepareRequest};
 use super::staging::StagingDir;
 use super::storage;
 use super::types::{
     secure_random_token, CommitRequest, PhysicalFileStatus, Plan,
-    PrepareRequest, RecoveryConfirmRequest, RecoveryConfirmResponse, RecoveryStatus, RiskView, Task,
+    RecoveryConfirmRequest, RecoveryConfirmResponse, RecoveryStatus, RiskView, Task,
     TaskKind, TaskStatus, TaskSummary, MAX_SINGLE_FILE_BYTES,
 };
 use super::upload::run_upload_inspect;
@@ -239,10 +241,6 @@ impl Service {
         locks.entry(instance_id.to_string()).or_default().clone()
     }
 
-    /// Checks whether an in-progress commit was interrupted (e.g. by application crash or restart).
-    pub fn pending_commit(&self, instance_dir: &Path) -> Result<bool, String> {
-        storage::pending_commit(instance_dir)
-    }
 
     /// Checks whether an instance currently has active additions tasks running or draining.
     pub fn busy(&self, id: &str) -> bool {
@@ -468,6 +466,8 @@ impl Service {
     // Community Prepare
     // -----------------------------------------------------------------------
 
+    // The HTTP prepare endpoint rejects this retired flow; keep its regression harness.
+    #[cfg(test)]
     pub async fn start_community_prepare(
         self: &Arc<Self>,
         instance_id: &str,
@@ -966,10 +966,13 @@ impl Service {
     // Querying & Task Controls
     // -----------------------------------------------------------------------
 
+    // Production task projections require an actor; these unscoped views are fixtures.
+    #[cfg(test)]
     pub fn get_task(&self, instance_id: &str, task_id: &str, instance_dir: &Path) -> Option<Task> {
         self.task_view(instance_id, task_id, instance_dir, None)
     }
 
+    #[cfg(test)]
     pub fn list_tasks(&self, instance_id: &str, instance_dir: &Path) -> Vec<TaskSummary> {
         self.task_list_view(instance_id, instance_dir, None)
     }

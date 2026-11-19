@@ -11,10 +11,9 @@ pub const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const MAX_UPLOAD_BODY_LIMIT: usize = 257 * 1024 * 1024; // 257 MiB (256 MiB file + multipart overhead)
 pub const MAX_PLAN_TOTAL_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MAX_PLAN_ITEMS: usize = 32;
-pub const MAX_RECURSION_DEPTH: usize = 8;
 pub const MAX_GLOBAL_STAGING_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
-pub const STAGING_TTL_SECS: u64 = 600; // 10 minutes
 
+#[cfg(test)]
 fn default_true() -> bool {
     true
 }
@@ -50,6 +49,8 @@ pub fn secure_random_token() -> String {
 }
 
 /// Exact verified platform association for an installed mod.
+// Retired prepare-flow models are retained for regression tests only.
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledPlatformIdentity {
     pub provider: String,
@@ -59,6 +60,7 @@ pub struct InstalledPlatformIdentity {
 }
 
 /// Authoritative snapshot of an installed mod file in instance inventory.
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledModRecord {
     pub file_name: String,
@@ -439,6 +441,7 @@ pub struct RecoveryConfirmResponse {
 // HTTP Requests & Responses
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrepareRequest {
     pub provider: String,

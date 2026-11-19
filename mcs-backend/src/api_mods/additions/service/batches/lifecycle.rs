@@ -1,7 +1,7 @@
 //! Batch bookkeeping around the existing commit coordinator. No publisher or
 //! recovery algorithm is replaced here.
 use super::{runtime::*, types::*};
-use crate::api_mods::additions::{types::{InternalPlan, Task, TaskKind, TaskStatus}, storage::StorageDir};
+use crate::api_mods::additions::{types::{InternalPlan, Task, TaskKind}, storage::StorageDir};
 use std::{fs::File, os::unix::fs::MetadataExt};
 
 impl super::super::Service {

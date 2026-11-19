@@ -184,6 +184,7 @@ impl StagingDir {
     }
 
     /// Opens or creates an isolated task staging directory by instance path.
+    #[cfg(test)]
     pub fn create(
         instance_dir: &Path,
         task_id: &str,
@@ -456,6 +457,7 @@ fn cleanup_claimed_tasks(root:&File,ids:&std::collections::BTreeSet<String>,inde
 }
 
 /// Called once, before any service admission. Never sweep a live service by disk age.
+#[cfg(test)]
 pub fn purge_abandoned_staging_with_root(root_fd: &File) -> io::Result<u64> {
     let mut budget = MAX_SPOOL_ENTRIES;
     purge_with_budget(root_fd, &mut budget)

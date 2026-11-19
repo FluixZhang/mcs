@@ -18,29 +18,47 @@
 //!    and strictly point to official CDN hosts (`cdn.modrinth.com`, `edge.forgecdn.net`, `mediafilez.forgecdn.net`, `media.forgecdn.net`).
 //! 8. Separation of required and optional: optional dependencies are display-only, never recursively fetched or installed.
 
+// Recursive prepare is retired in production; keep its offline regression tests.
+// Filename/CDN checks and dependency parsing below are shared with active batches.
+#[cfg(test)]
 use super::types::{
     DependencyView, InternalArtifact, RiskView, TargetModView,
     MAX_PLAN_TOTAL_BYTES, MAX_SINGLE_FILE_BYTES,
 };
-use crate::catalog::{Catalog, Provider};
+use crate::catalog::Provider;
+#[cfg(test)]
+use crate::catalog::Catalog;
+#[cfg(test)]
 use crate::config::traits::ConfigStore;
+#[cfg(test)]
 use crate::modpack::ModLoaderType;
 use serde_json::Value;
+#[cfg(test)]
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
+#[cfg(test)]
 use tokio::sync::watch;
 
+#[cfg(test)]
 mod failure;
+#[cfg(test)]
 use failure::ResolutionFailure;
+#[cfg(test)]
 use super::types::CommunityFailureCode;
 // Per-task offline fixture: no global endpoint/credential override and no release hook.
 #[cfg(test)]
 tokio::task_local! { pub(super) static PREPARE_CATALOG_FIXTURE: Catalog; }
+#[cfg(test)]
 pub const MAX_RECURSION_DEPTH: usize = 8;
+#[cfg(test)]
 pub const MAX_DEPENDENCY_NODES: usize = 32;
+#[cfg(test)]
 pub const TOTAL_DEADLINE_SECS: u64 = 30;
 
+#[cfg(test)]
 fn loader_str(loader: ModLoaderType) -> &'static str {
     match loader {
         ModLoaderType::NeoForge => "neoforge",
@@ -134,8 +152,10 @@ pub fn is_trusted_cdn_url(provider: Provider, url_str: &str) -> bool {
 ///
 /// MUST be populated from `Enrichment.file_metadata` via `crate::mod_platform::verified_file_facts`.
 /// Never inferred from display-only platform lists, filenames, or slugs.
+#[cfg(test)]
 pub use super::types::{InstalledModRecord, InstalledPlatformIdentity};
 
+#[cfg(test)]
 impl InstalledModRecord {
     pub fn new(
         file_name: String,
@@ -175,12 +195,9 @@ impl InstalledModRecord {
         self
     }
 
-    pub fn with_provided_ids(mut self, ids: Vec<String>) -> Self {
-        self.provided_ids = ids;
-        self
-    }
 }
 
+#[cfg(test)]
 pub struct ResolvedCommunityPlan {
     pub target_mod: TargetModView,
     pub target_artifact: InternalArtifact,
@@ -191,6 +208,7 @@ pub struct ResolvedCommunityPlan {
     pub blockers: Vec<String>,
 }
 
+#[cfg(test)]
 async fn bounded_resolution<T>(
     mut cancel: watch::Receiver<bool>,
     deadline: tokio::time::Instant,
@@ -209,10 +227,12 @@ async fn bounded_resolution<T>(
         }
     }
 }
+#[cfg(test)]
 fn project_key(provider: Provider, project: &str) -> String {
     format!("{}:{project}", provider.name())
 }
 
+#[cfg(test)]
 fn identity_version<'a>(identity: &'a InstalledPlatformIdentity, provider: Provider, project: &str) -> Option<&'a str> {
     if identity.provider != provider.name() || identity.project_id != project { return None; }
     let version = match provider {
@@ -224,10 +244,12 @@ fn identity_version<'a>(identity: &'a InstalledPlatformIdentity, provider: Provi
     Some(version)
 }
 
+#[cfg(test)]
 fn valid_hash(hash: &str, length: usize) -> bool {
     hash.len() == length && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
 fn hashes_match(record: &InstalledModRecord, sha1: Option<&str>, sha512: Option<&str>, require_hash: bool) -> bool {
     let mut matched = false;
     for (remote, local, length) in [(sha1, record.sha1.as_deref(), 40), (sha512, record.sha512.as_deref(), 128)] {
@@ -242,11 +264,13 @@ fn hashes_match(record: &InstalledModRecord, sha1: Option<&str>, sha512: Option<
     matched || (!require_hash && sha1.is_none() && sha512.is_none())
 }
 
+#[cfg(test)]
 fn cf_sha1(value: &Value) -> Option<&str> {
     value["hashes"].as_array()?.iter()
         .find(|h| h["algo"].as_u64() == Some(1))?["value"].as_str()
 }
 
+#[cfg(test)]
 fn installed_file_matches(provider: Provider, record: &InstalledModRecord, value: &Value) -> bool {
     match provider {
         Provider::Mr => value["files"].as_array().is_some_and(|files| files.iter().any(|file| {
@@ -257,6 +281,7 @@ fn installed_file_matches(provider: Provider, record: &InstalledModRecord, value
     }
 }
 
+#[cfg(test)]
 fn version_id(provider: Provider, value: &Value) -> Option<String> {
     let id = match provider {
         Provider::Mr => value["id"].as_str()?.to_owned(),
@@ -266,6 +291,7 @@ fn version_id(provider: Provider, value: &Value) -> Option<String> {
     Some(id)
 }
 
+#[cfg(test)]
 fn dependency_rows(provider: Provider, value: &Value) -> Result<&Vec<Value>, String> {
     value["dependencies"].as_array()
         .ok_or_else(|| format!("{} 缺失或无效的 dependencies 字段，依赖完整性无法证明", provider.name()))
@@ -306,6 +332,7 @@ pub(super) fn parse_dependency(provider: Provider, value: &Value) -> Result<(&'s
     Ok((relation, project, version))
 }
 
+#[cfg(test)]
 fn dependency_artifact(provider: Provider, value: &Value) -> Result<InternalArtifact, String> {
     let (file, name_key, url_key, size_key) = if provider == Provider::Mr {
         let files = value["files"].as_array().ok_or("依赖缺少文件列表")?;
@@ -332,6 +359,7 @@ fn dependency_artifact(provider: Provider, value: &Value) -> Result<InternalArti
         is_dependency: true, relation: Some("required".into()), staged_path: None,
     })
 }
+#[cfg(test)]
 pub struct Resolver<'a> {
     catalog: Catalog,
     installed: &'a [InstalledModRecord],
@@ -340,6 +368,7 @@ pub struct Resolver<'a> {
     cancel_rx: watch::Receiver<bool>,
 }
 
+#[cfg(test)]
 struct ResolutionContext {
     deadline: tokio::time::Instant,
     // Keys include the provider namespace. Register the root before following any edge.
@@ -355,6 +384,7 @@ struct ResolutionContext {
     include_dependencies: bool,
 }
 
+#[cfg(test)]
 impl ResolutionContext {
     fn consume_node(&mut self) -> Result<(), String> {
         if self.examined_nodes >= MAX_DEPENDENCY_NODES {
@@ -399,6 +429,7 @@ impl ResolutionContext {
     }
 }
 
+#[cfg(test)]
 impl<'a> Resolver<'a> {
     pub fn new(
         config_store: Arc<dyn ConfigStore>,

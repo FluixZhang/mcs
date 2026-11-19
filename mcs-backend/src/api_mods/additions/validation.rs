@@ -5,7 +5,9 @@ mod resolution;
 #[cfg(test)]
 mod tests;
 
-use super::types::{InstalledModRecord, MAX_PLAN_ITEMS, MAX_PLAN_TOTAL_BYTES, MAX_SINGLE_FILE_BYTES};
+use super::types::{MAX_PLAN_ITEMS, MAX_PLAN_TOTAL_BYTES, MAX_SINGLE_FILE_BYTES};
+#[cfg(test)]
+use super::types::InstalledModRecord;
 use crate::mod_scanner::CachedFile;
 use crate::modmeta::{ModMetadata, ProvidedId};
 use crate::modpack::ModLoaderType;
@@ -136,6 +138,7 @@ pub fn validate_jar_batch(
 /// Legacy upload adapter. This input type lacks descriptor provenance and nested
 /// provider versions: it may detect collisions, but cannot prove dependencies.
 /// Migrate callers to validate_jar_batch for authoritative installed resolution.
+#[cfg(test)]
 pub struct ValidatedJar {
     pub file_name: String,
     pub mod_id: String,
@@ -151,6 +154,7 @@ pub struct ValidatedJar {
     pub needed_risk_codes: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn validate_jar_file(
     jar_path: &Path,
     file_name: &str,

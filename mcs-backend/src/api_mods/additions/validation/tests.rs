@@ -240,6 +240,28 @@ fn legacy_plan_strings_are_not_dependency_evidence() {
     let file = saved(&fabric(json!({"id":"consumer","version":"1","depends":{"target":"*"}})));
     let result = validate_jar_file(file.path(), "consumer.jar", "1.20.1", Some(ModLoaderType::Fabric), Some("0.15.11"), &[], &["target".into(), "target.jar".into()]).unwrap();
     assert!(result.missing_server_dependencies.contains(&"target".into()));
+    // Preserve the entire legacy projection, not just its missing-dependency field.
+    let expected = validate_jar_batch(&[JarArtifact { path: file.path(), file_name: "consumer.jar" }],
+        ValidationEnvironment { mc_version: "1.20.1", loader: Some(ModLoaderType::Fabric),
+            loader_version: Some("0.15.11"), java_version: None, language_versions: &[],
+            language_providers_ambiguous: false }, &[]).unwrap().remove(0);
+    assert_eq!(result.file_name, "consumer.jar");
+    assert_eq!(result.mod_id, "consumer");
+    assert_eq!(result.name, expected.metadata.name.unwrap_or_else(|| "consumer".into()));
+    assert_eq!(result.version, expected.metadata.version);
+    assert_eq!(result.sha1, expected.sha1);
+    assert_eq!(result.sha512, expected.sha512);
+    assert!(!result.is_client_only);
+    let mut expected_conflicts = expected.blockers;
+    for risk in &expected.risks {
+        if risk.code != "client_only_environment" && !risk.code.starts_with("missing_dependency_") {
+            expected_conflicts.push(format!("旧上传接口无法确认此风险: {}", risk.message));
+        }
+    }
+    assert_eq!(result.conflicts, expected_conflicts);
+    assert_eq!(result.issues, expected.risks.iter().map(|risk| risk.message.clone()).collect::<Vec<_>>());
+    assert_eq!(result.risks, expected.risks);
+    assert_eq!(result.needed_risk_codes, expected.needed_risk_codes);
 }
 
 #[test]

@@ -11,14 +11,20 @@
 //! 8. Deep modmeta validation of every downloaded JAR against instance MC/loader/environment.
 //! 9. Atomic publish using `renameat2(..., RENAME_NOREPLACE)`; no silent fs overwriting.
 
+#[cfg(test)]
 use super::resolver::{InstalledModRecord, InstalledPlatformIdentity, Resolver};
 use super::staging::StagingDir;
 use super::storage;
-use super::types::{CommitJournal, InstallItemView, InternalArtifact, InternalPlan, Plan, PrepareRequest, RiskView, Task, TaskStatus, MAX_PLAN_ITEMS, MAX_PLAN_TOTAL_BYTES, MAX_SINGLE_FILE_BYTES};
+use super::types::{CommitJournal, InstallItemView, InternalArtifact, InternalPlan, RiskView, Task, TaskStatus, MAX_SINGLE_FILE_BYTES};
+#[cfg(test)]
+use super::types::{Plan, PrepareRequest, MAX_PLAN_ITEMS, MAX_PLAN_TOTAL_BYTES};
 use super::validation::{validate_jar_batch, validate_mod_file_name, ArtifactValidation, JarArtifact, ValidationEnvironment};
 use crate::application::{AppError, Application, StoredInstance};
+#[cfg(test)]
 use crate::fetcher::client::UnifiedArtifactFetcher;
+#[cfg(test)]
 use crate::fetcher::traits::ArtifactFetcher;
+#[cfg(test)]
 use crate::fetcher::types::{ArtifactDownloadOptions, OfficialArtifactOrigin};
 use crate::mod_scanner::CachedFile;
 use serde_json::json;
@@ -36,6 +42,7 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+#[cfg(test)]
 pub fn scan_physical_inventory(mods_dir: &Path) -> Result<HashMap<String, String>, String> {
     super::inventory::at_path(mods_dir)
 }
@@ -180,6 +187,7 @@ pub(super) async fn preparation_snapshot(
     verified_snapshot(app, id, root).await
 }
 
+#[cfg(test)]
 fn resolver_records(records: &[CachedFile]) -> Vec<InstalledModRecord> {
     records.iter().map(|rec| InstalledModRecord {
         file_name: rec.file.clone(), mod_id: rec.metadata.mod_id.clone(), name: rec.metadata.name.clone(),
@@ -307,6 +315,8 @@ pub(super) fn staged_hashes(file: std::fs::File) -> Result<(u64, String, String)
 
 /// Download root + all required candidates before confirmation. Optional artifacts are not fetched.
 /// Staging a dependency does NOT select it for publication.
+// The replaced prepare endpoint has no production caller; preserve offline regression coverage.
+#[cfg(test)]
 pub async fn run_community_prepare(
     app: Arc<Application>, instance_id: String, task_id: String, req: PrepareRequest,
     actor_sub: Option<String>, cancel_rx: watch::Receiver<bool>, task_updater: Updater,

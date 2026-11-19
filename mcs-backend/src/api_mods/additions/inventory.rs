@@ -1,7 +1,11 @@
 //! Bounded physical inventory, using directory-relative nofollow handles.
-use crate::instance::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
+use crate::instance::manager::{open_relative, require_single_link_regular};
+#[cfg(test)]
+use crate::instance::manager::open_directory_nofollow;
+#[cfg(test)]
+use std::path::Path;
 use sha2::{Digest, Sha512};
-use std::{collections::HashMap, fs::{File, Metadata}, io::Read, os::{fd::AsRawFd, unix::fs::MetadataExt}, path::Path, time::{Duration, Instant}};
+use std::{collections::HashMap, fs::{File, Metadata}, io::Read, os::{fd::AsRawFd, unix::fs::MetadataExt}, time::{Duration, Instant}};
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -21,6 +25,7 @@ pub(super) fn at_root(root: &File) -> Result<Inventory, String> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn at_path(path: &Path) -> Result<Inventory, String> {
     match open_directory_nofollow(path) {
         Ok(dir) => from_directory(&dir),

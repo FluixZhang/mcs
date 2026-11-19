@@ -1748,7 +1748,7 @@ mod tests {
         assert!(!journal.exists());
         assert!(instance.metadata.instance_dir.join("mods/new.jar").is_file(), "recovery acceptance does not delete files");
         assert!(app.runs("forge-one").await.unwrap().is_empty());
-        app.shutdown().await;
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]

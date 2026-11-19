@@ -11,26 +11,26 @@ import {
   Terminal,
 } from 'lucide-react';
 
-import { ModpackInstallerModal } from './components/installer/ModpackInstallerModal';
-import { ModpackDetailModal } from './components/installer/ModpackDetailModal';
 import type { ModpackItem } from './types/installer';
 import { InstanceSelector, type InstanceSelectItem } from './components/layout/InstanceSelector';
 import { InstanceSidebar } from './components/layout/InstanceSidebar';
 import { SystemAdminPage } from './components/admin/SystemAdminPage';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
-import { ConsolePanel } from './components/workspace/ConsolePanel';
-import { EventsPanel } from './components/workspace/EventsPanel';
 import { fetchOperationActivity, type ActivitySummary } from './components/workspace/operationsTypes';
-import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
-import { ModsPanel } from './components/workspace/ModsPanel';
 import type { InstancePendingRequests } from './components/workspace/additions/useAdditionBatch';
 import type { LeaveGuard } from './components/workspace/files/FileManager';
-import { JvmParametersPanel } from './components/workspace/JvmParametersPanel';
 import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
-import { ModCatalogDialog } from './components/catalog/ModCatalogDialog';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
 
+const ModCatalogDialog = lazy(() => import('./components/catalog/ModCatalogDialog').then(module => ({ default: module.ModCatalogDialog })));
+const ModpackDetailModal = lazy(() => import('./components/installer/ModpackDetailModal').then(module => ({ default: module.ModpackDetailModal })));
+const ModpackInstallerModal = lazy(() => import('./components/installer/ModpackInstallerModal').then(module => ({ default: module.ModpackInstallerModal })));
+const ConsolePanel = lazy(() => import('./components/workspace/ConsolePanel').then(module => ({ default: module.ConsolePanel })));
+const EventsPanel = lazy(() => import('./components/workspace/EventsPanel').then(module => ({ default: module.EventsPanel })));
+const ServiceConfigPanel = lazy(() => import('./components/workspace/ServiceConfigPanel').then(module => ({ default: module.ServiceConfigPanel })));
+const ModsPanel = lazy(() => import('./components/workspace/ModsPanel').then(module => ({ default: module.ModsPanel })));
+const JvmParametersPanel = lazy(() => import('./components/workspace/JvmParametersPanel').then(module => ({ default: module.JvmParametersPanel })));
 const FileManager = lazy(() => import('./components/workspace/files/FileManager').then(module => ({ default: module.FileManager })));
 const TOAST_DURATION_MS = 3000;
 const INSTANCE_SELECTION_KEY = 'mcs.selectedInstanceId';
@@ -69,7 +69,7 @@ export default function App() {
   const [instanceList, setInstanceList] = useState<InstanceWithError[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
   const [serverState, setServerState] = useState<ServerState>('STOPPED');
-  const [isInstallerModalOpen, setIsInstallerModalOpen] = useState(false);
+  const [installerVisibility, setInstallerVisibility] = useState<'unopened' | 'open' | 'hidden'>('unopened');
   const [installerSession, setInstallerSession] = useState<InstallerSession | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   // Default collapsed: the drawer is opened on demand from the header 任务 button.
@@ -421,7 +421,7 @@ export default function App() {
             instances={instanceList}
             selectedId={selectedInstanceId}
             onSelect={handleSelectInstance}
-            onOpenNewInstance={() => setIsInstallerModalOpen(true)}
+            onOpenNewInstance={() => setInstallerVisibility('open')}
             globalActivity={globalActivity}
           />
         </div>
@@ -519,86 +519,86 @@ export default function App() {
                       : `gap-4 max-w-6xl ${activeTab === 'console' ? 'flex-1 min-h-0' : ''}`
                   }`}
                 >
-                  {activeTab === 'home' && (
-                    <HomePanel
-                      instance={currentInstance}
-                      serverState={serverState}
-                      onStart={handleStartServer}
-                      onStop={handleStopServer}
-                      onOpenModpackDetail={setDetailModpack}
-                      onOpenLogs={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
-                      onManageJvm={() => setActiveTab('jvm')}
-                      onManageMods={() => setActiveTab('mods')}
-                      showToast={showToastMsg}
-                      onInstanceDeleted={handleInstanceDeleted}
-                      activity={instanceActivity}
-                      activityNonce={activityNonce}
-                      onOpenOperations={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
-                      onOpenOperation={(opId) => {
-                        setFocusedLogId(null);
-                        setFocusedOperationId(opId);
-                        setActiveTab('events');
-                      }}
-                    />
-                  )}
-                  {activeTab === 'jvm' && <JvmParametersPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onSaved={() => { void refreshInstances(); }} />}
+                  <Suspense fallback={<p role="status" className="text-sm text-[#8e9988]">加载工作区…</p>}>
+                    {activeTab === 'home' && (
+                      <HomePanel
+                        instance={currentInstance}
+                        serverState={serverState}
+                        onStart={handleStartServer}
+                        onStop={handleStopServer}
+                        onOpenModpackDetail={setDetailModpack}
+                        onOpenLogs={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
+                        onManageJvm={() => setActiveTab('jvm')}
+                        onManageMods={() => setActiveTab('mods')}
+                        showToast={showToastMsg}
+                        onInstanceDeleted={handleInstanceDeleted}
+                        activity={instanceActivity}
+                        activityNonce={activityNonce}
+                        onOpenOperations={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
+                        onOpenOperation={(opId) => {
+                          setFocusedLogId(null);
+                          setFocusedOperationId(opId);
+                          setActiveTab('events');
+                        }}
+                      />
+                    )}
+                    {activeTab === 'jvm' && <JvmParametersPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onSaved={() => { void refreshInstances(); }} />}
 
-                  {activeTab === 'events' && (
-                    <EventsPanel
-                      instanceId={currentInstance.id}
-                      serverState={serverState}
-                      mcVersion={currentInstance.mc_version}
-                      loader={currentInstance.loader}
-                      focusedLogId={focusedLogId}
-                      onLogFocusHandled={handleLogFocusHandled}
-                      focusedOperationId={focusedOperationId}
-                      onOperationFocusHandled={handleOperationFocusHandled}
-                      onOperationsChanged={() => setActivityNonce((v) => v + 1)}
-                      instancePendingLocks={pendingLocksByInstance[currentInstance.id]}
-                      onPendingLocksChange={(locks) =>
-                        setPendingLocksByInstance((prev) => ({
-                          ...prev,
-                          [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
-                        }))
-                      }
-                    />
-                  )}
+                    {activeTab === 'events' && (
+                      <EventsPanel
+                        instanceId={currentInstance.id}
+                        serverState={serverState}
+                        mcVersion={currentInstance.mc_version}
+                        loader={currentInstance.loader}
+                        focusedLogId={focusedLogId}
+                        onLogFocusHandled={handleLogFocusHandled}
+                        focusedOperationId={focusedOperationId}
+                        onOperationFocusHandled={handleOperationFocusHandled}
+                        onOperationsChanged={() => setActivityNonce((v) => v + 1)}
+                        instancePendingLocks={pendingLocksByInstance[currentInstance.id]}
+                        onPendingLocksChange={(locks) =>
+                          setPendingLocksByInstance((prev) => ({
+                            ...prev,
+                            [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
+                          }))
+                        }
+                      />
+                    )}
 
-                  {activeTab === 'service-config' && (
-                    <ServiceConfigPanel instanceId={currentInstance.id} serverState={serverState} />
-                  )}
+                    {activeTab === 'service-config' && (
+                      <ServiceConfigPanel instanceId={currentInstance.id} serverState={serverState} />
+                    )}
 
-                  {activeTab === 'mods' && (
-                    <ModsPanel
-                      key={currentInstance.id}
-                      instanceId={currentInstance.id}
-                      serverState={serverState}
-                      recoveryNeeded={currentInstance.recovery_required === true}
-                      externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
-                      onExternalPendingLocksChange={(locks) =>
-                        setPendingLocksByInstance((prev) => ({
-                          ...prev,
-                          [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
-                        }))
-                      }
-                    />
-                  )}
+                    {activeTab === 'mods' && (
+                      <ModsPanel
+                        key={currentInstance.id}
+                        instanceId={currentInstance.id}
+                        serverState={serverState}
+                        recoveryNeeded={currentInstance.recovery_required === true}
+                        externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
+                        onExternalPendingLocksChange={(locks) =>
+                          setPendingLocksByInstance((prev) => ({
+                            ...prev,
+                            [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
+                          }))
+                        }
+                      />
+                    )}
 
-                  {activeTab === 'files' && (
-                    <Suspense fallback={<p className="text-sm text-[#8e9988]">加载文件管理器…</p>}>
+                    {activeTab === 'files' && (
                       <FileManager key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard} />
-                    </Suspense>
-                  )}
+                    )}
 
-                  {activeTab === 'console' && (
-                    <ConsolePanel
-                      instanceId={currentInstance.id}
-                      instanceName={currentInstance.name}
-                      serverState={serverState}
-                      onOpenLog={(logId) => { setFocusedLogId(logId); setActiveTab('events'); }}
-                      isActive={activeTab === 'console'}
-                    />
-                  )}
+                    {activeTab === 'console' && (
+                      <ConsolePanel
+                        instanceId={currentInstance.id}
+                        instanceName={currentInstance.name}
+                        serverState={serverState}
+                        onOpenLog={(logId) => { setFocusedLogId(logId); setActiveTab('events'); }}
+                        isActive={activeTab === 'console'}
+                      />
+                    )}
+                  </Suspense>
 
                 </div>
               </main>
@@ -620,7 +620,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => setIsInstallerModalOpen(true)}
+            onClick={() => setInstallerVisibility('open')}
             className="mc-btn mc-btn-green text-xs py-2 px-5 shadow-md flex items-center gap-1.5"
           >
             <span>立即新建或安装实例</span>
@@ -634,7 +634,7 @@ export default function App() {
           tasks={tasks}
           mode={taskMode}
           installerSession={installerSession}
-          onResumeInstaller={() => setIsInstallerModalOpen(true)}
+          onResumeInstaller={() => setInstallerVisibility('open')}
         />
       </div>
         </>
@@ -670,27 +670,33 @@ export default function App() {
         </div>
       )}
 
-      {isModCatalogOpen && <ModCatalogDialog onClose={() => setIsModCatalogOpen(false)} />}
+      <Suspense fallback={<p role="status" className="fixed bottom-6 right-6 z-50 mc-panel p-3 text-sm">加载中…</p>}>
+        {isModCatalogOpen && <ModCatalogDialog onClose={() => setIsModCatalogOpen(false)} />}
 
-      {/* 整合包详情（只读浏览，不触发安装） */}
-      <ModpackDetailModal
-        modpack={detailModpack}
-        selectedVersion={undefined}
-        isOpen={!!detailModpack}
-        onClose={() => setDetailModpack(null)}
-      />
+        {/* 整合包详情（只读浏览，不触发安装） */}
+        {detailModpack && (
+          <ModpackDetailModal
+            modpack={detailModpack}
+            selectedVersion={undefined}
+            isOpen
+            onClose={() => setDetailModpack(null)}
+          />
+        )}
 
-      {/* 整合包与通用服务端安装向导弹窗：始终挂载，用 isOpen 控制可见性 */}
-      <ModpackInstallerModal
-        isOpen={isInstallerModalOpen}
-        onClose={() => setIsInstallerModalOpen(false)}
-        onMinimize={() => setIsInstallerModalOpen(false)}
-        onInstanceCreated={(newInstance) => {
-          showToastMsg(`新实例 ${newInstance.name} 创建完毕！`);
-          refreshInstances();
-        }}
-        onSessionChange={setInstallerSession}
-      />
+        {/* Mount on first open, then keep the installation session alive while minimized. */}
+        {installerVisibility !== 'unopened' && (
+          <ModpackInstallerModal
+            isOpen={installerVisibility === 'open'}
+            onClose={() => setInstallerVisibility('hidden')}
+            onMinimize={() => setInstallerVisibility('hidden')}
+            onInstanceCreated={(newInstance) => {
+              showToastMsg(`新实例 ${newInstance.name} 创建完毕！`);
+              refreshInstances();
+            }}
+            onSessionChange={setInstallerSession}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

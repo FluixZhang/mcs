@@ -262,13 +262,3 @@ pub(super) fn routes() -> Router<Arc<super::ModsState>> {
             post(confirm_recovery),
         )
 }
-
-/// Checks whether an in-progress commit was interrupted (e.g. by application crash or restart).
-///
-/// Designed to be called by startup preflight to prevent launching an instance with
-/// corrupted/incomplete mod additions.
-///
-/// MUST BE FAIL-CLOSED: if reading the journal yields an error, startup is blocked!
-pub fn pending_commit(instance_dir: &std::path::Path) -> Result<bool, String> {
-    storage::pending_commit(instance_dir)
-}

@@ -5,7 +5,9 @@
 //! and fail-closed crash detection (`pending_commit`).
 
 use super::staging::validate_component_name;
-use super::types::{CommitJournal, InternalPlan, Task};
+use super::types::CommitJournal;
+#[cfg(test)]
+use super::types::InternalPlan;
 use crate::instance::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
 use serde::{de::DeserializeOwned, Serialize};
 use std::ffi::CString;
@@ -15,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const TASK_CAP: usize = 128 * 1024; // 128 KiB
+#[cfg(test)]
 const PLAN_CAP: usize = 512 * 1024; // 512 KiB
 const JOURNAL_CAP: usize = 128 * 1024; // 128 KiB
 const JOURNAL_FILE: &str = "commit-journal.json";
@@ -172,43 +174,12 @@ impl StorageDir {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Task Persistence
-// ---------------------------------------------------------------------------
-
-pub fn save_task(instance_dir: &Path, task: &Task) -> Result<(), String> {
-    let dir = StorageDir::open(instance_dir, true)
-        .map_err(|e| format!("打开存储目录失败: {e}"))?
-        .ok_or_else(|| "无法获取 mod-additions 存储目录".to_string())?;
-
-    let file_name = format!("{}.json", task.id);
-    dir.write_json(&file_name, task, TASK_CAP).map_err(|e| e.to_string())?;
-    dir.write_json("latest-task.json", task, TASK_CAP).map_err(|e| e.to_string())?;
-
-    Ok(())
-}
-
-pub fn load_task(instance_dir: &Path, task_id: &str) -> Result<Option<Task>, String> {
-    let Some(dir) = StorageDir::open(instance_dir, false).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-
-    let file_name = format!("{task_id}.json");
-    dir.read_json(&file_name, TASK_CAP as u64).map_err(|e| e.to_string())
-}
-
-pub fn load_latest_task(instance_dir: &Path) -> Result<Option<Task>, String> {
-    let Some(dir) = StorageDir::open(instance_dir, false).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-
-    dir.read_json("latest-task.json", TASK_CAP as u64).map_err(|e| e.to_string())
-}
 
 // ---------------------------------------------------------------------------
 // Plan Persistence & TTL Pruning
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub fn save_plan(instance_dir: &Path, plan: &InternalPlan) -> Result<(), String> {
     let dir = StorageDir::open(instance_dir, true)
         .map_err(|e| format!("打开存储目录失败: {e}"))?
@@ -218,6 +189,7 @@ pub fn save_plan(instance_dir: &Path, plan: &InternalPlan) -> Result<(), String>
     dir.write_json(&file_name, plan, PLAN_CAP).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub fn load_plan(instance_dir: &Path, plan_id: &str) -> Result<Option<InternalPlan>, String> {
     let Some(dir) = StorageDir::open(instance_dir, false).map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -227,6 +199,7 @@ pub fn load_plan(instance_dir: &Path, plan_id: &str) -> Result<Option<InternalPl
     dir.read_json(&file_name, PLAN_CAP as u64).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub fn prune_plans_with_root(root: &File, now_ms: u64) -> Result<(), String> {
     let Some(dir) = StorageDir::open_with_root(root, false).map_err(|e| e.to_string())? else { return Ok(()) };
     for (index, entry) in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())?.enumerate() {
@@ -247,6 +220,7 @@ pub fn prune_plans_with_root(root: &File, now_ms: u64) -> Result<(), String> {
 // Commit Journal & Crash Recovery
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub fn save_commit_journal(instance_dir: &Path, journal: &CommitJournal) -> Result<(), String> {
     let dir = StorageDir::open(instance_dir, true)
         .map_err(|e| format!("打开存储目录失败: {e}"))?
@@ -256,6 +230,7 @@ pub fn save_commit_journal(instance_dir: &Path, journal: &CommitJournal) -> Resu
         .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub fn load_commit_journal(instance_dir: &Path) -> Result<Option<CommitJournal>, String> {
     let Some(dir) = StorageDir::open(instance_dir, false).map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -315,9 +290,16 @@ pub(super) mod journal_write_fault {
     }
 
     pub fn check(task: &str) -> Result<(), String> {
-        let remaining = faults().lock().unwrap().get(task).cloned();
-        if remaining.is_some_and(|count| count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1)) {
-            return Err(format!("injected journal write failure for {task}"));
+        // Serialize decrements with registration/removal, using APIs available at MSRV 1.89.
+        let faults = faults().lock().unwrap();
+        if let Some(count) = faults.get(task) {
+            let remaining = count.load(Ordering::SeqCst);
+            if remaining > 0 {
+                count.store(remaining - 1, Ordering::SeqCst);
+                if remaining == 1 {
+                    return Err(format!("injected journal write failure for {task}"));
+                }
+            }
         }
         Ok(())
     }
@@ -343,6 +325,7 @@ pub fn load_commit_journal_with_root(root: &File) -> Result<Option<CommitJournal
         .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub fn clear_commit_journal(instance_dir: &Path) -> Result<(), String> {
     let dir = StorageDir::open(instance_dir, false)
         .map_err(|e| format!("打开存储目录失败: {e}"))?
