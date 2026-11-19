@@ -13,6 +13,7 @@
 
 pub(crate) mod batches;
 mod task_views;
+mod local_operations;
 use super::community::{run_community_install, run_community_prepare};
 use super::staging::StagingDir;
 use super::storage;
@@ -168,11 +169,12 @@ pub struct Service {
     initialized: tokio::sync::OnceCell<()>,
     closing: std::sync::atomic::AtomicBool,
     batches: batches::Registry,
+    local_operations:std::sync::Mutex<local_operations::Registry>,
 }
 
 impl Service {
     pub fn new(app: Weak<Application>) -> Arc<Self> {
-        Arc::new(Self {
+        let service=Arc::new(Self {
             app,
             semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_CONCURRENT_TASKS)),
             instances: Mutex::new(HashMap::new()),
@@ -182,7 +184,10 @@ impl Service {
             initialized: tokio::sync::OnceCell::new(),
             closing: std::sync::atomic::AtomicBool::new(false),
             batches: batches::Registry::default(),
-        })
+            local_operations:std::sync::Mutex::new(Default::default()),
+        });
+        if tokio::runtime::Handle::try_current().is_ok() { service.recover_batch_operations(); service.recover_local_operations(); }
+        service
     }
 
     fn app(&self) -> Result<Arc<Application>, String> {
@@ -640,6 +645,11 @@ impl Service {
             let job = Arc::clone(&admission.job);
             let task = job.view();
             let Ok(app) = app_res else { return };
+            if let Some(actor)=actor_sub.as_deref() {
+                if admission.svc.ensure_local_operation(&admission,actor).await.is_err() {
+                    job.update(|t|{t.status=TaskStatus::Failed;t.phase="history_unavailable".into();t.error=Some("本地上传历史不可用，未执行校验或安装".into());t.finished_ms=Some(now_ms());}); return;
+                }
+            }
             let updater = Arc::new({
                 let j = Arc::clone(&job);
                 move |f: Box<dyn FnOnce(&mut Task) + Send>| { j.update(f); }
@@ -906,6 +916,12 @@ impl Service {
         }
         self.batch_submitted(&internal, &admission.root)?;
         self.commits.lock().unwrap().insert(commit_key, task_id.clone());
+        let local_source=match self.local_submitted(&internal,&admission.root) {
+            Ok(source)=>source,Err(_)=>{
+                job.update(|t|{t.status=TaskStatus::Failed;t.phase="history_unavailable".into();t.error=Some("本地安装来源绑定不可用，未执行发布".into());t.finished_ms=Some(now_ms());});
+                drop(admission); return Ok(job.public_view());
+            }
+        };
         let app_clone = Arc::clone(&app);
         let inst_id = instance_id.to_string();
         let t_id = task_id.clone();
@@ -914,6 +930,13 @@ impl Service {
 
         tokio::spawn(async move {
             let mut admission = admission;
+            if let Some(source)=local_source {
+                if let Some(binding)=admission.svc.local_binding(&source) {
+                    if admission.svc.update_local(&binding).await.is_err() {
+                        job.update(|t|{t.status=TaskStatus::Failed;t.phase="history_unavailable".into();t.error=Some("本地安装历史不可用，未执行发布".into());t.finished_ms=Some(now_ms());}); return;
+                    }
+                }
+            }
             let updater = Arc::new(move |f: Box<dyn FnOnce(&mut Task) + Send>| {
                 job_updater.update(f);
             });
@@ -955,7 +978,7 @@ impl Service {
         let mut instances = self.instances.lock().unwrap();
         let slot = instances.get_mut(instance_id).ok_or_else(|| "操作不存在".to_string())?;
         if let Some(active) = &slot.active_job {
-            if active.view().id == task_id { active.cancel(); return Ok(active.public_view()); }
+            if active.view().id == task_id { active.cancel(); let view=active.public_view(); drop(instances); self.note_local_cancel(task_id); return Ok(view); }
         }
         let plan_id = slot.plan_staging.iter().find(|(_, (_, lease))| lease.task_id() == task_id)
             .map(|(id, _)| id.clone()).ok_or_else(|| "操作不存在或已结束".to_string())?;
@@ -966,7 +989,7 @@ impl Service {
         // Cancelling an unconsumed plan does not rewrite successful preparation
         // history into a failed/cancelled execution. Projection revokes readiness.
         summary.phase = "plan_cancelled".into();
-        Ok(Task {
+        let task=Task {
             community_failure: summary.community_failure.clone(),
             batch_id: summary.batch_id.clone(),
             id: summary.id.clone(), instance_id: summary.instance_id.clone(), kind: summary.kind,
@@ -975,7 +998,8 @@ impl Service {
             total: summary.total, completed: summary.completed, cancel_requested: true,
             error: summary.error.clone(), log_id: summary.log_id.clone(), plan_id: summary.plan_id.clone(),
             plan: None, changed_files: summary.changed_files.clone(), refresh_error: summary.refresh_error.clone(),
-        })
+        };
+        drop(instances); self.note_local_cancel(task_id); Ok(task)
     }
 
     // -----------------------------------------------------------------------
@@ -1188,7 +1212,7 @@ mod lifecycle_tests {
         }
         let environment = super::super::community::environment_fingerprint(&instance, &root).unwrap();
         let mut internal = super::super::types::InternalPlan {
-            source_batch_id: None,
+            source_batch_id: None, source_task_id:None,
             plan: Plan {
                 plan_id: "fixture-plan".into(), confirmation_token: secure_random_token(), expires_at_ms: now_ms() + 60_000,
                 include_dependencies: include, target_mod: super::super::types::TargetModView {

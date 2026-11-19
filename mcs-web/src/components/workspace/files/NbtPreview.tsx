@@ -692,8 +692,8 @@ const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
 }) => {
   const isVirtual = node.id === null;
   const isExpandable = !isVirtual && node.count > 0;
-  const isExpanded = !isVirtual && expanded.has(node.id);
-  const branch = !isVirtual ? branchMap.get(node.id) : undefined;
+  const isExpanded = !isVirtual && node.id !== null && expanded.has(node.id);
+  const branch = node.id !== null ? branchMap.get(node.id) : undefined;
 
   const isContainer = !isVirtual && ['Compound', 'List', 'ByteArray', 'IntArray', 'LongArray'].includes(node.tag);
   let valueDisplay = '';

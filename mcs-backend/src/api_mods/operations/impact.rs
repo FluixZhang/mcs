@@ -740,12 +740,14 @@ pub async fn commit(
         .try_acquire_owned()
         .map_err(|_| conflict("服务正忙，请稍后重试"))?;
 
-    let (changed, operation, partial_error) = tokio::spawn(async move {
+    tokio::spawn(async move {
         let _permit = commit_permit;
         let pinned = task_state.app.pin_mod_write_instance(&task_id).await?;
         let ops = task_state.app.mod_operations();
-        task_state.app.mod_files_write(&task_id, &pinned, |instance| async {
+        let (result, mut audit) = task_state.app.mod_files_write(&task_id, &pinned, |instance| async {
             let ctx = context_from_instance(instance);
+            let mut audit = super::audit::Audit::begin(&task_state.app, &task_id, action_enum.event_kind()).await?;
+            let result: Result<_, ApiError> = async {
 
             // Stat changes alone are not authoritative: a restored archive can
             // still match the confirmed bytes. Verify every actual hash below,
@@ -820,26 +822,12 @@ pub async fn commit(
                 }
             }
 
-            let operation = crate::mod_operations::operation_id(match mutation_action {
-                Action::Disable => "moddis",
-                Action::Delete => "moddel",
-                Action::Enable => "modenb",
-            });
+            let mut audit_plan = serde_json::to_value(&plan).map_err(|e| api_error(e.to_string()))?;
+            if let Some(object) = audit_plan.as_object_mut() { object.remove("confirmation_token"); }
+            audit.plan(&files_to_modify);
+            let operation = audit.log.clone();
 
-            task_state
-                .app
-                .begin_scan_log(
-                    &task_id,
-                    &operation,
-                    &format!(
-                        "按影响计划{} {} 个模组（目标: {}, 级联: {}）\n",
-                        action_enum.label(),
-                        files_to_modify.len(),
-                        body.file,
-                        files_to_modify.len().saturating_sub(1)
-                    ),
-                )
-                .await?;
+            audit.start_log(&task_state.app, &task_id, &format!("按影响计划{} {} 个模组\n", action_enum.label(), files_to_modify.len())).await?;
 
             task_state
                 .app
@@ -852,7 +840,8 @@ pub async fn commit(
                         "log_kind": "scan",
                         "target_file": body.file,
                         "files": files_to_modify,
-                        "plan": plan,
+                        "plan": audit_plan,
+                        "unified_operation_id": audit.id(),
                     }),
                 )
                 .await?;
@@ -861,7 +850,7 @@ pub async fn commit(
             let mut changed = Vec::new();
             let mut partial_error = None;
 
-            for source in &files_to_modify {
+            for (index, source) in files_to_modify.iter().enumerate() {
                 let cloned = ctx.clone();
                 let source_owned = source.clone();
                 let reason = if *source == body.file {
@@ -877,31 +866,25 @@ pub async fn commit(
                 .and_then(|r| r);
 
                 match step {
-                    Ok(target) => {
-                        changed.push(target.clone());
-                        let _ = invalidate(&ctx).await;
-                        let _ = note(cache.as_ref(), &ctx, source, &target, mutation_action).await;
-                        let _ = task_state
-                            .app
-                            .append_scan_log(&task_id, &operation, &[format!("已{} {source:?}", action_enum.past_label())])
-                            .await;
+                    Ok(change) => {
+                        audit.changed(source, &change.target, mutation_action.kind());
+                        let stop_after = !change.warnings.is_empty();
+                        for warning in change.warnings { audit.warning(warning); }
+                        changed.push(change.target.clone());
+                        if invalidate(&ctx).await.is_err() { audit.warning("diagnostic_invalidation_failed"); }
+                        if note(cache.as_ref(), &ctx, source, &change.target, mutation_action).await.is_err() { audit.warning("metadata_refresh_failed"); }
+                        if task_state.app.append_scan_log(&task_id, &operation, &[format!("已{} {source:?}", action_enum.past_label())]).await.is_err() { audit.warning("scan_log_write_failed"); }
+                        if stop_after { audit.skip(&files_to_modify[index + 1..]); partial_error = Some("文件已改动，但持久化或状态记录未完成；请刷新核对".into()); break; }
                     }
                     Err(err) => {
+                        audit.failed(source, &err);
+                        audit.skip(&files_to_modify[index + 1..]);
                         partial_error = Some(api_error_message(&err));
                         break;
                     }
                 }
             }
 
-            let footer = match &partial_error {
-                None => format!("操作完成：已{} {} 个模组", action_enum.past_label(), changed.len()),
-                Some(err) if !changed.is_empty() => format!(
-                    "操作部分完成，已改动 {} 个文件，后续操作中断：{err}；请核对文件状态",
-                    changed.len()
-                ),
-                Some(err) => format!("操作失败，未改动任何文件：{err}"),
-            };
-            task_state.app.finish_scan_log(&task_id, &operation, &[footer]).await?;
 
             if let Some(err_msg) = &partial_error {
                 if changed.is_empty() {
@@ -910,27 +893,27 @@ pub async fn commit(
             }
 
             Ok((changed, operation, partial_error))
-        })
-        .await
-    })
-    .await
-    .map_err(|_| ApiError::App(AppError::Unavailable))??;
-
-    // After releasing the lifecycle gate, trigger follow-up Diagnose (sync + diagnose)
-    let refresh_task = state
-        .app
-        .request_mod_operation(&id, Kind::Diagnose, "impact_commit")
-        .await
-        .ok();
-
-    let partial = partial_error.is_some();
-    Ok(Json(json!({
-        "changed": changed,
-        "log_id": operation,
-        "partial": partial,
-        "error": partial_error,
-        "refresh_task": refresh_task,
-    })))
+            }.await;
+            if let Err(error) = &result { audit.rejected(error); }
+            audit.close_log(&task_state.app, &task_id).await;
+            Ok::<_, ApiError>((result, audit))
+        }).await?;
+        // Follow-up admission is also disconnect-owned, but never holds the
+        // publication lease and never rewrites committed file changes as failure.
+        let refresh_task = if !audit.changed.is_empty() {
+            match task_state.app.request_mod_operation(&task_id, Kind::Diagnose, "impact_commit").await {
+                Ok(task) => { audit.follow_up = Some(task.id.clone()); Some(task) }
+                Err(_) => { audit.warning("diagnosis_admission_failed"); None }
+            }
+        } else { None };
+        let unified_operation_id = audit.id().to_owned();
+        audit.finish(&task_state.app).await;
+        let (changed, operation, partial_error) = result?;
+        Ok(Json(json!({
+            "changed": changed, "log_id": operation, "unified_operation_id": unified_operation_id,
+            "partial": partial_error.is_some(), "error": partial_error, "refresh_task": refresh_task,
+        })))
+    }).await.map_err(|_| ApiError::App(AppError::Unavailable))?
 }
 
 #[cfg(test)]

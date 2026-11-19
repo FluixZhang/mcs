@@ -9,7 +9,7 @@
 use super::archive::{self, Parsed, ShaAlgo};
 use super::remote::{self, FileRef, Resolved};
 use super::{loader_slug, BaseInstallInput, Coordinator, InstallInput, Record, RemoteRequest};
-use crate::application::{AppError, StoredInstance};
+use crate::application::StoredInstance;
 use crate::fetcher::ArtifactFetcher;
 use crate::instance::ModpackOriginInfo;
 use crate::installer::loader::{LoaderInstaller, LoaderLaunchConfig};
@@ -719,13 +719,22 @@ impl Coordinator {
             format!("Installation failed: {error}")
         })?;
 
-        let stored = self
-            .register_durably(install_id, &request.name, &request.instance_id, &target_dir, result)
+        let (stored, history) = self
+            .register_durably(install_id, &request.name, result)
             .await?;
         let mut value = import_result;
-        value["instance"] = serde_json::to_value(&stored)
-            .map_err(|_| "Cannot serialize the registered instance".to_string())?;
-        self.log(install_id, "complete", 100.0, "Installation registered durably")?;
+        value["instance"] = match serde_json::to_value(&stored) {
+            Ok(instance) => instance,
+            Err(_) => {
+                value["instance_view_warning"] = json!("instance_created_view_unavailable");
+                json!({"metadata": {"id": stored.metadata.id}})
+            }
+        };
+        value["instance_created"] = json!(true);
+        value["installation_history"] = history;
+        if self.log(install_id, "complete", 100.0, "Installation registered durably").is_err() {
+            value["task_log_warning"] = json!("instance_created_task_log_unavailable");
+        }
         Ok(value)
     }
 
@@ -751,36 +760,22 @@ impl Coordinator {
         )
     }
 
-    /// Durably register an install result with the same safety policy as the
-    /// import path: never delete a directory that backs a durable record, and
-    /// never report success while the registration state is uncertain.
+    /// Only this invocation's successful durable result establishes binding.
+    /// Registration errors can occur after a database commit (e.g. supervisor
+    /// restore), so preserve the tree and never infer success from a same-ID get.
     async fn register_durably(
         &self,
         install_id: &str,
         name: &str,
-        instance_id: &str,
-        target_dir: &Path,
         result: crate::installer::InstallResult,
-    ) -> Result<StoredInstance, String> {
+    ) -> Result<(StoredInstance, Value), String> {
         self.log(install_id, "register", 88.0, "Registering the instance durably")?;
-        let text = self.jobs.lock().ok().and_then(|jobs| jobs.get(install_id).map(|record| {
-            record.snapshot["logs"].as_array().map(|logs| logs.iter().map(|entry| format!("[{}] {}", entry["stage"].as_str().unwrap_or("install"), entry["message"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()
-        })).unwrap_or_default();
-        match self.app.register_install_result_logged(name.to_string(), result, Some(text)).await {
-            Ok(stored) => Ok(stored),
-            Err(error) => match self.app.get(instance_id).await {
-                Ok(_) => Err(format!(
-                    "Installation committed but the supervisor could not restore it; the instance is registered and requires recovery: {error}"
-                )),
-                Err(AppError::NotFound) => {
-                    let _ = tokio::fs::remove_dir_all(target_dir).await;
-                    Err(format!("Installation finished but durable registration failed: {error}"))
-                }
-                Err(_) => Err(format!(
-                    "Installation finished but the registration state is uncertain; the directory was preserved for inspection: {error}"
-                )),
-            },
-        }
+        // Passing None avoids the core's fallible *post-commit* log path. The
+        // adapter retains its own explicitly-owned log after confirmed success.
+        let stored = self.app.register_install_result_logged(name.to_string(), result, None).await
+            .map_err(|_| "Installation registration was not confirmed; the installed directory was preserved for recovery. No successful binding was inferred".to_string())?;
+        let history = self.record_registered_install(install_id, &stored).await;
+        Ok((stored, history))
     }
 
     /// Create a real base server (vanilla or a loader) without any uploaded
@@ -891,8 +886,8 @@ impl Coordinator {
         // disabled and let the UI hide the modpack-version fields.
         mark_synthetic_base_origin(&mut result);
 
-        let stored = self
-            .register_durably(install_id, &request.name, &request.instance_id, &target_dir, result)
+        let (stored, history) = self
+            .register_durably(install_id, &request.name, result)
             .await?;
         let mut value = json!({
             "kind": request.kind,
@@ -900,10 +895,19 @@ impl Coordinator {
             "loader": loader.map(loader_slug),
             "loader_version": loader_version,
             "warnings": warnings,
+            "instance_created": true,
+            "installation_history": history,
         });
-        value["instance"] = serde_json::to_value(&stored)
-            .map_err(|_| "Cannot serialize the registered instance".to_string())?;
-        self.log(install_id, "complete", 100.0, "Base server registered durably")?;
+        value["instance"] = match serde_json::to_value(&stored) {
+            Ok(instance) => instance,
+            Err(_) => {
+                value["instance_view_warning"] = json!("instance_created_view_unavailable");
+                json!({"metadata": {"id": stored.metadata.id}})
+            }
+        };
+        if self.log(install_id, "complete", 100.0, "Base server registered durably").is_err() {
+            value["task_log_warning"] = json!("instance_created_task_log_unavailable");
+        }
         Ok(value)
     }
 }
@@ -1631,6 +1635,30 @@ mod tests {
             },
             warnings: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_registration_never_binds_existing_instance_or_deletes_tree() {
+        let harness = super::super::tests::base_harness().await;
+        let state = &harness.coordinator;
+        let first = state.create("user:test".into(), "installation", json!({})).unwrap();
+        let request = BaseInstallInput { kind: "vanilla".into(), mc_version: "1.20.4".into(), loader_version: None, name: "Existing".into(), instance_id: "existing".into(), agree_eula: true };
+        let result = state.run_base_install(first["id"].as_str().unwrap(), request, None, None).await.unwrap();
+        let committed: StoredInstance = serde_json::from_value(result["instance"].clone()).unwrap();
+        let mut duplicate = base_install_result(true);
+        duplicate.instance_id = "existing".into();
+        duplicate.launch_spec = committed.metadata.launch_spec.clone();
+        duplicate.receipt.instance_id = "existing".into();
+        duplicate.receipt.mc_version = "1.20.4".into();
+        duplicate.receipt.server_jar_path = committed.metadata.instance_dir.join("server.jar");
+        let second = state.create("user:test".into(), "installation", json!({})).unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        let error = state.register_durably(second_id, "Duplicate", duplicate).await.unwrap_err();
+        assert!(error.contains("not confirmed"));
+        assert!(committed.metadata.instance_dir.join("server.jar").is_file());
+        let rows = state.app.operations(crate::application::OperationQuery::default()).await.unwrap().items;
+        assert_eq!(rows.iter().filter(|row| row.kind == "installation").count(), 1);
+        assert!(!rows.iter().any(|row| row.source_id == second_id));
     }
 
     #[test]

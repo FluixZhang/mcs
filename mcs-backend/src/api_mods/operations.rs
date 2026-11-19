@@ -1,6 +1,7 @@
 //! Production adapter for the explicit sync -> diagnose workflow.
 use super::*;
 pub(super) mod mutations;
+mod unified;
 mod dependency_views;
 mod installed_facts;
 pub(crate) mod watch;
@@ -25,7 +26,7 @@ impl Operations {
     pub fn new(app: Weak<Application>) -> Arc<Self> {
         let additions = crate::api_mods::additions::Service::new(app.clone());
         let native = Arc::new(Native {
-            app, handles: Mutex::new(HashMap::new()),
+            app, handles: Mutex::new(HashMap::new()), operation_parents:std::sync::Mutex::new(HashMap::new()),owned_logs:std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             progress_write_gate: std::sync::Mutex::new(None),
         });
@@ -55,6 +56,9 @@ pub(super) struct Cache {
 pub(super) struct Native {
     app: Weak<Application>,
     handles: Mutex<HashMap<String, Arc<Cache>>>,
+    operation_parents:std::sync::Mutex<HashMap<String,Option<String>>>,
+    /// Entry exists only after exclusive creation; bool means durable link recorded.
+    owned_logs:std::sync::Mutex<HashMap<String,bool>>,
     #[cfg(test)]
     progress_write_gate: std::sync::Mutex<Option<Arc<tests::ProgressWriteGate>>>,
 }
@@ -138,6 +142,7 @@ impl Native {
     async fn save_task(&self, view: &View) -> Result<(), String> {
         let app = self.app()?;
         let root = app.get(&view.instance_id).await.map_err(|e| e.to_string())?.metadata.instance_dir;
+        let original=view.clone();
         let view = view.clone();
         #[cfg(test)]
         let progress_gate = self.progress_write_gate.lock().unwrap().clone();
@@ -152,7 +157,9 @@ impl Native {
             #[cfg(test)]
             if let Some(gate) = &progress_gate { gate.writes.lock().unwrap().push((view.id.clone(), view.status)); }
             Ok(())
-        }).await.map_err(|e| e.to_string())?
+        }).await.map_err(|e| e.to_string())??;
+        if original.active() { self.save_unified(&original).await?; }
+        Ok(())
     }
 
     pub async fn last_task(&self, ctx: &ModsContext, kind: Kind) -> Result<Option<View>, String> {
@@ -197,13 +204,19 @@ impl Backend for Native {
         let app = self.app()?;
         let title = match task.kind { Kind::Sync => "同步模组信息", Kind::Diagnose => "分析模组依赖" };
         app.begin_scan_log(&task.instance_id, &task.id, &format!("{title}\n")).await.map_err(|e| e.to_string())?;
-        app.record_mod_event(&task.instance_id,
+        self.owned_logs.lock().unwrap().insert(task.id.clone(),false);
+        app.mod_operations().additions.note_local_log_created(&task.source,&task.id)?;
+        self.save_unified(task).await?;
+        let linked=app.record_mod_event(&task.instance_id,
             match task.kind { Kind::Sync => "mod_sync", Kind::Diagnose => "mod_diagnose" },
-            title, Some(task.id.clone()), json!({"log_kind":"scan","operation_id":task.id,"source":task.source,"depends_on":task.depends_on}))
-            .await.map_err(|e| e.to_string())
+            title, Some(task.id.clone()), json!({"log_kind":"scan","operation_id":task.id,"source":task.source,"depends_on":task.depends_on,"unified_operation_id":self.unified_id(task)?,"operation_log_owned":true}))
+            .await.map_err(|e| e.to_string());
+        if linked.is_ok() { self.owned_logs.lock().unwrap().insert(task.id.clone(),true); }
+        linked
     }
 
     async fn progress(&self, task: &View, line: &str) -> Result<(), String> {
+        if !self.owned_logs.lock().unwrap().contains_key(&task.id) { return Err("native task does not own this log".into()); }
         self.app()?.append_scan_log(&task.instance_id, &task.id, &[line.into()]).await.map_err(|e| e.to_string())?;
         self.save_task(task).await
     }
@@ -212,7 +225,19 @@ impl Backend for Native {
         self.save_task(task).await?;
         let label = match task.status { Status::Succeeded => "操作完成", Status::Cancelled => "操作已取消", _ => "操作失败" };
         let line = match task.error.as_deref() { Some(error) => format!("{label}：{error}"), None => label.into() };
-        self.app()?.finish_scan_log(&task.instance_id, &task.id, &[line]).await.map_err(|e| e.to_string())
+        let owned=self.owned_logs.lock().unwrap().get(&task.id).copied();
+        if let Some(linked)=owned {
+            if !linked {
+                self.app()?.record_mod_event(&task.instance_id,"operation_log_created","原生任务专属日志",Some(task.id.clone()),
+                    json!({"log_kind":"scan","unified_operation_id":self.unified_id(task)?,"operation_log_owned":true})).await.map_err(|e|e.to_string())?;
+                self.owned_logs.lock().unwrap().insert(task.id.clone(),true);
+            }
+            self.app()?.finish_scan_log(&task.instance_id, &task.id, &[line]).await.map_err(|e| e.to_string())?;
+        }
+        self.save_unified(task).await?;
+        self.operation_parents.lock().unwrap().remove(&task.id);
+        self.owned_logs.lock().unwrap().remove(&task.id);
+        Ok(())
     }
 
     async fn sync(&self, context: &Context) -> Result<(), String> {
@@ -456,14 +481,22 @@ pub(super) async fn clear(State(state): State<Arc<ModsState>>, Path(id): Path<St
         let ops = state.app.mod_operations();
         state.app.mod_metadata_write(&id, &pinned, |instance| async {
             let ctx = context_from_instance(instance);
-            let operation = crate::mod_operations::operation_id("modclear");
-            state.app.begin_scan_log(&id, &operation, "清空模组信息\n").await?;
-            state.app.record_mod_event(&id, "mod_metadata_clear", "清空模组信息", Some(operation.clone()), json!({"log_kind":"scan"})).await?;
-            let result = ops.native.clear(&ctx).await;
-            let footer = match &result { Ok(()) => "已清空模组信息及依赖分析，模组文件未改动".to_string(), Err(error) => format!("清空未完成：{error}") };
-            state.app.finish_scan_log(&id, &operation, &[footer]).await?;
-            result.map_err(AppError::Invalid)?;
-            Ok(Json(json!({"cleared":true,"log_id":operation})))
+            let mut audit = mutations::audit::Audit::begin(&state.app, &id, "mod_metadata_clear").await?;
+            let result: Result<_, AppError> = async {
+                audit.start_log(&state.app, &id, "清空模组信息\n").await?;
+                state.app.record_mod_event(&id, "mod_metadata_clear", "清空模组信息", Some(audit.log.clone()), json!({"log_kind":"scan","unified_operation_id":audit.id()})).await?;
+                if let Err(error) = ops.native.clear(&ctx).await {
+                    audit.warning("metadata_clear_outcome_unknown");
+                    return Err(AppError::Invalid(error));
+                }
+                audit.changed("mod-metadata", "mod-metadata", "clear_metadata");
+                audit.changed("mod-diagnostics", "mod-diagnostics", "clear_metadata");
+                Ok(Json(json!({"cleared":true,"log_id":audit.log,"unified_operation_id":audit.id(),"mod_files_changed":false})))
+            }.await;
+            if result.is_err() { audit.rejected(&ApiError::App(AppError::Unavailable)); }
+            audit.close_log(&state.app, &id).await;
+            audit.finish(&state.app).await;
+            result
         }).await.map_err(ApiError::App)
     }).await.map_err(|_| ApiError::App(AppError::Unavailable))?
 }

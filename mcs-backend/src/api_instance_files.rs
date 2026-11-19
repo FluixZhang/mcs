@@ -28,6 +28,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Semaphore,
 };
+mod history;
+mod transfer;
 static SEARCH: Semaphore = Semaphore::const_new(2);
 static READ: Semaphore = Semaphore::const_new(8);
 static NBT: Semaphore = Semaphore::const_new(2);
@@ -99,6 +101,8 @@ pub fn router(
         .route("/api/instances/:id/files/create", post(create))
         .route("/api/instances/:id/files/delete", post(delete))
         .route("/api/instances/:id/files/move", post(move_file))
+        .route("/api/instances/:id/files/transfer/preflight", post(transfer::preflight))
+        .route("/api/instances/:id/files/transfer", post(transfer::execute))
         .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
         .route(
             "/api/instances/:id/files/upload",
@@ -322,6 +326,17 @@ async fn mutate(
             let app = app_ref;
             let id = id_ref;
             let pin = pin_ref;
+            let operation_kind = match kind {
+                "edit" => "file_edit", "create" => "file_create", "upload" => "file_upload",
+                "delete" => "file_delete", "move" => "file_move", _ => return Err(Error(400, "未知操作")),
+            };
+            let short = crate::short_operation::ShortOperation::begin(app, id, operation_kind).await?;
+            let mut summary = history::summary(kind, Some(&c.path), (kind == "move").then_some(c.destination.as_str()), 1);
+            summary["bytes"] = json!(if matches!(kind, "edit" | "upload") {
+                Some(stage.as_ref().and_then(|f| f.metadata().ok()).map_or(c.content.len() as u64, |m| m.len()))
+            } else { None });
+            let mut committed_outcome = None;
+            let result: Result<Response, Error> = async {
             fs::valid(&c.path)?;
             if c.expected_revision.is_empty() {
                 return Err(Error(428, "需要revision"));
@@ -338,11 +353,12 @@ async fn mutate(
                 None => c.content.len() as u64,
             };
             let detail = json!({
+                "unified_operation_id": short.id(),
                 "operation_id": operation, "actor": actor.sub,
-                "path": c.path, "destination": c.destination,
+                "path": c.path, "destination": summary["destination"],
                 "operation": kind, "old_revision": c.expected_revision, "bytes": bytes,
             });
-            app.record_mod_event(id, "file_intent", "实例文件操作开始", None, detail.clone()).await?;
+            app.record_mod_event(id, "file_intent", &history::message(kind, "started"), None, detail.clone()).await?;
             let root = Root::new(pin.try_clone()?)?.scoped(id, &instance.metadata.created_at);
             let result = tokio::task::spawn_blocking(move || {
                 let mut stage = stage;
@@ -372,7 +388,16 @@ async fn mutate(
             if let Ok(revision) = &result {
                 finished["new_revision"] = json!(revision);
             }
-            let audit = app.record_mod_event(id, "file_result", "实例文件操作结束", None, finished).await;
+            let state = if result.is_ok() { "committed" } else if uncertain { "committed_unknown" } else if result.as_ref().err().is_some_and(|e| e.0 >= 500) { "outcome_unknown" } else { "failed" };
+            summary["message"] = json!(history::message(kind, state));
+            if let Err(error) = &result { summary["reason"] = json!(error.1); }
+            finished["summary"] = summary.clone();
+            let audit = app.record_mod_event(id, "file_result", &history::message(kind, state), None, finished).await;
+            let outcome = if uncertain { crate::short_operation::Outcome::committed_unknown() }
+                else if result.is_ok() { crate::short_operation::Outcome::succeeded(json!({"committed": true})) }
+                else { crate::short_operation::Outcome::http_error(result.as_ref().unwrap_err().0) };
+            let outcome = outcome.summary(summary.clone());
+            committed_outcome = Some(if audit.is_err() { outcome.warning("audit_pending") } else { outcome });
             // After a filesystem commit, never invite blind retry by reporting
             // an ordinary uncommitted failure. Keep the pre-intent for operators.
             if uncertain {
@@ -386,6 +411,26 @@ async fn mutate(
             Ok(value(json!({
                 "revision": revision, "operation_id": operation, "audit_pending": audit.is_err(),
             })))
+            }.await;
+            let outcome = committed_outcome.unwrap_or_else(|| {
+                summary["message"] = json!(history::message(kind, if result.as_ref().err().is_some_and(|e| e.0 >= 500) { "outcome_unknown" } else { "failed" }));
+                match &result {
+                    Ok(_) => crate::short_operation::Outcome::succeeded(json!({})).summary(summary.clone()),
+                    Err(error) => {
+                        summary["reason"] = json!(error.1);
+                        crate::short_operation::Outcome::http_error(error.0).summary(summary.clone())
+                    }
+                }
+            });
+            let recorded = short.finish(app, outcome).await;
+            // Do not disguise an already committed filesystem mutation as failure.
+            let mut result = result;
+            if !recorded {
+                if let Ok(response) = &mut result {
+                    response.headers_mut().insert("x-mcs-operation-audit-pending", "1".parse().expect("static header"));
+                }
+            }
+            result
         }).await
     }).await.map_err(|_| Error(503, "操作结果未知，请刷新核对"))?
 }
@@ -519,12 +564,16 @@ async fn upload(
     };
     mutate(a, id, actor, c, "upload", Some((stage, permit)), Some(pin)).await
 }
+mod search_include;
 #[derive(Deserialize)]
 struct Search {
+    // Legacy `path` is intentionally ignored: searches always start at the
+    // pinned instance root, independently of the current browser directory.
     #[serde(default)]
-    path: String,
     query: String,
     mode: String,
+    #[serde(default)]
+    include: String,
     #[serde(default)]
     include_logs: bool,
 }
@@ -539,21 +588,22 @@ async fn search(
     Path(id): Path<String>,
     Json(q): Json<Search>,
 ) -> Result<Response, Error> {
-    if q.query.is_empty() || q.query.len() > 256 || !matches!(q.mode.as_str(), "name" | "content") {
+    let include = search_include::Includes::parse(&q.include)?;
+    if (q.query.is_empty() && include.is_empty()) || q.query.len() > 256 || !matches!(q.mode.as_str(), "name" | "content") {
         return Err(Error(400, "搜索参数不合法"));
     }
+    // Include-only means a path search, not an empty match on every text line.
+    let content = q.mode == "content" && !q.query.is_empty();
     let permit = SEARCH.try_acquire().map_err(|_| Error(429, "搜索繁忙"))?;
     let (r, _) = context(&a, &id).await?;
-    if q.mode == "content" && fs::protected(&q.path) { return Err(Error(403, "此范围不参与内容搜索")); }
-    if q.mode == "name" { r.open_view(&q.path)?; } else { r.open(&q.path)?; }
     let flag = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(flag.clone());
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let start = Instant::now();
         let cancelled = || flag.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(5);
-        let mut stack_bytes = q.path.len();
-        let mut stack = vec![(q.path, 0)];
+        let mut stack_bytes: usize = 0;
+        let mut stack = vec![(String::new(), 0)];
         let mut scanned = 0;
         let mut hits = Vec::new();
         let mut partial = false;
@@ -592,13 +642,19 @@ async fn search(
                     break 'scan;
                 }
                 let path = fs::join(&path, &name);
-                let opened = if q.mode == "name" { r.open_view(&path) } else { r.open(&path) };
+                let is_log = path == "logs" || path == "crash-reports" || path.starts_with("logs/") || path.starts_with("crash-reports/");
+                // Skip whole protected/log trees before opening or scheduling
+                // them, so excluded runtime/world data cannot eat the budget.
+                if content && (fs::protected(&path) || (is_log && !q.include_logs)) { continue; }
+                let opened = if content { r.open(&path) } else { r.open_view(&path) };
                 let file = match opened { Ok(file) => file, Err(_) => continue };
                 let metadata = match file.metadata() { Ok(metadata) => metadata, Err(_) => continue };
-                if q.mode == "name" && path.to_lowercase().contains(&needle) {
-                    hits.push(json!({"path": path}));
+                let included = include.matches(&path);
+                if !content && included && path.to_lowercase().contains(&needle) {
+                    hits.push(json!({"path": path, "kind": if metadata.is_dir() { "directory" } else { "file" }}));
                 }
                 if metadata.is_dir() {
+                    if !include.may_descend(&path) { continue; }
                     if depth >= 32 || stack.len() >= 2000 || stack_bytes + path.len() > 8 * 1024 * 1024 {
                         partial = true;
                         reason = "depth_or_memory";
@@ -608,8 +664,7 @@ async fn search(
                     }
                     continue;
                 }
-                let is_log = path.starts_with("logs/") || path.starts_with("crash-reports/");
-                if q.mode != "content" || metadata.len() > fs::TEXT_LIMIT || fs::protected(&path) || (is_log && !q.include_logs) {
+                if !content || !included || metadata.len() > fs::TEXT_LIMIT {
                     continue;
                 }
                 bytes += metadata.len();
@@ -627,7 +682,7 @@ async fn search(
                             break 'scan;
                         }
                         if text.to_lowercase().contains(&needle) {
-                            hits.push(json!({"path": path, "line": line + 1, "snippet": text.chars().take(200).collect::<String>()}));
+                            hits.push(json!({"path": path, "kind": "file", "line": line + 1, "snippet": text.chars().take(200).collect::<String>()}));
                             count += 1;
                             if count == 20 || hits.len() >= 500 {
                                 partial = true;

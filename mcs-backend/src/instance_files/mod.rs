@@ -13,6 +13,7 @@ use std::{
 mod image;
 pub mod nbt;
 mod viewers;
+pub mod transfer;
 pub const TEXT_LIMIT: u64 = 1024 * 1024;
 pub const UPLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 #[derive(Debug)]
@@ -325,7 +326,7 @@ impl Root {
         if f.metadata()?.is_dir() {
             let (names, partial) = self.names(path, 1)?;
             if partial || !names.is_empty() {
-                return Err(Error(409, "首期只允许空目录删除或移动"));
+                return Err(Error(409, "目录非空；仅可删除空目录，移动目录内容请使用剪切和粘贴"));
             }
         }
         Ok(())
@@ -396,13 +397,17 @@ impl Root {
         self.ensure_write(path)?;
         self.ensure_write(to)?;
         if to.starts_with(&format!("{path}/")) || path == to {
-            return Err(Error(400, "不能移动目录到自身"));
+            return Err(Error(400, "不能原地重命名或移动，也不能移入自身子目录"));
         }
         let f = self.check(path, expected, false)?;
         check_permissions(&f)?;
-        self.empty_dir(path, &f)?;
-        let (p, _, n) = self.parent(path)?;
+        let (p, pp, n) = self.parent(path)?;
         let (d, dp, dn) = self.parent(to)?;
+        // Renaming a directory entry in place neither traverses nor rewrites its children.
+        // Cross-directory merges are handled by the previewed transfer workflow instead.
+        if pp != dp {
+            self.empty_dir(path, &f)?;
+        }
         self.check(&dp, dest_revision, false)?;
         let n = cs(&n)?;
         let dn = cs(&dn)?;

@@ -88,6 +88,7 @@ impl Service {
             .or_else(|| self.draining_install(instance_id, task_id))
             .or_else(|| dir.as_ref()?.read_json::<Task>(&format!("{task_id}.json"), 128 * 1024).ok().flatten())?;
         if task.instance_id != instance_id || task.id != task_id { return None; }
+        if !self.local_task_allowed(root.as_ref(),instance_id,&TaskSummary::from(&task),identity) { return None; }
         // Install tasks, failures and still-draining workers never expose an
         // embedded confirmation token, including old persisted task formats.
         task.plan = None;
@@ -141,7 +142,7 @@ impl Service {
         for summary in reopen {
             if !list.iter().any(|item| item.id == summary.id) { list.push(summary); }
         }
-        list.retain(|item| item.instance_id == instance_id);
+        list.retain(|item| item.instance_id == instance_id && self.local_task_allowed(root.as_ref(),instance_id,item,identity));
         for summary in &mut list {
             summary.plan_expires_at_ms = None;
             if let Some(projection) = project(summary, slot, root.as_ref(), identity) {

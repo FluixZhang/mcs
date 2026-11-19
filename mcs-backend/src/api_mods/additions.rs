@@ -105,6 +105,7 @@ async fn upload(
     // before reading any byte from the multipart stream.
     let (initial_task, admission) = additions
         .reserve_upload_slot(&id).await.map_err(AdditionsError::Conflict)?;
+    additions.ensure_local_operation(&admission,&actor.sub).await.map_err(AdditionsError::Conflict)?;
     let (file_name, _staged_path, size_bytes, sha1, sha512) = receive_upload_stream(
         admission.staging.as_ref().expect("admitted staging"), multipart, admission.job.cancel_rx(),
     ).await.map_err(AdditionsError::BadRequest)?;
@@ -143,9 +144,15 @@ async fn get_task(
 /// POST /api/instances/:id/mods/additions/tasks/:task_id/cancel
 async fn cancel_task(
     State(state): State<Arc<super::ModsState>>,
+    Extension(actor):Extension<Actor>,
     Path((id, task_id)): Path<(String, String)>,
 ) -> Result<Json<CancelResponse>, AdditionsError> {
     let additions = state.app.mod_operations().additions.clone();
+    let instance=state.app.get(&id).await?;
+    let task=additions.get_task_for_actor(&instance,&task_id,&actor.sub).ok_or_else(||AdditionsError::NotFound("未找到指定的模组任务".into()))?;
+    if let Some(batch)=&task.batch_id {
+        additions.batch_view(&instance,batch,&actor.sub).map_err(|_|AdditionsError::NotFound("未找到指定的模组任务".into()))?;
+    }
     let cancelled = additions
         .cancel_task(&id, &task_id)
         .map_err(AdditionsError::Conflict)?;

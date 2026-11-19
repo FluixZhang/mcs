@@ -56,20 +56,25 @@ pub fn check_cached_inventory(records: &[CachedFile], physical: &HashMap<String,
 
 /// The application gate binds cache lookup and physical snapshot to the admitted incarnation.
 /// A failed/absent/stale scanner result is never replaced with an empty inventory.
-pub async fn begin_task_audit(app: &Arc<Application>, id: &str, root: &std::fs::File, task: &str, kind: &str, message: String, details: serde_json::Value) -> Result<(), String> {
+pub async fn begin_task_audit(app: &Arc<Application>, id: &str, root: &std::fs::File, task: &str, kind: &str, message: String, mut details: serde_json::Value) -> Result<(), String> {
+    if let Some(operation)=app.mod_operations().additions.operation_for_task(id,task) {
+        details["unified_operation_id"]=json!(operation);
+        details["operation_log_owned"]=json!(true); details["log_kind"]=json!("scan");
+    }
     app.mod_task_admission(id, root, |_| async {
         app.begin_scan_log(id, task, &format!("{message}\n")).await?;
+        app.mod_operations().additions.note_local_log_created(task,task).map_err(AppError::Invalid)?;
         app.record_mod_event(id, kind, message, Some(task.into()), details).await
     }).await.map_err(|e| e.to_string())
 }
 
-async fn schedule_diagnosis(app: &Arc<Application>, id: &str, root: &std::fs::File) -> Result<(), String> {
-    // The publication gate has already been released. Reacquire a short,
-    // incarnation-checked scheduling gate; do not recursively call a gate-taking API.
-    app.mod_metadata_write(id, root, |_| async {
-        app.mod_operations().tasks.diagnose(id, "additions_install_followup").map_err(AppError::Conflict)?;
-        Ok(())
-    }).await.map_err(|e| format!("后续依赖分析调度失败: {e}"))
+async fn schedule_diagnosis(app: &Arc<Application>, id: &str, root: &std::fs::File, source_task:&str) -> Result<(), String> {
+    // Preserve exact parent identity and drain follow-up before the install's
+    // final outcome. Scheduling/probe failures are warnings after publication.
+    let scan=app.mod_metadata_write(id, root, |_| async {
+        app.mod_operations().tasks.prepare_scan(id,source_task,true).map_err(AppError::Conflict)
+    }).await.map_err(|e|format!("后续依赖分析调度失败: {e}"))?;
+    scan.wait().await
 }
 
 fn append_refresh_error(target: &mut Option<String>, error: String) {
@@ -372,7 +377,7 @@ pub async fn run_community_prepare(
     let warnings = resolved.warnings;
     let environment_fingerprint = environment_fingerprint(&instance, pinned_root)?;
     let mut plan = InternalPlan {
-        source_batch_id: None,
+        source_batch_id: None, source_task_id:None,
         plan: Plan { plan_id: plan_id.clone(), confirmation_token: super::types::secure_random_token(), expires_at_ms: now_ms() + 600_000,
             include_dependencies: req.include_dependencies, target_mod: target, install_items: Vec::new(), dependencies: resolved.dependencies,
             risks: Vec::new(), warnings, blockers: Vec::new() },
@@ -587,7 +592,7 @@ pub async fn run_community_install(
                 .await
             }).await;
 
-            if let Err(error) = schedule_diagnosis(&app, &instance_id, pinned_root).await {
+            if let Err(error) = schedule_diagnosis(&app, &instance_id, pinned_root, &log_id).await {
                 append_refresh_error(&mut refresh_error, error);
             }
             let final_installed = installed.clone();
@@ -626,7 +631,7 @@ pub async fn run_community_install(
             }).await;
 
             if !partial_installed.is_empty() {
-                if let Err(error) = schedule_diagnosis(&app, &instance_id, pinned_root).await {
+                if let Err(error) = schedule_diagnosis(&app, &instance_id, pinned_root, &log_id).await {
                     append_refresh_error(&mut refresh_error, error);
                 }
             }

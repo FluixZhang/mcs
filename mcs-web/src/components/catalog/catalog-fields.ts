@@ -3,7 +3,7 @@ import { catalogEnvironment } from './catalog-api';
 import type { FilterField, FilterOption, FilterValues } from './CatalogFilters';
 
 const options = (items: CatalogOption[] = []): FilterOption[] => items.map(item => ({ id: item.id, label: `${item.name || item.label || item.id}${item.browse_only ? '（仅浏览）' : ''}` }));
-export function catalogFields(provider: CatalogProvider, caps: CatalogCapabilities, dictionaries: CatalogDictionaries | null, dictionaryError: string, values: FilterValues): FilterField[] {
+export function catalogFields(_provider: CatalogProvider, caps: CatalogCapabilities, dictionaries: CatalogDictionaries | null, dictionaryError: string, values: FilterValues): FilterField[] {
   const supports = (name: string) => caps.supported_fields.includes(name);
   const unavailable = (field: string) => dictionaryError ? '平台筛选字典读取失败；请重试，已选条件不会被忽略。' : dictionaries?.dictionary_errors.some(error => error.field === field) ? '此字典暂不可用；请重试，已选条件不会被忽略。' : !dictionaries ? '正在读取平台字典…' : undefined;
   const fields: FilterField[] = [];
@@ -23,7 +23,7 @@ export function catalogFields(provider: CatalogProvider, caps: CatalogCapabiliti
 }
 
 /** Never silently serialize only part of a condition if capabilities change. */
-export function catalogFilterIssue(caps: CatalogCapabilities, fields: FilterField[], values: FilterValues): string {
+export function catalogFilterIssue(_caps: CatalogCapabilities, fields: FilterField[], values: FilterValues): string {
   for (const [id, selected] of Object.entries(values)) {
     if (!selected.length) continue;
     const field = fields.find(field => field.id === id);

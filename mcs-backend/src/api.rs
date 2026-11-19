@@ -18,12 +18,13 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .route("/api/instances/:id/start", post(start))
         .route("/api/instances/:id/stop", post(stop))
         .route("/api/instances/:id/recover", post(recover))
+        .merge(crate::api_operations::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(app);
     auth::protected_router(routes, authenticator, origin)
 }
 
-struct ApiError(AppError);
+pub(crate) struct ApiError(pub(crate) AppError);
 impl From<AppError> for ApiError { fn from(error: AppError) -> Self { Self(error) } }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -74,14 +75,38 @@ async fn launch_parameters(State(app): State<Arc<Application>>, Path(id): Path<S
 }
 async fn update_launch_parameters(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<crate::instance::jvm_parameters::ParameterUpdate>, JsonRejection>) -> Result<Json<crate::instance::jvm_parameters::ParameterView>, ApiError> {
     let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
-    Ok(Json(mutation(async move { app.update_launch_parameters(&id, crate::instance::jvm_parameters::ParameterChange::Edit(input)).await }).await?))
+    Ok(Json(mutation(async move {
+        app.get(&id).await?;
+        let operation = crate::short_operation::ShortOperation::begin(&app, &id, "jvm_config").await?;
+        let result = app.update_launch_parameters(&id, crate::instance::jvm_parameters::ParameterChange::Edit(input)).await;
+        let outcome = match &result {
+            Ok(view) => crate::short_operation::Outcome::succeeded(json!({
+                "fields": ["xms", "xmx", "flags"], "field_count": 3, "argument_count": view.rows.len(), "started_game": false,
+            })),
+            Err(error) => crate::short_operation::Outcome::app_error(error),
+        };
+        operation.finish(&app, outcome).await;
+        result
+    }).await?))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArgumentImport { revision: String }
 async fn import_launch_parameters(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<ArgumentImport>, JsonRejection>) -> Result<Json<crate::instance::jvm_parameters::ParameterView>, ApiError> {
     let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
-    Ok(Json(mutation(async move { app.update_launch_parameters(&id, crate::instance::jvm_parameters::ParameterChange::Import { revision: input.revision }).await }).await?))
+    Ok(Json(mutation(async move {
+        app.get(&id).await?;
+        let operation = crate::short_operation::ShortOperation::begin(&app, &id, "jvm_import").await?;
+        let result = app.update_launch_parameters(&id, crate::instance::jvm_parameters::ParameterChange::Import { revision: input.revision }).await;
+        let outcome = match &result {
+            Ok(view) => crate::short_operation::Outcome::succeeded(json!({
+                "fields": ["jvm_args"], "field_count": 1, "source_file": "user_jvm_args.txt", "argument_count": view.rows.len(), "started_game": false,
+            })),
+            Err(error) => crate::short_operation::Outcome::app_error(error),
+        };
+        operation.finish(&app, outcome).await;
+        result
+    }).await?))
 }
 
 // Mutations continue to completion if the HTTP caller disconnects. Their owned
@@ -92,7 +117,11 @@ async fn mutation<T: Send + 'static>(future: impl std::future::Future<Output=Res
 async fn register(State(app): State<Arc<Application>>, payload: Result<Json<RegisterInstance>, JsonRejection>) -> Result<(StatusCode, Json<InstanceView>), ApiError> {
     let Json(request) = payload.map_err(|error| ApiError(AppError::Invalid(error.body_text())))?;
     let view_app = app.clone();
-    let instance = mutation(async move { app.register(request).await }).await?;
+    let instance = mutation(async move {
+        let instance = app.register(request).await?;
+        crate::short_operation::ShortOperation::registered(&app, &instance.metadata.id).await;
+        Ok(instance)
+    }).await?;
     Ok((StatusCode::CREATED, Json(displayed(&view_app, instance))))
 }
 async fn start(State(app): State<Arc<Application>>, Path(id): Path<String>, Extension(actor): Extension<Actor>) -> Result<Json<InstanceView>, ApiError> {

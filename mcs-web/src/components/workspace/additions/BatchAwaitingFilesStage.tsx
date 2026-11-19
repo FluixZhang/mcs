@@ -10,9 +10,12 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  type AcquisitionFile,
   type BatchView,
   type RequestView,
+  filterModrinthEligibleFileIds,
+  getBatchModrinthSyncDisabledReason,
+  getModrinthSyncLoadingLabel,
+  getSingleModrinthSyncDisabledReason,
   isTrustedOfficialUrl,
 } from './batchTypes';
 
@@ -32,7 +35,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
   batch,
   onUploadFile,
   onSyncModrinth,
-  onRetryFiles,
+  onRetryFiles: _onRetryFiles,
   onCancel,
   isCancelling,
   inFlightAction,
@@ -107,9 +110,22 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
   };
 
   const eligibleModrinthFileIds = useMemo(
-    () => pendingFiles.filter(f => f.allowed_methods.includes('modrinth_exact')).map(f => f.file_id),
+    () => filterModrinthEligibleFileIds(pendingFiles),
     [pendingFiles]
   );
+
+  const batchSyncDisabledReason = useMemo(
+    () =>
+      getBatchModrinthSyncDisabledReason({
+        capabilities: batch.capabilities,
+        eligibleFileIds: eligibleModrinthFileIds,
+        inFlightAction,
+        batchUploading,
+        unknownPostLocked,
+      }),
+    [batch.capabilities, eligibleModrinthFileIds, inFlightAction, batchUploading, unknownPostLocked]
+  );
+  const canBatchSync = !batchSyncDisabledReason;
 
   return (
     <div className="space-y-4 text-xs">
@@ -139,28 +155,31 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
           <span>需要人工介入补齐文件</span>
         </div>
         <p className="text-[11px] leading-5 text-[#dec38c]">
-          以下文件尚未就绪，具体原因见各项；按条目提供的方式补齐。可前往项目官方页面下载后上传，或在支持时尝试 Modrinth 精确文件同步（仅精确匹配原哈希文件，绝不自动切换版本）。
+          可从 Modrinth 同步哈希和大小均匹配的文件。若没有精确匹配，请从官方页面下载对应版本后上传。
         </p>
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#514322] text-[11px]">
           <span className="text-[#e5c158] font-mono-code">
             待补齐 {pendingFiles.length} 项 · 已就绪 {verifiedFiles.length} 项（共 {batch.files.length} 项）
           </span>
           <div className="flex flex-wrap items-center gap-2">
-            {eligibleModrinthFileIds.length > 0 && batch.capabilities.can_sync_modrinth && (
-              <button
-                type="button"
-                disabled={batchUploading || inFlightAction !== null || unknownPostLocked}
-                onClick={() => onSyncModrinth(eligibleModrinthFileIds)}
-                className="mc-btn mc-btn-green !px-2.5 !py-1 text-[11px] font-bold flex items-center gap-1.5"
-              >
-                {inFlightAction === 'sync_modrinth' ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
-                  <Globe size={12} />
-                )}
-                <span>尝试 Modrinth 同步</span>
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={!canBatchSync}
+              title={batchSyncDisabledReason || `本次从 Modrinth 同步 ${eligibleModrinthFileIds.length} 个文件（每批最多 32 个）`}
+              onClick={() => {
+                if (canBatchSync && eligibleModrinthFileIds.length > 0) {
+                  onSyncModrinth(eligibleModrinthFileIds);
+                }
+              }}
+              className="mc-btn mc-btn-green !px-2.5 !py-1 text-[11px] font-bold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {inFlightAction === 'sync_modrinth' ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Globe size={12} />
+              )}
+              <span>{getModrinthSyncLoadingLabel(inFlightAction, false)}</span>
+            </button>
             <label
               className={`mc-btn mc-btn-green !px-2.5 !py-1 text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer ${
                 batchUploading || inFlightAction !== null || unknownPostLocked ? 'opacity-50 pointer-events-none' : ''
@@ -184,6 +203,12 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
             </label>
           </div>
         </div>
+        {inFlightAction === 'sync_modrinth' && (
+          <div className="pt-1 text-[10px] text-[#87cf69] font-mono-code flex items-center gap-1.5">
+            <Loader2 size={11} className="animate-spin" />
+            <span>正在请求 Modrinth 精确匹配文件同步…</span>
+          </div>
+        )}
         {uploadProgressText && (
           <div className="pt-1 text-[10px] text-[#87cf69] font-mono-code flex items-center gap-1.5">
             <Loader2 size={11} className="animate-spin" />
@@ -230,7 +255,6 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
               const trustedFileUrl = isTrustedOfficialUrl(file.identity.provider, file.official_file_url);
               const officialUrl = trustedFileUrl || trustedProjectUrl;
               const isDistributionRestricted = file.reason_code === 'distribution_restricted';
-              const canTryModrinth = file.allowed_methods.includes('modrinth_exact');
 
               return (
                 <div
@@ -253,7 +277,10 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                   </div>
 
                   <p className="text-[11px] leading-relaxed text-[#bdc5b7]">
-                    {file.message || '暂未取得可验证的文件'}
+                    {file.message ||
+                      (isDistributionRestricted
+                        ? '限制自动分发。可尝试从 Modrinth 同步；若 Modrinth 无匹配仍需手动上传。'
+                        : '暂未取得可验证的文件，支持时可尝试 Modrinth 同步或手动上传。')}
                   </p>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#3b2d1c]">
@@ -272,16 +299,36 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                       ) : (
                         <span className="text-[10px] text-[#8e9988]">暂无官方直达链接</span>
                       )}
-                      {canTryModrinth && (
-                        <button
-                          type="button"
-                          disabled={batchUploading || inFlightAction !== null || unknownPostLocked}
-                          onClick={() => onSyncModrinth([file.file_id])}
-                          className="mc-btn mc-btn-gray !px-2.5 !py-1 text-[11px] text-[#87cf69] hover:text-white"
-                        >
-                          尝试 Modrinth 同步
-                        </button>
-                      )}
+                      {(() => {
+                        const singleSyncDisabledReason = getSingleModrinthSyncDisabledReason({
+                          file,
+                          capabilities: batch.capabilities,
+                          inFlightAction,
+                          batchUploading,
+                          unknownPostLocked,
+                        });
+                        const canSingleSync = !singleSyncDisabledReason;
+                        return (
+                          <button
+                            type="button"
+                            disabled={!canSingleSync}
+                            title={singleSyncDisabledReason || '从 Modrinth 精确同步此文件（无匹配时需手动上传）'}
+                            onClick={() => {
+                              if (canSingleSync) {
+                                onSyncModrinth([file.file_id]);
+                              }
+                            }}
+                            className="mc-btn mc-btn-gray !px-2.5 !py-1 text-[11px] text-[#87cf69] hover:text-white flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            {inFlightAction === 'sync_modrinth' ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <Globe size={12} />
+                            )}
+                            <span>{getModrinthSyncLoadingLabel(inFlightAction, true)}</span>
+                          </button>
+                        );
+                      })()}
                     </div>
                     <label className="mc-btn mc-btn-gray !px-2.5 !py-1 text-[11px] cursor-pointer text-[#cad8c2] hover:text-white">
                       <span>单项上传</span>

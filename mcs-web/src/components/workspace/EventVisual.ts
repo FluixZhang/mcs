@@ -1,14 +1,73 @@
-import { AlertCircle, Cpu, FileSearch, Package, Play, PowerOff, RefreshCw, ScrollText, Trash2, type LucideIcon } from 'lucide-react';
+import { AlertCircle, Cpu, FileSearch, FileText, Package, Play, PowerOff, RefreshCw, ScrollText, Trash2, type LucideIcon } from 'lucide-react';
 
-/** Gemini's compact event icon scheme; raw event kinds remain unchanged. */
+export const EVENT_KIND_LABELS: Record<string, string> = {
+  install: '安装',
+  register: '注册',
+  start: '启动',
+  started: '启动',
+  stop: '停止',
+  stopped: '停止',
+  crash: '崩溃',
+  spawn_failed: '启动失败',
+  killed: '强制终止',
+  recover: '恢复',
+  bridge_install: '安装 Bridge',
+  bridge_replace: '更新 Bridge',
+  bridge_uninstall: '卸载 Bridge',
+  mod_sync: '同步模组信息',
+  mod_diagnose: '分析模组依赖',
+  mod_disable_clients: '停用客户端模组',
+  mod_enable: '启用模组',
+  mod_disable: '停用模组',
+  mod_delete: '删除模组',
+  mod_metadata_clear: '清理同步信息',
+  mod_add_required_scan: '新增模组前置扫描',
+  mod_add_scan_link: '模组检查任务关联',
+  mod_add_prepare: '准备新增模组',
+  mod_upload_inspect: '上传模组检验',
+  mod_install: '安装模组',
+  mod_install_success: '安装模组成功',
+  mod_impact_disable: '联动停用模组',
+  mod_impact_delete: '联动删除模组',
+  mod_recovery_accept_intent: '确认恢复意图',
+  mod_recovery_confirmed: '恢复状态已确认',
+  mod_scan: '模组扫描',
+  mod_refresh: '模组刷新',
+  // 文件管理操作事件
+  file_intent: '文件操作意向',
+  file_result: '文件操作结果',
+  file_edit: '编辑文件',
+  file_create: '新建文件或目录',
+  file_upload: '上传文件',
+  file_delete: '删除文件',
+  file_move: '移动或重命名',
+  file_copy: '复制文件',
+  file_cut: '剪切移动',
+  file_copy_batch: '批量复制文件',
+  file_move_batch: '批量剪切移动',
+  file_transfer: '文件传输',
+  // 系统与配置文件事件
+  jvm_config: 'JVM 配置更新',
+  jvm_import: 'JVM 配置导入',
+  properties_update: '配置文件更新',
+  properties_raw: '原始配置编辑',
+  java_runtime: 'Java 运行时配置',
+};
+
+export function eventKindLabel(kind: string): string {
+  return EVENT_KIND_LABELS[kind] ?? kind;
+}
+
+/** Compact event icon scheme; raw event kinds remain unchanged. */
 export function getEventVisual(kind: string): { Icon: LucideIcon; color: string } {
-  if (kind.includes('crash') || kind.includes('fail')) return { Icon: AlertCircle, color: '#ff6b6b' };
+  if (kind.includes('crash') || kind.includes('fail') || kind === 'killed') return { Icon: AlertCircle, color: '#ff6b6b' };
   if (['start', 'started', 'mod_enable'].includes(kind)) return { Icon: Play, color: '#8fdf76' };
   if (['stop', 'stopped', 'mod_disable', 'mod_disable_clients', 'mod_impact', 'mod_impact_disable'].includes(kind)) return { Icon: PowerOff, color: '#e5c158' };
   if (kind === 'mod_diagnose' || kind === 'mod_add_required_scan') return { Icon: FileSearch, color: '#6cdbf0' };
   if (['recover', 'mod_sync', 'mod_scan', 'mod_refresh', 'mod_recovery_accept_intent', 'mod_recovery_confirmed'].includes(kind) || kind.startsWith('mod_recovery')) return { Icon: RefreshCw, color: '#8fdf76' };
-  if (['mod_delete', 'mod_metadata_clear', 'mod_impact_delete'].includes(kind)) return { Icon: Trash2, color: '#ff8888' };
-  if (kind.startsWith('bridge_')) return { Icon: Cpu, color: '#cca2f7' };
+  if (['mod_delete', 'mod_metadata_clear', 'mod_impact_delete', 'file_delete'].includes(kind)) return { Icon: Trash2, color: '#ff8888' };
+  if (kind.startsWith('bridge_') || ['jvm_config', 'jvm_import', 'java_runtime'].includes(kind)) return { Icon: Cpu, color: '#cca2f7' };
+  if (kind.startsWith('file_')) return { Icon: FileText, color: '#7dd3fc' };
   if (['install', 'register', 'mod_install', 'mod_upload', 'mod_additions', 'upload_inspect', 'community_prepare', 'mod_add_prepare', 'mod_upload_inspect', 'mod_install_success'].includes(kind) || kind.startsWith('mod_addition') || kind.startsWith('mod_install') || kind.startsWith('mod_add_')) return { Icon: Package, color: '#6cdbf0' };
   return { Icon: ScrollText, color: '#a4ad9f' };
 }

@@ -1,6 +1,17 @@
 # 部署约束与验收
 
-状态：本文是部署约束与验收规划，不是生产部署证明。第一阶段应用 API/SQLite/在线鉴权已接入代码，但生产 `/data/srv/mcs/docker-compose.yml` 尚未适配，本轮不部署。仓库根 `Dockerfile` 仍复制预构建二进制；`test-scripts/stage1/compose.yml` 仅用于隔离验收，不是生产编排。本轮隔离五组合真实服验收通过（NeoForge 为既有 runtime 非 fresh install），专用测试项目已 down 清零，见 [结果](../test-scripts/stage1/results.json) 与 [验收说明](../test-scripts/stage1/README.md)。认证使用隔离 mock，未验收生产 Mini-Auth 真实 SSO；这些证据及 Bridge 历史验证均不代表生产上线，生产未改动。
+## 当前部署：实例操作与事件（2026-11-18）
+
+已通过 `/data/srv/mcs/docker-compose.yml` 更新生产服务，新镜像为 `mcs:operations-v4-20261118T140422Z`（同时标记 `mcs:latest`）。SQLite 已由 v2 升级至 v4，完整性及外键检查通过；5 个实例保持停止状态，6 条历史运行已归入统一操作。
+
+- 停服后最终数据库备份：`/data/srv/mcs/data/backups/operations-v4-20261118T140422Z/mcs-predeploy.sqlite3`。
+- 回退镜像：`mcs:pre-operations-v4-20261118T140422Z`。旧版本不支持 v4，回退须在停服并保存新快照后恢复 v2 数据库，不可只换镜像。
+- 部署详情：同备份目录下 `DEPLOYMENT.md`。
+- 服务根页面 200；新 API 未登录返回 401；静态资源哈希与构建一致；容器零重启，nginx 配置无警告。
+- 站点沿用私有 CA，指定已配置证书后 HTTPS 校验成功、正常跳转 SSO。未改证书、网关或鉴权，也未执行真实用户浏览器变更验收。
+- 保留规范批准的游戏端口 `25565`；HTTP `8080` 不映射宿主机。当前实际约束以 `/data/srv/AGENTS.MD` 为准。
+
+**以下第 1–5 节保留早期部署规划与历史限制，不代表上面这次部署仍未完成。**
 
 ## 1. 路径
 

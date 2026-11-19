@@ -1,0 +1,276 @@
+/* FileTree multi-select, clipboard state, readonly hint, and custom context menu */
+
+.file-tree-container {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-tree-blank-fill {
+  flex: 1 0 36px;
+  min-height: 36px;
+}
+
+.file-tree-subtree {
+  position: relative;
+}
+
+.file-tree-empty-dir {
+  cursor: default;
+  user-select: none;
+}
+
+.file-tree-subtree-blank {
+  height: 4px;
+  min-height: 4px;
+  list-style: none;
+  cursor: default;
+}
+
+.file-tree-row {
+  user-select: none;
+}
+
+.file-tree-row.is-focused {
+  box-shadow: inset 0 0 0 1px rgba(114, 187, 81, 0.55);
+}
+
+.file-tree-row.is-multi-selected:not(.is-selected) {
+  background: #23301d;
+  border-left-color: #72bb51;
+  color: #e6f2de;
+}
+
+.file-tree-row.is-cut {
+  opacity: 0.58;
+  border-left-style: dashed;
+}
+
+.file-tree-row.is-cut .file-tree-name {
+  text-decoration: line-through;
+  text-decoration-color: rgba(229, 193, 88, 0.55);
+}
+
+.file-tree-row.is-copied {
+  box-shadow: inset -2px 0 0 #68a149;
+}
+
+.file-tree-clip-tag {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  line-height: 14px;
+  padding: 0 4px;
+  border: 1px solid #48633a;
+  background: #1a2715;
+  color: #9ee37d;
+}
+
+.file-tree-clip-tag.is-cut {
+  border-color: #6a5520;
+  background: #2a210c;
+  color: #f2cb5c;
+}
+
+.file-tree-ro-tag {
+  cursor: help;
+}
+
+.file-tree-root-bar.is-selected {
+  background: #212b1c;
+}
+
+.file-tree-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  background: #171e13;
+  border-top: 1px solid #283321;
+  border-bottom: 1px solid #283321;
+  font-size: 11px;
+  color: #b7c6ae;
+}
+
+.file-tree-status-strip.is-readonly {
+  background: #221d11;
+  border-top-color: #4f411c;
+  border-bottom-color: #4f411c;
+  color: #e5c158;
+}
+
+.file-tree-status-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-tree-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.file-tree-mini-btn {
+  padding: 2px 6px !important;
+  min-height: 22px !important;
+  font-size: 10px !important;
+}
+
+.file-tree-help-bar {
+  padding: 4px 8px;
+  background: #121710;
+  border-top: 1px solid #222c1d;
+  color: #7d8e74;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Custom Context Menu Portal */
+.file-context-menu {
+  position: fixed;
+  z-index: 1400;
+  min-width: 236px;
+  max-width: min(320px, calc(100vw - 16px));
+  background: #171d14;
+  border: 2px solid #0b0e0a;
+  box-shadow:
+    inset 1px 1px 0 #3f4b36,
+    inset -1px -1px 0 #0e120c,
+    0 10px 28px rgba(0, 0, 0, 0.72);
+  color: #dce6d6;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  outline: none;
+  user-select: none;
+}
+
+.file-context-menu-header {
+  padding: 7px 10px;
+  background: #20281b;
+  border-bottom: 1px solid #2f3b28;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.file-context-menu-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #eef5e9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-context-menu-subtitle {
+  font-size: 10px;
+  color: #90a186;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-context-menu-ro {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 2px;
+  padding: 4px 6px;
+  background: #28200d;
+  border: 1px solid #59461a;
+  color: #f2cb5c;
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.file-context-menu-ro svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.file-context-menu-items {
+  padding: 4px 0;
+  max-height: min(70vh, 460px);
+  overflow-y: auto;
+}
+
+.file-context-menu-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: #2a3524;
+}
+
+.file-context-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: #d7e1d0;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-context-menu-item:hover:not(:disabled),
+.file-context-menu-item:focus-visible:not(:disabled) {
+  background: #293822;
+  color: #79ff6e;
+  outline: none;
+}
+
+.file-context-menu-item.is-danger:not(:disabled) {
+  color: #ffada0;
+}
+
+.file-context-menu-item.is-danger:hover:not(:disabled),
+.file-context-menu-item.is-danger:focus-visible:not(:disabled) {
+  background: #3d1d19;
+  color: #ffd0c8;
+}
+
+.file-context-menu-item:disabled {
+  color: #6a7664;
+  cursor: not-allowed;
+}
+
+.file-context-menu-icon {
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.file-context-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-context-menu-shortcut {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: #7c8d73;
+}
+
+.file-context-menu-disabled-tag {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  padding: 0 4px;
+  background: #221d10;
+  border: 1px solid #4d3e1a;
+  color: #c8a74e;
+}

@@ -17,6 +17,29 @@ pub enum StoreError {
 
 #[async_trait]
 pub trait ApplicationStore: Send + Sync {
+    async fn save_operation(&self, _operation: super::Operation) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    async fn operation_detail(&self, _instance: &str, _id: &str) -> Result<super::OperationDetail, StoreError> {
+        Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    async fn list_operations(&self, _query: super::OperationQuery) -> Result<super::OperationPage, StoreError> {
+        Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    async fn activity_summary(&self) -> Result<super::ActivitySummary, StoreError> {
+        Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    async fn scoped_activity_summary(&self, _query: super::operation::ActivityQuery) -> Result<super::ActivitySummary, StoreError> {
+        Err(StoreError::Unavailable("scoped operation storage unsupported".into()))
+    }
+    async fn prepare_operation_delete(&self, _instance: &str, _id: &str) -> Result<super::Operation, StoreError> {
+        Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    async fn complete_operation_delete(&self, _instance: &str, _id: &str, _success: bool) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    /// Called only after the application's exclusive supervisor lock is held.
+    async fn recover_operations(&self) -> Result<(), StoreError> { Ok(()) }
     async fn list_instances(&self) -> Result<Vec<StoredInstance>, StoreError>;
     async fn get_instance(&self, id: &str) -> Result<StoredInstance, StoreError>;
     /// Insert only; an existing ID or canonical directory must never be replaced.

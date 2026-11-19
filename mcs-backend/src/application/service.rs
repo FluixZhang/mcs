@@ -9,6 +9,7 @@ use serde_json::json;
 use std::{collections::HashMap, ffi::{CString, OsStr}, fs::File, io::{Read, Write}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::sync::Mutex;
 
+mod operations;
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
@@ -203,6 +204,7 @@ impl Application {
         // The durable configuration store is created once and shared by the
         // config API, the fetcher and the installer for the whole process.
         let config_store = build_config_store(&config).await?;
+        store.recover_operations().await?;
         for mut instance in store.list_instances().await? {
             // Repair pre-existing synthetic base-server provenance before the
             // manager (and every later read) observes it. Persisting once here
@@ -229,7 +231,9 @@ impl Application {
             }
             manager.restore_instance(instance.metadata).await?;
         }
-        Ok(Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), closing: AtomicBool::new(false), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock }))
+        let app=Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), closing: AtomicBool::new(false), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
+        app.mod_operations(); // Revalidate already-persisted executor-owned operations.
+        Ok(app)
     }
 
     pub fn spawn_reconciler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -658,6 +662,12 @@ impl Application {
     /// exact target, selects the newest compatible artifact deterministically and
     /// delegates the install to the manager under its lifecycle guard.
     pub async fn install_bridge(&self, id: &str) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
+        self.install_bridge_with_operation(id, None).await
+    }
+
+    pub(crate) async fn install_bridge_with_operation(
+        &self, id: &str, operation: Option<&mut crate::short_operation::ShortOperation>,
+    ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -670,14 +680,11 @@ impl Application {
         if let Some(inst) = self.manager.get_instance(id).await {
             let _ = std::fs::remove_file(inst.instance_dir.join(".mcs/bridge-disabled"));
         }
-        self.record_event(
-            id,
-            "bridge_install",
-            "已安装 Bridge",
-            None,
+        self.record_bridge_operation(
+            id, "bridge_install", "已安装 Bridge",
             json!({"artifact_id": receipt.artifact_id.clone(), "bridge_version": receipt.bridge_version.clone()}),
-        )
-        .await;
+            operation,
+        ).await;
         Ok(receipt)
     }
 
@@ -686,6 +693,13 @@ impl Application {
         &self,
         id: &str,
         artifact_id: &str,
+    ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
+        self.install_bridge_artifact_with_operation(id, artifact_id, None).await
+    }
+
+    pub(crate) async fn install_bridge_artifact_with_operation(
+        &self, id: &str, artifact_id: &str,
+        operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?;
@@ -701,20 +715,23 @@ impl Application {
         if let Some(inst) = self.manager.get_instance(id).await {
             let _ = std::fs::remove_file(inst.instance_dir.join(".mcs/bridge-disabled"));
         }
-        self.record_event(
-            id,
-            "bridge_install",
-            "已安装 Bridge",
-            None,
+        self.record_bridge_operation(
+            id, "bridge_install", "已安装 Bridge",
             json!({"artifact_id": receipt.artifact_id.clone(), "bridge_version": receipt.bridge_version.clone(), "manual": true}),
-        )
-        .await;
+            operation,
+        ).await;
         Ok(receipt)
     }
 
     /// Remove the managed bridge. `false` when none was managed. Holds the
     /// lifecycle gate so it cannot race a launch.
     pub async fn uninstall_bridge(&self, id: &str) -> Result<bool, AppError> {
+        self.uninstall_bridge_with_operation(id, None).await
+    }
+
+    pub(crate) async fn uninstall_bridge_with_operation(
+        &self, id: &str, operation: Option<&mut crate::short_operation::ShortOperation>,
+    ) -> Result<bool, AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -746,10 +763,47 @@ impl Application {
                 Some(status) => json!({"artifact_id": status.artifact_id, "bridge_version": status.bridge_version}),
                 None => json!({}),
             };
-            self.record_event(id, "bridge_uninstall", "已卸载 Bridge", None, details)
-                .await;
+            self.record_bridge_operation(id, "bridge_uninstall", "已卸载 Bridge", details, operation).await;
+        } else if operation.is_some() {
+            self.record_bridge_operation(id, "bridge_uninstall", "Bridge 未安装，无需卸载", json!({"removed": false}), operation).await;
         }
         Ok(removed)
+    }
+
+    /// Exact association supplied by the disconnect-owned handler, never inferred
+    /// from event time or the latest scan. Legacy callers keep their existing audit.
+    async fn record_bridge_operation(
+        &self, id: &str, kind: &str, message: &str, mut details: serde_json::Value,
+        operation: Option<&mut crate::short_operation::ShortOperation>,
+    ) {
+        let Some(operation) = operation else {
+            self.record_event(id, kind, message, None, details).await;
+            return;
+        };
+        details["unified_operation_id"] = json!(operation.id());
+        let log = crate::mod_operations::operation_id("bridge");
+        let log_id = match self.begin_scan_log(id, &log, "Bridge 操作记录\n").await {
+            Ok(()) => {
+                // Exclusive creation succeeded: only now may history own this log.
+                if operation.claim_created_scan(self, &log).await.is_err() {
+                    operation.warning("bridge_log_association_pending");
+                }
+                if self.finish_scan_log(id, &log, &[message.into(), "操作完成".into()]).await.is_err() {
+                    operation.warning("bridge_log_footer_failed");
+                }
+                details["log_kind"] = json!("scan");
+                Some(log)
+            }
+            Err(_) => {
+                operation.warning("bridge_log_create_failed");
+                None
+            }
+        };
+        // Avoid record_event's automatic fallback log generation on create error.
+        // This event still has an exact operation association if no log was created.
+        if self.record_mod_event(id, kind, message, log_id, details).await.is_err() {
+            operation.warning("bridge_event_write_failed");
+        }
     }
 
     /// Read-only bridge lifecycle status. Never mutates the instance or store.
@@ -980,12 +1034,15 @@ impl Application {
                 run.pid = Some(pid);
                 run.process_identity = self.inspector.identity(pid);
                 run.outcome = "running".into();
+                let operation_id = Operation::from_run(&run).id;
                 self.active.lock().await.insert(id.into(), run);
                 // Record the start before the running-state reconcile below: a
                 // child that exits immediately can be detected as a crash there,
                 // and the crash must sort after the start it belongs to.
+                let known_log = self.manager.current_run_log(id).await.map(|info| info.id);
                 let log_id = self.current_log_id(id).await;
-                self.record_event(id, "start", "实例已启动", log_id, json!({"pid": pid}))
+                let operation_log_reliable = known_log.is_some() && known_log == log_id;
+                self.record_event(id, "start", "实例已启动", log_id, json!({"pid": pid, "unified_operation_id":operation_id, "operation_log_reliable":operation_log_reliable}))
                     .await;
                 // If persistence is lost after spawning, reap our owned process
                 // rather than acknowledge an untracked successful launch.
@@ -1020,14 +1077,17 @@ impl Application {
         if instance.metadata.state == InstanceState::Crashed { return Err(AppError::Conflict("Crashed instance requires explicit recovery".into())); }
         // Capture the run identity/log before the child is asked to stop.
         let previous_pid = instance.metadata.pid;
+        let known_log = self.manager.current_run_log(id).await.map(|info| info.id);
         let log_id = self.current_log_id(id).await;
+        let operation_log_reliable = known_log.is_some() && known_log == log_id;
+        let operation_id = self.active.lock().await.get(id).map(|run| Operation::from_run(run).id);
         instance.metadata.state = InstanceState::Stopping;
         instance.metadata.updated_at = now();
         if let Some(run) = self.active.lock().await.get(id).cloned() { self.store.save_state(&instance, &run).await?; }
         self.manager.stop_instance(id).await?;
         self.reconcile().await?;
         let stopped = self.store.get_instance(id).await?;
-        self.record_event(id, "stop", "实例已停止", log_id, json!({"pid": previous_pid}))
+        self.record_event(id, "stop", "实例已停止", log_id, json!({"pid": previous_pid, "unified_operation_id":operation_id, "operation_log_reliable":operation_log_reliable}))
             .await;
         Ok(stopped)
     }
@@ -1241,7 +1301,7 @@ impl Application {
                         "crash",
                         message,
                         log_id,
-                        json!({"outcome": outcome, "error": error, "exit_code": run.exit_code}),
+                        json!({"outcome": outcome, "error": error, "exit_code": run.exit_code, "unified_operation_id":Operation::from_run(&run).id}),
                     )
                     .await;
                 }

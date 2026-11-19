@@ -8,7 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 2;
+mod operations;
+#[cfg(test)]
+mod operations_tests;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -81,6 +84,7 @@ impl SqliteStore {
                 "INSERT INTO runs (id, instance_id, actor_sub, started_at, ended_at, pid, process_identity, outcome, error, exit_code) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
             };
             tx.execute(sql, params![run.id, run.instance_id, run.actor_sub, run.started_at, run.ended_at, run.pid, run.process_identity, run.outcome, run.error, run.exit_code]).map_err(database_error)?;
+            operations::save_run(&tx, &run)?;
             tx.commit().map_err(database_error)
         }).await
     }
@@ -170,6 +174,8 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         )
         .map_err(database_error)?;
     }
+    if version < 4 { operations::migrate_owners(&tx)?; }
+    if version < 3 { operations::migrate(&tx)?; }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(database_error)?;
     tx.commit().map_err(database_error)
@@ -270,6 +276,14 @@ fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceEvent> {
 
 #[async_trait]
 impl ApplicationStore for SqliteStore {
+    async fn save_operation(&self, operation: super::Operation) -> Result<(), StoreError> { self.operation_save(operation).await }
+    async fn operation_detail(&self, instance: &str, id: &str) -> Result<super::OperationDetail, StoreError> { self.operation_get(instance.into(),id.into()).await }
+    async fn list_operations(&self, query: super::OperationQuery) -> Result<super::OperationPage, StoreError> { self.operation_list(query).await }
+    async fn activity_summary(&self) -> Result<super::ActivitySummary, StoreError> { self.operation_activity(super::operation::ActivityQuery { exclude_run:false, ..Default::default() }).await }
+    async fn scoped_activity_summary(&self, query: super::operation::ActivityQuery) -> Result<super::ActivitySummary, StoreError> { self.operation_activity(query).await }
+    async fn prepare_operation_delete(&self, instance: &str, id: &str) -> Result<super::Operation, StoreError> { self.operation_prepare_delete(instance.into(),id.into()).await }
+    async fn complete_operation_delete(&self, instance: &str, id: &str, success: bool) -> Result<(), StoreError> { self.operation_complete_delete(instance.into(),id.into(),success).await }
+    async fn recover_operations(&self) -> Result<(), StoreError> { self.operation_recover().await }
     async fn list_instances(&self) -> Result<Vec<StoredInstance>, StoreError> {
         self.execute(|connection| {
             let mut stmt = connection
@@ -352,6 +366,7 @@ impl ApplicationStore for SqliteStore {
             let changed = tx.execute("UPDATE runs SET actor_sub = ?3, started_at = ?4, ended_at = ?5, pid = ?6, process_identity = ?7, outcome = ?8, error = ?9, exit_code = ?10 WHERE id = ?1 AND instance_id = ?2",
                 params![run.id, run.instance_id, run.actor_sub, run.started_at, run.ended_at, run.pid, run.process_identity, run.outcome, run.error, run.exit_code]).map_err(database_error)?;
             if changed != 1 { return Err(StoreError::NotFound(run.id)); }
+            operations::save_run(&tx, &run)?;
             tx.commit().map_err(database_error)
         }).await
     }
@@ -380,6 +395,8 @@ impl ApplicationStore for SqliteStore {
             // cascade, so both must be removed before the instance itself. All
             // three statements share one transaction: a failure rolls back every
             // orphan-avoiding delete rather than leaving a partial tree.
+            tx.execute("DELETE FROM operations WHERE instance_id=?1", [&id]).map_err(database_error)?;
+            tx.execute("DELETE FROM operation_tombstones WHERE instance_id=?1", [&id]).map_err(database_error)?;
             tx.execute("DELETE FROM instance_events WHERE instance_id = ?1", [&id])
                 .map_err(database_error)?;
             tx.execute("DELETE FROM runs WHERE instance_id = ?1", [&id])
@@ -395,17 +412,14 @@ impl ApplicationStore for SqliteStore {
 
     async fn append_event(&self, event: InstanceEvent) -> Result<InstanceEvent, StoreError> {
         self.execute(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(database_error)?;
             let details = serde_json::to_string(&event.details).map_err(unavailable)?;
-            connection
-                .execute(
-                    "INSERT INTO instance_events (instance_id, kind, created_at, log_id, message, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![event.instance_id, event.kind, event.created_at, event.log_id, event.message, details],
-                )
-                .map_err(database_error)?;
-            Ok(InstanceEvent {
-                id: connection.last_insert_rowid(),
-                ..event
-            })
+            tx.execute("INSERT INTO instance_events (instance_id, kind, created_at, log_id, message, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![event.instance_id, event.kind, event.created_at, event.log_id, event.message, details]).map_err(database_error)?;
+            let event = InstanceEvent { id:tx.last_insert_rowid(), ..event };
+            operations::link_event(&tx, &event)?;
+            tx.commit().map_err(database_error)?;
+            Ok(event)
         })
         .await
     }
@@ -437,7 +451,7 @@ mod tests {
     use crate::instance::{InstanceMetadata, InstanceState};
     use std::collections::HashMap;
 
-    fn instance(root: &Path, id: &str) -> StoredInstance {
+    pub(super) fn instance(root: &Path, id: &str) -> StoredInstance {
         let directory = root.join(id);
         std::fs::create_dir_all(&directory).unwrap();
         StoredInstance {
@@ -466,7 +480,7 @@ mod tests {
         }
     }
 
-    fn run(id: &str, instance_id: &str) -> RunRecord {
+    pub(super) fn run(id: &str, instance_id: &str) -> RunRecord {
         RunRecord {
             id: id.into(),
             instance_id: instance_id.into(),
@@ -481,7 +495,7 @@ mod tests {
         }
     }
 
-    fn event(
+    pub(super) fn event(
         instance_id: &str,
         kind: &str,
         log_id: Option<&str>,

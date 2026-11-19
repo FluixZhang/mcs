@@ -23,6 +23,8 @@
 | [instance-file-manager-api.md](instance-file-manager-api.md) | 实例文件管理接口与操作边界：上传下载、创建、编辑、删除、移动及冲突语义 |
 | [nbt-preview-design.md](nbt-preview-design.md) | 只读 Java NBT/Region 懒加载、预算、稳定快照与显式打开方式 |
 | [instance-deletion.md](instance-deletion.md) | 完整删除实例目录、失败保护、重试和安全边界 |
+| [instance-operations.md](instance-operations.md) | 实例操作与事件：三态、结果、阻断续办、首页提示、安全删除与兼容边界 |
+| [instance-operations-acceptance.md](instance-operations-acceptance.md) | 统一操作自动验收结果、未执行范围及后端/前端验证命令 |
 | [modpack-install-design.md](modpack-install-design.md) | 整合包与服务端安装引擎详细设计 (Vanilla/Paper/NeoForge/Staging沙箱) |
 | [modpack-fetcher-cache-design.md](modpack-fetcher-cache-design.md) | ModpackFetcher 缓存层架构设计 (L1 TTL元数据 + L2 磁盘CAS内容寻址 + SingleFlight) |
 | [config-store-design.md](config-store-design.md) | 组件配置中心设计 (ConfigStore 强类型校验、自描述 Schema 与 Fetcher 完整配置规约) |

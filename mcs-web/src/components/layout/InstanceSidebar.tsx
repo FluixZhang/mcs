@@ -7,6 +7,8 @@ interface InstanceSidebarProps {
   instance: InstanceSelectItem | null;
   isOpen: boolean;
   onToggle: () => void;
+  activity?: { running: number; blocked: number; cleanup_pending: number } | null;
+  onOpenOperations?: () => void;
 }
 
 const InfoRow: React.FC<{ icon: React.ReactNode; label: string; value?: React.ReactNode }> = ({
@@ -35,7 +37,7 @@ const InfoRow: React.FC<{ icon: React.ReactNode; label: string; value?: React.Re
  *     facts only (Minecraft, loader, actual Java runtime).
  * Unknown values are omitted rather than fabricated.
  */
-export const InstanceSidebar: React.FC<InstanceSidebarProps> = ({ instance, isOpen, onToggle }) => {
+export const InstanceSidebar: React.FC<InstanceSidebarProps> = ({ instance, isOpen, onToggle, activity, onOpenOperations }) => {
   const [javaVersion, setJavaVersion] = useState<string | null>(null);
 
   // Java runtime from preflight; only shown when the ACTUAL runtime is reported.
@@ -123,6 +125,22 @@ export const InstanceSidebar: React.FC<InstanceSidebarProps> = ({ instance, isOp
                 </div>
               )}
               <div className="text-[10px] text-[#7d8777] break-all">{instance.id}</div>
+              {activity && (activity.running > 0 || activity.blocked > 0 || activity.cleanup_pending > 0) && (
+                <button
+                  type="button"
+                  data-testid="sidebar-operation-activity"
+                  onClick={onOpenOperations}
+                  className="w-full text-left border border-[#46543b] bg-[#161c13] hover:border-[#87cf69] px-2 py-1.5 text-[10px] font-mono-code space-y-1 transition-colors"
+                  title="查看实例非运行操作与事件"
+                >
+                  <div className="text-[#cdd6c6] font-bold">非运行操作活动</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {activity.running > 0 && <span className="text-[#8fdf76]">进行中 {activity.running}</span>}
+                    {activity.blocked > 0 && <span className="text-[#e5c158]">阻断 {activity.blocked}</span>}
+                    {activity.cleanup_pending > 0 && <span className="text-[#edb49a]">待清理 {activity.cleanup_pending}</span>}
+                  </div>
+                </button>
+              )}
             </div>
 
             {/* Modpack identity — only for a genuine modpack origin. Holds

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, ChevronRight, Download, ExternalLink, FileUp, Loader2, Package, RefreshCw, ShieldAlert, Upload, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Download, ExternalLink, FileUp, Loader2, Package, ShieldAlert, Upload } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
 import { useAdditionBatch, type InstancePendingRequests } from './additions/useAdditionBatch';
@@ -9,7 +9,7 @@ import { BatchAcquiringStage } from './additions/BatchAcquiringStage';
 import { BatchAwaitingFilesStage } from './additions/BatchAwaitingFilesStage';
 import { BatchUnavailableState } from './additions/BatchUnavailableState';
 import type { CatalogProvider } from '../catalog/catalog-api';
-import { AdditionPlan, AdditionTask, PlanDependency, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
+import { AdditionPlan, AdditionTask, PlanDependency, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible } from './modAdditionsTypes';
 
 interface Props {
   instanceId: string;
@@ -1110,9 +1110,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               )}
             </div>
             <div className="flex items-center gap-2">
-              <span>关闭窗口不会取消后台任务</span>
               <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
-                在后台运行
+                最小化
               </button>
             </div>
           </div>
@@ -1303,6 +1302,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         return '正在结束当前准备任务…';
       }
       switch (task.phase) {
+        case 'receiving_upload': return '正在接收上传模组文件…';
         case 'waiting_mod_scan': return '正在等待前置模组扫描与分析完成…';
         case 'draining_mod_scan': return '正在结束准备，等待扫描完成…';
         case 'verifying_inventory': return '正在重新核对本地模组文件清单…';
@@ -1310,6 +1310,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         case 'inspecting': return '正在读取模组信息与校验文件…';
         case 'diagnosing': return '正在检查环境兼容性与依赖关系…';
         case 'plan_ready': return '安装计划已就绪';
+        case 'publishing': return '正在写入模组文件…';
+        case 'saving': return '正在保存配置…';
         case 'finalizing': return '正在完成安装并更新配置…';
         case 'recovering': return '正在确认恢复状态…';
         case 'queued': return '正在排队等待处理…';
@@ -1329,7 +1331,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
     return (
       <WorkspaceDialog
-        title={activeTask?.kind === 'recovery_accept' ? '确认模组恢复' : '准备安装计划'}
+        title={activeTask?.kind === 'recovery_accept' ? '确认模组恢复' : activeTask?.kind === 'install' ? '模组安装进度' : '准备安装计划'}
         compact
         onClose={onClose}
         footer={
@@ -1366,10 +1368,9 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               </button>
             </div>
           ) : (
-            <div className="flex w-full items-center justify-between text-xs text-[#8e9988]">
-              <span>关闭窗口不会取消后台正在执行的检查任务</span>
+            <div className="flex w-full items-center justify-end text-xs text-[#8e9988]">
               <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1 text-xs">
-                在后台运行
+                最小化
               </button>
             </div>
           )
@@ -1385,11 +1386,13 @@ export const ModAdditionsDialog: React.FC<Props> = ({
             <div>
               <h4 className="font-pixel text-sm text-[#e5c158]">
                 {prepareError
-                  ? '准备安装计划未完成'
+                  ? (activeTask?.kind === 'install' ? '模组安装未完成' : '准备安装计划未完成')
                   : activeTask && ['queued', 'running'].includes(activeTask.status) && (activeTask.phase === 'draining_mod_scan' || (activeTask.cancel_requested && activeTask.phase === 'waiting_mod_scan'))
                   ? '正在结束准备，等待扫描完成…'
                   : activeTask?.kind === 'upload_inspect'
                   ? '正在检查上传模组…'
+                  : activeTask?.kind === 'install'
+                  ? '正在安装模组…'
                   : activeTask?.kind === 'recovery_accept'
                   ? '正在确认恢复状态…'
                   : '正在检查模组与依赖…'}

@@ -231,7 +231,11 @@ fn executable_sources_and_root_destinations_are_allowed_but_nonempty_directories
     std::fs::write(temp.path().join("config/nonutf8").join(std::ffi::OsString::from_vec(vec![255])), "x").unwrap();
     let revision = root.entry("config/nonutf8", true)["revision"].as_str().unwrap().to_owned();
     assert_eq!(root.delete("config/nonutf8", &revision).unwrap_err().0, 409);
-    assert_eq!(root.move_file("config/nonutf8", "config/elsewhere", &revision, "anything").unwrap_err().0, 409);
+    let parent = root.list("config", true).unwrap()["revision"].as_str().unwrap().to_owned();
+    assert_eq!(root.move_file("config/nonutf8", "elsewhere", &revision, "anything").unwrap_err().0, 409);
+    let renamed = root.move_file("config/nonutf8", "config/renamed", &revision, &parent).unwrap();
+    assert_eq!(root.delete("config/renamed", &renamed).unwrap_err().0, 409);
+    assert!(temp.path().join("config/renamed").join(std::ffi::OsString::from_vec(vec![255])).is_file());
 }
 
 #[test]

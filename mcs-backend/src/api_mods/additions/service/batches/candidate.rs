@@ -60,12 +60,12 @@ impl Candidate {
         if identifiable {
             if !restricted && url.is_some() { allowed.push(AcquisitionMethod::OfficialDownload); }
             allowed.push(AcquisitionMethod::UploadExact);
-            if !restricted && sha1.is_some() { allowed.push(AcquisitionMethod::ModrinthExact); }
+            if sha1.is_some() { allowed.push(AcquisitionMethod::ModrinthExact); }
         }
         let (code, message) = if !identifiable {
             (Some("identity_unverifiable"), Some("平台未提供可信的文件大小及校验哈希，不能将上传文件认定为此候选"))
         } else if restricted {
-            (Some("distribution_restricted"), Some("平台明确限制自动分发，请从官方页面手动获取并上传此精确文件"))
+            (Some("distribution_restricted"), Some("CurseForge 已限制自动分发；可从 Modrinth 同步相同文件，或从官方页面下载后上传"))
         } else if raw_url.is_some() && url.is_none() {
             (Some("unsafe_origin"), Some("平台下载地址不满足官方来源校验，请手动获取或显式尝试精确同步"))
         } else if url.is_none() {

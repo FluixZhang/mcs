@@ -1,0 +1,7 @@
+# The runtime image only consumes the prebuilt, frontend-embedded binary.
+**
+!Dockerfile
+!mcs-backend/
+!mcs-backend/target/
+!mcs-backend/target/release/
+!mcs-backend/target/release/mcs-backend

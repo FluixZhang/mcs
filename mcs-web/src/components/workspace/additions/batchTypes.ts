@@ -212,3 +212,89 @@ export function isTrustedOfficialUrl(provider: 'curseforge' | 'modrinth' | strin
     return null;
   }
 }
+
+/**
+ * Filter and deduplicate file IDs that are genuinely eligible for Modrinth exact sync:
+ * must exist in batch files, not already verified, and declare 'modrinth_exact' in allowed_methods.
+ * Returns up to 32 items to match backend constraints.
+ */
+export function filterModrinthEligibleFileIds(
+  files: AcquisitionFile[],
+  candidateIds?: string[]
+): string[] {
+  const allowedSet = new Set<string>();
+  for (const f of files) {
+    if (f.state !== 'verified' && f.allowed_methods && f.allowed_methods.includes('modrinth_exact')) {
+      allowedSet.add(f.file_id);
+    }
+  }
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const list = candidateIds ?? Array.from(allowedSet);
+  for (const id of list) {
+    if (allowedSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+      if (result.length >= 32) break;
+    }
+  }
+
+  return result;
+}
+
+export interface ModrinthSyncDisabledOptions {
+  capabilities?: { can_sync_modrinth: boolean } | null;
+  inFlightAction?: string | null;
+  batchUploading?: boolean;
+  unknownPostLocked?: boolean;
+}
+
+export function getBatchModrinthSyncDisabledReason(
+  options: ModrinthSyncDisabledOptions & { eligibleFileIds: string[] }
+): string {
+  if (options.unknownPostLocked) return '请求核实中，已暂停提交';
+  if (options.inFlightAction === 'sync_modrinth') return '正在从 Modrinth 同步中…';
+  if (options.inFlightAction) return '其他操作进行中，请稍候';
+  if (options.batchUploading) return '正在上传文件，请稍候';
+  if (!options.capabilities?.can_sync_modrinth) return '当前批次暂不支持从 Modrinth 同步';
+  if (options.eligibleFileIds.length === 0) return '当前没有支持从 Modrinth 精确同步的待补齐项';
+  return '';
+}
+
+export function getSingleModrinthSyncDisabledReason(
+  options: ModrinthSyncDisabledOptions & { file: AcquisitionFile }
+): string {
+  if (options.unknownPostLocked) return '请求核实中，已暂停提交';
+  if (options.inFlightAction === 'sync_modrinth') return '正在从 Modrinth 同步中…';
+  if (options.inFlightAction) return '其他操作进行中，请稍候';
+  if (options.batchUploading) return '正在上传文件，请稍候';
+  if (options.file.state === 'verified') return '该文件已就绪';
+  if (!options.file.allowed_methods?.includes('modrinth_exact')) {
+    return '该项不支持 Modrinth 精确同步（若 Modrinth 无匹配文件需手动上传）';
+  }
+  if (!options.capabilities?.can_sync_modrinth) return '当前批次暂不支持从 Modrinth 同步';
+  return '';
+}
+
+export const MODRINTH_SYNC_ACTION = 'sync_modrinth';
+
+export function getModrinthSyncLoadingLabel(inFlightAction: string | null, isSingle = false): string {
+  if (inFlightAction === 'sync_modrinth') {
+    return isSingle ? '同步中…' : '从 Modrinth 同步中…';
+  }
+  return '从 Modrinth 同步';
+}
+
+export function buildModrinthSyncRequest(
+  expectedRevision: number,
+  fileIds: string[],
+  clientRequestId: string
+): FileActionRequest {
+  return {
+    expected_revision: expectedRevision,
+    file_ids: fileIds,
+    client_request_id: clientRequestId,
+  };
+}

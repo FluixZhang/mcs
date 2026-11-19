@@ -167,7 +167,11 @@ pub(super) async fn acquire(mut work: Work, app: Arc<Application>, first: bool, 
                     target.file.acquired_via = Some(if mr { AcquiredVia::ModrinthExact } else { AcquiredVia::OfficialDownload });
                     target.file.acquired_identity = alternative; target.file.reason_code = None; target.file.message = None;
                 }
-                Err(message) => { target.file.state = FileState::AwaitingFile; target.file.reason_code = Some("download_unavailable".into()); target.file.message = Some(message); }
+                Err(message) => {
+                    target.file.state = FileState::AwaitingFile;
+                    target.file.reason_code = Some(if target.restricted { "distribution_restricted" } else { "download_unavailable" }.into());
+                    target.file.message = Some(message);
+                }
             }
             record.save(&work.admission.root)?;
         }
@@ -222,7 +226,7 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
         will_install: n.item.selected && n.item.needs_acquisition == Some(true),
     }).collect();
     let mut plan = InternalPlan {
-        source_batch_id: Some(record.batch_id.clone()),
+        source_batch_id: Some(record.batch_id.clone()), source_task_id:None,
         plan: Plan { plan_id: plan_id.clone(), confirmation_token: secure_random_token(), expires_at_ms: record.expires_at_ms.min(super::super::now_ms() + 600_000),
             include_dependencies: true, target_mod: TargetModView { provider: Some(root.file.identity.provider.name().into()), project_id: Some(root.file.identity.project_id.clone()),
                 version_id: Some(root.file.identity.version_id.clone()), name: record.graph.nodes[0].item.name.clone().unwrap_or_else(|| root.file.identity.project_id.clone()),

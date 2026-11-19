@@ -1,4 +1,3 @@
-import type { CatalogProvider } from '../catalog/catalog-api';
 
 export type AdditionTaskKind = 'community_prepare' | 'upload_inspect' | 'install' | 'recovery_accept' | 'community_batch';
 

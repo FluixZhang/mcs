@@ -1,5 +1,5 @@
 import React from 'react';
-import { Loader2, Download, XCircle } from 'lucide-react';
+import { Loader2, Download } from 'lucide-react';
 import type { BatchView } from './batchTypes';
 
 interface BatchAcquiringStageProps {

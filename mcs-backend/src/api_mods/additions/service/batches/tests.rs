@@ -174,7 +174,7 @@ async fn cold_acquire_coordinates_readiness_then_manual_exact_upload_and_separat
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn explicit_cf_restriction_allows_manual_only_and_mr_is_rejected_before_task() {
+async fn explicit_cf_restriction_forbids_direct_download_but_allows_explicit_exact_mr_sync() {
     let (app,_temp)=additions::tests::application_fixture(ModLoaderType::Fabric).await;
     let bytes=jar("selection_root",json!({}));
     let fixture=Catalog::acquisition_fixture_for(Provider::Cf,&[("/mods/1042",json!({"data":{"id":1042,"classId":6,"gameId":432,"allowModDistribution":false,"name":"Restricted"}})),
@@ -183,11 +183,20 @@ async fn explicit_cf_restriction_allows_manual_only_and_mr_is_rejected_before_ta
     let svc=app.mod_operations().additions.clone();
     let response=PREPARE_CATALOG_FIXTURE.scope(fixture,svc.create_batch("instance",CreateBatchRequest {provider:Platform::Curseforge,project_id:"1042".into(),version_id:"2042".into(),client_request_id:nonce()},"owner")).await.unwrap();
     let preview=wait(&svc,&app,&response.request.batch_id).await;
-    assert_eq!(preview.files[0].allowed_methods,vec![AcquisitionMethod::UploadExact]);
+    assert_eq!(preview.files[0].allowed_methods,vec![AcquisitionMethod::UploadExact, AcquisitionMethod::ModrinthExact]);
     let waiting=start(&app,&preview).await;
-    assert_eq!(waiting.phase,BatchPhase::AwaitingFiles); assert!(!waiting.capabilities.can_sync_modrinth);
-    let request_id=nonce(); assert_eq!(svc.sync_batch("instance",&waiting.batch_id,FileActionRequest {expected_revision:waiting.revision,file_ids:vec![waiting.files[0].file_id.clone()],client_request_id:request_id.clone()},"owner").await.unwrap_err(),"method_not_allowed");
-    assert!(svc.batch_request(&app.get("instance").await.unwrap(),&request_id,"owner").is_err());
+    assert_eq!(waiting.phase,BatchPhase::AwaitingFiles);
+    assert!(waiting.capabilities.can_sync_modrinth && !waiting.capabilities.can_retry);
+    let ids = vec![waiting.files[0].file_id.clone()];
+    let retry = AcquireBatchRequest::Retry { expected_revision: waiting.revision, file_ids: ids.clone(), client_request_id: nonce() };
+    assert_eq!(svc.acquire_batch("instance", &waiting.batch_id, retry, "owner").await.unwrap_err(), "method_not_allowed");
+    let request = FileActionRequest { expected_revision: waiting.revision, file_ids: ids, client_request_id: nonce() };
+    PREPARE_CATALOG_FIXTURE.scope(Catalog::acquisition_fixture(&[]), svc.sync_batch("instance", &waiting.batch_id, request, "owner")).await.unwrap();
+    let result = wait(&svc, &app, &waiting.batch_id).await;
+    assert_eq!(result.phase, BatchPhase::AwaitingFiles);
+    assert!(result.capabilities.can_upload && result.capabilities.can_sync_modrinth);
+    assert_eq!(result.files[0].reason_code.as_deref(), Some("distribution_restricted"));
+    assert!(result.files[0].acquired_via.is_none());
     app.shutdown().await.unwrap();
 }
 #[tokio::test]

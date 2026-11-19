@@ -135,6 +135,42 @@ async fn ok(f: &Fixture, m: &str, p: &str, v: Option<Value>) -> Value {
 async fn directory(f: &Fixture, p: &str) -> Value {
     ok(f, "GET", &format!("?path={p}"), None).await
 }
+// Exercise the wire format used by the explorer, including a stale nested conflict.
+#[tokio::test]
+async fn explorer_reviewed_directory_move() {
+    let f = fixture().await;
+    for path in ["config/bundle", "save/bundle"] {
+        std::fs::create_dir_all(f.dir.join(path)).unwrap();
+    }
+    for (path, text) in [("config/bundle/a", "incoming"), ("config/bundle/b", "keep source"),
+                         ("save/bundle/a", "existing"), ("save/bundle/b", "keep target")] {
+        std::fs::write(f.dir.join(path), text).unwrap();
+    }
+    let parent = directory(&f, "config").await;
+    let request_body = json!({"mode":"move", "destination":"save", "items":[{
+        "path":"config/bundle", "expected_revision":parent["entries"][0]["revision"]
+    }]});
+    let prepare = || ok(&f, "POST", "/transfer/preflight", Some(request_body.clone()));
+    let plan = prepare().await;
+    let conflicts: Vec<_> = plan["items"].as_array().unwrap().iter().filter(|i| i["status"] == "conflict").collect();
+    assert_eq!(conflicts.len(), 2);
+    assert!(conflicts.iter().all(|i| i["source"]["size"].is_number() && i["target"]["mtime"].is_number()));
+    let mut body = request_body.clone();
+    body["token"] = plan["token"].clone();
+    body["confirmed"] = json!(true);
+    body["decisions"] = json!([{"destination":"save/bundle/a","resolution":"overwrite"},
+                                {"destination":"save/bundle/b","resolution":"skip"}]);
+    std::fs::write(f.dir.join("save/bundle/b"), "external change").unwrap();
+    assert_eq!(request(&f, "POST", "/transfer", Some(body.clone())).await.0, StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(f.dir.join("save/bundle/a")).unwrap(), "existing");
+    body["token"] = prepare().await["token"].clone();
+    let result = ok(&f, "POST", "/transfer", Some(body)).await;
+    assert_eq!(result["failed"], 0);
+    assert!(!f.dir.join("config/bundle/a").exists());
+    for (path, text) in [("save/bundle/a", "incoming"), ("save/bundle/b", "external change"), ("config/bundle/b", "keep source")] {
+        assert_eq!(std::fs::read_to_string(f.dir.join(path)).unwrap(), text);
+    }
+}
 #[tokio::test]
 async fn real_router_complete_file_flow() {
     let f = fixture().await;
@@ -486,3 +522,8 @@ async fn nbt_preview_auth_versions_limits_and_open_modes() {
     drop(permits);
     f.app.shutdown().await.unwrap();
 }
+
+#[path = "search_tests.rs"]
+mod search_tests;
+#[path = "history_tests.rs"]
+mod history_tests;

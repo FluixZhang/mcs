@@ -49,6 +49,9 @@ pub(super) struct Record {
     pub acquisition_environment: Option<String>,
     pub graph: Graph,
     pub issues: Vec<IssueView>,
+    /// Exact admitted stage IDs; persisted before a stage can allocate staging.
+    #[serde(default)]
+    pub staging_task_ids:Vec<String>,
 }
 impl Record {
     pub fn matches(&self, instance: &StoredInstance, root: &File, actor: &str) -> bool {
@@ -106,10 +109,11 @@ pub(crate) struct Registry {
     pub(super) live: Mutex<HashMap<String, Arc<Batch>>>,
     pub(super) retention: Mutex<Option<super::retention::Ledger>>,
     pub(super) live_limits: Mutex<HashMap<String, String>>,
+    pub(super) operation_monitors:Mutex<std::collections::HashSet<String>>,
 }
 impl Default for Registry {
     fn default() -> Self { Self { runtime_id: crate::api_mods::additions::types::secure_random_token(),
-        live: Mutex::new(HashMap::new()), retention: Mutex::new(None), live_limits: Mutex::new(HashMap::new()) } }
+        live: Mutex::new(HashMap::new()), retention: Mutex::new(None), live_limits: Mutex::new(HashMap::new()),operation_monitors:Mutex::new(Default::default()) } }
 }
 
 pub(super) fn physical_key(physical: &std::collections::HashMap<String, String>) -> String {

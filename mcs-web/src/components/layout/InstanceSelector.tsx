@@ -86,6 +86,7 @@ interface InstanceSelectorProps {
   selectedId: string;
   onSelect: (id: string) => void;
   onOpenNewInstance: () => void;
+  globalActivity?: { running: number; blocked: number; cleanup_pending: number } | null;
 }
 
 export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
@@ -93,6 +94,7 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
   selectedId,
   onSelect,
   onOpenNewInstance,
+  globalActivity,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -170,8 +172,15 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
       {/* 浮动下拉选单 */}
       {isOpen && (
         <div className="absolute left-0 top-full mt-1.5 w-[26rem] max-w-[calc(100vw-2rem)] max-h-80 overflow-y-auto z-50 mc-panel bg-[#1f241d] border-3 border-black shadow-2xl p-1.5 mc-scrollbar space-y-1">
-          <div className="text-[10px] text-[#717d6b] uppercase font-pixel px-2 py-1 flex items-center justify-between">
+          <div className="text-[10px] text-[#717d6b] uppercase font-pixel px-2 py-1 flex items-center justify-between gap-2">
             <span>AVAILABLE INSTANCES ({instances.length})</span>
+            {globalActivity && (globalActivity.running > 0 || globalActivity.blocked > 0 || globalActivity.cleanup_pending > 0) && (
+              <span className="text-[9px] font-mono-code normal-case text-[#e5c158]">
+                {globalActivity.blocked > 0 ? `阻断 ${globalActivity.blocked}` : ''}
+                {globalActivity.blocked > 0 && globalActivity.running > 0 ? ' · ' : ''}
+                {globalActivity.running > 0 ? `进行中 ${globalActivity.running}` : ''}
+              </span>
+            )}
           </div>
 
           {instances.length > 0 ? (

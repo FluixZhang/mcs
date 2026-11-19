@@ -2,6 +2,11 @@
 use super::*;
 use std::os::fd::AsRawFd;
 
+pub(super) mod audit;
+
+pub(super) struct ChangedFile { pub target: String, pub warnings: Vec<&'static str> }
+#[cfg(test)]
+static FAIL_CHANGE: std::sync::Mutex<Option<(std::path::PathBuf, String)>> = std::sync::Mutex::new(None);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action { Enable, Disable, Delete }
 impl Action {
@@ -9,10 +14,18 @@ impl Action {
     pub(super) fn label(self) -> &'static str { match self { Self::Enable => "启用模组", Self::Disable => "停用模组", Self::Delete => "删除模组" } }
 }
 
-pub(super) fn change_file(ctx: &ModsContext, file: &str, action: Action, reason: &str) -> Result<String, ApiError> {
+pub(super) fn change_file(ctx: &ModsContext, file: &str, action: Action, reason: &str) -> Result<ChangedFile, ApiError> {
     sanitize_file(file)?;
     let (enabled_name, state) = split_state(file).ok_or_else(|| ApiError::Mods(ModsError::Invalid("模组文件名不合法".into())))?;
     if enabled_name == BRIDGE_COMPANION { return Err(ApiError::Mods(ModsError::BridgeProtected { action: "修改" })); }
+    #[cfg(test)]
+    {
+        let mut failure = FAIL_CHANGE.lock().unwrap();
+        if failure.as_ref().is_some_and(|(dir, name)| dir == &ctx.dir && name == file) {
+            failure.take();
+            return Err(api_error("injected pre-publication failure".into()));
+        }
+    }
     let source = resolve_mod_file(ctx, file)?;
     if !source.is_file() { return Err(ApiError::Mods(ModsError::NotFound)); }
     if matches!(action, Action::Enable) && state.enabled() { return Err(ApiError::Mods(ModsError::AlreadyInState { enabled: true })); }
@@ -30,14 +43,17 @@ pub(super) fn change_file(ctx: &ModsContext, file: &str, action: Action, reason:
         if error.kind() == std::io::ErrorKind::AlreadyExists { return Err(ApiError::App(AppError::Conflict("目标文件已存在，拒绝覆盖".into()))); }
         return Err(api_error(error.to_string()));
     }
-    mods.sync_all().map_err(|e| api_error(e.to_string()))?;
+    // Publication already happened. Durability/metadata failures cannot be
+    // reported as though the rename/unlink never occurred.
+    let mut warnings = Vec::new();
+    if mods.sync_all().is_err() { warnings.push("mod_directory_durability_unknown"); }
     let mut state = load_state(&ctx.dir);
     state.remove(file);
     if matches!(action, Action::Disable) {
         state.insert(target.clone(), ModStateRecord { by: "user".into(), reason: reason.into(), detail: Some(match reason { "client_only" => "按依赖分析报告停用客户端模组", "missing_dependency" => "按已确认计划级联停用：必需依赖将被停用", _ => "用户手动停用" }.into()), at_ms: Some(now_ms()) });
     }
-    write_state(&ctx.dir, &state)?;
-    Ok(target)
+    if write_state(&ctx.dir, &state).is_err() { warnings.push("mod_state_write_failed"); }
+    Ok(ChangedFile { target, warnings })
 }
 
 pub(super) async fn invalidate(ctx: &ModsContext) -> Result<(), ApiError> {
@@ -54,55 +70,61 @@ pub(super) async fn note(cache: Option<&Arc<Cache>>, ctx: &ModsContext, from: &s
 }
 
 async fn mutate(state: Arc<ModsState>, id: String, file: String, action: Action, force: bool) -> Result<Json<Value>, ApiError> {
-    // Continue local writes and their audit footer after an HTTP disconnect.
+    // Continue local writes, audit footer and follow-up admission after disconnect.
     tokio::spawn(async move {
         let pinned = state.app.pin_mod_write_instance(&id).await?;
         let ops = state.app.mod_operations();
-        let write_result: Result<(Result<String, ApiError>, bool, String), ApiError> = state.app.mod_files_write(&id, &pinned, |instance| async {
-            // Resolve the instance only after the lifecycle lease is acquired.
+        let (result, mut audit) = state.app.mod_files_write(&id, &pinned, |instance| async {
             let ctx = context_from_instance(instance);
-            sanitize_file(&file)?;
-            if split_state(&file).is_some_and(|(name, _)| name == BRIDGE_COMPANION) { return Err(ApiError::Mods(ModsError::BridgeProtected { action: "修改" })); }
-            let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
-            if matches!(action, Action::Enable) && !force {
-                let platform_disabled = split_state(&file).is_some_and(|(_, state)| state.platform());
-                let mut client_only = false;
-                if let Some(cache) = &cache {
-                    if let Some(row) = cache.scanner.list_files(&id).await?.into_iter().find(|row| row.file == file) {
-                        let path = resolve_mod_file(&ctx, &file)?;
-                        let actual = tokio::task::spawn_blocking(move || hash_file(&path)).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| api_error(e.to_string()))?;
-                        if actual.sha512 != row.hashes.sha512 { return Err(ApiError::App(AppError::Conflict("文件已变化，请重新同步模组信息".into()))); }
-                        client_only = row.metadata.environment == Some(ModEnvironment::Client) || row.enrichment.file_metadata.iter().filter_map(|matched| crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size)).any(|facts| facts.environment.as_deref() == Some("client_only"));
+            let mut audit = audit::Audit::begin(&state.app, &id, action.kind()).await?;
+            let result: Result<String, ApiError> = async {
+                sanitize_file(&file)?;
+                audit.plan(&[file.clone()]);
+                if split_state(&file).is_some_and(|(name, _)| name == BRIDGE_COMPANION) { return Err(ApiError::Mods(ModsError::BridgeProtected { action: "修改" })); }
+                let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
+                if matches!(action, Action::Enable) && !force {
+                    let platform_disabled = split_state(&file).is_some_and(|(_, state)| state.platform());
+                    let mut client_only = false;
+                    if let Some(cache) = &cache {
+                        if let Some(row) = cache.scanner.list_files(&id).await?.into_iter().find(|row| row.file == file) {
+                            let path = resolve_mod_file(&ctx, &file)?;
+                            let actual = tokio::task::spawn_blocking(move || hash_file(&path)).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| api_error(e.to_string()))?;
+                            if actual.sha512 != row.hashes.sha512 { return Err(ApiError::App(AppError::Conflict("文件已变化，请重新同步模组信息".into()))); }
+                            client_only = row.metadata.environment == Some(ModEnvironment::Client) || row.enrichment.file_metadata.iter().filter_map(|matched| crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size)).any(|facts| facts.environment.as_deref() == Some("client_only"));
+                        }
                     }
+                    let incompatible = ops.native.diagnostic(&ctx).await.map_err(api_error)?.and_then(|report| report["mods"].as_array().and_then(|rows| rows.iter().find(|row| row["file"] == file && row["compatible"] == false)).cloned()).is_some();
+                    if platform_disabled || client_only || incompatible { return Err(ApiError::Mods(ModsError::ForceRequired { message: "该文件被标记为仅客户端或不兼容，确认后才能启用".into(), reason: "client_or_incompatible".into() })); }
                 }
-                let incompatible = ops.native.diagnostic(&ctx).await.map_err(api_error)?.and_then(|report| report["mods"].as_array().and_then(|rows| rows.iter().find(|row| row["file"] == file && row["compatible"] == false)).cloned()).is_some();
-                if platform_disabled || client_only || incompatible { return Err(ApiError::Mods(ModsError::ForceRequired { message: "该文件被标记为仅客户端或不兼容，确认后才能启用".into(), reason: "client_or_incompatible".into() })); }
-            }
-            let operation = crate::mod_operations::operation_id("modchange");
-            state.app.begin_scan_log(&id, &operation, &format!("{}：{file:?}\n", action.label())).await?;
-            state.app.record_mod_event(&id, action.kind(), format!("{}：{file}", action.label()), Some(operation.clone()), json!({"log_kind":"scan","file":file})).await?;
-            let mut changed = false;
-            let work = async {
+                audit.start_log(&state.app, &id, &format!("{}：{file:?}\n", action.label())).await?;
+                state.app.record_mod_event(&id, action.kind(), format!("{}：{file}", action.label()), Some(audit.log.clone()), json!({"log_kind":"scan","file":file,"unified_operation_id":audit.id()})).await?;
                 let cloned = ctx.clone(); let source = file.clone();
-                let target = tokio::task::spawn_blocking(move || change_file(&cloned, &source, action, "user")).await.map_err(|e| api_error(e.to_string()))??;
-                changed = true;
-                invalidate(&ctx).await?;
-                note(cache.as_ref(), &ctx, &file, &target, action).await?;
-                Ok::<_, ApiError>(target)
+                let step = tokio::task::spawn_blocking(move || change_file(&cloned, &source, action, "user")).await.map_err(|e| api_error(e.to_string())).and_then(|r| r);
+                let changed = match step {
+                    Ok(changed) => changed,
+                    Err(error) => { audit.failed(&file, &error); return Err(error); }
+                };
+                audit.changed(&file, &changed.target, action.kind());
+                for warning in changed.warnings { audit.warning(warning); }
+                if invalidate(&ctx).await.is_err() { audit.warning("diagnostic_invalidation_failed"); }
+                if note(cache.as_ref(), &ctx, &file, &changed.target, action).await.is_err() { audit.warning("metadata_refresh_failed"); }
+                Ok(changed.target)
             }.await;
-            let footer = match &work { Ok(target) => format!("操作完成：{file:?} → {target:?}"), Err(error) => format!("操作未完成：{error:?}；请刷新核对文件状态") };
-            state.app.finish_scan_log(&id, &operation, &[footer]).await?;
-            Ok((work, changed, operation))
-        }).await;
-
-        let (work_res, changed, operation) = write_result?;
-        let refresh_task = if changed {
-            state.app.request_mod_operation(&id, Kind::Diagnose, "mod_enable").await.ok()
-        } else {
-            None
-        };
-        let target = work_res?;
-        Ok(Json(json!({"file":target,"enabled":matches!(action, Action::Enable),"deleted":matches!(action, Action::Delete),"log_id":operation,"refresh_task":refresh_task})))
+            if let Err(error) = &result { audit.rejected(error); }
+            audit.close_log(&state.app, &id).await;
+            Ok::<_, ApiError>((result, audit))
+        }).await?;
+        let refresh_task = if !audit.changed.is_empty() {
+            match state.app.request_mod_operation(&id, Kind::Diagnose, "mod_enable").await {
+                Ok(task) => { audit.follow_up = Some(task.id.clone()); Some(task) }
+                Err(_) => { audit.warning("diagnosis_admission_failed"); None }
+            }
+        } else { None };
+        let operation = audit.log.clone();
+        let unified_operation_id = audit.id().to_owned();
+        audit.finish(&state.app).await;
+        let target = result?;
+        Ok(Json(json!({"file":target,"enabled":matches!(action, Action::Enable),"deleted":matches!(action, Action::Delete),"log_id":operation,"unified_operation_id":unified_operation_id,"refresh_task":refresh_task})))
     }).await.map_err(|_| ApiError::App(AppError::Unavailable))?
 }
 
@@ -361,72 +383,75 @@ pub(in crate::api_mods) struct ConfirmBody { confirmation_token: Option<String> 
 
 pub(in crate::api_mods) async fn disable_clients(State(state): State<Arc<ModsState>>, Path(id): Path<String>, payload: Result<Json<ConfirmBody>, JsonRejection>) -> Result<Json<Value>, ApiError> {
     let token = payload.ok().and_then(|body| body.0.confirmation_token).filter(|token| !token.is_empty()).ok_or_else(|| conflict("请先预览并确认停用计划"))?;
-    let task_id = id.clone();
-    let task_state = state.clone();
     tokio::spawn(async move {
-        let pinned = task_state.app.pin_mod_write_instance(&task_id).await?;
-        let ops = task_state.app.mod_operations();
-        let (changed, operation, actual_cascade_count, partial_err) = task_state.app.mod_files_write(&task_id, &pinned, |instance| async {
+        let pinned = state.app.pin_mod_write_instance(&id).await?;
+        let ops = state.app.mod_operations();
+        let (result, mut audit) = state.app.mod_files_write(&id, &pinned, |instance| async {
             let ctx = context_from_instance(instance);
-            let report = ops.native.diagnostic(&ctx).await.map_err(api_error)?.ok_or_else(|| ApiError::App(AppError::Conflict("依赖分析不存在或已过期，请重新分析模组依赖".into())))?;
-            let plan = checked_plan(&ctx, &report).await?;
-            if plan["confirmation_token"].as_str() != Some(token.as_str()) { return Err(conflict("预览已失效，请重新预览并确认")); }
-            let candidates: Vec<String> = plan["files"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap().to_owned()).collect();
-            let operation = crate::mod_operations::operation_id("modbulk");
-            task_state.app.begin_scan_log(&task_id, &operation, &format!("按依赖分析停用 {} 个客户端模组\n", candidates.len())).await?;
-            task_state.app.append_scan_log(&task_id, &operation, &[format!("确认计划：{}", plan)]).await?;
-            let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
-            let mut changed = Vec::new();
-            let mut partial_err = None;
-            for source in &candidates {
-                let cloned = ctx.clone(); let source_owned = source.clone();
-                let reason = if report["candidates"].as_array().unwrap().iter().any(|v| v == source) { "client_only" } else { "missing_dependency" };
-                let step = tokio::task::spawn_blocking(move || change_file(&cloned, &source_owned, Action::Disable, reason)).await.map_err(|e| api_error(e.to_string())).and_then(|r| r);
-                match step {
-                    Ok(target) => {
-                        changed.push(target.clone());
-                        let _ = invalidate(&ctx).await;
-                        let _ = note(cache.as_ref(), &ctx, source, &target, Action::Disable).await;
-                        let _ = task_state.app.append_scan_log(&task_id, &operation, &[format!("已停用 {source:?}")]).await;
-                    }
-                    Err(err) => {
-                        partial_err = Some(err);
-                        break;
+            let mut audit = audit::Audit::begin(&state.app, &id, "mod_disable_clients").await?;
+            let result: Result<_, ApiError> = async {
+                let report = ops.native.diagnostic(&ctx).await.map_err(api_error)?.ok_or_else(|| conflict("依赖分析不存在或已过期，请重新分析模组依赖"))?;
+                let plan = checked_plan(&ctx, &report).await?;
+                if plan["confirmation_token"].as_str() != Some(token.as_str()) { return Err(conflict("预览已失效，请重新预览并确认")); }
+                let mut audit_plan = plan.clone();
+                if let Some(object) = audit_plan.as_object_mut() { object.remove("confirmation_token"); }
+                let candidates: Vec<String> = plan["files"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap().to_owned()).collect();
+                audit.plan(&candidates);
+                audit.start_log(&state.app, &id, &format!("按依赖分析停用 {} 个客户端模组\n", candidates.len())).await?;
+                // Never persist the confirmation token in history or scan logs.
+                state.app.append_scan_log(&id, &audit.log, &[format!("已确认 {} 个文件", candidates.len())]).await?;
+                let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
+                let mut changed = Vec::new();
+                let mut partial_err = None;
+                for (index, source) in candidates.iter().enumerate() {
+                    let cloned = ctx.clone(); let source_owned = source.clone();
+                    let reason = if report["candidates"].as_array().unwrap().iter().any(|v| v == source) { "client_only" } else { "missing_dependency" };
+                    let step = tokio::task::spawn_blocking(move || change_file(&cloned, &source_owned, Action::Disable, reason)).await.map_err(|e| api_error(e.to_string())).and_then(|r| r);
+                    match step {
+                        Ok(change) => {
+                            audit.changed(source, &change.target, "mod_disable");
+                            let stop_after = !change.warnings.is_empty();
+                            for warning in change.warnings { audit.warning(warning); }
+                            changed.push(change.target.clone());
+                            if invalidate(&ctx).await.is_err() { audit.warning("diagnostic_invalidation_failed"); }
+                            if note(cache.as_ref(), &ctx, source, &change.target, Action::Disable).await.is_err() { audit.warning("metadata_refresh_failed"); }
+                            if state.app.append_scan_log(&id, &audit.log, &[format!("已停用 {source:?}")]).await.is_err() { audit.warning("scan_log_write_failed"); }
+                            if stop_after { audit.skip(&candidates[index + 1..]); partial_err = Some(conflict("文件已改动，但持久化或状态记录未完成；请刷新核对")); break; }
+                        }
+                        Err(error) => {
+                            audit.failed(source, &error); audit.skip(&candidates[index + 1..]);
+                            partial_err = Some(error); break;
+                        }
                     }
                 }
-            }
-            let actual_cascade_count = candidates.iter().take(changed.len()).filter(|file| !report["candidates"].as_array().unwrap().iter().any(|v| v == *file)).count();
-            task_state.app.record_mod_event(&task_id, "mod_disable_clients", format!("停用 {} 个模组（级联 {} 个）", changed.len(), actual_cascade_count), Some(operation.clone()), json!({"log_kind":"scan","diagnosis":report["operation_id"],"files":candidates,"plan":plan,"actual_count":changed.len(),"actual_cascade_count":actual_cascade_count})).await?;
-            let footer = match &partial_err {
-                None => format!("操作完成：已停用 {} 个模组，实际级联 {} 个", changed.len(), actual_cascade_count),
-                Some(error) => format!("操作未完成，已改动 {} 个文件，实际级联 {} 个：{error:?}；请刷新核对", changed.len(), actual_cascade_count),
-            };
-            task_state.app.finish_scan_log(&task_id, &operation, &[footer]).await?;
-            if changed.is_empty() {
-                if let Some(err) = partial_err.take() {
-                    return Err(err);
-                }
-            }
-            Ok((changed, operation, actual_cascade_count, partial_err))
+                let actual_cascade_count = candidates.iter().take(changed.len()).filter(|file| !report["candidates"].as_array().unwrap().iter().any(|v| v == *file)).count();
+                if state.app.record_mod_event(&id, "mod_disable_clients", format!("停用 {} 个模组（级联 {} 个）", changed.len(), actual_cascade_count), Some(audit.log.clone()), json!({"log_kind":"scan","diagnosis":report["operation_id"],"files":candidates,"plan":audit_plan,"actual_count":changed.len(),"actual_cascade_count":actual_cascade_count,"unified_operation_id":audit.id()})).await.is_err() { audit.warning("event_write_failed"); }
+                if changed.is_empty() { if let Some(error) = partial_err.take() { return Err(error); } }
+                Ok((changed, actual_cascade_count, partial_err.is_some()))
+            }.await;
+            if let Err(error) = &result { audit.rejected(error); }
+            audit.close_log(&state.app, &id).await;
+            Ok::<_, ApiError>((result, audit))
         }).await?;
-
-        let refresh_task = if !changed.is_empty() {
-            task_state.app.request_mod_operation(&task_id, Kind::Diagnose, "diagnostic_apply").await.ok()
-        } else {
-            None
-        };
-        let mut body = json!({
-            "disabled": changed,
-            "log_id": operation,
-            "refresh_task": refresh_task,
-        });
-        if partial_err.is_some() {
-            body["partial"] = json!(true);
-            body["actual_cascade_count"] = json!(actual_cascade_count);
-        }
+        let refresh_task = if !audit.changed.is_empty() {
+            match state.app.request_mod_operation(&id, Kind::Diagnose, "diagnostic_apply").await {
+                Ok(task) => { audit.follow_up = Some(task.id.clone()); Some(task) }
+                Err(_) => { audit.warning("diagnosis_admission_failed"); None }
+            }
+        } else { None };
+        let operation = audit.log.clone();
+        let unified_operation_id = audit.id().to_owned();
+        audit.finish(&state.app).await;
+        let (changed, actual_cascade_count, partial) = result?;
+        let mut body = json!({"disabled":changed,"log_id":operation,"unified_operation_id":unified_operation_id,"refresh_task":refresh_task});
+        if partial { body["partial"] = json!(true); body["actual_cascade_count"] = json!(actual_cascade_count); }
         Ok(Json(body))
     }).await.map_err(|_| ApiError::App(AppError::Unavailable))?
 }
 
 #[path = "impact.rs"]
 pub mod impact;
+
+#[cfg(test)]
+#[path = "mutations/small_mod_tests.rs"]
+mod small_mod_tests;

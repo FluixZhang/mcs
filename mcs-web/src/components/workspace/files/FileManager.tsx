@@ -1,17 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ChevronDown,
+  ChevronRight,
   Folder,
   Maximize2,
   RefreshCw,
   Search,
-  Upload,
   Download,
   X,
+  AlertCircle,
+  AlertTriangle,
+  Upload,
+  File,
 } from 'lucide-react';
 import { WorkspaceDialog } from '../WorkspaceDialog';
 import {
   filesRequest,
+  buildSearchPayload,
+  resolveSearchHitAction,
   uploadFile,
   outcomeWarning,
   type MutationOutcome,
@@ -28,7 +35,14 @@ import {
 } from './api';
 import { TextEditor, ChangeComparison, editorText, originalText, mixedNewlines } from './TextEditor';
 import { SearchHitRow, formatMtime } from './FileVisuals';
-import { FileTree, readOnlyEntry } from './FileTree';
+import { FileTree, readOnlyEntry, type FileTreeActionCallbacks } from './FileTree';
+import { TransferConfirmDialog } from './TransferConfirmDialog';
+import {
+  entryReadOnlyReason,
+  pathAffectedByChange,
+  remapPathAfterRename,
+  type ClipboardState,
+} from './fileSelection';
 import { ImagePreview } from './ImagePreview';
 import { OpenWith, VIEWER_LABELS } from './OpenWith';
 import { NbtPreview } from './NbtPreview';
@@ -53,6 +67,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [viewerSequence, setViewerSequence] = useState(0);
   const [pendingModeConfirm, setPendingModeConfirm] = useState<{ path: string; revision: string; mode: ViewerMode } | null>(null);
   const [openTarget, setOpenTarget] = useState<string>('');
+  const [imageFit, setImageFit] = useState(true);
+  const [imageDimensions, setImageDimensions] = useState('');
   const [directory, setDirectory] = useState<Directory | null>(null);
   const directoryRef = useRef(directory); directoryRef.current = directory;
   const [listing, setListing] = useState(false);
@@ -60,6 +76,15 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [pickerPage, setPickerPage] = useState(0);
   const [selected, setSelected] = useState<FileEntry | null>(null);
   const selectedRef = useRef(selected); selectedRef.current = selected;
+  const [selectedEntries, setSelectedEntries] = useState<FileEntry[] | null>(null);
+  const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
+  const [transferRequest, setTransferRequest] = useState<{
+    mode: 'copy' | 'move';
+    sources: FileEntry[];
+    targetDirectoryPath: string;
+  } | null>(null);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [treeRevealOverride, setTreeRevealOverride] = useState('');
   const [document, setDocument] = useState<TextDocument | null>(null);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
@@ -79,8 +104,17 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [input, setInput] = useState('');
-  const [confirmed, setConfirmed] = useState(false);
+  const renameInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const field = renameInput.current;
+    if (operation?.kind !== 'rename' || !field) return;
+    const dot = field.value.lastIndexOf('.');
+    field.focus();
+    field.setSelectionRange(0, operation.entry?.kind === 'file' && dot > 0 ? dot : field.value.length);
+  }, [operation]);
+  const [, setConfirmed] = useState(false);
   const [operationError, setOperationError] = useState('');
+  const [errorDialog, setErrorDialog] = useState<{ title: string; message: string } | null>(null);
   const [operationConflict, setOperationConflict] = useState(false);
   const [operationOutcome, setOperationOutcome] = useState<{ outcome: MutationOutcome; destination: string; unknown?: boolean } | null>(null);
   const [verifiedNavigation, setVerifiedNavigation] = useState<string | null>(null);
@@ -91,8 +125,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [pickerDirectory, setPickerDirectory] = useState<Directory | null>(null);
   const [pickerError, setPickerError] = useState('');
   const [query, setQuery] = useState('');
-  const [mode, setMode] = useState('name');
-  const [scope, setScope] = useState('directory');
+  const [include, setInclude] = useState('');
+  const [includeOpen, setIncludeOpen] = useState(false);
   const [includeLogs, setIncludeLogs] = useState(false);
   const [results, setResults] = useState<SearchResults | null>(null);
   const [searching, setSearching] = useState(false);
@@ -110,23 +144,25 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const isServerProperties = (viewerEntry?.path === 'server.properties') || (selected?.path === 'server.properties') || (document?.path === 'server.properties');
   const dirty = !!document && value !== editorText(document);
   const canEdit = !isServerProperties && !!document?.editable && !document.truncated && !mixedNewlines(document) && writable;
-  const snapshot = useRef({ dirty, operation: false, canEdit });
-  snapshot.current = { dirty, operation: !!operation, canEdit };
+  const effectiveBusy = busy || transferBusy;
+  const snapshot = useRef({ dirty, operation: false, transferBusy: false, canEdit });
+  snapshot.current = { dirty, operation: !!operation || !!transferRequest, transferBusy, canEdit };
   const guard = useCallback<LeaveGuard>((next) => {
-    if (submitting.current) return false;
+    if (submitting.current || snapshot.current.transferBusy) return false;
     if (snapshot.current.dirty) setPendingLeave(() => next);
-    else if (snapshot.current.operation) { setOperationError('请先完成或取消当前操作'); return false; }
-    else next();
+    else if (snapshot.current.operation) {
+      setOperationError('请先完成或取消当前操作');
+      return false;
+    } else next();
     return true;
   }, []);
   useEffect(() => { onGuard(guard); return () => onGuard(null); }, [guard, onGuard]);
   useEffect(() => {
     alive.current = true;
-    const beforeUnload = (event: BeforeUnloadEvent) => { if (snapshot.current.dirty || submitting.current) { event.preventDefault(); event.returnValue = ''; } };
+    const beforeUnload = (event: BeforeUnloadEvent) => { if (snapshot.current.dirty || submitting.current || snapshot.current.transferBusy) { event.preventDefault(); event.returnValue = ''; } };
     const preventFileNavigation = (event: DragEvent) => {
       if (event.dataTransfer?.types.includes('Files') && !(event.target instanceof HTMLInputElement && event.target.type === 'file')) {
         event.preventDefault();
-        if (event.type === 'drop') setNotice('请使用上传按钮选择文件；不会用拖入的文件替换当前页面。');
       }
     };
     window.addEventListener('dragover', preventFileNavigation);
@@ -152,6 +188,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     setReading(false);
     setConflict(false);
     setPreviewReason('');
+    setImageFit(true);
+    setImageDimensions('');
   };
   const cancelSearch = () => { searchRequest.current.controller?.abort(); searchRequest.current.sequence++; setSearching(false); setResults(null); };
   const loadDirectory = useCallback(async () => {
@@ -168,10 +206,16 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   useEffect(() => { setDirectory(null); void loadDirectory(); return () => { listRequest.current.controller?.abort(); listRequest.current.sequence++; }; }, [loadDirectory]);
   const navigate = (next: string) => {
     if (submitting.current || snapshot.current.operation) return;
-    cancelSearch(); setPath(next); setSidebarTab('explorer'); setMobileView('sidebar');
+    cancelSearch(); setTreeRevealOverride(''); setPath(next); setSidebarTab('explorer'); setMobileView('sidebar');
   };
+  const openSearchDirectory = (targetPath: string) => guard(() => {
+    clearEditor();
+    setTreeRevealOverride('');
+    navigate(targetPath);
+  });
 
   const openFile = (entryOrPath: FileEntry | string, hitLine = 1, targetMode?: ViewerMode) => guard(() => {
+    setTreeRevealOverride('');
     setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
     const state = textRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
@@ -185,6 +229,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     setSelected(typeof entryOrPath === 'string' ? null : entryOrPath);
     setValue('');
     setEditing(false);
+    setImageFit(true);
+    setImageDimensions('');
     setReading(true);
     setError('');
     setNotice('');
@@ -198,6 +244,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         if (controller.signal.aborted || sequence !== state.sequence) return;
         if (isDirectory(entry) && entry.capabilities.browse) { setSelected(entry); setReading(false); navigate(entry.path); return; }
         setSelected(entry);
+        setSelectedEntries([entry]);
         setViewerEntry(entry);
         const defaultMode: ViewerMode = entry.default_viewer || 'info';
         const effectiveMode: ViewerMode = targetMode || defaultMode;
@@ -244,7 +291,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           if (controller.signal.aborted || sequence !== state.sequence) return;
           setDocument(result);
           setValue(editorText(result));
-          if (hitLine > 1) setNotice('搜索行号仅供参考；已重新读取当前文件内容');
         }
       } catch (error) {
         if (!controller.signal.aborted && sequence === state.sequence) {
@@ -328,33 +374,177 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       if (!alive.current || controller.signal.aborted || sequence !== state.sequence) return;
       if (current.content === originalText(document, value)) {
         setDocument(current); setConflict(false); setNotice('已核对：服务器内容与当前编辑一致'); await refreshSelectedMetadata(current.path);
-      } else { setServerCopy(current); setNotice('服务器内容不同；本地编辑仍完整保留'); }
+      } else { setServerCopy(current); }
     } catch (error) { if (alive.current && !controller.signal.aborted) setError(failureMessage(error)); }
     finally { submitting.current = false; if (alive.current) setBusy(false); }
   };
 
+  const hasSearchInput = !!query.trim() || !!include.trim();
   const search = async () => {
-    if (!query.trim() || submitting.current) return;
+    const payload = buildSearchPayload(query, include, includeLogs);
+    if (!payload || submitting.current) return;
     setSidebarTab('search');
     const state = searchRequest.current; state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const sequence = ++state.sequence;
     setSearching(true); setResults(null); setError('');
     try {
-      const result = await filesRequest<SearchResults>(base, '/search', 'POST', { path: scope === 'instance' ? '' : path, query, mode, include_logs: includeLogs }, controller.signal);
+      const result = await filesRequest<SearchResults>(base, '/search', 'POST', payload, controller.signal);
       if (!controller.signal.aborted && sequence === state.sequence) setResults(result);
     } catch (error) { if (!controller.signal.aborted && sequence === state.sequence) setError(failureMessage(error)); }
     finally { if (!controller.signal.aborted && sequence === state.sequence) setSearching(false); }
   };
 
-  const beginOperation = (kind: Operation['kind'], entry?: FileEntry) => guard(() => {
-    const parent = directoryRef.current;
-    if (!parent || parent.path !== path || listing || !writable || (!parent.path && (kind === 'file' || kind === 'upload'))) return;
-    const source = entry && selectedRef.current?.path === entry.path ? selectedRef.current : entry;
-    if (source?.path === 'server.properties') {
-      setOperationError('根目录 server.properties 为受保护核心配置文件，仅供只读查看；修改请前往「服务配置」页面');
+  const beginOperation = (
+    kind: Operation['kind'],
+    entry?: FileEntry,
+    targetDirPath?: string,
+    targetDirNode?: Directory,
+  ) => guard(() => {
+    if (submitting.current || transferBusy || listing) return;
+    if (!writable) {
       return;
     }
-    setOperationOutcome(null); setVerifiedNavigation(null); setOperation({ kind, entry: source, parent }); setInput(kind === 'rename' ? source?.name || '' : kind === 'move' ? source?.path || '' : ''); setConfirmed(false); setOperationError(''); setOperationConflict(false); setUpload(null); setProgress(0); setPicker(false);
+    const source = entry && selectedRef.current?.path === entry.path ? selectedRef.current : entry;
+    if (source && (source.path === 'server.properties' || source.readonly_reason)) {
+      setNotice(source.readonly_reason || '此项受保护，仅供只读查看；修改请前往对应专用管理页面');
+      return;
+    }
+    if (source) {
+      if (kind === 'delete' && !source.capabilities.delete) {
+        setNotice(entryReadOnlyReason(source, writable) || '此项当前不可删除');
+        return;
+      }
+      if ((kind === 'move' || kind === 'rename') && !source.capabilities.move) {
+        setNotice(entryReadOnlyReason(source, writable) || '此项当前不可移动或重命名');
+        return;
+      }
+    }
+
+    const resolvedParentPath =
+      kind === 'file' || kind === 'directory' || kind === 'upload'
+        ? (targetDirPath ?? path)
+        : parentPath(source?.path || '');
+
+    const openWithParent = (parentDir: Directory) => {
+      if ((kind === 'file' || kind === 'directory' || kind === 'upload') && !parentDir.capabilities.create) {
+        setNotice(parentDir.reason ? reasonLabel(parentDir.reason) : '目标目录当前不可创建或上传');
+        return;
+      }
+      setOperationOutcome(null);
+      setVerifiedNavigation(null);
+      setOperation({ kind, entry: source, parent: parentDir });
+      setInput(kind === 'rename' ? source?.name || '' : kind === 'move' ? source?.path || '' : '');
+      setConfirmed(false);
+      setOperationError('');
+      setOperationConflict(false);
+      setUpload(null);
+      setProgress(0);
+      setPicker(false);
+    };
+
+    if (targetDirNode && targetDirNode.path === resolvedParentPath) {
+      openWithParent(targetDirNode);
+      return;
+    }
+    if (directoryRef.current && directoryRef.current.path === resolvedParentPath) {
+      openWithParent(directoryRef.current);
+      return;
+    }
+
+    submitting.current = true;
+    setBusy(true);
+    setError('');
+    void (async () => {
+      try {
+        const parentDir = await filesRequest<Directory>(
+          base,
+          `?${new URLSearchParams({ path: resolvedParentPath })}`,
+        );
+        if (!alive.current) return;
+        openWithParent(parentDir);
+      } catch (err) {
+        if (alive.current) setError(failureMessage(err));
+      } finally {
+        submitting.current = false;
+        if (alive.current) setBusy(false);
+      }
+    })();
   });
+
+  const handleCopy = (entries: FileEntry[]) => {
+    setClipboard({ mode: 'copy', entries });
+  };
+
+  const handleCut = (entries: FileEntry[]) => {
+    setClipboard({ mode: 'move', entries });
+  };
+
+  const handlePaste = (targetDirPath: string, mode: 'copy' | 'move', targetDirNode?: Directory) => {
+    if (submitting.current || transferBusy) return;
+    if (!clipboard || !clipboard.entries.length) {
+      setErrorDialog({ title: '操作限制', message: '剪贴板为空，请先复制或剪切文件' });
+      return;
+    }
+    if (!writable) {
+      setErrorDialog({ title: '只读限制', message: '实例运行中或状态未就绪，仅可浏览、下载与复制，不可粘贴' });
+      return;
+    }
+    if (targetDirNode && !targetDirNode.capabilities.create) {
+      setErrorDialog({ title: '只读限制', message: targetDirNode.reason ? reasonLabel(targetDirNode.reason) : '目标目录不可写入' });
+      return;
+    }
+    for (const source of clipboard.entries) {
+      if (parentPath(source.path) === targetDirPath) {
+        if (mode === 'move') {
+          setErrorDialog({ title: '原地操作限制', message: `「${source.name}」已在目标目录中，不可原地剪切` });
+          return;
+        }
+        if (mode === 'copy') {
+          setErrorDialog({ title: '原地操作限制', message: `「${source.name}」已在目标目录中，不可原地复制` });
+          return;
+        }
+      }
+    }
+    const openTransfer = () => {
+      setTransferRequest({
+        mode,
+        sources: clipboard.entries,
+        targetDirectoryPath: targetDirPath,
+      });
+    };
+    const isDestinationSubtree = (candidatePath: string) =>
+      targetDirPath === '' ? !candidatePath.includes('/') : pathAffectedByChange(candidatePath, targetDirPath);
+    if (
+      dirty &&
+      document &&
+      ((mode === 'move' && clipboard.entries.some(source => pathAffectedByChange(document.path, source.path))) ||
+        isDestinationSubtree(document.path))
+    ) {
+      guard(openTransfer);
+      return;
+    }
+    openTransfer();
+  };
+
+  const treeActions: FileTreeActionCallbacks = {
+    onOpenFile: entry => openFile(entry),
+    onCreateFile: (targetDirPath, targetDirNode) => beginOperation('file', undefined, targetDirPath, targetDirNode),
+    onCreateDirectory: (targetDirPath, targetDirNode) => beginOperation('directory', undefined, targetDirPath, targetDirNode),
+    onUpload: (targetDirPath, targetDirNode) => beginOperation('upload', undefined, targetDirPath, targetDirNode),
+    onRename: entry => beginOperation('rename', entry),
+    onDelete: entry => beginOperation('delete', entry),
+    onCopy: handleCopy,
+    onCut: handleCut,
+    onPaste: handlePaste,
+    onCancelClipboard: () => {
+      setClipboard(null);
+    },
+    onReadOnlyFeedback: message => {
+      setNotice(message);
+    },
+    onErrorDialog: (title, message) => {
+      setErrorDialog({ title, message });
+    },
+  };
 
   useEffect(() => {
     if (!picker) return;
@@ -413,8 +603,9 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       return;
     }
     if (kind !== 'delete' && (!validPath(destination) || (kind !== 'move' && kind !== 'upload' && input.includes('/')))) { setOperationError('请输入有效的实例内相对路径，不可使用 / 开头、.. 或反斜杠'); return; }
-    if (kind === 'delete' && (!confirmed || input !== entry?.name)) { setOperationError('请输入完整名称并确认不可恢复'); return; }
-    if ((kind === 'move' || kind === 'rename') && (!confirmed || destination === entry?.path)) { setOperationError('请核对新路径并确认，目标不可与原路径相同'); return; }
+    if (kind === 'delete' && (!entry || !entry.capabilities.delete)) { setOperationError('当前项不可删除'); return; }
+    if (kind === 'rename' && (!input.trim() || destination === entry?.path)) { setOperationError('目标不可与原路径相同'); return; }
+    if (kind === 'move' && (!input.trim() || destination === entry?.path)) { setOperationError('目标路径不可与原路径相同'); return; }
     if (kind === 'upload' && (!upload || upload.size > 64 * 1024 * 1024)) { setOperationError('请选择一个不超过 64 MiB 的文件'); return; }
     submitting.current = true; setBusy(true); setOperationError(''); setProgress(0);
 
@@ -443,11 +634,38 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         setDurabilityWarning(outcomeWarning(result)); setOperationOutcome({ outcome: result, destination }); setOperationConflict(true); setConfirmed(false);
         setOperationError(outcomeWarning(result)); return;
       }
-      setOperation(null); setNotice('操作完成'); setError(''); cancelSearch();
-      if (entry?.path === selected?.path) clearEditor();
+      setOperation(null); setError(''); cancelSearch();
+      if (entry) {
+        if (
+          pathAffectedByChange(selected?.path, entry.path) ||
+          pathAffectedByChange(viewerEntry?.path, entry.path) ||
+          pathAffectedByChange(openTarget, entry.path)
+        ) {
+          clearEditor();
+        }
+        setSelectedEntries(prev => (prev ? prev.filter(item => !pathAffectedByChange(item.path, entry.path)) : null));
+        setClipboard(prev => {
+          if (!prev) return null;
+          const remaining = prev.entries.filter(item => !pathAffectedByChange(item.path, entry.path));
+          return remaining.length ? { ...prev, entries: remaining } : null;
+        });
+      }
+      if (kind === 'file' || kind === 'directory' || kind === 'upload') {
+        setTreeRevealOverride(parent.path);
+      } else if (kind === 'rename' || kind === 'move') {
+        setTreeRevealOverride(parentPath(destination));
+      }
       setTreeRevision(value => value + 1);
-      if (entry?.path === path && isDirectory(entry)) { clearEditor(); setPath(kind === 'delete' ? parentPath(path) : destination); }
-      else void loadDirectory();
+      if (entry && isDirectory(entry) && pathAffectedByChange(path, entry.path)) {
+        clearEditor();
+        if (kind === 'delete') {
+          setPath(parentPath(entry.path));
+        } else {
+          setPath(remapPathAfterRename(path, entry.path, destination) ?? parentPath(destination));
+        }
+      } else {
+        void loadDirectory();
+      }
     } catch (error) {
       if (alive.current) {
         const uncertainResponse = !(error instanceof FileFailure) || error.status >= 500 || error.status === 408 || error.status === 0;
@@ -456,8 +674,21 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           setOperationConflict(true); setConfirmed(false);
           setOperationError(UNKNOWN_MUTATION_WARNING); setDurabilityWarning(UNKNOWN_MUTATION_WARNING);
         } else {
-          setOperationError(failureMessage(error));
-          if (!(error instanceof FileFailure) || error.status === 409 || error.status === 428) setOperationConflict(true);
+          const isNaming = kind === 'file' || kind === 'directory' || kind === 'rename';
+          if (isNaming) {
+            setErrorDialog({
+              title: '操作失败',
+              message: failureMessage(error),
+            });
+            setOperationError(failureMessage(error));
+          } else {
+            setOperation(null);
+            setErrorDialog({
+              title: '操作失败',
+              message: failureMessage(error),
+            });
+            setError(failureMessage(error));
+          }
         }
       }
     }
@@ -471,7 +702,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     anchor.href = `${base}/download?${new URLSearchParams({ path: target.path })}`;
     anchor.target = '_blank'; anchor.rel = 'noopener noreferrer';
     window.document.body.appendChild(anchor); anchor.click(); anchor.remove();
-    setNotice('已交给浏览器处理下载；请查看下载记录，错误响应会在独立页面显示。');
   };
 
   const rowCount = sidebarTab === 'search' ? results?.hits.length || 0 : 0;
@@ -480,7 +710,16 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const pickerEntries = pickerDirectory?.entries.filter(entry => isDirectory(entry) && entry.capabilities.browse) || [];
   const lastPickerPage = Math.max(0, Math.ceil(pickerEntries.length / 100) - 1);
   const visiblePickerPage = Math.min(pickerPage, lastPickerPage);
-  const operationAllowed = !!operation && writable && (operation.kind === 'delete' ? operation.entry?.capabilities.delete : operation.kind === 'move' || operation.kind === 'rename' ? operation.entry?.capabilities.move : operation.parent.capabilities.create);
+  const operationAllowed =
+    !!operation &&
+    writable &&
+    (operation.kind === 'delete'
+      ? !!operation.entry?.capabilities.delete
+      : operation.kind === 'rename'
+      ? !!operation.entry?.capabilities.move && !!input.trim() && input.trim() !== operation.entry?.name
+      : operation.kind === 'move'
+      ? !!operation.entry?.capabilities.move && !!input.trim() && input.trim() !== operation.entry?.path
+      : !!operation.parent.capabilities.create && (operation.kind === 'upload' ? !!upload && upload.size <= 64 * 1024 * 1024 : !!input.trim()));
   const closeOperation = () => { if (!submitting.current) { setOperation(null); setPicker(false); if (verifiedNavigation !== null) { clearEditor(); setPath(verifiedNavigation); } else if (operationOutcome) { cancelSearch(); void loadDirectory(); } if (operationOutcome) setTreeRevision(value => value + 1); setOperationOutcome(null); setVerifiedNavigation(null); } };
   const dismissEditor = () => guard(() => { clearEditor(); setMobileView('sidebar'); });
 
@@ -489,11 +728,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const ui = (
     <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`} onKeyDown={event => { if (!event.defaultPrevented && document && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); setEditorSearchOpen(true); event.currentTarget.querySelector<HTMLInputElement>('.file-editor-find-input')?.focus(); } }}>
 
-      {!writable && <p className="file-hint">实例运行中或状态未就绪，仅可浏览和下载。</p>}
-      {error && <p className="file-error" role="alert">{error}</p>}
-      {durabilityWarning && <p className="file-warning" role="status">{durabilityWarning}</p>}
-      {auditWarning && <p className="file-warning" role="status">{auditWarning}</p>}
-      {notice && <p className="file-notice" role="status">{notice}</p>}
 
       {/* Workspace Grid */}
       <div className="file-workspace">
@@ -509,18 +743,13 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           {sidebarTab === 'search' && <>
       {/* Recursive Search Panel */}
       <div className="file-search-panel">
-        <p className="file-hint">搜索范围：{scope === 'instance' ? '整个实例' : path || '实例根目录'}</p>
         <div className="file-search-bar">
           <div className="file-search-input-group">
             <Search size={13} className="file-search-icon" />
             <input
-              aria-label="递归搜索"
+              aria-label="搜索文件内容"
               className="file-search-input font-mono-code"
-              placeholder={
-                scope === 'instance'
-                  ? '递归搜索整个实例的文件名或文本… [回车]'
-                  : '递归搜索当前目录及子目录… [回车]'
-              }
+              placeholder="搜索文件内容（留空配合 include 搜文件/目录）… [回车]"
               value={query}
               onChange={event => {
                 cancelSearch();
@@ -547,54 +776,37 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           </div>
 
           <div className="file-search-options">
-            <select
-              aria-label="搜索模式"
-              className="file-search-select font-mono-code"
-              value={mode}
-              onChange={event => {
-                cancelSearch();
-                setMode(event.target.value);
-              }}
+            <button
+              type="button"
+              className={`file-button mc-btn mc-btn-gray file-search-include-toggle ${include.trim() ? 'has-value' : ''}`}
+              aria-expanded={includeOpen}
+              onClick={() => setIncludeOpen(open => !open)}
             >
-              <option value="name">按名称/路径</option>
-              <option value="content">按文本内容</option>
-            </select>
+              {includeOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>路径筛选 (include)</span>
+              {include.trim() && <span className="file-search-include-dot" aria-label="已设置路径筛选">●</span>}
+            </button>
 
-            <select
-              aria-label="搜索范围"
-              className="file-search-select font-mono-code"
-              value={scope}
-              onChange={event => {
-                cancelSearch();
-                setScope(event.target.value);
-              }}
-            >
-              <option value="directory">当前目录及子目录</option>
-              <option value="instance">整个实例</option>
-            </select>
-
-            {mode === 'content' && (
-              <label className="file-search-checkbox font-mono-code" title="勾选包含 logs/ 目录">
-                <input
-                  type="checkbox"
-                  checked={includeLogs}
-                  onChange={event => {
-                    cancelSearch();
-                    setIncludeLogs(event.target.checked);
-                  }}
-                />
-                <span>含日志</span>
-              </label>
-            )}
+            <label className="file-search-checkbox font-mono-code" title="勾选包含 logs/ 与 crash-reports/ 目录的文本内容">
+              <input
+                type="checkbox"
+                checked={includeLogs}
+                onChange={event => {
+                  cancelSearch();
+                  setIncludeLogs(event.target.checked);
+                }}
+              />
+              <span>含日志</span>
+            </label>
 
             <button
               type="button"
               className="file-button mc-btn mc-btn-green file-search-submit"
-              disabled={!query.trim() || busy || searching}
+              disabled={!hasSearchInput || busy || searching}
               onClick={() => void search()}
             >
               <Search size={12} />
-              <span>{searching ? '检索中…' : '递归搜索'}</span>
+              <span>{searching ? '检索中…' : '搜索'}</span>
             </button>
 
             {(searching || results) && (
@@ -607,6 +819,45 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               </button>
             )}
           </div>
+
+          {includeOpen && (
+            <div className="file-search-include-box">
+              <div className="file-search-input-group">
+                <input
+                  aria-label="路径筛选 include"
+                  className="file-search-input font-mono-code"
+                  placeholder="如 config/**/*.toml, *.json（逗号分隔）"
+                  value={include}
+                  onChange={event => {
+                    cancelSearch();
+                    setInclude(event.target.value);
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') void search();
+                  }}
+                />
+                {include && (
+                  <button
+                    type="button"
+                    className="file-search-clear-btn"
+                    onClick={() => {
+                      setInclude('');
+                      cancelSearch();
+                    }}
+                    aria-label="清除 include 筛选"
+                    title="清除"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              <p className="file-search-include-hint font-mono-code">
+                {query.trim()
+                  ? '非空关键词：按文本内容检索，并用 include 限定路径。'
+                  : '关键词留空：按 include 检索匹配的实例文件与目录。'}
+              </p>
+            </div>
+          )}
         </div>
 
         {searching && (
@@ -641,51 +892,43 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       </div>
           </>}
 
-          {/* Create Bar */}
-          {sidebarTab === 'explorer' && directory?.path === path && !listing && directory?.capabilities.create && writable && (
-            <>
-              <div className="file-toolbar file-create-bar">
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-green"
-                    disabled={busy}
-                    onClick={() => beginOperation('file')}
-                  >
-                    + 新建文件
-                  </button>
-                <button
-                  type="button"
-                  className="file-button mc-btn mc-btn-green"
-                  disabled={busy}
-                  onClick={() => beginOperation('directory')}
-                >
-                  + 新建目录
-                </button>
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-green"
-                    disabled={busy}
-                    onClick={() => beginOperation('upload')}
-                  >
-                    <Upload size={12} />
-                    <span>上传</span>
-                  </button>
-              </div>
-            </>
-          )}
-
           <div className="file-tree-pane" style={{ display: sidebarTab === 'explorer' ? 'flex' : 'none' }}>
-            <FileTree base={base} selectedPath={selected?.path} revealPath={selected ? isDirectory(selected) ? selected.path : parentPath(selected.path) : ''}
-              currentPath={path} busy={busy} refreshKey={`${treeRevision}:${writable}`} onFile={openFile}
-              onDirectory={next => { if (!submitting.current && !snapshot.current.operation) setPath(next); }}
-              onRefresh={() => { setTreeRevision(value => value + 1); void loadDirectory(); }} />
+            <FileTree
+              base={base}
+              selectedPaths={selectedEntries !== null ? selectedEntries.map(item => item.path) : selected?.path ? [selected.path] : []}
+              selectedEntries={selectedEntries !== null ? selectedEntries : selected ? [selected] : []}
+              onSelectionChange={entries => {
+                setSelectedEntries(entries);
+              }}
+              revealPath={treeRevealOverride || (selected ? (isDirectory(selected) ? selected.path : parentPath(selected.path)) : path)}
+              currentPath={path}
+              writable={writable}
+              busy={effectiveBusy}
+              refreshKey={`${treeRevision}:${writable}`}
+              clipboard={clipboard}
+              onDirectory={next => { if (!submitting.current && !snapshot.current.operation) { setTreeRevealOverride(''); setPath(next); } }}
+              onRefresh={() => { setTreeRevision(value => value + 1); void loadDirectory(); }}
+              actions={treeActions}
+            />
           </div>
           {sidebarTab === 'search' && <div className="file-entries mc-scrollbar" aria-busy={searching}>
-            {!results && !searching && <p className="file-hint">输入关键词，搜索文件名或文本内容。内容搜索不包含受保护配置。</p>}
+            {!results && !searching && <p className="file-hint">输入关键词按内容搜索，或展开 include 筛选路径检索文件与目录。内容搜索不包含受保护配置。</p>}
             {searching && <p className="file-hint">搜索中…</p>}
             {results?.hits.slice(visiblePage * 100, (visiblePage + 1) * 100).map((hit, index) => (
-              <SearchHitRow key={`${hit.path}:${index}`} path={hit.path} line={hit.line} snippet={hit.snippet}
-                isSelected={selected?.path === hit.path} disabled={busy} onClick={() => openFile(hit.path, hit.line || 1)} />
+              <SearchHitRow
+                key={`${hit.kind || 'file'}:${hit.path}:${hit.line ?? 0}:${index}`}
+                path={hit.path}
+                kind={hit.kind}
+                line={hit.line}
+                snippet={hit.snippet}
+                isSelected={selected?.path === hit.path}
+                disabled={busy}
+                onClick={() => {
+                  const action = resolveSearchHitAction(hit);
+                  if (action.type === 'directory') openSearchDirectory(action.path);
+                  else openFile(action.path, action.line, action.targetMode);
+                }}
+              />
             ))}
             {results && !results.hits.length && <p className="file-hint">{results.partial ? '当前已扫描范围没有匹配项' : '没有搜索匹配项'}</p>}
           </div>}
@@ -771,10 +1014,22 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             <div className="file-preview-title">
               <button type="button" className="file-button mc-btn mc-btn-gray file-mobile-back" onClick={() => setMobileView('sidebar')} aria-label="返回文件列表"><ArrowLeft size={13} />列表</button>
               {activeEntry && (readOnlyEntry(activeEntry) || !writable) && <span className="file-tree-ro-tag">只读</span>}
+              {activeEntry && dirty && <span className="file-warning-badge font-pixel">● 已修改</span>}
               <strong className="file-preview-path font-mono-code">
                 {activeEntry?.path || openTarget || '文件预览'}
               </strong>
               {activeEntry?.readonly_reason && <span className="file-readonly-reason">{activeEntry.readonly_reason}</span>}
+              {viewerMode === 'text' && document && !previewReason && !canEdit && !activeEntry?.readonly_reason && (
+                <span className="file-readonly-reason">
+                  {mixedNewlines(document)
+                    ? '混合换行，仅可查看'
+                    : document.truncated
+                    ? '内容截断，仅可查看'
+                    : !writable
+                    ? '实例运行中，仅可查看'
+                    : reasonLabel(document.reason)}
+                </span>
+              )}
             </div>
             {(activeEntry || openTarget) && (
               <div className="file-preview-actions">
@@ -787,7 +1042,59 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                     onResetDefault={handleResetDefault}
                   />
                 )}
-                {activeEntry.capabilities.download && (
+                {viewerMode === 'text' && document && !previewReason && (
+                  <>
+                    {canEdit && !editing && (
+                      <button
+                        type="button"
+                        className="file-button mc-btn mc-btn-green"
+                        disabled={busy}
+                        onClick={() => setEditing(true)}
+                      >
+                        编辑
+                      </button>
+                    )}
+                    {editing && (
+                      <>
+                        <button
+                          type="button"
+                          className="file-button mc-btn mc-btn-gray"
+                          disabled={!dirty || busy}
+                          onClick={() => setCompare(true)}
+                        >
+                          比较改动
+                        </button>
+                        <button
+                          type="button"
+                          className="file-button mc-btn mc-btn-gray"
+                          disabled={busy}
+                          onClick={() => guard(() => setEditing(false))}
+                        >
+                          放弃编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="file-button mc-btn mc-btn-green"
+                          disabled={!dirty || !canEdit || busy || conflict}
+                          onClick={() => void save()}
+                        >
+                          {busy ? '处理中…' : '保存'}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+                {viewerMode === 'image' && viewerEntry && !previewReason && (
+                  <button
+                    type="button"
+                    className="file-button mc-btn mc-btn-gray"
+                    disabled={busy || reading}
+                    onClick={() => setImageFit(value => !value)}
+                  >
+                    {imageFit ? '原始尺寸' : '适应窗口'}
+                  </button>
+                )}
+                {activeEntry?.capabilities.download && (
                   <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} onClick={download}>
                     <Download size={12} />下载
                   </button>
@@ -807,42 +1114,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             )}
           </div>
 
-          {activeEntry && (dirty || (writable && (activeEntry.capabilities.move || activeEntry.capabilities.delete))) && (
-            <div className="file-preview-meta-bar">
-              {dirty && <span className="file-warning-badge font-pixel">● 已修改</span>}
-              {activeEntry.capabilities.move && writable && (
-                <>
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-gray"
-                    disabled={busy}
-                    onClick={() => beginOperation('rename', activeEntry)}
-                  >
-                    重命名
-                  </button>
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-gray"
-                    disabled={busy}
-                    onClick={() => beginOperation('move', activeEntry)}
-                  >
-                    移动
-                  </button>
-                </>
-              )}
-              {activeEntry.capabilities.delete && writable && (
-                <button
-                  type="button"
-                  className="file-button mc-btn mc-btn-red"
-                  disabled={busy}
-                  onClick={() => beginOperation('delete', activeEntry)}
-                >
-                  删除
-                </button>
-              )}
-            </div>
-          )}
-
           {reading ? (
             <p className="file-empty font-mono-code">读取文件中…</p>
           ) : viewerMode === 'image' && viewerEntry && !previewReason ? (
@@ -852,6 +1123,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 base={base}
                 path={viewerEntry.path}
                 revision={viewerEntry.revision}
+                fit={imageFit}
+                onDimensions={setImageDimensions}
                 onFailure={reason => {
                   if (textRequest.current.sequence === imageSequence) {
                     setPreviewReason(reason);
@@ -859,7 +1132,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 }}
               />
               <div className="file-editor-status font-mono-code">
-                <span>图片预览</span>
+                <span>图片预览 · {imageDimensions || '正在读取图片…'}</span>
                 <span>{sizeLabel(viewerEntry.size)}</span>
               </div>
             </>
@@ -878,59 +1151,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             />
           ) : viewerMode === 'text' && document && !previewReason ? (
             <>
-              {(canEdit || editing || !activeEntry?.readonly_reason) && (
-                <div className="file-toolbar">
-                  {canEdit && !editing && (
-                    <button
-                      type="button"
-                      className="file-button mc-btn mc-btn-green"
-                      disabled={busy}
-                      onClick={() => setEditing(true)}
-                    >
-                      编辑
-                    </button>
-                  )}
-                  {editing && (
-                    <>
-                      <button
-                        type="button"
-                        className="file-button mc-btn mc-btn-gray"
-                        disabled={!dirty || busy}
-                        onClick={() => setCompare(true)}
-                      >
-                        比较改动
-                      </button>
-                      <button
-                        type="button"
-                        className="file-button mc-btn mc-btn-gray"
-                        disabled={busy}
-                        onClick={() => guard(() => setEditing(false))}
-                      >
-                        放弃编辑
-                      </button>
-                      <button
-                        type="button"
-                        className="file-button mc-btn mc-btn-green"
-                        disabled={!dirty || !canEdit || busy || conflict}
-                        onClick={() => void save()}
-                      >
-                        {busy ? '处理中…' : '保存'}
-                      </button>
-                    </>
-                  )}
-                  {!canEdit && !activeEntry?.readonly_reason && (
-                    <span className="file-hint font-mono-code">
-                      {mixedNewlines(document)
-                        ? '混合换行，仅可查看'
-                        : document.truncated
-                        ? '内容截断，仅可查看'
-                        : !writable
-                        ? '实例运行中，仅可查看'
-                        : reasonLabel(document.reason)}
-                    </span>
-                  )}
-                </div>
-              )}
 
               {conflict && (
                 <div className="file-conflict-panel">
@@ -1007,6 +1227,17 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           )}
         </section>
       </div>
+
+      {/* Bottom Status / Feedback Bar */}
+      {(durabilityWarning || auditWarning || error || notice || !writable) && (
+        <div className="file-bottom-bar" role="status">
+          {!writable && <p className="file-hint">实例运行中或状态未就绪，仅可浏览和下载。</p>}
+          {durabilityWarning && durabilityWarning !== error && <p className="file-warning" role="status">{durabilityWarning}</p>}
+          {auditWarning && <p className="file-warning" role="status">{auditWarning}</p>}
+          {error && <p className="file-error" role="alert">{error}</p>}
+          {notice && <p className="file-notice" role="status">{notice}</p>}
+        </div>
+      )}
     </div>
   );
 
@@ -1050,10 +1281,16 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           }}
         >
           <div className="instance-files file-modal">
-            <p>当前文件有未保存的修改。离开前如何处理？</p>
+            <div className="file-modal-alert-card is-danger">
+              <AlertTriangle size={18} className="text-[#f08570] shrink-0 mt-0.5" />
+              <div className="file-modal-alert-content">
+                <p className="font-semibold text-[#ffc5b8]">当前文件有未保存的修改</p>
+                <p className="text-xs text-[#d19c90] mt-1">离开前如何处理当前编辑内容？</p>
+              </div>
+            </div>
             {auditWarning && <p className="file-warning">{auditWarning}</p>}
             {error && <p className="file-error" role="alert">{error}</p>}
-            <div className="file-toolbar">
+            <div className="file-modal-actions">
               <button
                 type="button"
                 className="file-button mc-btn mc-btn-gray"
@@ -1114,119 +1351,229 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           danger={operation.kind === 'delete'}
           onClose={closeOperation}
         >
-          <div className="instance-files file-modal">
-            <p className="file-path">{operation.entry?.path || operation.parent.path || '实例根目录'}</p>
-            {operation.kind === 'upload' ? (
-              <>
-                <p>单文件最大 64 MiB，不解压、不覆盖同名项。</p>
-                <input
-                  type="file"
-                  aria-label="选择上传文件"
-                  disabled={busy}
-                  onChange={event => {
-                    setUpload(event.target.files?.[0] || null);
-                    setProgress(0);
-                    setOperationError('');
-                  }}
-                />
-                {upload && <p>{upload.name} · {sizeLabel(upload.size)}</p>}
-                {busy && (
-                  <>
-                    <progress max="100" value={progress} />
-                    <p>
-                      {progress}%
-                      {progress === 100
-                        ? ' · 正在服务端校验与提交，请勿关闭'
-                        : ' · 上传中'}
-                    </p>
-                  </>
-                )}
-              </>
-            ) : (
-              <label>
-                {operation.kind === 'delete'
-                  ? '输入完整名称以确认删除'
-                  : operation.kind === 'move'
-                  ? '目标路径（相对于实例根目录）'
-                  : '名称'}
-                <input
-                  autoFocus
-                  disabled={busy}
-                  value={input}
-                  onChange={event => {
-                    setInput(event.target.value);
-                    if (operation.kind !== 'delete') setConfirmed(false);
-                  }}
-                  aria-label="名称或目标路径"
-                  placeholder={
-                    operation.kind === 'delete'
-                      ? operation.entry?.name
-                      : operation.kind === 'move'
-                      ? 'config/example.txt'
-                      : 'example.txt'
-                  }
-                />
-              </label>
-            )}
-
-            {(operation.kind === 'move' || operation.kind === 'rename') && (
-              <>
-                <p>
-                  目标：
-                  <code>
-                    {operation.kind === 'move'
-                      ? input
-                      : joinPath(parentPath(operation.entry!.path), input)}
-                  </code>
-                </p>
-                <p>目标必须不存在；仅支持文件和空目录，不覆盖或合并目录。</p>
-                {operation.kind === 'move' && (
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-gray"
+          <div className={operation.kind === 'rename' ? 'file-modal file-rename-form' : 'instance-files file-modal'}>
+            {operation.kind === 'rename' ? (
+                <div className="file-modal-field">
+                  <label className="file-modal-label" htmlFor="rename-input">新名称</label>
+                  <input
+                    id="rename-input"
+                    ref={renameInput}
                     disabled={busy}
-                    onClick={() => {
-                      setPickerPath(parentPath(input));
-                      setPicker(true);
+                    value={input}
+                    className="file-modal-input"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={event => {
+                      setInput(event.target.value);
+                      setOperationError('');
                     }}
-                  >
-                    选择目标目录
-                  </button>
+                    onKeyDown={event => {
+                      if (event.nativeEvent.isComposing || event.key === 'Process' || event.keyCode === 229) return;
+                      if (event.key === 'Enter' && !busy && operationAllowed) {
+                        event.preventDefault();
+                        void submitOperation();
+                      }
+                    }}
+                  />
+                </div>
+            ) : operation.kind === 'file' || operation.kind === 'directory' ? (
+              <div className="file-modal-create-section">
+                <div className="file-modal-card mb-2">
+                  <div className="file-modal-meta">
+                    <span className="text-[#8fa085]">所在目录：</span>
+                    <span className="file-modal-meta-value font-mono-code text-[#bed0ac] break-all">
+                      {operation.parent.path ? operation.parent.path : '实例根目录 (/)'}
+                    </span>
+                  </div>
+                </div>
+                <div className="file-modal-field">
+                  <label className="file-modal-label" htmlFor="create-input">
+                    {operation.kind === 'directory' ? '目录名称' : '文件名称'}
+                  </label>
+                  <input
+                    id="create-input"
+                    autoFocus
+                    disabled={busy}
+                    value={input}
+                    className="file-modal-input font-mono-code"
+                    aria-label="名称或目标路径"
+                    placeholder={operation.kind === 'directory' ? '新建文件夹名称' : 'example.txt'}
+                    onChange={event => {
+                      setInput(event.target.value);
+                      setOperationError('');
+                    }}
+                    onKeyDown={event => {
+                      if (event.nativeEvent.isComposing || event.key === 'Process' || event.keyCode === 229) return;
+                      if (event.key === 'Enter' && !busy && operationAllowed) {
+                        event.preventDefault();
+                        void submitOperation();
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            ) : operation.kind === 'upload' ? (
+              <div className="file-modal-upload-section">
+                <div className="file-modal-card mb-2">
+                  <div className="file-modal-meta">
+                    <span className="text-[#8fa085]">上传目标目录：</span>
+                    <span className="file-modal-meta-value font-mono-code text-[#bed0ac] break-all">
+                      {operation.parent.path ? operation.parent.path : '实例根目录 (/)'}
+                    </span>
+                  </div>
+                </div>
+
+                <label
+                  className={`file-upload-dropzone ${upload ? 'has-file' : ''} ${busy ? 'is-busy' : ''}`}
+                >
+                  <input
+                    type="file"
+                    aria-label="选择上传文件"
+                    disabled={busy}
+                    className="file-hidden-input visually-hidden"
+                    onChange={event => {
+                      setUpload(event.target.files?.[0] || null);
+                      setProgress(0);
+                      setOperationError('');
+                    }}
+                  />
+                  {!upload ? (
+                    <div className="file-upload-prompt">
+                      <Upload size={22} className="text-[#7da86b] mx-auto mb-1.5" />
+                      <p className="text-xs text-[#dce8d3] font-medium">选择本地文件</p>
+                      <p className="text-[11px] text-[#8fa085] mt-1">单文件最大 64 MiB</p>
+                    </div>
+                  ) : (
+                    <div className="file-upload-file-info">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <File size={16} className="text-[#7da86b] shrink-0" />
+                        <div className="min-w-0 text-left">
+                          <p className="font-mono-code text-xs text-[#e5eedf] font-semibold truncate">
+                            {upload.name}
+                          </p>
+                          <p className="text-[11px] text-[#8fa085]">
+                            {sizeLabel(upload.size)}
+                            {upload.size > 64 * 1024 * 1024 && (
+                              <span className="text-[#ff8080] ml-2 font-bold">超出 64 MiB 限制</span>
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] text-[#7da86b] hover:underline shrink-0">重新选择</span>
+                    </div>
+                  )}
+                </label>
+
+                {busy && (
+                  <div className="file-upload-progress mt-3">
+                    <div className="flex items-center justify-between text-xs font-mono-code mb-1">
+                      <span className="text-[#dce8d3]">
+                        {progress === 100 ? '正在服务端校验与提交，请勿关闭…' : '正在上传中…'}
+                      </span>
+                      <span className="text-[#7da86b] font-bold">{progress}%</span>
+                    </div>
+                    <div className="file-progress-track">
+                      <div className="file-progress-fill" style={{ width: `${progress}%` }} />
+                    </div>
+                  </div>
                 )}
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={confirmed}
-                    disabled={busy}
-                    onChange={event => setConfirmed(event.target.checked)}
-                  />
-                  我已核对源路径与目标路径
-                </label>
-              </>
+              </div>
+            ) : operation.kind === 'move' ? (
+              <div className="file-modal-move-section">
+                <div className="file-modal-card mb-2">
+                  <div className="file-modal-meta">
+                    <span className="text-[#8fa085]">当前源路径：</span>
+                    <span className="file-modal-meta-value font-mono-code text-[#bed0ac] break-all">
+                      {operation.entry?.path}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="file-modal-field">
+                  <label className="file-modal-label" htmlFor="move-target-input">
+                    目标相对路径（相对于实例根目录）
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="move-target-input"
+                      autoFocus
+                      disabled={busy}
+                      value={input}
+                      className="file-modal-input flex-1 font-mono-code"
+                      aria-label="名称或目标路径"
+                      placeholder="config/example.txt"
+                      onChange={event => {
+                        setInput(event.target.value);
+                        setOperationError('');
+                      }}
+                      onKeyDown={event => {
+                        if (event.nativeEvent.isComposing || event.key === 'Process' || event.keyCode === 229) return;
+                        if (event.key === 'Enter' && !busy && operationAllowed) {
+                          event.preventDefault();
+                          void submitOperation();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="file-button mc-btn mc-btn-gray shrink-0 !text-xs !px-3"
+                      disabled={busy}
+                      onClick={() => {
+                        setPickerPath(parentPath(input));
+                        setPicker(true);
+                      }}
+                    >
+                      浏览目录
+                    </button>
+                  </div>
+                </div>
+
+                <div className="file-modal-hint-box text-xs text-[#8fa085] leading-relaxed">
+                  目标路径必须不存在；仅支持文件和空目录，不覆盖或合并目录。移动非空目录内容请使用剪切和粘贴。
+                </div>
+              </div>
+            ) : (
+              <div className="file-modal-delete-section">
+                <div className="file-modal-alert-card is-danger">
+                  <AlertTriangle size={18} className="text-[#f08570] shrink-0 mt-0.5" />
+                  <div className="file-modal-alert-content">
+                    <p className="font-semibold text-[#ffc5b8]">
+                      确定要永久删除此{operation.entry?.kind === 'directory' ? '目录' : '文件'}吗？
+                    </p>
+                    <p className="text-xs text-[#d19c90] mt-1 leading-relaxed">
+                      此操作不可恢复。{operation.entry?.kind === 'directory' ? '目录必须为空目录，不会递归删除。' : ''}
+                    </p>
+                  </div>
+                </div>
+                <div className="file-modal-card mt-2">
+                  <div className="file-modal-meta">
+                    <span className="text-[#8fa085]">目标条目：</span>
+                    <span className="file-modal-meta-value font-mono-code text-[#e5eedf] font-semibold break-all">
+                      {operation.entry?.name}
+                    </span>
+                  </div>
+                  <div className="file-modal-meta mt-1">
+                    <span className="text-[#8fa085]">完整路径：</span>
+                    <span className="file-modal-meta-value font-mono-code text-[#bed0ac] text-[11px] break-all">
+                      {operation.entry?.path}
+                    </span>
+                  </div>
+                </div>
+              </div>
             )}
 
-            {operation.kind === 'delete' && (
-              <>
-                <p className="file-warning">
-                  将永久删除「{operation.entry?.name}」，不可恢复。目录必须为空，不会递归删除。
-                </p>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={confirmed}
-                    disabled={busy}
-                    onChange={event => setConfirmed(event.target.checked)}
-                  />
-                  我理解删除不可恢复
-                </label>
-              </>
+            {operationError && (
+              <div className="file-modal-alert-card is-danger" role="alert">
+                <AlertCircle size={16} className="text-[#f08570] shrink-0 mt-0.5" />
+                <div className="file-modal-alert-content">
+                  <p className="file-error-text text-xs leading-relaxed">{operationError}</p>
+                </div>
+              </div>
             )}
-
-            {operationError && <p className="file-error" role="alert">{operationError}</p>}
             {operationConflict && (
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-gray"
+                className="file-button mc-btn mc-btn-gray w-full justify-center"
                 disabled={busy}
                 onClick={() => void refreshOperation()}
               >
@@ -1234,7 +1581,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               </button>
             )}
 
-            <div className="file-toolbar">
+            <div className="file-modal-actions">
               <button
                 type="button"
                 className="file-button mc-btn mc-btn-gray"
@@ -1259,7 +1606,13 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                   ? '核对后重试'
                   : operation.kind === 'delete'
                   ? '永久删除'
-                  : '确认提交'}
+                  : operation.kind === 'rename'
+                  ? '重命名'
+                  : operation.kind === 'upload'
+                  ? '上传'
+                  : operation.kind === 'move'
+                  ? '移动'
+                  : '创建'}
               </button>
             </div>
           </div>
@@ -1269,7 +1622,14 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
       {picker && operation && (
         <WorkspaceDialog title="选择目标目录" onClose={() => setPicker(false)}>
           <div className="instance-files file-modal">
-            <p className="file-path">实例 / {pickerPath}</p>
+            <div className="file-modal-card">
+              <div className="file-modal-meta">
+                <span className="text-[#8fa085]">当前浏览位置：</span>
+                <span className="file-modal-meta-value font-mono-code text-[#bed0ac] break-all">
+                  {pickerPath ? `实例 / ${pickerPath}` : '实例根目录 (/)'}
+                </span>
+              </div>
+            </div>
             <div className="file-toolbar">
               <button
                 type="button"
@@ -1300,7 +1660,14 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               </button>
             </div>
 
-            {pickerError && <p className="file-error">{pickerError}</p>}
+            {pickerError && (
+              <div className="file-modal-alert-card is-danger" role="alert">
+                <AlertCircle size={16} className="text-[#f08570] shrink-0 mt-0.5" />
+                <div className="file-modal-alert-content">
+                  <p className="file-error-text text-xs leading-relaxed">{pickerError}</p>
+                </div>
+              </div>
+            )}
             {!pickerDirectory && !pickerError && <p>读取中…</p>}
 
             <div className="file-picker-list mc-scrollbar">
@@ -1389,6 +1756,91 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 }}
               >
                 确认切换
+              </button>
+            </div>
+          </div>
+        </WorkspaceDialog>
+      )}
+
+      <TransferConfirmDialog
+        open={!!transferRequest}
+        base={base}
+        mode={transferRequest?.mode || 'copy'}
+        sources={transferRequest?.sources || []}
+        targetDirectoryPath={transferRequest?.targetDirectoryPath || ''}
+        writable={writable}
+        onClose={() => {
+          if (!transferBusy) setTransferRequest(null);
+        }}
+        onBusyChange={setTransferBusy}
+        onCompleted={result => {
+          const completedMode = transferRequest?.mode;
+          const completedSources = transferRequest?.sources || [];
+          const destDir = transferRequest?.targetDirectoryPath || '';
+          setTransferRequest(null);
+          setTransferBusy(false);
+          if (result.audit_pending) {
+            setAuditWarning('批量操作已提交 · 操作日志待核对');
+          }
+          if (result.requires_review) {
+            setNotice('部分或全部传输结果待核对，已刷新目录；请核对后勿重复提交');
+          }
+          setClipboard(null);
+          setSelected(null);
+          setSelectedEntries(null);
+          if (completedMode === 'move') {
+            setSelectedEntries(prev =>
+              prev ? prev.filter(item => !completedSources.some(src => pathAffectedByChange(item.path, src.path))) : null,
+            );
+          }
+          const previewPath = selectedRef.current?.path || viewerEntry?.path || openTarget || document?.path || '';
+          const previewInMovedSource =
+            completedMode === 'move' &&
+            completedSources.some(src => pathAffectedByChange(previewPath, src.path));
+          const previewInDestSubtree =
+            !!previewPath &&
+            (destDir === '' ? !previewPath.includes('/') : pathAffectedByChange(previewPath, destDir));
+          if (previewInMovedSource || previewInDestSubtree) {
+            clearEditor();
+          }
+          cancelSearch();
+          setTreeRevealOverride(destDir);
+          setTreeRevision(value => value + 1);
+          const movedCurrentDir =
+            completedMode === 'move'
+              ? completedSources.find(src => pathAffectedByChange(path, src.path))
+              : undefined;
+          if (movedCurrentDir) {
+            setPath(destDir || parentPath(movedCurrentDir.path));
+          } else {
+            void loadDirectory();
+          }
+        }}
+      />
+
+      {errorDialog && (
+        <WorkspaceDialog
+          title={errorDialog.title || '操作失败'}
+          compact
+          danger
+          onClose={() => setErrorDialog(null)}
+        >
+          <div className="instance-files file-modal">
+            <div className="file-modal-alert-card is-danger">
+              <AlertCircle size={20} className="text-[#f08570] shrink-0 mt-0.5" />
+              <div className="file-modal-alert-content">
+                <p className="file-error-dialog-text font-mono-code" role="alert">
+                  {errorDialog.message}
+                </p>
+              </div>
+            </div>
+            <div className="file-modal-actions">
+              <button
+                type="button"
+                className="file-button mc-btn mc-btn-green !px-4"
+                onClick={() => setErrorDialog(null)}
+              >
+                确定
               </button>
             </div>
           </div>

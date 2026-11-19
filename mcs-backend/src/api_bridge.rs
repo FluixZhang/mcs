@@ -111,15 +111,32 @@ async fn post_bridge(
             message: "Invalid JSON body".into(),
         })?
     };
-    let artifact_id = parsed
-        .artifact_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let install_result = match artifact_id {
-        Some(chosen) => state.app.install_bridge_artifact(&id, chosen).await,
-        None => state.app.install_bridge(&id).await,
-    };
+    let artifact_id = parsed.artifact_id.as_deref().map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_owned);
+    let selected = artifact_id.clone();
+    let app = state.app.clone();
+    let instance_id = id.clone();
+    let install_result = tokio::spawn(async move {
+        app.get(&instance_id).await?;
+        let mut operation = crate::short_operation::ShortOperation::begin(&app, &instance_id, "bridge_install").await?;
+        let result = match selected.as_deref() {
+            Some(chosen) => app.install_bridge_artifact_with_operation(&instance_id, chosen, Some(&mut operation)).await,
+            None => app.install_bridge_with_operation(&instance_id, Some(&mut operation)).await,
+        };
+        let outcome = match &result {
+            Ok(receipt) => crate::short_operation::Outcome::succeeded(json!({
+                "selection": if selected.is_some() { "explicit" } else { "preferred" },
+                "artifact_id": receipt.artifact_id, "bridge_version": receipt.bridge_version,
+            })),
+            Err(AppError::Invalid(_)) => crate::short_operation::Outcome::failed(
+                if selected.is_some() { "bridge_selection_rejected" } else { "bridge_incompatible" },
+                json!({"http_status": 422}),
+            ),
+            Err(error) => crate::short_operation::Outcome::app_error(error),
+        };
+        operation.finish(&app, outcome).await;
+        result
+    }).await.map_err(|_| from_app_error(AppError::Unavailable))?;
     match install_result {
         Ok(receipt) => Ok(Json(receipt)),
         // An incompatible instance is reported with the status view's reason
@@ -147,7 +164,22 @@ async fn delete_bridge(
     State(state): State<Arc<BridgeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let removed = state.app.uninstall_bridge(&id).await.map_err(from_app_error)?;
+    let removed = tokio::spawn(async move {
+        state.app.get(&id).await?;
+        let mut operation = crate::short_operation::ShortOperation::begin(&state.app, &id, "bridge_uninstall").await?;
+        let observed_before = state.app.bridge_status(&id).await.ok();
+        let result = state.app.uninstall_bridge_with_operation(&id, Some(&mut operation)).await;
+        let outcome = match &result {
+            Ok(removed) => crate::short_operation::Outcome::succeeded(json!({
+                "removed": removed,
+                "observed_before": observed_before.as_ref().map(|view| json!({"artifact_id": view.artifact_id, "bridge_version": view.bridge_version})),
+            })),
+            Err(AppError::Invalid(_)) => crate::short_operation::Outcome::failed("bridge_uninstall_rejected", json!({"http_status": 422})),
+            Err(error) => crate::short_operation::Outcome::app_error(error),
+        };
+        operation.finish(&state.app, outcome).await;
+        result
+    }).await.map_err(|_| from_app_error(AppError::Unavailable))?.map_err(from_app_error)?;
     Ok(Json(json!({"removed": removed})))
 }
 

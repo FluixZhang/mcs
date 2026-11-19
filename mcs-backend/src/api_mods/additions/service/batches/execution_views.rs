@@ -11,7 +11,7 @@ pub(in crate::api_mods::additions::service) struct ExecutionView {
 impl ExecutionView {
     pub fn task_phase(&self) -> &'static str {
         match self.phase { BatchPhase::RecoveryRequired => "recovery_required", BatchPhase::Completed => "completed",
-            BatchPhase::Failed => "failed", BatchPhase::Submitted => "submitted", _ => "execution_unavailable" }
+            BatchPhase::Cancelled => "cancelled", BatchPhase::Failed => "failed", BatchPhase::Submitted => "submitted", _ => "execution_unavailable" }
     }
 }
 pub(super) fn project(root: &File, task_id: &str, plan_id: Option<&str>, status: Option<TaskStatus>, live: bool,
@@ -35,7 +35,8 @@ pub(super) fn project(root: &File, task_id: &str, plan_id: Option<&str>, status:
     } else {
         view.phase = match status {
             Some(TaskStatus::Succeeded) => BatchPhase::Completed,
-            Some(TaskStatus::Failed | TaskStatus::Cancelled) => BatchPhase::Failed,
+            Some(TaskStatus::Failed) => BatchPhase::Failed,
+            Some(TaskStatus::Cancelled) => BatchPhase::Cancelled,
             _ => BatchPhase::Unavailable,
         };
         if view.phase == BatchPhase::Unavailable { view.message = Some("发布任务进程租约已失效，历史运行状态不代表仍在执行；请核对发布和恢复记录"); }

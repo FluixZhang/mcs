@@ -16,7 +16,35 @@ export type FileEntry = {
 };
 export type Directory = { path: string; revision: string; entries: FileEntry[]; incomplete: boolean; capabilities: Capabilities; reason?: string };
 export type TextDocument = { path: string; content: string; revision: string; encoding: string; bom: boolean; newline: string; editable: boolean; reason?: string; truncated: boolean };
-export type SearchResults = { hits: { path: string; line?: number; snippet?: string }[]; scanned: number; partial: boolean; stop_reason?: string };
+export type SearchHit = { path: string; kind: 'file' | 'directory'; line?: number; snippet?: string };
+export type SearchResults = { hits: SearchHit[]; scanned: number; partial: boolean; stop_reason?: string };
+export type SearchPayload = { query: string; mode: 'content'; include: string; include_logs: boolean };
+export function buildSearchPayload(query: string, include: string, includeLogs: boolean): SearchPayload | null {
+  const trimmedQuery = query.trim();
+  const trimmedInclude = include.trim();
+  if (!trimmedQuery && !trimmedInclude) return null;
+  return {
+    query: trimmedQuery ? query : '',
+    mode: 'content',
+    include: trimmedInclude,
+    include_logs: includeLogs,
+  };
+}
+export type SearchHitAction =
+  | { type: 'directory'; path: string }
+  | { type: 'file'; path: string; line: number; targetMode?: ViewerMode };
+export function resolveSearchHitAction(hit: SearchHit): SearchHitAction {
+  if (hit.kind === 'directory') {
+    return { type: 'directory', path: hit.path };
+  }
+  const hasLine = typeof hit.line === 'number' && Number.isFinite(hit.line) && hit.line > 0;
+  return {
+    type: 'file',
+    path: hit.path,
+    line: hasLine ? Math.floor(hit.line!) : 1,
+    targetMode: hasLine ? 'text' : undefined,
+  };
+}
 export type MutationOutcome = { revision: string | null; operation_id?: string; committed: boolean; requires_review: boolean; audit_pending: boolean };
 export type NbtTag =
   | 'Byte'
@@ -103,7 +131,8 @@ export function mutationOutcome(status: number, value: unknown): MutationOutcome
 }
 export const outcomeWarning = (outcome: MutationOutcome) => (outcome.committed ? '已提交但持久化确认异常，请核对；请勿重复提交' : '提交响应缺少完整确认，结果待核对；请勿重复提交') + (outcome.audit_pending ? ' · 操作日志待核对' : '');
 export class FileFailure extends Error {
-  constructor(public status: number, message?: string) {
+  status: number;
+  constructor(status: number, message?: string) {
     super(
       message ||
       ({
@@ -119,6 +148,7 @@ export class FileFailure extends Error {
         429: '当前操作繁忙，请稍后重试',
       } as Record<number, string>)[status] || '请求失败，请稍后重试'
     );
+    this.status = status;
   }
 }
 export async function filesRequest<T>(base: string, route = '', method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -143,7 +173,7 @@ export async function filesRequest<T>(base: string, route = '', method = 'GET', 
     }
     throw new FileFailure(response.status, customMessage);
   }
-  if (method !== 'GET' && route !== '/search') return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
+  if (method !== 'GET' && ['/text', '/create', '/move', '/delete'].includes(route)) return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
   return response.json();
 }
 export const parentPath = (path: string) => path.split('/').slice(0, -1).join('/');

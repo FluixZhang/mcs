@@ -268,7 +268,7 @@ async fn properties_view_is_authenticated_readonly_and_not_content_searched() {
     f.json("POST", "/move", json!({"path":"config/source.txt","destination":"server.properties","expected_revision":source_rev,"destination_revision":root["revision"],"confirmed":true}), 403).await;
     f.upload("server.properties", b"changed", false, 403).await;
     let found = f.json("POST", "/search", json!({"path":"","query":"server.properties","mode":"name"}), 200).await;
-    assert_eq!(found["hits"], json!([{"path":"server.properties"}]));
+    assert_eq!(found["hits"], json!([{"path":"server.properties", "kind":"file"}]));
     let hidden = f.json("POST", "/search", json!({"path":"","query":"fixture-private-value","mode":"content","include_logs":true}), 200).await;
     assert_eq!(hidden["hits"], json!([]));
     fs::write(f.dir.join("config/server.properties"), original).unwrap();
@@ -330,11 +330,13 @@ async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
     f.json("POST", "/move", json!({"path":"config/source.txt","destination":".mcs/nested/moved","expected_revision":revision,"destination_revision":directory["revision"],"confirmed":true}), 403).await;
     for start in ["", ".mcs"] {
         let found = f.json("POST", "/search", json!({"path":start,"query":".hidden.txt","mode":"name"}), 200).await;
-        assert_eq!(found["hits"], json!([{"path":path}]));
+        assert_eq!(found["hits"], json!([{"path":path, "kind":"file"}]));
     }
     let hidden = f.json("POST", "/search", json!({"path":"","query":"fixture-mcs-private-value","mode":"content","include_logs":true}), 200).await;
     assert_eq!(hidden["hits"], json!([]));
-    f.json("POST", "/search", json!({"path":".mcs","query":"fixture","mode":"content"}), 403).await;
+    // Legacy path selectors are ignored, including a protected starting path.
+    let ignored_path = f.json("POST", "/search", json!({"path":".mcs","query":"fixture-mcs-private-value","mode":"content"}), 200).await;
+    assert_eq!(ignored_path["hits"], json!([]));
     f.json("GET", "/text?path=.mcs%2F..%2Fconfig%2Fsource.txt", Value::Null, 400).await;
     symlink("../config/source.txt", f.dir.join(".mcs/link")).unwrap();
     fs::hard_link(f.dir.join("config/source.txt"), f.dir.join(".mcs/hard")).unwrap();

@@ -1,0 +1,567 @@
+/* File Transfer & Conflict Merge Dialog Styles */
+
+.file-transfer-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: #d6ded0;
+  font-size: 12px;
+  min-height: 0;
+}
+
+/* 顶部概览卡片 */
+.file-transfer-summary-card {
+  background: #141911;
+  border: 1px solid #2e3a27;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.file-transfer-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.file-transfer-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid #486437;
+  background: #1d2b17;
+  color: #8fdf76;
+  font-size: 10px;
+}
+
+.file-transfer-mode-badge.is-move {
+  border-color: #7a6320;
+  background: #2b230f;
+  color: #e5c158;
+}
+
+/* 统计标签列表 */
+.file-transfer-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.file-transfer-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  background: #1a2016;
+  border: 1px solid #2d3826;
+  color: #bfd0b4;
+  font-size: 11px;
+}
+
+.file-transfer-stat.is-warn {
+  border-color: #6b5219;
+  background: #28200d;
+  color: #f0c960;
+}
+
+.file-transfer-stat.is-danger {
+  border-color: #6e2a20;
+  background: #331914;
+  color: #ffb0a1;
+}
+
+.file-transfer-stat.is-ok {
+  border-color: #365d28;
+  background: #182714;
+  color: #96dd76;
+}
+
+/* 状态横幅 */
+.file-transfer-banner {
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-transfer-banner.is-error {
+  color: #ffb4a4;
+  background: #381e18;
+  border-color: #6e2b20;
+}
+
+.file-transfer-banner.is-warning {
+  color: #f0c960;
+  background: #2b220e;
+  border-color: #694e18;
+}
+
+.file-transfer-banner.is-info {
+  color: #a9c4d6;
+  background: #14222c;
+  border-color: #2c4a5f;
+}
+
+.file-transfer-banner.is-notice {
+  color: #96dd76;
+  background: #172613;
+  border-color: #2f5722;
+}
+
+/* 大尺寸三列表 (源文件、目的地址、操作) */
+.file-transfer-table-wrap {
+  border: 1px solid #283421;
+  background: #10140e;
+  max-height: 54vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.file-transfer-table-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: grid;
+  grid-template-columns: minmax(180px, 1.2fr) minmax(180px, 1.2fr) minmax(260px, 1.6fr);
+  gap: 12px;
+  padding: 8px 12px;
+  background: #161f13;
+  border-bottom: 1px solid #2d3b26;
+  color: #9cb093;
+  font-size: 11px;
+}
+
+.file-transfer-table-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-transfer-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.2fr) minmax(180px, 1.2fr) minmax(260px, 1.6fr);
+  gap: 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid #1c2417;
+  align-items: center;
+  transition: background 0.15s ease;
+}
+
+.file-transfer-row:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+/* 排序配色：未解决冲突 -> 受限阻断 -> 已标记 -> 无冲突 */
+.file-transfer-row.is-unresolved {
+  border-left: 3px solid #e5c158;
+  background: rgba(229, 193, 88, 0.05);
+}
+
+.file-transfer-row.is-skip_only {
+  border-left: 3px solid #b34a3b;
+  background: rgba(179, 74, 59, 0.06);
+}
+
+.file-transfer-row.is-marked {
+  border-left: 3px solid #6eb553;
+  background: rgba(110, 181, 83, 0.04);
+}
+
+.file-transfer-row.is-clean {
+  border-left: 3px solid #2b3924;
+  background: transparent;
+}
+
+.file-transfer-col-src,
+.file-transfer-col-dest {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.file-transfer-col-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.file-transfer-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: #819178;
+}
+
+.file-transfer-row-reason {
+  margin-top: 2px;
+  word-break: break-all;
+}
+
+.file-transfer-hint {
+  padding: 0 5px;
+  font-size: 10px;
+  border: 1px solid;
+  flex-shrink: 0;
+}
+
+.file-transfer-hint.is-newer {
+  border-color: #486437;
+  color: #8fdf76;
+  background: #1a2615;
+}
+
+.file-transfer-hint.is-older {
+  border-color: #555555;
+  color: #999999;
+  background: #181818;
+}
+
+/* 状态指示徽标 */
+.file-transfer-badge-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.file-transfer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  border: 1px solid;
+}
+
+.file-transfer-badge.is-unresolved {
+  border-color: #6b561c;
+  background: #2b220e;
+  color: #f0c960;
+}
+
+.file-transfer-badge.is-skip-only {
+  border-color: #7c352a;
+  background: #331914;
+  color: #ffb0a1;
+}
+
+.file-transfer-badge.is-marked {
+  border-color: #386629;
+  background: #182714;
+  color: #96dd76;
+}
+
+.file-transfer-badge.is-marked-overwrite {
+  border-color: #386629;
+  background: #182714;
+  color: #96dd76;
+}
+
+.file-transfer-badge.is-marked-skip {
+  border-color: #31546b;
+  background: #142430;
+  color: #a9c4d6;
+}
+
+.file-transfer-badge.is-clean {
+  border-color: #2a3824;
+  background: #12170f;
+  color: #83967b;
+}
+
+/* 逐项操作按钮 */
+.file-transfer-item-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.file-transfer-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 8px;
+  border: 1px solid #36442e;
+  background: #1a2216;
+  color: #c8d4c0;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.file-transfer-action-btn:hover:not(:disabled) {
+  background: #253120;
+  border-color: #55684a;
+  color: #eef4eb;
+}
+
+.file-transfer-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.file-transfer-action-btn.is-active-skip {
+  background: #233744;
+  border-color: #5285a8;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.file-transfer-action-btn.is-diff {
+  background: #172028;
+  border-color: #2c3f4e;
+  color: #9fc6df;
+}
+
+.file-transfer-action-btn.is-diff:hover:not(:disabled) {
+  background: #212e3a;
+  border-color: #45637a;
+}
+
+.file-transfer-action-btn.is-reconfirm {
+  background: #242018;
+  border-color: #63532c;
+  color: #e5c158;
+}
+
+.file-transfer-action-btn.is-reconfirm:hover:not(:disabled) {
+  background: #332b1a;
+  border-color: #8a743a;
+}
+
+.file-transfer-decided-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.file-transfer-decision-text {
+  font-size: 11.5px;
+}
+
+/* 底部操作区 */
+.file-transfer-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.file-transfer-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* 覆盖提醒醒目提示（取消按钮左侧，仅 X>0 显示） */
+.file-transfer-overwrite-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: #331914;
+  border: 1px solid #7c352a;
+  color: #ffb4a4;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+/* 差异弹窗独立外壳：确切高度（≤视口）与单滚动正文，避免父级 flex-basis 0 导致空白 */
+dialog.file-transfer-diff-dialog-surface,
+.mc-dialog-surface:has(.file-diff-editor-view),
+.mc-dialog-surface:has(.file-git-diff-container),
+.mc-dialog-surface:has(.file-git-diff-empty) {
+  width: calc(100% - 2rem);
+  max-width: 72rem;
+  height: min(85vh, 760px);
+  max-height: calc(100dvh - 2rem);
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.file-transfer-diff-dialog-surface:not([open]) {
+  display: none !important;
+}
+
+.file-transfer-diff-dialog-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 单个滚动正文 */
+.file-transfer-diff-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.file-diff-editor-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+.file-transfer-diff-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+/* 状态展示：加载与错误 */
+.file-transfer-diff-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+
+/* Git 逐行差异容器 */
+.file-git-diff-container {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #2d3b26;
+  background: #0f140d;
+  width: 100%;
+}
+
+.file-git-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: #141b12;
+  border-bottom: 1px solid #2d3a26;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.file-git-diff-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px 16px;
+  background: #131911;
+  border: 1px solid #2b3b24;
+  color: #9eb094;
+  text-align: center;
+}
+
+.file-git-diff-hunks {
+  overflow-x: auto;
+  width: 100%;
+}
+
+.file-git-diff-hunk {
+  border-bottom: 1px solid #202b1b;
+}
+
+.file-git-diff-hunk:last-child {
+  border-bottom: none;
+}
+
+.file-git-diff-hunk-tag {
+  padding: 4px 12px;
+  background: #1a2517;
+  color: #7ea86d;
+  font-weight: 600;
+  border-top: 1px solid #293b22;
+  border-bottom: 1px solid #293b22;
+  user-select: none;
+}
+
+.file-git-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.file-git-diff-table td {
+  line-height: 1.45;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.file-git-diff-row-added {
+  background: rgba(46, 160, 67, 0.2);
+  color: #89e589;
+}
+
+.file-git-diff-row-deleted {
+  background: rgba(248, 81, 73, 0.2);
+  color: #ff9b9b;
+}
+
+.file-git-diff-row-context {
+  background: transparent;
+  color: #9cb093;
+}
+
+.file-git-diff-row-added .file-git-diff-sign,
+.file-git-diff-row-added .file-git-diff-num {
+  color: #68bd68;
+}
+
+.file-git-diff-row-deleted .file-git-diff-sign,
+.file-git-diff-row-deleted .file-git-diff-num {
+  color: #bd6868;
+}
+
+.file-git-diff-num {
+  width: 48px;
+  padding-right: 8px;
+  text-align: right;
+  color: #5a6c52;
+  user-select: none;
+}
+
+.file-git-diff-sign {
+  width: 20px;
+  text-align: center;
+  user-select: none;
+}
+
+.file-git-diff-content {
+  white-space: pre;
+  font-family: system-ui, sans-serif;
+  padding-left: 4px;
+  padding-right: 12px;
+}
+
+@media (max-width: 640px) {
+  .file-transfer-table-head,
+  .file-transfer-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

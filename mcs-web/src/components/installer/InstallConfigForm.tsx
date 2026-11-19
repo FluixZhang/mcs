@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Cpu, FileArchive, Info, Package } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, FileArchive, Package } from 'lucide-react';
 import { ModpackItem } from '../../types/installer';
 import { ImportResult } from './ImportWorkflow';
 

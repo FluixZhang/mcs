@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, Power, RefreshCw, Search, Trash2, BookOpen, ExternalLink, Play, PowerOff, Plus, Download } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, RefreshCw, Search, Trash2, BookOpen, ExternalLink, Play, PowerOff, Plus, Download } from 'lucide-react';
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
 import { OperationLog } from './OperationLog';
 import { WorkspaceDialog } from './WorkspaceDialog';
@@ -33,14 +33,14 @@ function createMergedSignal(signals: (AbortSignal | undefined)[]): { signal: Abo
   };
 }
 
-type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
+type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; log_id?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
 type Dependency = { mod_id: string; kind: string; status: string; status_label: string; version_range?: string; provider_file?: string; provider_version?: string | null };
 type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; platforms: { provider: string; project_id: string; url?: string }[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; archive_kind?: 'loader_library' | 'mod' | 'unknown'; dependency_relations?: DependencyRelations; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
 type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
 type Tasks = { sync?: Task | null; diagnosis?: Task | null };
 type DisablePreview = { report_id: string; revision: unknown; candidate_count: number; cascade_count: number; total_count: number; files: { file: string; reason: 'client_candidate' | 'mandatory_dependency'; causes: { file: string; dependency: string }[] }[]; inventory_hash: string; confirmation_token: string };
-interface Props { instanceId: string; serverState?: string; recoveryNeeded?: boolean }
+interface Props { instanceId: string; serverState?: string; recoveryNeeded?: boolean; externalPendingLocks?: InstancePendingRequests; onExternalPendingLocksChange?: (locks: InstancePendingRequests) => void }
 class ApiFailure extends Error { constructor(message: string, public code?: string, public status?: number) { super(message); } }
 const active = (task?: Task | null) => !!task && ['queued', 'running'].includes(task.status);
 const phases: Record<string, string> = {
@@ -181,7 +181,7 @@ const ModHeading: React.FC<{ mod: Mod; provider?: string }> = ({ mod, provider }
   </div>
 </div>;
 
-export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNeeded = false }) => {
+export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNeeded = false, externalPendingLocks, onExternalPendingLocksChange }) => {
   const base = `/api/instances/${encodeURIComponent(instanceId)}/mods`;
   const [data, setData] = useState<Information | null>(null);
   const [tasks, setTasks] = useState<Tasks>({});
@@ -214,20 +214,25 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   // Pending locks indexed by instanceId to strictly prevent cross-instance lock leakage
   const [pendingLocksByInstance, setPendingLocksByInstance] = useState<Record<string, InstancePendingRequests>>({});
   const instancePendingLocks = useMemo(
-    () => pendingLocksByInstance[instanceId] || {},
-    [pendingLocksByInstance, instanceId]
+    () => externalPendingLocks || pendingLocksByInstance[instanceId] || {},
+    [externalPendingLocks, pendingLocksByInstance, instanceId]
   );
   const handlePendingLocksChange = useCallback(
     (locks: InstancePendingRequests) => {
-      setPendingLocksByInstance(prev => ({
-        ...prev,
-        [instanceId]: {
-          ...locks,
-          instanceId,
-        },
-      }));
+      const scoped = {
+        ...locks,
+        instanceId,
+      };
+      if (onExternalPendingLocksChange) {
+        onExternalPendingLocksChange(scoped);
+      } else {
+        setPendingLocksByInstance(prev => ({
+          ...prev,
+          [instanceId]: scoped,
+        }));
+      }
     },
-    [instanceId]
+    [instanceId, onExternalPendingLocksChange]
   );
   const batchQueryTicketRef = useRef(0);
   const batchUnknownCursorRef = useRef(0);
@@ -459,6 +464,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
             cancel_requested: t.cancel_requested ?? false,
             error: t.error,
             log_id: t.log_id,
+            depends_on: null as string | null,
             plan_expires_at_ms: t.plan?.expires_at_ms ?? t.plan_expires_at_ms ?? null,
           })),
         ].filter(Boolean);

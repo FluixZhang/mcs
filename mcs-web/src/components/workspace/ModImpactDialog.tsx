@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, Package, PowerOff, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Loader2, Package, PowerOff, ShieldAlert, Trash2 } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { OperationLog } from './OperationLog';
-import type { ImpactCommitOutcome, ImpactDependent, ImpactPlan, ImpactPreparing } from './modAdditionsTypes';
+import type { ImpactCommitOutcome, ImpactPlan } from './modAdditionsTypes';
 
 interface Props {
   instanceId: string;

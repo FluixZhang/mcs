@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  ChevronRight,
   ExternalLink,
+  ListChecks,
   Loader2,
   MemoryStick,
   Package,
@@ -31,6 +33,17 @@ import {
   type InstanceSelectItem,
 } from './instanceTypes';
 import { instanceLastError, stateVisual } from '../layout/InstanceSelector';
+import {
+  cleanupLabel,
+  fetchInstanceOperations,
+  OperationApiError,
+  prioritizeNonRunSummaries,
+  operationKindLabel,
+  operationPhaseLabel,
+  operationStatusMeta,
+  type ActivitySummary,
+  type Operation,
+} from './operationsTypes';
 
 export type ServerState = 'RUNNING' | 'STOPPED' | 'STARTING' | 'STOPPING' | 'CRASHED';
 
@@ -63,6 +76,10 @@ interface HomePanelProps {
   showToast: (message: string) => void;
   /** Notifies App that an instance was deleted so it can refresh and reselect. */
   onInstanceDeleted?: (id: string) => void;
+  activity?: ActivitySummary | null;
+  activityNonce?: number;
+  onOpenOperations?: () => void;
+  onOpenOperation?: (operationId: string) => void;
 }
 
 type UpdateState = 'idle' | 'loading' | 'none' | 'available' | 'not-modpack' | 'error';
@@ -421,6 +438,10 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   onOpenModpackDetail,
   showToast,
   onInstanceDeleted,
+  activity,
+  activityNonce = 0,
+  onOpenOperations,
+  onOpenOperation,
 }) => {
   const [javaVersion, setJavaVersion] = useState<string | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState>('idle');
@@ -445,7 +466,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const [bridgeShowAllLoaders, setBridgeShowAllLoaders] = useState(false);
   const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
   const [bridgeActionError, setBridgeActionError] = useState('');
-
+  const [recentNonRunOps, setRecentNonRunOps] = useState<Operation[]>([]);
   const info = instance.modpack_info ?? null;
   const isModpack = isRealModpack(info);
   const providerSlug = normalizeProvider(info?.provider);
@@ -491,6 +512,49 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     setUpdateError('');
   }, [instance.id]);
 
+  // Recent non-run operations summary preview (counts still come strictly from `/api/operations/activity`).
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setRecentNonRunOps([]);
+
+    const loadRecent = async () => {
+      let stopPolling = false;
+      try {
+        const [blockedPage, runningPage, finishedPage] = await Promise.all([
+          fetchInstanceOperations(instance.id, { status: 'blocked', limit: 10 }, controller.signal),
+          fetchInstanceOperations(instance.id, { status: 'running', limit: 10 }, controller.signal),
+          fetchInstanceOperations(instance.id, { status: 'finished', limit: 15 }, controller.signal).catch(() => ({ items: [], next_before: null })),
+        ]);
+        if (controller.signal.aborted) return;
+        setRecentNonRunOps(
+          prioritizeNonRunSummaries(
+            [...blockedPage.items, ...runningPage.items, ...finishedPage.items],
+            4,
+          ),
+        );
+      } catch (err) {
+        if (!controller.signal.aborted && err instanceof OperationApiError && (err.status === 404 || err.status === 403)) {
+          stopPolling = true;
+          setRecentNonRunOps([]);
+        }
+        // Silent otherwise: authoritative activity statistics remain independently displayed.
+      } finally {
+        if (!stopPolling && !controller.signal.aborted) {
+          timer = setTimeout(() => {
+            if (!document.hidden) void loadRecent();
+            else timer = setTimeout(() => void loadRecent(), 5000);
+          }, 5000);
+        }
+      }
+    };
+
+    void loadRecent();
+    return () => {
+      controller.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [instance.id, serverState, activityNonce]);
   const checkUpdate = useCallback(async () => {
     setUpdateState('loading');
     setUpdateError('');
@@ -1095,6 +1159,89 @@ export const HomePanel: React.FC<HomePanelProps> = ({
         )}
       </div>
 
+      {/* Instance non-run operation activity alert (counts strictly from /api/operations/activity, excluding run) */}
+      {((activity && (activity.running > 0 || activity.blocked > 0 || activity.cleanup_pending > 0)) ||
+        recentNonRunOps.length > 0) && (
+        <section
+          data-testid="home-operation-activity"
+          className="mc-panel border-2 border-[#46543b] bg-[#1a2017] p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <ListChecks size={15} className="text-[#e5c158] shrink-0" />
+              <span className="font-pixel text-[11px] text-[#e5c158]">实例操作活动</span>
+              {activity && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-code">
+                  {activity.running > 0 && (
+                    <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 text-[#8fdf76]">
+                      进行中 {activity.running}
+                    </span>
+                  )}
+                  {activity.blocked > 0 && (
+                    <span className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[#e5c158]">
+                      阻断待处理 {activity.blocked}
+                    </span>
+                  )}
+                  {activity.cleanup_pending > 0 && (
+                    <span className="border border-[#684333] bg-[#2b211a] px-1.5 py-0.5 text-[#edb49a]">
+                      待清理 {activity.cleanup_pending}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+            {onOpenOperations && (
+              <button
+                type="button"
+                onClick={onOpenOperations}
+                className="mc-btn mc-btn-gray !px-2.5 !py-1 !text-[10px] gap-1"
+              >
+                <span>查看全部操作</span>
+                <ChevronRight size={12} />
+              </button>
+            )}
+          </div>
+
+          {recentNonRunOps.length > 0 ? (
+            <div className="space-y-1.5">
+              {recentNonRunOps.map((op) => {
+                const meta = operationStatusMeta(op.status);
+                const cleanupMeta = cleanupLabel(op.cleanup);
+                return (
+                  <button
+                    key={op.id}
+                    type="button"
+                    data-testid="home-operation-item"
+                    data-operation-id={op.id}
+                    onClick={() => (onOpenOperation ? onOpenOperation(op.id) : onOpenOperations?.())}
+                    className="w-full text-left border border-black bg-[#131711] hover:border-[#87cf69] hover:bg-[#192016] px-3 py-2 flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <div className="min-w-0 flex items-center gap-2 text-xs font-mono-code">
+                      <span className={`w-2 h-2 shrink-0 ${meta.dotClass} ${meta.pulse ? 'animate-pulse' : ''}`} />
+                      <span className="font-medium text-[#e8ece1] truncate">
+                        {operationKindLabel(op.kind)}
+                      </span>
+                      <span className="text-[11px] text-[#9cae91] truncate">
+                        · {op.cleanup === 'failed' ? cleanupMeta.label : operationPhaseLabel(op.phase)}
+                      </span>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-2 text-[10px] font-mono-code">
+                      <span className={`border px-1.5 py-0.5 font-pixel text-[8px] ${meta.badgeClass}`}>
+                        {meta.label}
+                      </span>
+                      <ChevronRight size={12} className="text-[#8e9988]" />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] font-mono-code text-[#8e9988]">
+              存在未完成或待清理操作统计，点击“查看全部操作”查看详情与进度。
+            </p>
+          )}
+        </section>
+      )}
       {/* Runtime metrics — modded instances only, and only while running. */}
       {!isVanilla && (
         <section className="mc-panel p-4 sm:p-5">

@@ -20,8 +20,10 @@ import { SystemAdminPage } from './components/admin/SystemAdminPage';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { ConsolePanel } from './components/workspace/ConsolePanel';
 import { EventsPanel } from './components/workspace/EventsPanel';
+import { fetchOperationActivity, type ActivitySummary } from './components/workspace/operationsTypes';
 import { ServiceConfigPanel } from './components/workspace/ServiceConfigPanel';
 import { ModsPanel } from './components/workspace/ModsPanel';
+import type { InstancePendingRequests } from './components/workspace/additions/useAdditionBatch';
 import type { LeaveGuard } from './components/workspace/files/FileManager';
 import { JvmParametersPanel } from './components/workspace/JvmParametersPanel';
 import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
@@ -31,6 +33,7 @@ import { useTaskStream } from './components/tasks/useTaskStream';
 
 const FileManager = lazy(() => import('./components/workspace/files/FileManager').then(module => ({ default: module.FileManager })));
 const TOAST_DURATION_MS = 3000;
+const INSTANCE_SELECTION_KEY = 'mcs.selectedInstanceId';
 
 const WORKSPACE_TABS = [
   { id: 'home', label: '首页', icon: Home },
@@ -39,7 +42,7 @@ const WORKSPACE_TABS = [
   { id: 'jvm', label: '启动参数', icon: ListChecks },
   { id: 'mods', label: '模组管理', icon: Package },
   { id: 'files', label: '实例文件', icon: Folder },
-  { id: 'events', label: '日志与事件', icon: History },
+  { id: 'events', label: '操作与事件', icon: History },
 ] as const;
 type WorkspaceTab = (typeof WORKSPACE_TABS)[number]['id'];
 
@@ -77,7 +80,11 @@ export default function App() {
   // Log id to focus in the 日志 tab when jumping from an event (e.g. a crash).
   const [focusedLogId, setFocusedLogId] = useState<string | null>(null);
   const handleLogFocusHandled = useCallback(() => setFocusedLogId(null), []);
-
+  const [focusedOperationId, setFocusedOperationId] = useState<string | null>(null);
+  const handleOperationFocusHandled = useCallback(() => setFocusedOperationId(null), []);
+  const [activityNonce, setActivityNonce] = useState(0);
+  const [instanceActivity, setInstanceActivity] = useState<ActivitySummary | null>(null);
+  const [globalActivity, setGlobalActivity] = useState<ActivitySummary | null>(null);
   // Guards for the live instance poll. `refreshSeqRef` is a monotonically
   // increasing request id so a slow response can never overwrite a newer one;
   // `selectedInstanceIdRef` mirrors the current selection so an in-flight
@@ -86,6 +93,9 @@ export default function App() {
   const selectedInstanceIdRef = useRef(selectedInstanceId);
   useEffect(() => {
     selectedInstanceIdRef.current = selectedInstanceId;
+    if (selectedInstanceId) {
+      try { localStorage.setItem(INSTANCE_SELECTION_KEY, selectedInstanceId); } catch { /* Storage may be disabled. */ }
+    }
   }, [selectedInstanceId]);
 
   // Live background-task feed (WebSocket with polling fallback).
@@ -94,6 +104,7 @@ export default function App() {
   // 模态弹窗状态
   const [dialogInfo, setDialogInfo] = useState<{ open: boolean; title: string; desc: string; onConfirm?: () => void } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [pendingLocksByInstance, setPendingLocksByInstance] = useState<Record<string, InstancePendingRequests>>({});
 
   const showToastMsg = (msg: string) => {
     setToast(msg);
@@ -108,8 +119,13 @@ export default function App() {
     const apply = () => {
       missingInstancePrompted.current = null;
       setInstanceList(list);
+      let remembered: string | null = null;
+      if (!selectedInstanceIdRef.current) {
+        try { remembered = localStorage.getItem(INSTANCE_SELECTION_KEY); } catch { /* Use the default selection. */ }
+      }
       setSelectedInstanceId((current) => {
         if (current && list.some((i) => i.id === current)) return current;
+        if (!current && remembered && list.some((i) => i.id === remembered)) return remembered;
         return list.length > 0 ? list[0].id : '';
       });
     };
@@ -210,6 +226,38 @@ export default function App() {
     };
   }, [refreshInstances]);
 
+  // Poll authoritative operation activity counts (excluding `run`) for global & current instance.
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const loadActivity = async () => {
+      try {
+        const [globalAct, instAct] = await Promise.all([
+          fetchOperationActivity(undefined, controller.signal).catch(() => null),
+          selectedInstanceId
+            ? fetchOperationActivity(selectedInstanceId, controller.signal).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (controller.signal.aborted) return;
+        if (globalAct) setGlobalActivity(globalAct);
+        setInstanceActivity(instAct);
+      } finally {
+        if (!controller.signal.aborted) {
+          timer = setTimeout(() => {
+            if (!document.hidden) void loadActivity();
+            else timer = setTimeout(() => void loadActivity(), 4000);
+          }, 4000);
+        }
+      }
+    };
+
+    void loadActivity();
+    return () => {
+      controller.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [selectedInstanceId, serverState, activityNonce]);
   const currentInstance = instanceList.find((i) => i.id === selectedInstanceId) || null;
 
   // Keep the header state in sync with the selected instance.
@@ -374,9 +422,9 @@ export default function App() {
             selectedId={selectedInstanceId}
             onSelect={handleSelectInstance}
             onOpenNewInstance={() => setIsInstallerModalOpen(true)}
+            globalActivity={globalActivity}
           />
         </div>
-
         <div className="flex items-center gap-3">
           <div className="h-6 w-[2px] bg-[#3b4238]" />
 
@@ -414,6 +462,8 @@ export default function App() {
             instance={currentInstance}
             isOpen={isSidebarOpen}
             onToggle={() => setIsSidebarOpen(!isSidebarOpen)}
+            activity={instanceActivity}
+            onOpenOperations={() => leaveFiles(() => setActiveTab('events'))}
           />
 
           <div className="flex-1 min-w-0 flex flex-col min-h-0">
@@ -422,6 +472,10 @@ export default function App() {
               {WORKSPACE_TABS.map((tab) => {
                 const Icon = tab.icon;
                 const isActive = activeTab === tab.id;
+                const eventBadgeCount =
+                  tab.id === 'events' && instanceActivity
+                    ? instanceActivity.blocked + instanceActivity.running + instanceActivity.cleanup_pending
+                    : 0;
                 return (
                   <button
                     key={tab.id}
@@ -434,6 +488,17 @@ export default function App() {
                   >
                     <Icon size={14} className={isActive ? 'text-[#e5c158]' : 'text-[#7d8679]'} />
                     <span>{tab.label}</span>
+                    {eventBadgeCount > 0 && (
+                      <span
+                        className={`px-1.5 py-0.2 text-[9px] font-pixel border border-black ${
+                          instanceActivity && instanceActivity.blocked > 0
+                            ? 'bg-[#e5c158] text-[#121411]'
+                            : 'bg-[#447a32] text-white'
+                        }`}
+                      >
+                        {eventBadgeCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -461,11 +526,19 @@ export default function App() {
                       onStart={handleStartServer}
                       onStop={handleStopServer}
                       onOpenModpackDetail={setDetailModpack}
-                      onOpenLogs={() => { setFocusedLogId(null); setActiveTab('events'); }}
+                      onOpenLogs={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
                       onManageJvm={() => setActiveTab('jvm')}
                       onManageMods={() => setActiveTab('mods')}
                       showToast={showToastMsg}
                       onInstanceDeleted={handleInstanceDeleted}
+                      activity={instanceActivity}
+                      activityNonce={activityNonce}
+                      onOpenOperations={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
+                      onOpenOperation={(opId) => {
+                        setFocusedLogId(null);
+                        setFocusedOperationId(opId);
+                        setActiveTab('events');
+                      }}
                     />
                   )}
                   {activeTab === 'jvm' && <JvmParametersPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onSaved={() => { void refreshInstances(); }} />}
@@ -474,8 +547,20 @@ export default function App() {
                     <EventsPanel
                       instanceId={currentInstance.id}
                       serverState={serverState}
+                      mcVersion={currentInstance.mc_version}
+                      loader={currentInstance.loader}
                       focusedLogId={focusedLogId}
                       onLogFocusHandled={handleLogFocusHandled}
+                      focusedOperationId={focusedOperationId}
+                      onOperationFocusHandled={handleOperationFocusHandled}
+                      onOperationsChanged={() => setActivityNonce((v) => v + 1)}
+                      instancePendingLocks={pendingLocksByInstance[currentInstance.id]}
+                      onPendingLocksChange={(locks) =>
+                        setPendingLocksByInstance((prev) => ({
+                          ...prev,
+                          [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
+                        }))
+                      }
                     />
                   )}
 
@@ -484,7 +569,19 @@ export default function App() {
                   )}
 
                   {activeTab === 'mods' && (
-                    <ModsPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} />
+                    <ModsPanel
+                      key={currentInstance.id}
+                      instanceId={currentInstance.id}
+                      serverState={serverState}
+                      recoveryNeeded={currentInstance.recovery_required === true}
+                      externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
+                      onExternalPendingLocksChange={(locks) =>
+                        setPendingLocksByInstance((prev) => ({
+                          ...prev,
+                          [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
+                        }))
+                      }
+                    />
                   )}
 
                   {activeTab === 'files' && (

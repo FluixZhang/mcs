@@ -291,12 +291,31 @@
   align-items: center;
 }
 
-.file-search-select {
-  background: #11150e;
-  border: 1px solid #33402a;
-  color: #ccd7c4;
-  font-size: 11px;
-  padding: 4px 7px;
+.file-search-include-toggle.has-value {
+  border-color: #4f6b3a;
+  color: #cbe8b4;
+}
+
+.file-search-include-dot {
+  color: #70db55;
+  font-size: 9px;
+  line-height: 1;
+}
+
+.file-search-include-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  background: #141911;
+  border: 1px solid #2b3624;
+}
+
+.file-search-include-hint {
+  margin: 0;
+  font-size: 10px;
+  color: #8b9a82;
 }
 
 .file-search-checkbox {
@@ -704,11 +723,16 @@
   color: #8fd067;
 }
 
+.search-hit-line {
+  flex-shrink: 0;
+  color: #9bb88c;
+  font-size: 10.5px;
+}
+
 .search-hit-snippet {
   color: #95a68e;
   font-size: 10px;
 }
-
 /* Pagination Bar */
 .file-pagination {
   display: flex;
@@ -759,13 +783,14 @@
   border-bottom: 1px solid #2f3a27;
   padding: 7px 10px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .file-preview-title {
-  flex: 1 1 320px;
+  flex: 1 1 220px;
   flex-wrap: wrap;
   min-width: 0;
   display: flex;
@@ -782,7 +807,9 @@
 }
 .file-preview-actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 5px;
   align-items: center;
   margin-left: auto;
@@ -792,17 +819,6 @@
   font-size: 11.5px;
   color: #e5eedf;
   word-break: break-all;
-}
-
-.file-preview-meta-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  background: #161c13;
-  border-bottom: 1px solid #283321;
-  font-size: 11px;
 }
 
 .file-warning-badge {
@@ -853,6 +869,37 @@
   color: #96dd76;
   background: #172613;
   border-bottom: 1px solid #2b4f1f;
+}
+
+/* Bottom Status / Feedback Bar */
+.file-bottom-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.file-bottom-bar .file-hint {
+  background: #161c14;
+  border-top: 1px solid #283321;
+}
+
+.file-bottom-bar .file-error,
+.file-bottom-bar .file-warning,
+.file-bottom-bar .file-notice {
+  border-bottom: none;
+  border-top: 1px solid transparent;
+}
+
+.file-bottom-bar .file-error {
+  border-top-color: #5e261d;
+}
+
+.file-bottom-bar .file-warning {
+  border-top-color: #574116;
+}
+
+.file-bottom-bar .file-notice {
+  border-top-color: #2b4f1f;
 }
 
 /* Conflict Review Panel */
@@ -996,12 +1043,220 @@
 .file-modal {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
-.file-modal > label:not(:has([type=checkbox])) {
-  align-items: stretch;
+.file-rename-form {
+  gap: 18px;
+  font-family: system-ui, sans-serif;
+}
+
+.file-rename-form .file-modal-input {
+  padding: 9px 11px;
+  font: inherit;
+  font-size: 14px;
+}
+
+.file-modal-card {
+  background: #141b11;
+  border: 1px solid #283622;
+  padding: 8px 12px;
+  display: flex;
   flex-direction: column;
+  gap: 4px;
+}
+
+.file-modal-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #8fa085;
+}
+
+.file-modal-meta-value {
+  color: #dce8d3;
+}
+
+.file-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.file-modal-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: #b4c4a8;
+}
+
+.file-modal-input {
+  width: 100%;
+  background: #10140e;
+  border: 1px solid #36462d;
+  color: #e8ece1;
+  padding: 7px 10px;
+  font-size: 12px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.file-modal-input:focus {
+  border-color: #6eb553;
+  box-shadow: 0 0 0 1px #6eb553;
+}
+
+.file-modal-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Shared Alert / Error / Limitation Banner */
+.file-modal-alert-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  background: #251a16;
+  border: 1px solid #5a2e22;
+}
+
+.file-modal-alert-card.is-danger {
+  background: #271a16;
+  border: 1px solid #5e2c22;
+}
+
+.file-modal-alert-card.is-warning {
+  background: #241d0e;
+  border: 1px solid #523f15;
+}
+
+.file-modal-alert-card.is-info {
+  background: #141c12;
+  border: 1px solid #283a21;
+}
+
+.file-modal-alert-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.file-error-dialog-text {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #f0b5a3;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.file-error-text {
+  font-size: 11px;
+  line-height: 1.5;
+  color: #f0b5a3;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.file-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.file-modal-hint-box {
+  background: #151a12;
+  border: 1px solid #293422;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: #94a38b;
+  line-height: 1.5;
+}
+
+/* Upload dropzone & progress */
+.file-upload-dropzone {
+  display: block;
+  border: 1px dashed #3a4d2f;
+  background: #121810;
+  padding: 20px 16px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  user-select: none;
+}
+
+.file-upload-dropzone:hover,
+.file-upload-dropzone:focus-within {
+  border-color: #5f844d;
+  background: #162013;
+}
+
+.file-upload-dropzone:focus-within {
+  box-shadow: 0 0 0 1px #6eb553;
+}
+
+.file-upload-dropzone.has-file {
+  border-style: solid;
+  border-color: #36492c;
+  background: #141b12;
+  padding: 10px 12px;
+}
+
+.file-upload-dropzone.is-busy {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.file-upload-prompt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.file-upload-file-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.file-upload-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.file-progress-track {
+  width: 100%;
+  height: 8px;
+  background: #11160e;
+  border: 1px solid #283522;
+  overflow: hidden;
+}
+
+.file-progress-fill {
+  height: 100%;
+  background: #6eb553;
+  transition: width 0.2s ease;
+}
+
+.file-hidden-input,
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .file-modal .file-toolbar {

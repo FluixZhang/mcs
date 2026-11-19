@@ -16,6 +16,8 @@ pub mod bridge;
 pub mod application;
 pub mod auth;
 pub mod api;
+mod api_operations;
+pub(crate) mod short_operation;
 pub mod api_imports;
 pub mod api_modpack;
 pub mod catalog;

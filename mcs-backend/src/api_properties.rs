@@ -308,27 +308,41 @@ async fn put_properties(
     payload: Result<Json<UpdateRequest>, JsonRejection>,
 ) -> Result<Json<PropertiesView>, ApiError> {
     let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
-    let instance = state.app.get(&id).await?;
-    ensure_editable(&instance)?;
-    if request.updates.is_empty() {
-        return Ok(Json(build_view(&instance).await?));
-    }
-    let mc_version = instance.metadata.mc_version.clone();
-    let version = parse_version(&mc_version);
-    let normalized = validate_updates(&request.updates, version, &mc_version)?;
-
-    let snapshot = read_properties(&instance.metadata.instance_dir, MAX_PROPERTIES_BYTES as u64).await?;
-    let parsed = ParsedFile::parse(&snapshot.content);
-    let updated = apply_updates(&parsed, &normalized);
-    crate::properties_validation::world_is_default(&updated).map_err(ApiError::invalid)?;
-    let effective = crate::properties_validation::parse(&updated).map_err(ApiError::invalid)?;
-    for (key, value) in &normalized {
-        if effective.get(key) != Some(value) {
-            return Err(ApiError::invalid(format!("配置项 {key} 包含无法安全重写的转义键或续行，请使用原始文本编辑")));
-        }
-    }
-    write_properties(&instance.metadata.instance_dir, &updated).await?;
-    Ok(Json(build_view(&instance).await?))
+    // Keep the executor and its terminal write alive if the HTTP caller leaves.
+    tokio::spawn(async move {
+        let instance = state.app.get(&id).await?;
+        let operation = crate::short_operation::ShortOperation::begin(&state.app, &id, "properties_update").await?;
+        let mut committed = false;
+        let mut fields: Vec<String> = Vec::new();
+        let result = async {
+            ensure_editable(&instance)?;
+            if request.updates.is_empty() {
+                return Ok(Json(build_view(&instance).await?));
+            }
+            let mc_version = instance.metadata.mc_version.clone();
+            let version = parse_version(&mc_version);
+            let normalized = validate_updates(&request.updates, version, &mc_version)?;
+            fields = normalized.iter().map(|(key, _)| key.clone()).collect();
+            let snapshot = read_properties(&instance.metadata.instance_dir, MAX_PROPERTIES_BYTES as u64).await?;
+            let parsed = ParsedFile::parse(&snapshot.content);
+            let updated = apply_updates(&parsed, &normalized);
+            crate::properties_validation::world_is_default(&updated).map_err(ApiError::invalid)?;
+            let effective = crate::properties_validation::parse(&updated).map_err(ApiError::invalid)?;
+            for (key, value) in &normalized {
+                if effective.get(key) != Some(value) {
+                    return Err(ApiError::invalid(format!("配置项 {key} 包含无法安全重写的转义键或续行，请使用原始文本编辑")));
+                }
+            }
+            write_properties(&instance.metadata.instance_dir, &updated).await?;
+            committed = true;
+            Ok(Json(build_view(&instance).await?))
+        }.await;
+        let outcome = properties_outcome(&result, committed).summary(json!({
+            "mode": "form", "fields": fields, "field_count": fields.len(),
+        }));
+        operation.finish(&state.app, outcome).await;
+        result
+    }).await.map_err(|_| ApiError::unavailable())?
 }
 
 async fn get_raw(
@@ -350,21 +364,42 @@ async fn put_raw(
     Path(id): Path<String>,
     payload: Result<Json<RawUpdateRequest>, JsonRejection>,
 ) -> Result<Json<RawPutView>, ApiError> {
-    // A non-UTF-8 body never reaches here: axum's `Json` extractor rejects it,
-    // which we surface as a 400.
+    // Json rejects non-UTF-8 before admission; no request contents enter history.
     let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
-    let instance = state.app.get(&id).await?;
-    ensure_editable(&instance)?;
-    validate_raw_content(&request.content)?;
-    write_properties(&instance.metadata.instance_dir, &request.content).await?;
-    let snapshot = read_properties(&instance.metadata.instance_dir, MAX_RAW_READ_BYTES).await?;
-    Ok(Json(RawPutView {
-        line_count: line_count(&snapshot.content),
-        content: snapshot.content,
-        size: snapshot.size,
-        modified_ms: snapshot.modified_ms,
-        validated: false,
-    }))
+    tokio::spawn(async move {
+        let instance = state.app.get(&id).await?;
+        let operation = crate::short_operation::ShortOperation::begin(&state.app, &id, "properties_raw").await?;
+        let mut committed = false;
+        let result = async {
+            ensure_editable(&instance)?;
+            validate_raw_content(&request.content)?;
+            write_properties(&instance.metadata.instance_dir, &request.content).await?;
+            committed = true;
+            let snapshot = read_properties(&instance.metadata.instance_dir, MAX_RAW_READ_BYTES).await?;
+            Ok(Json(RawPutView {
+                line_count: line_count(&snapshot.content),
+                content: snapshot.content,
+                size: snapshot.size,
+                modified_ms: snapshot.modified_ms,
+                validated: false,
+            }))
+        }.await;
+        let outcome = properties_outcome(&result, committed).summary(json!({
+            "mode": "raw", "fields": ["server.properties"], "field_count": 1, "bytes": request.content.len(),
+        }));
+        operation.finish(&state.app, outcome).await;
+        result
+    }).await.map_err(|_| ApiError::unavailable())?
+}
+
+fn properties_outcome<T>(result: &Result<T, ApiError>, committed: bool) -> crate::short_operation::Outcome {
+    use crate::short_operation::Outcome;
+    match result {
+        Ok(_) => Outcome::succeeded(json!({"changed": committed})),
+        Err(_) if committed => Outcome::succeeded(json!({"changed": true, "requires_reload": true})).warning("response_read_failed"),
+        Err(ApiError::App(error)) => Outcome::app_error(error),
+        Err(ApiError::Invalid { .. }) => Outcome::http_error(400),
+    }
 }
 
 // ---------------------------------------------------------------------------

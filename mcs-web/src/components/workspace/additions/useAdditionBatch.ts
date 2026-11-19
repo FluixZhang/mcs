@@ -3,6 +3,9 @@ import {
   type BatchView,
   type OperationResponse,
   type RequestView,
+  MODRINTH_SYNC_ACTION,
+  buildModrinthSyncRequest,
+  filterModrinthEligibleFileIds,
   generateClientRequestId,
 } from './batchTypes';
 
@@ -257,8 +260,14 @@ export function useAdditionBatch({
         } else if (isIntermediate) {
           pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), 3000);
         }
-      } catch {
+      } catch (err) {
         if (!mountedRef.current || epoch.current !== currentEpoch || controller.signal.aborted) return;
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+          // Stop polling immediately on owner-private / missing 404/403 and drop any cached snapshot
+          applyBatchUpdate(null, currentEpoch, true);
+          setActionError('该批次不存在或当前账号无权查看');
+          return;
+        }
         pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), 4000);
       } finally {
         if (activePollAbortRef.current === controller) {
@@ -287,7 +296,7 @@ export function useAdditionBatch({
   const pollReceiptUntilTerminal = useCallback(
     async (
       requestId: string,
-      batchId: string,
+      _batchId: string,
       currentEpoch: number,
       signal?: AbortSignal
     ): Promise<RequestView> => {
@@ -869,11 +878,16 @@ export function useAdditionBatch({
     async (fileIds: string[]) => {
       if (!batchRef.current || fileIds.length === 0) return;
       const b = batchRef.current;
+      if (!b.capabilities.can_sync_modrinth) return;
+
+      const supportedFileIds = filterModrinthEligibleFileIds(b.files, fileIds);
+      if (supportedFileIds.length === 0) return;
+
       const clientRequestId = generateClientRequestId('cmrsync');
       return executeBatchOperation(
-        'sync_modrinth',
+        MODRINTH_SYNC_ACTION,
         `${base}/batches/${encodeURIComponent(b.batch_id)}/sync-modrinth`,
-        { expected_revision: b.revision, file_ids: fileIds, client_request_id: clientRequestId },
+        buildModrinthSyncRequest(b.revision, supportedFileIds, clientRequestId),
         clientRequestId,
         b.batch_id
       );
@@ -1101,6 +1115,11 @@ export function useAdditionBatch({
         }
       } catch (err) {
         if (!mountedRef.current || epoch.current !== currentEpoch) return;
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+          applyBatchUpdate(null, currentEpoch, true);
+          setActionError('该批次不存在或当前账号无权查看');
+          return;
+        }
         setActionError(err instanceof Error ? err.message : '读取批次失败');
       } finally {
         if (mountedRef.current && epoch.current === currentEpoch) {

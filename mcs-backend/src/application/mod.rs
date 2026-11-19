@@ -3,6 +3,8 @@ pub mod config;
 pub mod model;
 pub mod registration;
 pub mod sqlite;
+pub mod operation;
+pub use operation::{Operation, OperationStatus, OperationQuery, OperationPage, OperationDetail, ActivitySummary, Cleanup};
 pub mod store;
 mod recovery;
 mod service;

@@ -10,6 +10,7 @@ mod archive;
 mod remote;
 mod worker;
 mod java_runtime;
+mod installation_operation;
 
 use crate::application::Application;
 use crate::auth::{self, Actor, Authenticator};
@@ -1755,7 +1756,7 @@ mod tests {
             assert_eq!(operations.tasks.current(instance_id, crate::mod_operations::Kind::Sync).is_some(), automatic);
             let stored = state.app.get(instance_id).await.unwrap();
             let install_events = state.app.events(instance_id, 100).await.unwrap();
-            let event = install_events.iter().find(|event| event.kind == "install").unwrap();
+            let event = install_events.iter().find(|event| event.kind == "installation").unwrap();
             assert_eq!(event.details["log_kind"], "scan");
             let path = stored.metadata.instance_dir.join(".mcs/scan-logs").join(format!("{}.log", event.log_id.as_ref().unwrap()));
             let log = std::fs::read_to_string(path).unwrap();

@@ -427,6 +427,34 @@ fn remove_task(parent: &File, name: &str, child: &File, budget: &mut usize) -> i
     Ok(freed)
 }
 
+/// Clean only the exact admitted stages of a finished, owner/incarnation-checked
+/// Operation. No broad purge, no journal removal, no live-lease takeover.
+pub(crate) fn cleanup_operation_tasks(root:&File,ids:&std::collections::BTreeSet<String>)->io::Result<()> {
+    cleanup_claimed_tasks(root,ids,true)
+}
+pub(crate) fn cleanup_exact_operation_tasks(root:&File,ids:&std::collections::BTreeSet<String>)->io::Result<()> { cleanup_claimed_tasks(root,ids,false) }
+fn cleanup_claimed_tasks(root:&File,ids:&std::collections::BTreeSet<String>,indexed:bool)->io::Result<()> {
+    let live=live_staging().lock().unwrap_or_else(|e|e.into_inner());
+    let Some(mcs)=open_or_create_child_dir(root,".mcs",false)? else { return Ok(()); };
+    let Some(additions)=open_or_create_child_dir(&mcs,"mod-additions",false)? else { return Ok(()); };
+    let Some(staging)=open_or_create_child_dir(&additions,"staging",false)? else { return Ok(()); };
+    let mut budget=MAX_SPOOL_ENTRIES;
+    if ids.len()>128 { return Err(io::Error::other("operation stage manifest exceeds limit")); }
+    for id in ids {
+        if !is_valid_task_id(id) { return Err(io::Error::other("invalid operation staging ID")); }
+        // Acquisition allocates only this exact stage plus bounded file-index
+        // spools. Never select an arbitrary prefix, mtime or another task's tree.
+        let names=std::iter::once(id.clone()).chain((0..if indexed {super::types::MAX_PLAN_ITEMS}else{0}).map(|index|format!("{id}-{index}")));
+        for name in names {
+            let Some(child)=open_or_create_child_dir(&staging,&name,false)? else { continue; };
+            let metadata=child.metadata()?;
+            if live.contains(&(metadata.dev(),metadata.ino())) { return Err(io::Error::other("operation staging is still leased")); }
+            remove_task(&staging,&name,&child,&mut budget)?;
+        }
+    }
+    Ok(())
+}
+
 /// Called once, before any service admission. Never sweep a live service by disk age.
 pub fn purge_abandoned_staging_with_root(root_fd: &File) -> io::Result<u64> {
     let mut budget = MAX_SPOOL_ENTRIES;

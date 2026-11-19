@@ -30,7 +30,7 @@ export function ModCatalogDialog({
   const contextKey = installContext ? `${installContext.instanceId}:${installContext.mcVersion}:${installContext.loader}:${installContext.initialProject?.provider || ''}:${installContext.initialProject?.project_id || ''}` : '';
 
   const [provider, setProvider] = useState<CatalogProvider>(installContext?.initialProject?.provider || 'curseforge');
-  const [common, setCommon] = useState<FilterValues>(() => (
+  const [common, setCommon] = useState<FilterValues>((): FilterValues => (
     installContext
       ? { game_versions: [installContext.mcVersion], loaders: [normalizeLoader(installContext.loader)] }
       : {}

@@ -311,6 +311,9 @@ pub struct InternalPlan {
     /// v2 closed selection cannot be changed through the legacy boolean select API.
     #[serde(default)]
     pub source_batch_id: Option<String>,
+    /// Exact preparation task for new local uploads; old plans remain ungrouped.
+    #[serde(default)]
+    pub source_task_id:Option<String>,
     pub artifacts: Vec<InternalArtifact>,
     pub instance_id: String,
     pub instance_dev: u64,

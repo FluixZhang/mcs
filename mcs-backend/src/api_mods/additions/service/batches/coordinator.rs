@@ -190,7 +190,8 @@ impl Service {
         {
             let mut record = work.batch.record.lock().unwrap();
             record.revision = record.revision.saturating_add(1); record.phase = phase;
-            record.worker_active = true; record.current_task_id = Some(id); record.issues.clear();
+            record.worker_active = true; record.current_task_id = Some(id.clone()); record.issues.clear();
+            if !record.staging_task_ids.contains(&id) { record.staging_task_ids.push(id); }
             if phase == BatchPhase::ResolvingMetadata { record.selection_token = None; record.graph.complete = false; }
             if phase == BatchPhase::Acquiring && !record.acquisition_started {
                 record.selection_token = None; record.acquisition_started = true; record.expires_at_ms = now_ms() + ACQUISITION_MS;
@@ -217,7 +218,7 @@ impl Service {
             phase: BatchPhase::ResolvingMetadata, expires_at_ms: now_ms() + PREVIEW_MS, worker_active: false, cancel_requested: false,
             plan_id: None, execution_task_id: None, created_at_ms: now_ms(), revision: 0, current_task_id: None,
             selection_token: None, acquisition_started: false, environment_spec: spec(&instance)?, preview_physical: None,
-            acquisition_physical: None, acquisition_environment: None, graph: Graph::new(&request)?, issues: vec![] };
+            acquisition_physical: None, acquisition_environment: None, graph: Graph::new(&request)?, issues: vec![], staging_task_ids:vec![] };
         let batch = Arc::new(Batch { record: Mutex::new(record), root: root.try_clone().map_err(|e| e.to_string())?,
             staging: Mutex::new(None), budget: Default::default() });
         {
@@ -233,9 +234,17 @@ impl Service {
             Err(error) => { self.batches.live_limits.lock().unwrap().remove(&batch_id); return Err(error); }
         };
         self.batches.live.lock().unwrap().insert(batch_id.clone(), batch);
-        self.schedule_batch_expiry(batch_id);
+        self.schedule_batch_expiry(batch_id.clone());
         let catalog = fixture_catalog(Catalog::new(app.config_store()));
         let response = self.accepted_response(&instance, work.receipt.view.clone(), actor);
+        let root=work.batch.root.try_clone().map_err(|e|e.to_string())?;
+        let initial=self.initialize_batch_operation(&app,&instance,&root,&batch_id,actor).await;
+        self.track_batch_operation(instance.clone(),root,batch_id,actor.into());
+        if initial.is_err() {
+            // The receipt is already durable. Preserve its 202 semantics, abort
+            // before remote work, and let the adapter retry from the source record.
+            drop(work); return Ok(response);
+        }
         tokio::spawn(super::workers::metadata(work, app, instance, vec![], catalog));
         Ok(response)
     }
