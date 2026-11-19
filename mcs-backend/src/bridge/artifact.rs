@@ -197,7 +197,7 @@ impl BridgeArtifactManifest {
         if self.schema != 1
             || self.protocol != 1
             || !matches!(self.loader.as_str(), "neoforge" | "forge" | "fabric")
-            || !matches!(self.java_major, 8 | 17 | 21)
+            || !matches!(self.java_major, 8 | 17 | 21 | 25)
             || !safe_token(&self.artifact_id)
             || !safe_token(&self.bridge_version)
             || !basename(&self.file)
@@ -371,7 +371,10 @@ impl BridgeArtifactManager {
             .map_err(|_| invalid("manager lock poisoned"))?;
         let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
         stopped(instance)?;
-        if instance.mc_version != target.mc_version || instance.loader != Some(target.loader) {
+        if crate::instance::manager::bridge_mc_version(instance)
+            .map_err(|_| BridgeArtifactError::Incompatible)? != target.mc_version
+            || instance.loader != Some(target.loader)
+        {
             return Err(BridgeArtifactError::Incompatible);
         }
         let manifest: BridgeArtifactManifest = json(&bounded_read(

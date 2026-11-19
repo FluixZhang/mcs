@@ -241,14 +241,21 @@ impl ModpackInstanceManager {
             metadata_version.as_deref(),
             args_version.as_deref(),
             disk_version.as_deref(),
-        ])
-        .unwrap_or_else(|_| "*".to_string());
+        ]);
+        let mc_version = bridge_mc_version(&stopped_inst)?;
+        // The narrow MC alias requires known, agreeing loader facts even for a
+        // manual selection; do not turn a disagreement into a wildcard hello.
+        let loader_version = if mc_version != stopped_inst.mc_version {
+            loader_version?
+        } else {
+            loader_version.unwrap_or_else(|_| "*".to_string())
+        };
         let java_major = probe_bridge_java(&stopped_inst.launch_spec.java_path).await?;
         let receipt = artifacts
             .install_selected(&stopped_inst, artifact_id, java_major)
             .map_err(bridge_failure)?;
         let target = BridgeCompatibility {
-            mc_version: stopped_inst.mc_version.clone(),
+            mc_version,
             loader,
             loader_version,
             java_major,
@@ -361,9 +368,10 @@ impl ModpackInstanceManager {
             args_version.as_deref(),
             disk_version.as_deref(),
         ])?;
+        let mc_version = bridge_mc_version(&inst)?;
         let java_major = probe_bridge_java(&inst.launch_spec.java_path).await?;
         Ok(BridgeCompatibility {
-            mc_version: inst.mc_version,
+            mc_version,
             loader,
             loader_version,
             java_major,
@@ -372,13 +380,14 @@ impl ModpackInstanceManager {
     }
 
     async fn validate_bridge_target(&self, inst: &InstanceMetadata, target: &BridgeCompatibility) -> Result<(), InstanceError> {
+        let mc_version = bridge_mc_version(inst)?;
         if inst.loader != Some(target.loader)
-            || inst.mc_version != target.mc_version
+            || mc_version != target.mc_version
             || target.protocol != 1
         {
             return Err(bridge_failure("incompatible instance"));
         }
-        if target.loader_version != "*" {
+        if target.loader_version != "*" || mc_version != inst.mc_version {
             let receipt_version = self.installed_loader_versions.read().await.get(&inst.id).cloned();
             let args_version = loader_version_from_args(inst)?;
             // Cross-check the persisted metadata version too, so a drifted record is
@@ -429,7 +438,7 @@ impl ModpackInstanceManager {
             _ => "unknown".into(),
         };
         config.identity.loader_version = bridge.target.loader_version.clone();
-        config.identity.mc_version = inst.mc_version.clone();
+        config.identity.mc_version = bridge.target.mc_version.clone();
         config.identity.bridge_version = receipt.bridge_version;
         match BridgeRuntime::bind(directory.join("ipc.sock"), config).await {
             Ok(runtime) => Ok(Some(runtime)),
@@ -1614,6 +1623,22 @@ fn agree_loader_versions<'a>(
     agreed.map(str::to_owned).ok_or_else(|| bridge_failure("loader version unavailable"))
 }
 
+/// Bridge-only alias for the known NeoForge 26.1.2.127 installation that was
+/// registered under the release family `26.1`. Never infer a patch version from
+/// arbitrary loader versions or metadata alone. The existing args reader checks
+/// the exact relative library layout, regular file, symlinks and ambiguity.
+/// Stored instance metadata remains unchanged.
+pub(crate) fn bridge_mc_version(inst: &InstanceMetadata) -> Result<String, InstanceError> {
+    if inst.mc_version == "26.1"
+        && inst.loader == Some(crate::modpack::ModLoaderType::NeoForge)
+        && loader_version_from_args(inst)?.as_deref() == Some("26.1.2.127")
+    {
+        agree_loader_versions([Some("26.1.2.127"), inst.loader_version.as_deref()])?;
+        return Ok("26.1.2".into());
+    }
+    Ok(inst.mc_version.clone())
+}
+
 fn loader_version_from_args(inst: &InstanceMetadata) -> Result<Option<String>, InstanceError> {
     let mut found: Option<String> = None;
     for arg in &inst.launch_spec.jvm_args {
@@ -2063,6 +2088,8 @@ mod managed_lifecycle_tests {
             assert!(manager.install_instance_mod("test", name, b"invalid", true).await.unwrap_err().to_string().contains("managed bridge"));
         }
     }
+
+    include!("bridge_target_tests.rs");
 
     fn target() -> BridgeCompatibility {
         BridgeCompatibility { mc_version: "1.20.4".into(), loader: crate::modpack::ModLoaderType::NeoForge,

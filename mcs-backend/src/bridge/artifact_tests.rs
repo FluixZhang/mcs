@@ -666,6 +666,25 @@ fn java_major_is_forward_compatible() {
 }
 
 #[test]
+fn java25_neoforge_manifests_validate_without_matching_older_jvms_or_other_releases() {
+    for (mc, neo) in [("26.1.2", "26.1.2.127"), ("26.3", "26.3.0.113")] {
+        let mut manifest = range_manifest(&[mc], &[neo]);
+        manifest.java_major = 25;
+        manifest.validate(u64::MAX).unwrap();
+        let mut runtime = target(mc, neo);
+        runtime.java_major = 25;
+        assert!(manifest.is_compatible(&runtime));
+        runtime.java_major = 21;
+        assert!(!manifest.is_compatible(&runtime));
+        runtime.java_major = 25;
+        runtime.mc_version = "26.4".into();
+        assert!(!manifest.is_compatible(&runtime));
+        manifest.java_major = 26;
+        assert!(manifest.validate(u64::MAX).is_err());
+    }
+}
+
+#[test]
 fn exact_entry_requires_equality() {
     let manifest = range_manifest(&["1.20.4"], &["20.4.237"]);
     assert!(manifest.validate(u64::MAX).is_ok());
