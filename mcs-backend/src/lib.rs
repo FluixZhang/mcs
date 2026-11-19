@@ -28,6 +28,10 @@ pub mod api_metrics;
 pub mod api_console;
 pub mod api_events;
 pub mod api_logs;
+pub mod messages;
+pub mod api_messages;
+#[cfg(test)]
+mod api_messages_tests;
 pub mod api_data;
 pub mod api_properties;
 pub mod api_mods;

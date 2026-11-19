@@ -61,6 +61,12 @@ to-operation replay projection, so ambiguous legacy events stay legacy events. N
 run events carry `unified_operation_id`; their log ownership requires the manager's
 direct observation of that current log.
 
+Managed run logs now live at `<instance>/.mcs/runs/<log_id>.log`; scan logs stay
+under `.mcs/scan-logs`. Before upgrading, follow the offline
+[run-log migration procedure](../doc/run-log-migration.md). It preserves log IDs
+and operation references without rewriting the database. Cleanup never falls
+back to Minecraft's `logs/` or the legacy `logs/runs` namespace.
+
 Deletion: 409 for nonterminal operations, unknown process ownership, live executor
 writers, or incomplete cleanup; 404 for missing/scoped-away rows. The lifecycle gate
 excludes start/instance deletion; SQLite cleanup intent excludes late operation and

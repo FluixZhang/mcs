@@ -120,7 +120,7 @@ fn cleanup_owned(instance: &Path, workspaces: &Path, operation: &Operation) -> i
     let root = open_directory_nofollow(instance)?;
     for log in operation.logs.iter().filter(|log| log.owned) {
         let (first,second,valid) = match log.kind.as_str() {
-            "run" => ("logs","runs",crate::instance::manager::valid_run_log_id(&log.id)),
+            "run" => (".mcs","runs",crate::instance::manager::valid_run_log_id(&log.id)),
             "scan" => (".mcs","scan-logs",crate::application::model::valid_scan_log_id(&log.id)),
             _ => return Err(io::Error::other("unsupported owned log")),
         };
@@ -156,6 +156,26 @@ fn cleanup_owned(instance: &Path, workspaces: &Path, operation: &Operation) -> i
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn run_cleanup_only_removes_owned_managed_log_not_minecraft_or_legacy_logs() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        for directory in [".mcs/runs", "logs/runs"] {
+            std::fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        for name in [".mcs/runs/1.log", ".mcs/runs/2.log", "logs/runs/1.log", "logs/latest.log"] {
+            std::fs::write(root.path().join(name), b"log").unwrap();
+        }
+        let mut op = Operation::new("one", "run", "run", "start", "1");
+        op.finish("succeeded", json!({}), "2");
+        op.logs = vec![OperationLog { kind: "run".into(), id: "1".into(), owned: true }];
+        cleanup_owned(root.path(), workspace.path(), &op).unwrap();
+        assert!(!root.path().join(".mcs/runs/1.log").exists());
+        for name in [".mcs/runs/2.log", "logs/runs/1.log", "logs/latest.log"] {
+            assert_eq!(std::fs::read(root.path().join(name)).unwrap(), b"log");
+        }
+    }
 
     #[test]
     fn operation_cleanup_removes_only_owned_resources() {

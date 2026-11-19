@@ -206,6 +206,9 @@ struct State {
     sender: Option<mpsc::Sender<Value>>,
     pending: HashMap<u64, Pending>,
     telemetry: Option<TelemetrySnapshot>,
+    capabilities: Vec<String>,
+    rejected_events: u64,
+    messages: Option<Arc<crate::messages::MessageCapture>>,
 }
 pub struct BridgeRuntime {
     config: BridgeConfig,
@@ -223,6 +226,20 @@ impl fmt::Debug for BridgeRuntime {
     }
 }
 impl BridgeRuntime {
+    pub fn attach_messages(&self, writer: Arc<crate::messages::MessageCapture>) {
+        self.state.lock().unwrap().messages = Some(writer);
+    }
+
+    pub fn message_status(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap();
+        let connected = state.sender.is_some();
+        let supported = connected && state.capabilities.iter().any(|c| c.starts_with("event_"));
+        json!({"connected":connected,"supported":supported,"capabilities":if connected {state.capabilities.clone()} else {vec![]},
+            "run_id":state.messages.as_ref().map(|w| &w.run_id),
+            "rejected_events":state.rejected_events,
+            "dropped":state.messages.as_ref().map_or(0, |w| w.dropped.load(std::sync::atomic::Ordering::Relaxed)),
+            "storage_failed":state.messages.as_ref().is_some_and(|w| w.storage_failed.load(std::sync::atomic::Ordering::Relaxed))})
+    }
     /// Binds a fresh socket; never removes an existing filesystem entry. The parent
     /// directory must be owned by the manager and inaccessible to other users.
     pub async fn bind(
@@ -274,6 +291,9 @@ impl BridgeRuntime {
                 sender: None,
                 pending: HashMap::new(),
                 telemetry: None,
+                capabilities: Vec::new(),
+                rejected_events: 0,
+                messages: None,
             })),
             status,
             shutdown,
@@ -557,8 +577,12 @@ async fn connection(runtime: &ConnectionContext, stream: UnixStream) -> Result<(
     )
     .await
     .map_err(|_| BridgeError::Timeout)??;
+    let capabilities = hello.get("capabilities").and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).take(64).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
     validate_hello(hello, runtime)?;
-    send(&mut write, json!({"type":"hello_ack","protocol":1,"run_id":runtime.session.run_id,"telemetry_interval_ms":runtime.config.telemetry_interval.as_millis() as u64}), &runtime.config).await?;
+    let interval = runtime.state.lock().unwrap().messages.as_ref().map_or(250, |w| w.config.batch_interval_ms);
+    send(&mut write, json!({"type":"hello_ack","protocol":1,"run_id":runtime.session.run_id,"telemetry_interval_ms":runtime.config.telemetry_interval.as_millis() as u64,
+        "messages_interval_ms":interval,"messages_max_batch":crate::messages::MAX_BATCH}), &runtime.config).await?;
     let (tx, mut rx) = mpsc::channel(runtime.config.queue_capacity);
     {
         let mut state = runtime.state.lock().unwrap();
@@ -567,6 +591,7 @@ async fn connection(runtime: &ConnectionContext, stream: UnixStream) -> Result<(
         }
         state.generation += 1;
         state.sender = Some(tx);
+        state.capabilities = capabilities;
         // A reconnect must not make telemetry from an earlier connection look fresh.
         state.telemetry = None;
         runtime.status.send_replace(Status::Ready);
@@ -596,11 +621,22 @@ async fn connection(runtime: &ConnectionContext, stream: UnixStream) -> Result<(
                     }).map_or(now, |previous| previous.received_at);
                     state.telemetry = Some(TelemetrySnapshot { data: value, received_at, transport_received_at: now, stale: false });
                 }
+                else if kind == "event" {
+                    let event=value.get("event").and_then(Value::as_str).unwrap_or("");
+                    let negotiated=state.capabilities.iter().any(|c|c==&format!("event_{event}"));
+                    match negotiated.then(||crate::messages::from_event(value)).transpose() {
+                        Ok(Some(message))=>{if let Some(capture)=state.messages.as_ref() {capture.ingest(message);}},
+                        _=>state.rejected_events=state.rejected_events.saturating_add(1),
+                    }
+                }
                 else if kind == "command_result" || kind == "complete_result" || kind == "suggestions" {
                     let id = value.get("id").and_then(Value::as_u64).ok_or(BridgeError::Protocol)?;
                     if let Some(pending) = state.pending.remove(&id) { let result = if kind == pending.kind || (pending.kind == "complete_result" && kind == "suggestions") { Ok(value) } else { Err(BridgeError::Protocol) }; let _ = pending.tx.send(result); }
                     // Unknown IDs are late/cancelled replies, never replies to a newer request.
-                } else { return Err(BridgeError::Protocol); }
+                } else {
+                    // Additive protocol-1 frame types must not disrupt command/telemetry IPC.
+                    state.rejected_events=state.rejected_events.saturating_add(1);
+                }
             }
         }
     }
@@ -811,6 +847,38 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+    #[tokio::test]
+    async fn messages_event_frames_are_batched_and_additive_frames_preserve_commands() {
+        let (dir,runtime)=setup().await;
+        let capture=crate::messages::MessageCapture::new(crate::messages::MessageWriter::create(dir.path(),"1000").unwrap());
+        runtime.attach_messages(capture.clone());
+        let stream=UnixStream::connect(&runtime.session.socket_path).await.unwrap();
+        let (r,w)=stream.into_split(); let mut peer=(BufReader::new(r),w);
+        let mut greeting=hello(&runtime);
+        greeting["capabilities"]=json!(["command","complete","telemetry","event_chat"]);
+        send(&mut peer.1,greeting,&runtime.config).await.unwrap();
+        assert_eq!(read(&mut peer).await["type"],"hello_ack");
+        runtime.wait_ready().await.unwrap();
+        assert_eq!(runtime.message_status()["supported"],true);
+        let event=json!({"type":"event","event":"chat","timestamp":123,"player":{"uuid":"uuid","name":"Alex"},"message":"中".repeat(4096)});
+        send(&mut peer.1,event,&runtime.config).await.unwrap();
+        for value in [json!({"type":"event","event":"player_death"}),json!({"type":"event","event":"chat"}),json!({"type":"future_additive","data":"ignored"})] {
+            send(&mut peer.1,value,&runtime.config).await.unwrap();
+        }
+        send(&mut peer.1,json!({"type":"telemetry","timestamp":1,"players":2}),&runtime.config).await.unwrap();
+        eventually(||runtime.latest_telemetry().is_some()).await;
+        assert_eq!(runtime.message_status()["rejected_events"],3);
+        let command=tokio::spawn({let runtime=runtime.clone();async move{runtime.command("list").await}});
+        let request=read(&mut peer).await;
+        send(&mut peer.1,json!({"type":"command_result","id":request["id"],"success":true,"output":["ok"]}),&runtime.config).await.unwrap();
+        assert!(command.await.unwrap().unwrap().success);
+        eventually(||!capture.snapshot(0,100).is_empty()).await;
+        let batches=capture.snapshot(0,100);
+        assert_eq!(batches.len(),1);
+        assert_eq!(batches[0].batch.messages[0].text.len(),12288);
+        runtime.close().await; capture.finish().await;
+        assert_eq!(crate::messages::read_run(dir.path(),"1000",0,100).unwrap().len(),1);
     }
     #[tokio::test]
     async fn hello_identity_and_malformed_frames() {

@@ -44,6 +44,7 @@ mcs/
 6. [部署约束与验收](doc/deployment.md)
 7. [第一阶段 API、配置与恢复语义](doc/stage1-api.md)
 8. [文档维护约定](doc/README.md)
+9. [游戏消息、运行归档与 Bridge 升级](doc/game-messages.md)
 
 原始参考：[t1.pdf](reference/t1.pdf)。原始讨论不等于实施承诺，有冲突时以当前确认范围及设计文档为准。
 

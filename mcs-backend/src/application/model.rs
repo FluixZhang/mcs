@@ -30,7 +30,7 @@ pub mod event_kind {
 /// Run logs and scan logs are stored in different trees and validated by
 /// different rules; without this an event's `log_id` would be ambiguous.
 pub mod log_kind {
-    /// `<instance>/logs/runs/<log_id>.log` — a supervised MC process run log,
+    /// `<instance>/.mcs/runs/<log_id>.log` — a supervised MC process run log,
     /// served by `GET /api/instances/:id/logs/:log_id`.
     pub const RUN: &str = "run";
     /// `<instance>/.mcs/scan-logs/<operation_id>.log` — a durable mod-operation

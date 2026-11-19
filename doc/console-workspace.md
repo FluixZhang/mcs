@@ -37,7 +37,9 @@
 
 ## 每次运行独立日志与日志管理
 
-每次启动都会新建一份日志文件 `<instance_dir>/logs/runs/<log_id>.log`（`log_id` 为启动时刻的毫秒时间戳），不再把多次运行混写进同一个文件；每个实例最多保留最新 50 份（可配置），裁剪只删除 `logs/runs` 内的普通文件，绝不触碰目录或符号链接。
+每次启动都会新建一份日志文件 `<instance_dir>/.mcs/runs/<log_id>.log`（`log_id` 为启动时刻的毫秒时间戳），不再把多次运行混写进同一个文件；每个实例最多保留最新 50 份，裁剪只删除 `.mcs/runs` 内的普通文件，绝不触碰目录或符号链接。
+
+旧版本的 `logs/runs` 需在停服期间按[离线迁移步骤](run-log-migration.md)原子移动到 `.mcs/runs`；保留原 ID，历史 API URL 不变。新版本不回退读取旧目录，也不移动或清理 Minecraft 自身的 `logs/` 文件。
 
 - `GET /api/instances/:id/logs` 列出全部运行日志（id、开始时间、大小、是否当前运行），最新在前。
 - `GET /api/instances/:id/logs/:log_id` 返回该次运行日志的末尾若干行；`log_id` 必须是纯数字（或 `<数字>-<n>`）令牌，拒绝任何路径。

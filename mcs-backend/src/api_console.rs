@@ -3,7 +3,7 @@
 //! All three routes are mounted behind [`crate::auth::protected_router`]. GETs
 //! are read-only; the POST requires the standard exact `Origin` +
 //! `X-MCS-Request: 1` CSRF pair. The supervisor writes one log file per
-//! supervised run to `<instance_dir>/logs/runs/<log_id>.log` (see
+//! supervised run to `<instance_dir>/.mcs/runs/<log_id>.log` (see
 //! `instance::manager`), so a restart never mixes two runs in one file. The
 //! console tails the current run while the process is alive and retains its
 //! last output after stop/crash, including after a page reload. A new run gets
@@ -192,7 +192,7 @@ struct TailRead {
 
 // --- Safe log access -------------------------------------------------------
 //
-// Run logs live under `logs/runs/` and are opened through the shared reader in
+// Run logs live under `.mcs/runs/` and are opened through the shared reader in
 // `crate::api_logs`, which pins every path component with `O_NOFOLLOW` and
 // rejects symlinks, hard links and non-regular files.
 
@@ -633,7 +633,7 @@ mod tests {
     const SEEDED_LOG_ID: &str = "1700000000000";
 
     fn seed_log(instance_dir: &std::path::Path, contents: &str) {
-        let runs = instance_dir.join("logs/runs");
+        let runs = instance_dir.join(".mcs/runs");
         std::fs::create_dir_all(&runs).unwrap();
         std::fs::write(runs.join(format!("{SEEDED_LOG_ID}.log")), contents).unwrap();
     }
@@ -643,7 +643,7 @@ mod tests {
         let (app, store, temp) = application_with_instances_and_store().await;
         let dir = temp.path().canonicalize().unwrap().join("instances/srv");
         seed_log(&dir, "old-crash-trace\n");
-        std::fs::write(dir.join("logs/runs/1700000000001.log"), "new-startup-output\n").unwrap();
+        std::fs::write(dir.join(".mcs/runs/1700000000001.log"), "new-startup-output\n").unwrap();
         set_state(&store, "srv", InstanceState::Running).await;
         let Json(view) = get_console(State(state(app)), Path("srv".into()), Query(TailQuery { tail: None })).await.unwrap();
         assert_eq!(view.log_id.as_deref(), Some("1700000000001"));
@@ -800,7 +800,7 @@ mod tests {
         let contents: String = (1..=5).map(|n| format!("line-{n}\n")).collect();
         seed_log(&srv_dir, &contents);
         let log_path = srv_dir
-            .join("logs/runs")
+            .join(".mcs/runs")
             .join(format!("{SEEDED_LOG_ID}.log"));
 
         set_state(&store, "srv", InstanceState::Running).await;
@@ -1132,7 +1132,7 @@ mod tests {
     async fn process_log_symlink_is_rejected_not_followed() {
         let (app, store, temp) = application_with_instances_and_store().await;
         let srv_dir = temp.path().canonicalize().unwrap().join("instances/srv");
-        let runs = srv_dir.join("logs/runs");
+        let runs = srv_dir.join(".mcs/runs");
         std::fs::create_dir_all(&runs).unwrap();
         let target = temp.path().canonicalize().unwrap().join("outside.log");
         std::fs::write(&target, b"secret\n").unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         seed_log(&dir, "a\nb\n");
-        let runs = dir.join("logs/runs");
+        let runs = dir.join(".mcs/runs");
         let log = runs.join(format!("{SEEDED_LOG_ID}.log"));
 
         let mut tracker = LogTracker::new(0, None);

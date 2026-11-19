@@ -32,6 +32,7 @@ pub struct ModpackInstanceManager {
     current_run_logs: Arc<RwLock<HashMap<String, String>>>,
     shutting_down: std::sync::atomic::AtomicBool,
     bridge_runtimes: Arc<RwLock<HashMap<String, Arc<BridgeRuntime>>>>,
+    message_captures: Arc<RwLock<HashMap<String, Arc<crate::messages::MessageCapture>>>>,
     bridge_config: BridgeConfig,
     bridge_runtime_root: PathBuf,
     installed_loader_versions: RwLock<HashMap<String, String>>,
@@ -98,6 +99,7 @@ impl ModpackInstanceManager {
             current_run_logs: Arc::new(RwLock::new(HashMap::new())),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             bridge_runtimes: Arc::new(RwLock::new(HashMap::new())),
+            message_captures: Arc::new(RwLock::new(HashMap::new())),
             bridge_config,
             bridge_runtime_root,
             installed_loader_versions: RwLock::new(HashMap::new()),
@@ -435,6 +437,29 @@ impl ModpackInstanceManager {
         }
     }
 
+    pub async fn message_capture(&self, id: &str) -> Option<Arc<crate::messages::MessageCapture>> {
+        self.message_captures.read().await.get(id).cloned()
+    }
+    pub async fn message_status(&self, id: &str) -> Result<serde_json::Value, InstanceError> {
+        let instances = self.instances.read().await;
+        let inst=instances.get(id).ok_or_else(||InstanceError::NotFound(id.into()))?;
+        let mut status=self.bridge_runtimes.read().await.get(id).map(|r| r.message_status()).unwrap_or_else(||
+            serde_json::json!({"connected":false,"supported":false,"capabilities":[]}));
+        let capture=self.message_capture(id).await;
+        status["run_id"]=serde_json::json!(capture.as_ref().map(|c|&c.run_id));
+        status["dropped"]=serde_json::json!(capture.as_ref().map_or(0,|c|c.dropped.load(std::sync::atomic::Ordering::Relaxed)));
+        status["storage_failed"]=serde_json::json!(capture.as_ref().is_some_and(|c|c.storage_failed.load(std::sync::atomic::Ordering::Relaxed)));
+        status["can_send"]=serde_json::json!(inst.state==InstanceState::Running);
+        let mut events=serde_json::Map::new();
+        for event in ["chat","player_join","player_leave","player_death","player_advancement"] {
+            let supported=status["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c.as_str()==Some(&format!("event_{event}"))));
+            events.insert(event.into(),serde_json::json!(supported));
+        }
+        let count=events.values().filter(|v|v.as_bool()==Some(true)).count();
+        status["partial"]=serde_json::json!(count>0 && count<5);
+        status["event_capabilities"]=serde_json::Value::Object(events);
+        Ok(status)
+    }
     /// Bridge calls hold the instance read guard for the bounded request, preventing
     /// a stop/start transition from redirecting a response into another run.
     pub async fn bridge_command(&self, id: &str, command: &str) -> Result<CommandResult, InstanceError> {
@@ -747,6 +772,12 @@ impl ModpackInstanceManager {
             }
         };
         let pid = child.id().expect("spawned child has a PID");
+        let message_capture=match crate::messages::MessageWriter::create(&inst.instance_dir,&run_log_id) {
+            Ok(writer)=>crate::messages::MessageCapture::new(writer),
+            Err(_)=>crate::messages::MessageCapture::unavailable(run_log_id.clone()),
+        };
+        if let Some(runtime)=&runtime {runtime.attach_messages(message_capture.clone());}
+        self.message_captures.write().await.insert(id.to_owned(),message_capture.clone());
         // Remember and retain this run's log before the child can write to it.
         self.current_run_logs.write().await.insert(id.to_owned(), run_log_id.clone());
         prune_run_logs(&inst.instance_dir, RUN_LOG_RETENTION);
@@ -768,6 +799,7 @@ impl ModpackInstanceManager {
         let stdins = self.stdin_handles.clone();
         let processes = self.processes.clone();
         let runtimes = self.bridge_runtimes.clone();
+        let message_captures=self.message_captures.clone();
         let current_run_logs = self.current_run_logs.clone();
         let instance_id = id.to_owned();
         // The configured request deadline also bounds graceful process termination.
@@ -820,6 +852,8 @@ impl ModpackInstanceManager {
             if let Some(inst) = lock.get_mut(&instance_id) {
                 if inst.pid == Some(pid) {
                     if let Some(runtime) = runtime { close_bridge(&runtime).await; }
+                    message_capture.finish().await;
+                    message_captures.write().await.remove(&instance_id);
                     runtimes.write().await.remove(&instance_id);
                     stdins.write().await.remove(&instance_id);
                     processes.write().await.remove(&instance_id);
@@ -845,6 +879,21 @@ impl ModpackInstanceManager {
         Ok(pid)
     }
 
+    pub async fn send_say(&self, id: &str, message: &str) -> Result<(), InstanceError> {
+        use tokio::io::AsyncWriteExt;
+        let instances=self.instances.read().await;
+        let inst=instances.get(id).ok_or_else(||InstanceError::NotFound(id.into()))?;
+        if inst.state!=InstanceState::Running {return Err(InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into()));}
+        let mut handles=self.stdin_handles.write().await;
+        let stdin=handles.get_mut(id).ok_or_else(||InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into()))?;
+        stdin.write_all(format!("say {message}\n").as_bytes()).await?;
+        stdin.flush().await?;
+        if let Some(capture)=self.message_capture(id).await {
+            capture.ingest(crate::messages::GameMessage{kind:"system".into(),timestamp_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                player_uuid:None,player_name:None,text:message.into(),source:"panel_accepted".into(),details:None});
+        }
+        Ok(())
+    }
     /// 向正在运行的实例控制台发送指令。
     ///
     /// Routing rule: the child's **stdin** is always preferred. Writing the
@@ -1073,6 +1122,7 @@ impl ModpackInstanceManager {
         if let Some(runtime) = self.bridge_runtimes.write().await.remove(id) {
             close_bridge(&runtime).await;
         }
+        if let Some(capture)=self.message_captures.write().await.remove(id) {capture.finish().await;}
         self.current_run_logs.write().await.remove(id);
         self.snapshots.write().await.remove(id);
         self.bridge_installations.write().await.remove(id);
@@ -1236,7 +1286,7 @@ pub(crate) fn require_single_link_regular(file: &std::fs::File) -> std::io::Resu
 
 /// Maximum number of per-run log files retained for one instance.
 pub const RUN_LOG_RETENTION: usize = 50;
-/// Subdirectory (under `logs`) that holds one file per supervised run.
+/// Subdirectory (under `.mcs`) that holds one file per supervised run.
 const RUN_LOG_SUBDIR: &str = "runs";
 
 /// One per-run process log, as reported to the console and the logs API.
@@ -1254,7 +1304,7 @@ pub struct RunLogInfo {
 
 /// Whether `id` is a plain `<digits>` or `<digits>-<n>` run log id. Anything
 /// containing a path separator, a dot or other bytes is rejected, so an id can
-/// never escape `logs/runs`.
+/// never escape `.mcs/runs`.
 pub fn valid_run_log_id(id: &str) -> bool {
     let mut parts = id.split('-');
     let Some(first) = parts.next() else { return false; };
@@ -1285,13 +1335,13 @@ fn run_log_id_from_name(name: &str) -> Option<String> {
     valid_run_log_id(id).then(|| id.to_string())
 }
 
-/// Resolve `<instance_dir>/logs/runs` only when both `logs` and `runs` are real
+/// Resolve `<instance_dir>/.mcs/runs` only when both `.mcs` and `runs` are real
 /// directories, never symlinks. `Ok(None)` means it does not exist yet.
 fn verified_runs_dir(instance_dir: &Path) -> std::io::Result<Option<PathBuf>> {
-    let logs = instance_dir.join("logs");
+    let logs = instance_dir.join(".mcs");
     match std::fs::symlink_metadata(&logs) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-        Ok(_) => return Err(std::io::Error::other("logs is not a real directory")),
+        Ok(_) => return Err(std::io::Error::other(".mcs is not a real directory")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
@@ -1311,7 +1361,7 @@ fn is_regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Every per-run log inside `logs/runs`, newest first. `current_id` marks the
+/// Every per-run log inside `.mcs/runs`, newest first. `current_id` marks the
 /// active run. Non-regular entries and unknown names are skipped, never opened.
 pub fn scan_run_logs(instance_dir: &Path, current_id: Option<&str>) -> Vec<RunLogInfo> {
     let Ok(Some(runs)) = verified_runs_dir(instance_dir) else { return Vec::new(); };
@@ -1415,11 +1465,11 @@ fn open_process_log(directory: &std::path::Path) -> std::io::Result<ProcessLog> 
     use std::os::fd::AsRawFd;
     let root = open_directory_nofollow(directory)?;
     // SAFETY: the descriptor is live and the name is a constant C string.
-    if unsafe { libc::mkdirat(root.as_raw_fd(), c"logs".as_ptr(), 0o700) } < 0 {
+    if unsafe { libc::mkdirat(root.as_raw_fd(), c".mcs".as_ptr(), 0o700) } < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error); }
     }
-    let logs = open_relative(&root, std::ffi::OsStr::new("logs"), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let logs = open_relative(&root, std::ffi::OsStr::new(".mcs"), libc::O_RDONLY | libc::O_DIRECTORY)?;
     // SAFETY: the descriptor is live and the name is a constant C string.
     if unsafe { libc::mkdirat(logs.as_raw_fd(), c"runs".as_ptr(), 0o700) } < 0 {
         let error = std::io::Error::last_os_error();
@@ -1665,28 +1715,47 @@ mod managed_lifecycle_tests {
     use super::*;
 
     #[test]
+    fn process_logs_and_retention_leave_minecraft_logs_untouched() {
+        let game = tempfile::tempdir().unwrap();
+        let minecraft = game.path().join("logs");
+        std::fs::create_dir_all(minecraft.join("runs")).unwrap();
+        for name in ["latest.log", "2026-01-01-1.log.gz", "runs/1.log"] {
+            std::fs::write(minecraft.join(name), b"Minecraft or unmigrated history").unwrap();
+        }
+        let mut log = open_process_log(game.path()).unwrap();
+        log.append(b"managed output\n").unwrap();
+        let path = game.path().join(".mcs/runs").join(log.file_name());
+        assert_eq!(std::fs::read(&path).unwrap(), b"managed output\n");
+        assert_eq!(scan_run_logs(game.path(), None).len(), 1);
+        prune_run_logs(game.path(), 0);
+        assert!(!path.exists());
+        for name in ["latest.log", "2026-01-01-1.log.gz", "runs/1.log"] {
+            assert_eq!(std::fs::read(minecraft.join(name)).unwrap(), b"Minecraft or unmigrated history");
+        }
+    }
+    #[test]
     fn process_log_rejects_symlinked_log_tree_without_mutating_targets() {
         use std::os::unix::fs::{symlink, MetadataExt};
         let game = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
 
-        // `logs` is a symlink: never follow it.
-        symlink(outside.path(), game.path().join("logs")).unwrap();
+        // `.mcs` is a symlink: never follow it.
+        symlink(outside.path(), game.path().join(".mcs")).unwrap();
         assert!(open_process_log(game.path()).is_err());
         assert!(!outside.path().join("runs").exists());
 
-        // `logs/runs` is a symlink: never follow it either.
-        std::fs::remove_file(game.path().join("logs")).unwrap();
-        std::fs::create_dir(game.path().join("logs")).unwrap();
-        symlink(outside.path(), game.path().join("logs/runs")).unwrap();
+        // `.mcs/runs` is a symlink: never follow it either.
+        std::fs::remove_file(game.path().join(".mcs")).unwrap();
+        std::fs::create_dir(game.path().join(".mcs")).unwrap();
+        symlink(outside.path(), game.path().join(".mcs/runs")).unwrap();
         assert!(open_process_log(game.path()).is_err());
         assert!(!outside.path().join("runs").exists());
 
         // A clean tree yields a fresh, single-link regular file.
-        std::fs::remove_file(game.path().join("logs/runs")).unwrap();
+        std::fs::remove_file(game.path().join(".mcs/runs")).unwrap();
         let log = open_process_log(game.path()).unwrap();
         assert!(valid_run_log_id(log.log_id()));
-        let path = game.path().join("logs/runs").join(format!("{}.log", log.log_id()));
+        let path = game.path().join(".mcs/runs").join(format!("{}.log", log.log_id()));
         let meta = std::fs::symlink_metadata(&path).unwrap();
         assert!(meta.is_file() && !meta.file_type().is_symlink());
         assert_eq!(meta.nlink(), 1);
@@ -1702,8 +1771,8 @@ mod managed_lifecycle_tests {
         let mut log = open_process_log(game.path()).unwrap();
         let id = log.log_id().to_string();
         log.append(&vec![b'x'; PROCESS_LOG_LIMIT as usize]).unwrap();
-        std::fs::rename(game.path().join("logs"), game.path().join("pinned")).unwrap();
-        symlink(outside.path(), game.path().join("logs")).unwrap();
+        std::fs::rename(game.path().join(".mcs"), game.path().join("pinned")).unwrap();
+        symlink(outside.path(), game.path().join(".mcs")).unwrap();
         log.append(b"rotate safely").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         assert_eq!(std::fs::read(game.path().join("pinned/runs").join(format!("{id}.log"))).unwrap(), b"rotate safely");
@@ -1767,7 +1836,7 @@ mod managed_lifecycle_tests {
         assert_eq!(exit.pid, pid); assert_eq!(exit.exit_code, Some(23));
         assert!(exit.error.is_some());
         let log = std::fs::read_to_string(
-            root.path().join("logs/runs").join(format!("{}.log", manager.list_run_logs("test").await.unwrap()[0].id)),
+            root.path().join(".mcs/runs").join(format!("{}.log", manager.list_run_logs("test").await.unwrap()[0].id)),
         ).unwrap();
         assert!(log.contains("diagnostic") && log.contains("failure"));
         assert!(log.contains("[MCS/ERROR]") && log.contains("退出码 23"));
@@ -1810,7 +1879,7 @@ mod managed_lifecycle_tests {
         let logs = manager.list_run_logs("test").await.unwrap();
         assert_eq!(logs.len(), 1);
         let id = logs[0].id.clone();
-        let runs = root.path().join("logs/runs");
+        let runs = root.path().join(".mcs/runs");
         for name in [format!("{id}.log"), format!("{id}.log.1")] {
             let size = std::fs::metadata(runs.join(name)).unwrap().len();
             assert!(size > 0 && size <= PROCESS_LOG_LIMIT);
@@ -1841,14 +1910,14 @@ mod managed_lifecycle_tests {
         assert!(!logs[0].current && !logs[1].current, "no current run after stop");
         for log in &logs {
             assert!(valid_run_log_id(&log.id));
-            assert!(root.path().join("logs/runs").join(format!("{}.log", log.id)).is_file());
+            assert!(root.path().join(".mcs/runs").join(format!("{}.log", log.id)).is_file());
         }
     }
 
     #[tokio::test]
     async fn retention_prunes_to_the_newest_run_logs_and_skips_non_files() {
         let (manager, root) = instance("exit 0").await;
-        let runs = root.path().join("logs/runs");
+        let runs = root.path().join(".mcs/runs");
         std::fs::create_dir_all(&runs).unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret"), b"secret").unwrap();
@@ -1892,6 +1961,7 @@ mod managed_lifecycle_tests {
         assert_eq!(std::fs::read_to_string(state_file).unwrap(), "absent");
         manager.stop_instance("test").await.unwrap();
     }
+
 
     #[test]
     fn signal_and_requested_stop_messages_do_not_invent_an_oom_cause() {

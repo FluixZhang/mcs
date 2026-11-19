@@ -9,6 +9,7 @@ import {
   Settings,
   ShieldCheck,
   Terminal,
+  MessageSquare,
 } from 'lucide-react';
 
 import type { ModpackItem } from './types/installer';
@@ -27,6 +28,7 @@ const ModCatalogDialog = lazy(() => import('./components/catalog/ModCatalogDialo
 const ModpackDetailModal = lazy(() => import('./components/installer/ModpackDetailModal').then(module => ({ default: module.ModpackDetailModal })));
 const ModpackInstallerModal = lazy(() => import('./components/installer/ModpackInstallerModal').then(module => ({ default: module.ModpackInstallerModal })));
 const ConsolePanel = lazy(() => import('./components/workspace/ConsolePanel').then(module => ({ default: module.ConsolePanel })));
+const GameMessagesPanel = lazy(() => import('./components/workspace/GameMessagesPanel').then(module => ({ default: module.GameMessagesPanel })));
 const EventsPanel = lazy(() => import('./components/workspace/EventsPanel').then(module => ({ default: module.EventsPanel })));
 const ServiceConfigPanel = lazy(() => import('./components/workspace/ServiceConfigPanel').then(module => ({ default: module.ServiceConfigPanel })));
 const ModsPanel = lazy(() => import('./components/workspace/ModsPanel').then(module => ({ default: module.ModsPanel })));
@@ -38,6 +40,7 @@ const INSTANCE_SELECTION_KEY = 'mcs.selectedInstanceId';
 const WORKSPACE_TABS = [
   { id: 'home', label: '首页', icon: Home },
   { id: 'console', label: '控制台', icon: Terminal },
+  { id: 'game-messages', label: '游戏消息', icon: MessageSquare },
   { id: 'service-config', label: '服务配置', icon: Settings },
   { id: 'jvm', label: '启动参数', icon: ListChecks },
   { id: 'mods', label: '模组管理', icon: Package },
@@ -509,14 +512,14 @@ export default function App() {
                 className={`flex-1 mc-scrollbar ${
                   activeTab === 'files'
                     ? 'flex flex-col min-h-0 overflow-hidden p-0'
-                    : activeTab === 'console' ? 'flex flex-col min-h-0 overflow-hidden p-4' : 'overflow-y-auto p-4'
+                    : (activeTab === 'console' || activeTab === 'game-messages') ? 'flex flex-col min-h-0 overflow-hidden p-4' : 'overflow-y-auto p-4'
                 }`}
               >
                 <div
                   className={`w-full mx-auto flex flex-col ${
                     activeTab === 'files'
                       ? 'flex-1 min-h-0 max-w-none h-full'
-                      : `gap-4 max-w-6xl ${activeTab === 'console' ? 'flex-1 min-h-0' : ''}`
+                      : `gap-4 max-w-6xl ${(activeTab === 'console' || activeTab === 'game-messages') ? 'flex-1 min-h-0' : ''}`
                   }`}
                 >
                   <Suspense fallback={<p role="status" className="text-sm text-[#8e9988]">加载工作区…</p>}>
@@ -597,6 +600,9 @@ export default function App() {
                         onOpenLog={(logId) => { setFocusedLogId(logId); setActiveTab('events'); }}
                         isActive={activeTab === 'console'}
                       />
+                    )}
+                    {activeTab === 'game-messages' && (
+                      <GameMessagesPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onManageBridge={() => setActiveTab('home')} />
                     )}
                   </Suspense>
 

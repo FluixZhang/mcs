@@ -527,6 +527,21 @@ impl Application {
         Ok(instance)
     }
 
+    pub async fn send_message(&self, id: &str, message: &str) -> Result<(), AppError> {
+        self.manager.send_say(id,message).await.map_err(|error| match error {
+            InstanceError::NotFound(_)=>AppError::NotFound,
+            error if console_dispatch_unavailable(&error)=>AppError::Conflict("Instance is not running; console stdin is unavailable".into()),
+            _=>AppError::Unavailable,
+        })
+    }
+    pub async fn message_capture(&self, id: &str) -> Option<Arc<crate::messages::MessageCapture>> {
+        self.manager.message_capture(id).await
+    }
+    pub async fn message_status(&self, id: &str) -> Result<serde_json::Value, AppError> {
+        self.manager.message_status(id).await.map_err(|error| match error {
+            InstanceError::NotFound(_) => AppError::NotFound, _ => AppError::Unavailable,
+        })
+    }
     /// Read-only bridge telemetry for the instance metrics view.
     ///
     /// A thin passthrough: no lifecycle gate and no mutation, exactly like
@@ -2646,15 +2661,16 @@ exit 7
         // then make the instance root read-only: the best-effort
         // server.properties patch cannot create its temp file, but the start
         // must still succeed.
-        std::fs::create_dir_all(root.join("logs/runs")).unwrap();
-        std::fs::set_permissions(root.join("logs"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::create_dir_all(root.join(".mcs/runs")).unwrap();
+        std::fs::create_dir_all(root.join(".mcs/messages/runs")).unwrap();
+        std::fs::set_permissions(root.join(".mcs"), std::fs::Permissions::from_mode(0o555)).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         let result = app.start("life", "user:test").await;
 
         // Restore permissions so the child can be stopped and the temp dir removed.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(root.join("logs"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(root.join(".mcs"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
         result.expect("an unwritable server.properties must never fail the start");
         wait_for_state(&app, "life", InstanceState::Running).await;

@@ -1,0 +1,7 @@
+<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>Game messages component test</title><body><main id="root" style="height:100vh;display:flex"></main><script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { GameMessagesPanel } from '../../src/components/workspace/GameMessagesPanel.tsx';
+import '../../src/index.css';
+createRoot(document.querySelector('#root')).render(React.createElement(GameMessagesPanel, { instanceId: 'fixture', serverState: 'RUNNING' }));
+</script></body></html>

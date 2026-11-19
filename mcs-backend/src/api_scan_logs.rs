@@ -4,7 +4,7 @@
 //! `<instance_dir>/.mcs/scan-logs/<scan_id>.log` (see
 //! [`Application::begin_scan_log`]/[`Application::append_scan_log`]/
 //! [`Application::finish_scan_log`]). Those logs are *never* MC run logs and are
-//! deliberately kept out of `logs/runs`, so this module serves them through a
+//! deliberately kept out of `.mcs/runs`, so this module serves them through a
 //! separate, unambiguous route:
 //!
 //! * `GET /api/instances/:id/mod-scans/:scan_id/log` — a bounded tail of one

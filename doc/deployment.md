@@ -1,5 +1,9 @@
 # 部署约束与验收
 
+## 待部署变更：托管进程日志目录
+
+新版本将托管 stdout/stderr 日志从 `logs/runs` 改为 `.mcs/runs`，不移动 Minecraft 自身的 `logs/latest.log` 或归档。**必须在首次启动新版本前停服迁移历史目录**；没有旧路径读取回退。迁移工具、拒绝条件、验证和回退步骤见 [运行日志离线迁移](run-log-migration.md)。此说明不表示生产迁移已执行。
+
 ## 当前部署：实例操作与事件（2026-11-18）
 
 已通过 `/data/srv/mcs/docker-compose.yml` 更新生产服务，新镜像为 `mcs:operations-v4-20261118T140422Z`（同时标记 `mcs:latest`）。SQLite 已由 v2 升级至 v4，完整性及外键检查通过；5 个实例保持停止状态，6 条历史运行已归入统一操作。

@@ -25,7 +25,7 @@ NeoForge 发行版本不是 JavaFML 版本；JAR 的 `Implementation-Version` �
 
 ## 安装日志
 
-安装、上传检查、准备、同步和诊断的日志均位于 `.mcs/scan-logs/`，不是 Minecraft 的 `logs/runs/`。
+安装、上传检查、准备、同步和诊断的日志均位于 `.mcs/scan-logs/`，与托管进程的 `.mcs/runs/` 和 Minecraft 自身的 `logs/` 分开。
 
 新增/安装事件曾漏写 `log_kind`，导致“日志与事件”误用游戏运行日志接口。新事件在公共记录入口补齐标记；历史 mod 事件根据已知操作 ID 命名空间进行只读分类。显式类型优先，普通运行日志、未知 ID 和非法路径不被重新解释。无需重写历史事件、重装模组或迁移日志文件。
 

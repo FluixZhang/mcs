@@ -1,7 +1,7 @@
 //! Per-run process log browsing API.
 //!
 //! The supervisor writes one file per supervised run to
-//! `<instance_dir>/logs/runs/<log_id>.log` (see `instance::manager`). This
+//! `<instance_dir>/.mcs/runs/<log_id>.log` (see `instance::manager`). This
 //! module exposes the retained run logs for one instance:
 //!
 //! * `GET /api/instances/:id/logs` — every retained run log, newest first,
@@ -42,7 +42,7 @@ const DEFAULT_TAIL: usize = 2000;
 const MAX_TAIL: usize = 10000;
 /// Mirrors the supervisor's per-file log ceiling (`instance::manager`).
 pub const RUN_LOG_LIMIT: u64 = 4 * 1024 * 1024;
-const LOGS_DIR: &str = "logs";
+const LOGS_DIR: &str = ".mcs";
 const RUNS_DIR: &str = "runs";
 
 struct LogsState {
@@ -118,7 +118,7 @@ fn open_dir_nofollow(path: &FsPath) -> std::io::Result<std::fs::File> {
     Ok(dir)
 }
 
-/// Open `<instance_dir>/logs/runs/<log_id>.log` safely, or `Ok(None)` when it
+/// Open `<instance_dir>/.mcs/runs/<log_id>.log` safely, or `Ok(None)` when it
 /// does not exist. The id must be a validated token; a symlink, hard link,
 /// directory or FIFO is an error, never silently followed.
 pub fn open_run_log(instance_dir: &FsPath, log_id: &str) -> std::io::Result<Option<std::fs::File>> {
@@ -383,9 +383,48 @@ mod tests {
     }
 
     fn seed_run_log(instance_dir: &std::path::Path, log_id: &str, contents: &str) {
-        let runs = instance_dir.join("logs/runs");
+        let runs = instance_dir.join(".mcs/runs");
         std::fs::create_dir_all(&runs).unwrap();
         std::fs::write(runs.join(format!("{log_id}.log")), contents).unwrap();
+    }
+
+    #[test]
+    fn migrated_history_is_readable_without_changing_ids_or_minecraft_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::create_dir_all(dir.join("logs/runs")).unwrap();
+        std::fs::write(dir.join("logs/latest.log"), b"Minecraft output\n").unwrap();
+        std::fs::write(dir.join("logs/runs/1700000000000.log"), b"historical output\n").unwrap();
+        std::fs::create_dir(dir.join(".mcs")).unwrap();
+        std::fs::rename(dir.join("logs/runs"), dir.join(".mcs/runs")).unwrap();
+        assert_eq!(latest_run_log_id(dir).as_deref(), Some("1700000000000"));
+        let tail = read_run_log_tail(dir, "1700000000000", 10).unwrap().unwrap();
+        assert_eq!(tail.lines, vec!["historical output"]);
+        assert_eq!(std::fs::read(dir.join("logs/latest.log")).unwrap(), b"Minecraft output\n");
+    }
+
+    #[test]
+    fn run_log_reader_rejects_symlinked_directories_hardlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(outside.path().join("1.log"), b"outside").unwrap();
+        symlink(outside.path(), dir.join(".mcs")).unwrap();
+        assert!(open_run_log(dir, "1").is_err());
+        std::fs::remove_file(dir.join(".mcs")).unwrap();
+        std::fs::create_dir(dir.join(".mcs")).unwrap();
+        symlink(outside.path(), dir.join(".mcs/runs")).unwrap();
+        assert!(open_run_log(dir, "1").is_err());
+        std::fs::remove_file(dir.join(".mcs/runs")).unwrap();
+        std::fs::create_dir(dir.join(".mcs/runs")).unwrap();
+        std::fs::hard_link(outside.path().join("1.log"), dir.join(".mcs/runs/1.log")).unwrap();
+        assert!(open_run_log(dir, "1").is_err());
+        std::fs::remove_file(dir.join(".mcs/runs/1.log")).unwrap();
+        let fifo = CString::new(dir.join(".mcs/runs/1.log").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_run_log(dir, "1").is_err());
+        assert_eq!(std::fs::read(outside.path().join("1.log")).unwrap(), b"outside");
     }
 
     #[test]
@@ -404,7 +443,7 @@ mod tests {
     fn open_run_log_rejects_symlinks_and_path_ids() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
-        let runs = dir.join("logs/runs");
+        let runs = dir.join(".mcs/runs");
         std::fs::create_dir_all(&runs).unwrap();
         let target = dir.join("secret");
         std::fs::write(&target, b"secret").unwrap();
@@ -421,7 +460,7 @@ mod tests {
         let dir = temp.path().canonicalize().unwrap();
         seed_run_log(&dir, "1700000000000", "a\n");
         seed_run_log(&dir, "1700000000001", "b\n");
-        let runs = dir.join("logs/runs");
+        let runs = dir.join(".mcs/runs");
         std::fs::create_dir(runs.join("9999999999999.log")).unwrap();
         let logs = crate::instance::scan_run_logs(&dir, Some("1700000000001"));
         assert_eq!(logs.len(), 2, "directories are skipped, never counted");
