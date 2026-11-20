@@ -71,13 +71,57 @@ impl Application {
         Ok(self.store.scoped_activity_summary(query).await?)
     }
 
+    /// Walk terminal records by stable sequence (not offset). Release the gate
+    /// between records so a large clear cannot starve supervision or live work.
+    pub async fn clear_operation_history(&self, instance: String, actor: String) -> Result<ClearHistoryResult, AppError> {
+        let _lease = self.mutation_lease(&instance)?;
+        let through = {
+            let _guard = self.gate.lock().await;
+            self.writable()?;
+            self.reconcile().await?;
+            self.store.get_instance(&instance).await?;
+            self.store.list_events(&instance, 1).await?.first().map(|e| e.id)
+        };
+        let mut query = OperationQuery { instance_id: Some(instance.clone()), actor_sub: Some(actor.clone()),
+            status: Some(OperationStatus::Finished), ..Default::default() };
+        let mut result = ClearHistoryResult::default();
+        loop {
+            let page = self.store.list_operations(query.clone()).await?;
+            for op in page.items {
+                match self.delete_operation_as(&op.instance_id, &op.id, Some(&actor), true).await {
+                    Ok(Some(events)) => { result.cleared_operations += 1; result.cleared_events += events; }
+                    Ok(None) => result.skipped_operations += 1,
+                    Err(AppError::NotFound) => {} // Concurrent clear already removed it.
+                    Err(e) => return Err(e),
+                }
+            }
+            query.before = page.next_before;
+            if query.before.is_none() { break; }
+        }
+        if let Some(through) = through {
+            let _guard = self.gate.lock().await;
+            self.writable()?;
+            let record = self.store.get_instance(&instance).await?;
+            // Without reliable writer ownership, leave legacy evidence for retry.
+            if !record.recovery_required && !self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(&instance) || ops.additions.busy(&instance)) {
+                let active = self.active.lock().await.contains_key(&instance);
+                let live_log = self.manager.current_run_log(&instance).await.map(|info| info.id);
+                if !active || live_log.is_some() {
+                    result.cleared_events += self.store.clear_legacy_events(&instance, through, live_log).await?;
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub async fn delete_operation_for_actor(&self, instance:&str,id:&str,actor:&str)->Result<(),AppError> {
-        self.delete_operation_as(instance,id,Some(actor)).await
+        self.delete_operation_as(instance,id,Some(actor),false).await.map(|_| ())
     }
     pub async fn delete_operation(&self, instance: &str, id: &str) -> Result<(), AppError> {
-        self.delete_operation_as(instance,id,None).await
+        self.delete_operation_as(instance,id,None,false).await.map(|_| ())
     }
-    async fn delete_operation_as(&self, instance: &str, id: &str, actor:Option<&str>) -> Result<(), AppError> {
+    async fn delete_operation_as(&self, instance: &str, id: &str, actor:Option<&str>, bulk:bool) -> Result<Option<usize>, AppError> {
+        let _lease = self.mutation_lease(instance)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -85,15 +129,19 @@ impl Application {
         // Conservative admission: no cleanup while an executor still owns any
         // instance-local writer (including publication, footer or cancellation).
         if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(instance) || ops.additions.busy(instance)) {
+            if bulk { return Ok(None); }
             return Err(AppError::Conflict("请先等待实例操作完全退出，再删除操作记录".into()));
         }
         let detail = self.store.operation_detail(instance,id).await?;
         if actor.is_some_and(|actor|detail.operation.owner_sub.as_deref().is_some_and(|owner|owner!=actor)) { return Err(AppError::NotFound); }
         if detail.operation.kind=="run" && (instance_record.recovery_required
             || self.active.lock().await.get(instance).is_some_and(|run|run.id==detail.operation.source_id)) {
+            if bulk { return Ok(None); }
             return Err(AppError::Conflict("运行所有权仍未确认；请先停止或完成显式恢复，再删除该运行记录".into()));
         }
-        let operation = self.store.prepare_operation_delete(instance,id).await?;
+        let mut operation = self.store.prepare_operation_delete(instance,id).await?;
+        // Bulk history cleanup leaves the independent runtime-log collection intact.
+        if bulk { operation.logs.retain(|log| log.kind != "run"); }
         let workspace_root = self.config.database_path.parent().ok_or(AppError::Unavailable)?.join("operation-workspaces");
         let executor=self.mod_operations.get().cloned();
         let result = tokio::task::spawn_blocking(move || {
@@ -102,9 +150,9 @@ impl Application {
         })
             .await.map_err(|_| AppError::Unavailable);
         let success = matches!(result, Ok(Ok(())));
-        self.store.complete_operation_delete(instance,id,success).await?;
+        let events = self.store.complete_operation_delete(instance,id,success).await?;
         if !success { return Err(AppError::Conflict("操作专属资源清理未完成，记录已保留；请处理权限或链接问题后重试删除".into())); }
-        Ok(())
+        Ok(Some(events))
     }
 }
 

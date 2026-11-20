@@ -452,13 +452,13 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
       {(onCancel || onRetry) && (
         <div className="flex flex-wrap items-center justify-end gap-3">
           {onRetry && failed && (
-            <button type="button" onClick={onRetry} className="mc-btn mc-btn-gray py-2 px-5 text-xs flex items-center gap-2">
+            <button type="button" onClick={onRetry} className="ui-btn">
               <RotateCcw size={14} />
               <span>{retryLabel}</span>
             </button>
           )}
           {onCancel && (
-            <button type="button" onClick={onCancel} className="mc-btn mc-btn-gray py-2 px-5 text-xs flex items-center gap-2">
+            <button type="button" onClick={onCancel} className="ui-btn">
               <RefreshCw size={14} />
               <span>{cancelLabel}</span>
             </button>

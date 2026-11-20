@@ -82,6 +82,13 @@ pub struct OperationQuery {
     pub actor_sub: Option<String>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct ClearHistoryResult {
+    pub cleared_operations: usize,
+    pub cleared_events: usize,
+    pub skipped_operations: usize,
+}
+
 fn exclude_run_default() -> bool { true }
 #[derive(Debug, Clone, Deserialize)]
 pub struct ActivityQuery {

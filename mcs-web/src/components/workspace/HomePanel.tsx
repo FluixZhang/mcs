@@ -1,35 +1,26 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { WorkspaceDialog } from './WorkspaceDialog';
+import { LifecycleControls } from './LifecycleControls';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
-  Box,
   CheckCircle2,
   ChevronRight,
-  ExternalLink,
   ListChecks,
   Loader2,
   MemoryStick,
   Package,
   Play,
   RefreshCw,
-  SlidersHorizontal,
-  Square,
   Trash2,
   Users,
-  Wifi,
-  WifiOff,
   X,
 } from 'lucide-react';
-import type { ModpackItem } from '../../types/installer';
+import { InstanceBasicInfoEdit } from './InstanceBasicInfoEdit';
 import {
-  fetchJavaRuntime,
   isRealModpack,
   loaderDisplay,
-  modpackItemFromInfo,
-  normalizeProvider,
-  providerLabel,
-  providerProjectUrl,
   type InstanceSelectItem,
 } from './instanceTypes';
 import { instanceLastError, stateVisual } from '../layout/InstanceSelector';
@@ -47,32 +38,15 @@ import {
 
 export type ServerState = 'RUNNING' | 'STOPPED' | 'STARTING' | 'STOPPING' | 'CRASHED';
 
-/** Structured JVM options (backend `InstanceJvmOptions`) when the parent exposes it. */
-interface LaunchJvmOptions {
-  java_path?: string | null;
-  xms?: string | null;
-  xmx?: string | null;
-  custom_flags?: string[] | null;
-  game_args?: string[] | null;
-  env?: Record<string, string> | null;
-}
-
-interface UpdateNotice {
-  has_update?: boolean;
-  current_version_name?: string;
-  latest_version_name?: string;
-  release_channel?: string;
-}
 
 interface HomePanelProps {
   instance: InstanceSelectItem;
   serverState: ServerState;
   onOpenLogs?: () => void;
-  onManageJvm?: () => void;
+  onBasicInfoSaved: (iconChanged: boolean) => void;
   onManageMods?: () => void;
   onStart: () => void;
-  onStop: () => void;
-  onOpenModpackDetail: (modpack: ModpackItem & { raw_id: string }) => void;
+  onLifecycleAccepted: () => void;
   showToast: (message: string) => void;
   /** Notifies App that an instance was deleted so it can refresh and reselect. */
   onInstanceDeleted?: (id: string) => void;
@@ -82,7 +56,6 @@ interface HomePanelProps {
   onOpenOperation?: (operationId: string) => void;
 }
 
-type UpdateState = 'idle' | 'loading' | 'none' | 'available' | 'not-modpack' | 'error';
 
 interface MetricsPlayer {
   name?: string | null;
@@ -129,11 +102,6 @@ interface MetricsJvm {
   threads?: number | null;
   uptime_ms?: number | null;
 }
-interface MetricsBridge {
-  connected?: boolean | null;
-  stale?: boolean | null;
-  received_at_ms?: number | null;
-}
 
 interface MetricsMemory {
   source?: string | null;
@@ -145,7 +113,6 @@ interface MetricsMemory {
 interface MetricsResponse {
   instance_id?: string;
   state?: string;
-  bridge?: MetricsBridge | null;
   telemetry?: MetricsTelemetry | null;
   memory?: MetricsMemory | null;
 }
@@ -407,20 +374,20 @@ function dimensionIcon(dimension: MetricsDimension): string | null {
 const DimensionStats: React.FC<{ dimension: MetricsDimension }> = ({ dimension }) => (
   <dl className="grid grid-cols-3 gap-1 text-center">
     <div className="border border-black bg-[#141711] px-1 py-1.5">
-      <dt className="text-[8px] font-mono-code text-[#717d6b]">加载区块</dt>
-      <dd className="text-[11px] font-mono-code font-bold text-[#55ff55]">
+      <dt className="text-xs text-[#a4ad9f]">加载区块</dt>
+      <dd className="break-all text-sm font-mono-code tabular-nums font-bold text-[#55ff55]">
         {dimensionStat(dimension.loaded_chunks)}
       </dd>
     </div>
     <div className="border border-black bg-[#141711] px-1 py-1.5">
-      <dt className="text-[8px] font-mono-code text-[#717d6b]">实体</dt>
-      <dd className="text-[11px] font-mono-code font-bold text-[#e2e8dd]">
+      <dt className="text-xs text-[#a4ad9f]">实体</dt>
+      <dd className="break-all text-sm font-mono-code tabular-nums font-bold text-[#e2e8dd]">
         {dimensionStat(dimension.entities)}
       </dd>
     </div>
     <div className="border border-black bg-[#141711] px-1 py-1.5">
-      <dt className="text-[8px] font-mono-code text-[#717d6b]">玩家</dt>
-      <dd className="text-[11px] font-mono-code font-bold text-[#e5c158]">
+      <dt className="text-xs text-[#a4ad9f]">玩家</dt>
+      <dd className="break-all text-sm font-mono-code tabular-nums font-bold text-[#e5c158]">
         {dimensionStat(dimension.players)}
       </dd>
     </div>
@@ -431,11 +398,10 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   instance,
   serverState,
   onOpenLogs,
-  onManageJvm,
+  onBasicInfoSaved,
   onManageMods,
   onStart,
-  onStop,
-  onOpenModpackDetail,
+  onLifecycleAccepted,
   showToast,
   onInstanceDeleted,
   activity,
@@ -443,22 +409,14 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   onOpenOperations,
   onOpenOperation,
 }) => {
-  const [javaVersion, setJavaVersion] = useState<string | null>(null);
-  const [updateState, setUpdateState] = useState<UpdateState>('idle');
-  const [updateNotice, setUpdateNotice] = useState<UpdateNotice | null>(null);
-  const [updateError, setUpdateError] = useState('');
   const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
   const [metricsError, setMetricsError] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
-  // Read-only launch-parameters dialog. Never edits; only previews real data.
-  const [launchDialogOpen, setLaunchDialogOpen] = useState(false);
   // Delete-instance confirmation dialog state.
   // Deletion includes the full instance tree; the dialog explicitly warns about data loss.
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [deleting, setDeleting] = useState(false);
-  const launchButtonRef = useRef<HTMLButtonElement | null>(null);
-  const launchDialogRef = useRef<HTMLDivElement | null>(null);
   const [bridgeDialogOpen, setBridgeDialogOpen] = useState(false);
   const [bridgeArtifacts, setBridgeArtifacts] = useState<BridgeArtifactItem[]>([]);
   const [bridgeArtifactsLoading, setBridgeArtifactsLoading] = useState(false);
@@ -469,17 +427,11 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const [recentNonRunOps, setRecentNonRunOps] = useState<Operation[]>([]);
   const info = instance.modpack_info ?? null;
   const isModpack = isRealModpack(info);
-  const providerSlug = normalizeProvider(info?.provider);
-  const loader = loaderDisplay(instance.loader, instance.loader_version);
-  const projectUrl = isModpack && info ? providerProjectUrl(info) || info.website_url || null : null;
   const running = serverState === 'RUNNING';
   const visual = stateVisual(serverState);
   const lastError = instanceLastError(instance);
 
-  // Real launch configuration only — absent data stays absent (never invented).
-  const launchSpec = instance.launch_spec ?? null;
-  const jvmOptions =
-    (instance as InstanceSelectItem & { jvm_options?: LaunchJvmOptions | null }).jvm_options ?? null;
+  const displayedIcon = instance.icon_url || (isModpack ? info?.icon_url : null);
 
   // The bridge requires a mod loader; `null`/empty/`vanilla` all mean no loader.
   const loaderSlug = (instance.loader ?? '').trim().toLowerCase();
@@ -489,28 +441,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const deleteBlocked =
     serverState === 'RUNNING' || serverState === 'STARTING' || serverState === 'STOPPING';
 
-  // Java runtime from preflight; only shown when the ACTUAL runtime is
-  // reported. Omitted entirely when unavailable — never a recommendation.
-  useEffect(() => {
-    let cancelled = false;
-    setJavaVersion(null);
-    const controller = new AbortController();
-    (async () => {
-      const version = await fetchJavaRuntime(instance.id, controller.signal);
-      if (!cancelled) setJavaVersion(version);
-    })();
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [instance.id]);
-
-  // Reset update state whenever the instance changes.
-  useEffect(() => {
-    setUpdateState('idle');
-    setUpdateNotice(null);
-    setUpdateError('');
-  }, [instance.id]);
 
   // Recent non-run operations summary preview (counts still come strictly from `/api/operations/activity`).
   useEffect(() => {
@@ -555,26 +485,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       if (timer) clearTimeout(timer);
     };
   }, [instance.id, serverState, activityNonce]);
-  const checkUpdate = useCallback(async () => {
-    setUpdateState('loading');
-    setUpdateError('');
-    try {
-      const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/update`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        credentials: 'include',
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data: UpdateNotice | null = await response.json().catch(() => null);
-      setUpdateNotice(data);
-      if (data === null) setUpdateState('not-modpack');
-      else setUpdateState(data.has_update ? 'available' : 'none');
-    } catch (err) {
-      setUpdateNotice(null);
-      setUpdateError(err instanceof Error ? err.message : '检查更新失败');
-      setUpdateState('error');
-    }
-  }, [instance.id]);
 
   // Runtime metrics: fetch once per instance, then poll every 5s while running.
   useEffect(() => {
@@ -779,53 +689,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     setBridgeBusy(null);
   }, [instance.id]);
 
-  // Close the launch-params dialog when the selected instance changes.
-  useEffect(() => {
-    setLaunchDialogOpen(false);
-  }, [instance.id]);
-
-  // Launch-params dialog: focus on open, trap Tab, close on Escape, restore
-  // focus on close, and lock background scrolling while it is open.
-  useEffect(() => {
-    if (!launchDialogOpen) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    launchDialogRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setLaunchDialogOpen(false);
-        return;
-      }
-      if (event.key !== 'Tab' || !launchDialogRef.current) return;
-      const focusables = launchDialogRef.current.querySelectorAll<HTMLElement>(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-      );
-      if (focusables.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = previousOverflow;
-      if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
-        previouslyFocused.focus();
-      }
-    };
-  }, [launchDialogOpen]);
-
   // Delete this instance. Record-only by default; wiping the instance directory
   // must be opted into. The dialog only closes (and success is only claimed) on
   // a genuine 204 response; server errors are surfaced honestly.
@@ -868,7 +731,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     }
   }, [deleteBlocked, deleting, instance.id, onInstanceDeleted, showToast]);
 
-  const bridge = metrics?.bridge ?? null;
   const telemetry = metrics?.telemetry ?? null;
 
   const onlineCount = typeof telemetry?.online_players === 'number' ? telemetry.online_players : 0;
@@ -919,13 +781,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     heapUsedBytes !== null && heapMaxBytes !== null && heapMaxBytes > 0
       ? Math.max(0, Math.min(100, (heapUsedBytes / heapMaxBytes) * 100))
       : null;
-  const bridgeConnected = bridge?.connected === true;
 
-  const bridgeBadge = bridge?.stale
-    ? { label: '数据陈旧', className: 'border-[#7a5a1a] bg-[#2e2410] text-[#e5c158]' }
-    : bridge?.connected
-      ? { label: '已连接', className: 'border-[#2b5924] bg-[#183014] text-[#55ff55]' }
-      : { label: '未连接', className: 'border-[#252a21] bg-[#151813] text-[#8e9988]' };
 
   return (
     <div className="flex flex-col gap-4">
@@ -933,9 +789,9 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       <div className="mc-panel p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row sm:items-start gap-4">
           <div className="shrink-0">
-            {isModpack && info?.icon_url ? (
+            {displayedIcon ? (
               <img
-                src={info.icon_url}
+                src={displayedIcon}
                 alt=""
                 className="w-20 h-20 object-cover border-2 border-black bg-[#151813]"
               />
@@ -950,107 +806,17 @@ export const HomePanel: React.FC<HomePanelProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="font-pixel text-sm text-[#e5c158] break-words">{instance.name}</h2>
               {instance.syncing_mod_info && <button type="button" onClick={onManageMods} className="inline-flex items-center gap-1.5 rounded border border-[#49693a] bg-[#1a2b13] px-2 py-1 text-[10px] text-[#a6d58a]"><Loader2 size={12} className="animate-spin" />正在同步模组信息</button>}
-              {isModpack && providerSlug && (
-                <span className="text-[9px] font-pixel border border-[#3b4238] bg-[#121411] px-1.5 py-0.5 text-[#8fdf76]">
-                  {providerLabel(info?.provider)}
-                </span>
-              )}
               <span className={`text-[9px] font-pixel border px-1.5 py-0.5 ${visual.badge}`}>
                 {visual.label}
               </span>
             </div>
             <div className="text-[10px] font-mono-code text-[#8e9988] mt-1">实例 ID: {instance.id}</div>
-            {isModpack && info && (info.project_name || info.project_slug || info.project_id) && (
-              <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono-code text-[#8e9988]">
-                <Package size={11} className="text-[#80bf62] shrink-0" />
-                <span className="shrink-0">整合包来源:</span>
-                {projectUrl ? (
-                  <a
-                    href={projectUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[#8fdf76] hover:underline break-all"
-                  >
-                    {info.project_name || info.project_slug || info.project_id}
-                  </a>
-                ) : (
-                  <span className="text-[#cdd6c6] break-all">
-                    {info.project_name || info.project_slug || info.project_id}
-                  </span>
-                )}
-                {providerSlug && <span className="text-[#7d8777]">· {providerLabel(info.provider)}</span>}
-              </div>
-            )}
-            {isModpack && info?.summary && (
-              <p className="text-[11px] font-mono-code text-[#a4ad9f] mt-2 leading-relaxed break-words">
-                {info.summary}
-              </p>
-            )}
-
-            <dl className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 text-[11px] font-mono-code">
-              <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                <dt className="text-[9px] text-[#717d6b]">Minecraft</dt>
-                <dd className="text-[#e2e8dd] font-bold">{instance.mc_version || '—'}</dd>
-              </div>
-              <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                <dt className="text-[9px] text-[#717d6b]">加载器</dt>
-                <dd className="text-[#e5c158] font-bold">{loader || 'Vanilla'}</dd>
-              </div>
-              {javaVersion && (
-                <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                  <dt className="text-[9px] text-[#717d6b]">Java 运行时</dt>
-                  <dd className="text-[#8fdf76] font-bold">Java {javaVersion}</dd>
-                </div>
-              )}
-              {isModpack && info?.version_name && (
-                <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                  <dt className="text-[9px] text-[#717d6b]">整合包版本</dt>
-                  <dd className="text-[#e2e8dd] font-bold truncate" title={info.version_name}>
-                    {info.version_name}
-                  </dd>
-                </div>
-              )}
-            </dl>
 
             <div className="flex flex-wrap items-center gap-2 mt-4">
-              {isModpack && info && (providerSlug === 'curseforge' || providerSlug === 'modrinth') && info.project_id && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const item = modpackItemFromInfo(info, {
-                      mcVersion: instance.mc_version,
-                      loader: instance.loader,
-                    });
-                    if (item) onOpenModpackDetail(item);
-                    else showToast('该整合包缺少可用的平台信息，无法打开详情。');
-                  }}
-                  className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5"
-                >
-                  <ExternalLink size={12} /> 查看整合包详情
-                </button>
-              )}
-              {/* Update checks only make sense for a provider-linked modpack. */}
-              {isModpack && (providerSlug === 'curseforge' || providerSlug === 'modrinth') && (
-                <button
-                  type="button"
-                  onClick={() => void checkUpdate()}
-                  disabled={updateState === 'loading'}
-                  className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  {updateState === 'loading' ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                  检查更新
-                </button>
-              )}
 
-              {running ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5"
-                >
-                  <Square size={12} /> 关停
-                </button>
-              ) : serverState === 'CRASHED' ? (
+              <InstanceBasicInfoEdit key={instance.id} instance={instance} currentIcon={displayedIcon}
+                onSaved={onBasicInfoSaved} />
+              {!running && (serverState === 'CRASHED' ? (
                 <button
                   type="button"
                   onClick={onStart}
@@ -1068,19 +834,9 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 >
                   <Play size={12} /> 启动
                 </button>
-              )}
-
-              {/* 启动参数（只读）：图标按钮，紧邻启动/关停按钮。 */}
-              <button
-                type="button"
-                ref={launchButtonRef}
-                onClick={() => onManageJvm ? onManageJvm() : setLaunchDialogOpen(true)}
-                title="启动参数"
-                aria-label="管理启动参数"
-                className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5"
-              >
-                <SlidersHorizontal size={12} />
-              </button>
+              ))}
+              <LifecycleControls key={`${instance.id}:${running}`} instanceId={instance.id} name={instance.name}
+                running={running} onAccepted={onLifecycleAccepted} showToast={showToast} />
 
               {/* 删除实例（危险操作）：运行/过渡中的实例需先停止。置于操作行最右侧。 */}
               <div className="ml-auto flex items-center gap-2 flex-wrap">
@@ -1088,6 +844,12 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                   <span className="text-[10px] font-mono-code text-[#e5c158] flex items-center gap-1">
                     <AlertCircle size={12} /> 需先停止实例才能删除
                   </span>
+                )}
+                {!isVanilla && (
+                  <button type="button" onClick={openBridgeSelector} aria-haspopup="dialog"
+                    className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5">
+                    <Package size={12} /> {bridgeStatus?.installed ? '管理已安装桥接模组' : '安装桥接模组'}
+                  </button>
                 )}
                 <button
                   type="button"
@@ -1120,43 +882,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
           </div>
         </div>
 
-        {/* Update notice */}
-        {updateState !== 'idle' && updateState !== 'loading' && (
-          <div className="mt-4 border-2 border-black bg-[#151913] p-3 text-[11px] font-mono-code">
-            {updateState === 'none' && (
-              <div className="flex items-center gap-2 text-[#8fdf76]">
-                <CheckCircle2 size={14} /> 已是最新版本
-                {updateNotice?.current_version_name && <span className="text-[#8e9988]">（当前 {updateNotice.current_version_name}）</span>}
-              </div>
-            )}
-            {updateState === 'available' && (
-              <div className="flex items-start gap-2 text-[#e5c158]">
-                <AlertCircle size={14} className="mt-0.5 shrink-0" />
-                <div>
-                  <div>
-                    发现新版本：
-                    <span className="text-[#8e9988]">{updateNotice?.current_version_name || '当前版本'}</span>
-                    <span className="mx-1">→</span>
-                    <span className="text-[#f0f4ea]">{updateNotice?.latest_version_name || '最新版本'}</span>
-                  </div>
-                  {updateNotice?.release_channel && (
-                    <div className="text-[10px] text-[#8e9988] mt-0.5">发布通道：{updateNotice.release_channel}</div>
-                  )}
-                </div>
-              </div>
-            )}
-            {updateState === 'not-modpack' && (
-              <div className="flex items-center gap-2 text-[#8e9988]">
-                <Box size={14} /> 该实例不是整合包实例，无更新信息。
-              </div>
-            )}
-            {updateState === 'error' && (
-              <div className="flex items-center gap-2 text-[#f0b0b0]">
-                <AlertCircle size={14} className="text-[#ff6b6b]" /> 检查更新失败：{updateError}
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Instance non-run operation activity alert (counts strictly from /api/operations/activity, excluding run) */}
@@ -1247,108 +972,44 @@ export const HomePanel: React.FC<HomePanelProps> = ({
         <section className="mc-panel p-4 sm:p-5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
-              <Activity size={14} className="text-[#8fdf76]" />
-              <span className="font-pixel text-[10px] text-[#cdd6c6]">核心指标</span>
-              {running && metrics && (
-                <span
-                  className={`text-[9px] font-pixel border px-1.5 py-0.5 flex items-center gap-1 ${bridgeBadge.className}`}
-                >
-                  {bridge?.connected ? <Wifi size={10} /> : <WifiOff size={10} />}
-                  {bridgeBadge.label}
-                </span>
-              )}
+              <h2 className="ui-panel-title"><Activity aria-hidden="true" />服务指标</h2>
             </div>
 
-            {/* Bridge status & quick actions bar when installed */}
-            {running && !isVanilla && bridgeStatus?.installed && (!bridgeConnected || bridge?.stale) && (
-              <div className="mb-2 border border-[#3b4238] bg-[#171c14] px-3 py-2 text-[11px] text-[#e5c158]">等待 Bridge 连接… 可在控制台查看加载进度。</div>
-            )}
-            {bridgeStatus?.installed && (
-              <div
-                data-testid="bridge-installed-bar"
-                className="flex flex-wrap items-center gap-2 border border-[#2b4228] bg-[#141a12] px-2.5 py-1.5 text-[10px] font-mono-code"
-              >
-                <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 font-pixel text-[8px] text-[#55ff55]">
-                  桥接已安装
-                </span>
-                <span className="text-[#e2e8dd] font-bold">
-                  {bridgeStatus.artifact_id || 'mcs-bridge-companion'}
-                </span>
-                {bridgeStatus.bridge_version && (
-                  <span className="text-[#8fdf76]">v{bridgeStatus.bridge_version}</span>
-                )}
-                {bridgeStatus.compatible === false && (
-                  <span
-                    className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[9px] text-[#e5c158]"
-                    title="该桥接版本为手动指定安装"
-                  >
-                    手动指定
-                  </span>
-                )}
-                <div className="flex items-center gap-1.5 ml-1">
-                  <button
-                    type="button"
-                    data-testid="bridge-replace-open-btn"
-                    onClick={openBridgeSelector}
-                    disabled={deleteBlocked || bridgeBusy !== null}
-                    title={deleteBlocked ? '请先停止实例后再更换桥接模组' : '手动更换其它桥接模组版本'}
-                    className="mc-btn mc-btn-gray text-[10px] py-1 px-2 flex items-center gap-1 disabled:opacity-50"
-                  >
-                    <RefreshCw size={11} /> 更换
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="bridge-uninstall-btn"
-                    onClick={() => void uninstallBridge()}
-                    disabled={deleteBlocked || bridgeBusy !== null}
-                    title={deleteBlocked ? '请先停止实例后再卸载桥接模组' : '从实例卸载桥接模组'}
-                    className="mc-btn mc-btn-red text-[10px] py-1 px-2 flex items-center gap-1 disabled:opacity-50"
-                  >
-                    {bridgeBusy === 'uninstall' ? (
-                      <Loader2 size={11} className="animate-spin" />
-                    ) : (
-                      <Trash2 size={11} />
-                    )}
-                    卸载
-                  </button>
-                </div>
-              </div>
-            )}
           </div>
           {!running ? (
-            <div className="mt-4 text-[11px] font-mono-code text-[#8e9988]">实例未运行，运行后显示实时指标</div>
+            <div className="mt-4 text-sm text-[#8e9988]">实例未运行，运行后显示实时指标</div>
           ) : metricsError ? (
-            <div className="mt-4 flex items-center gap-2 text-[11px] font-mono-code text-[#f0b0b0]">
+            <div className="mt-4 flex items-center gap-2 text-sm text-[#f0b0b0]">
               <AlertCircle size={14} className="text-[#ff6b6b]" /> 指标不可用
             </div>
           ) : !metrics ? (
-            <div className="mt-4 flex items-center gap-2 text-[11px] font-mono-code text-[#8e9988]">
+            <div className="mt-4 flex items-center gap-2 text-sm text-[#8e9988]">
               <Loader2 size={14} className="animate-spin" /> 正在获取运行指标…
             </div>
           ) : (
             <>
               {/* Row 1: TPS readout (left) + JVM heap progress bar (right). */}
-              <div className="mt-4 grid grid-cols-1 gap-6 sm:grid-cols-2">
-                <div className="min-w-0">
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-[9px] font-pixel text-[#717d6b]">TPS</span>
-                    <span className="text-xl font-bold text-[#55ff55]">{tpsText ?? '暂无'}</span>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="mc-stat-card min-w-0">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <span className="text-sm font-semibold text-[#717d6b]">TPS</span>
+                    <span className="text-xl font-mono-code tabular-nums font-bold text-[#55ff55]">{tpsText ?? '暂无'}</span>
                     {tpsValue !== null && (
-                      <span className="text-[10px] font-mono-code text-[#8e9988]">{tpsHint(tpsValue)}</span>
+                      <span className="text-xs text-[#8e9988]">{tpsHint(tpsValue)}</span>
                     )}
                   </div>
-                  <div className="mt-1 text-[10px] font-mono-code text-[#a4ad9f]">
-                    MSPT <span className="text-[#e2e8dd]">{msptText ?? '暂无'}</span>
+                  <div className="mt-1 text-xs text-[#a4ad9f]">
+                    MSPT <span className="font-mono-code tabular-nums text-[#e2e8dd]">{msptText ?? '暂无'}</span>
                   </div>
                 </div>
 
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center gap-2 text-[9px] font-pixel text-[#cdd6c6]">
-                    <MemoryStick size={12} className="text-[#8fdf76]" /> JVM 内存（桥上报）
+                <div className="mc-stat-card min-w-0">
+                  <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold text-[#cdd6c6]">
+                    <MemoryStick size={12} className="text-[#8fdf76]" /> JVM 堆内存
                   </div>
                   {heapUsedText && heapMaxText && heapPercent !== null ? (
                     <div>
-                      <div className="flex items-baseline justify-between gap-2 text-[11px] font-mono-code text-[#e2e8dd]">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm text-[#e2e8dd]">
                         <span>
                           堆 {heapUsedText} / {heapMaxText}
                         </span>
@@ -1359,52 +1020,52 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="text-[11px] font-mono-code text-[#8e9988]">
-                      {bridgeConnected ? '暂无 JVM 数据' : '桥未连接，暂无 JVM 数据'}
+                    <div className="text-sm text-[#8e9988]">
+                      暂无 JVM 数据
                     </div>
                   )}
                 </div>
               </div>
 
               {/* Row 2: online players together with the inline name list. */}
-              <div className="mt-5">
-                <div className="mb-1.5 flex items-center gap-2 text-[9px] font-pixel text-[#cdd6c6]">
+              <div className="mc-stat-card mt-4">
+                <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold text-[#cdd6c6]">
                   <Users size={12} className="text-[#8fdf76]" /> 在线玩家
                   {telemetry?.players_truncated && (
-                    <span className="font-mono-code text-[9px] normal-case text-[#e5c158]">（列表已截断）</span>
+                    <span className="text-xs normal-case text-[#e5c158]">（列表已截断）</span>
                   )}
                 </div>
                 {playerNames.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-mono-code">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
                     <span className="font-bold text-[#e5c158]">在线 {onlineCount} 人</span>
                     {playerNames.map((player) => (
-                      <span key={player.key} className="text-[#e2e8dd]">
+                      <span key={player.key} className="max-w-full break-all text-[#e2e8dd]">
                         {player.name}
                       </span>
                     ))}
                   </div>
                 ) : onlineCount > 0 ? (
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-code">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
                     <span className="font-bold text-[#e5c158]">在线 {onlineCount} 人</span>
                     <span className="text-[#a4ad9f]">（玩家名单暂不可用）</span>
                   </div>
                 ) : (
-                  <div className="text-[11px] font-mono-code italic text-[#5f6958]">暂无在线玩家</div>
+                  <div className="text-sm text-[#8e9988]">暂无在线玩家</div>
                 )}
               </div>
 
               {/* Row 3: dimension cards, only when the bridge reported any. */}
               {dimensions.length > 0 && (
-                <div className="mt-5">
-                  <div className="mb-2 flex items-center gap-2 text-[9px] font-pixel text-[#cdd6c6]">
+                <div className="mt-4">
+                  <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-[#cdd6c6]">
                     维度
                     {telemetry?.dimensions_truncated && (
-                      <span className="font-mono-code text-[9px] normal-case text-[#e5c158]">（列表已截断）</span>
+                      <span className="text-xs normal-case text-[#e5c158]">（列表已截断）</span>
                     )}
                   </div>
 
                   {vanillaDimensions.length > 0 && (
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-3">
                       {vanillaDimensions.map((dimension) => {
                         const icon = dimensionIcon(dimension);
                         return (
@@ -1418,7 +1079,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                                   <BlockIcon kind={icon} />
                                 </span>
                               )}
-                              <span className="font-pixel text-[10px] text-[#55ff55] break-all">
+                              <span className="text-sm font-semibold text-[#55ff55] break-all">
                                 {dimensionLabel(dimension)}
                               </span>
                             </div>
@@ -1431,14 +1092,14 @@ export const HomePanel: React.FC<HomePanelProps> = ({
 
                   {otherDimensions.length > 0 && (
                     <div className={vanillaDimensions.length > 0 ? 'mt-4' : ''}>
-                      <div className="mb-2 font-pixel text-[9px] text-[#8e9988]">其他维度</div>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div className="mb-2 text-xs font-semibold text-[#8e9988]">其他维度</div>
+                      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-3">
                         {otherDimensions.map((dimension, index) => (
                           <div
                             key={`other-${dimension.id ?? 'dim'}-${index}`}
                             className="mc-panel-sub flex flex-col gap-2.5 p-3"
                           >
-                            <div className="font-pixel text-[10px] text-[#e2e8dd] break-all">
+                            <div className="text-sm font-semibold text-[#e2e8dd] break-all">
                               维度：{dimension.id || '未知维度'}
                             </div>
                             <DimensionStats dimension={dimension} />
@@ -1454,108 +1115,23 @@ export const HomePanel: React.FC<HomePanelProps> = ({
         </section>
       )}
 
-      {/* Bridge warning / uninstalled action banner on modded instances */}
-      {!isVanilla && bridgeStatus && !bridgeStatus.installed && (
-        <div
-          data-testid="bridge-warning-banner"
-          className="mc-panel border-2 border-[#6e561c] bg-[#1d190e] p-3.5 sm:p-4 text-[11px] font-mono-code text-[#e5c158]"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle size={16} className="shrink-0 text-[#e5c158] mt-0.5" />
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-pixel text-[10px] text-[#e5c158]">
-                    {bridgeStatus.compatible ? '桥接模组未安装' : '桥接模组不可用'}
-                  </span>
-                  {!instance.loader_version && (
-                    <span className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[9px] text-[#f0d47a]">
-                      缺少 {loaderSlug.toUpperCase()} 版本信息
-                    </span>
-                  )}
-                </div>
-                <div className="text-[#d7dfd1] break-words">
-                  {bridgeStatus.compatible
-                    ? '当前实例尚未安装桥接模组，可一键自动安装或手动选择版本。'
-                    : formatBridgeReason(bridgeStatus.reason, loaderSlug, instance.loader_version)}
-                </div>
-                <div className="text-[10px] text-[#9aa594]">
-                  未安装桥接时无法获取实时 TPS / MSPT / 在线玩家 / JVM 内存 / 维度指标，控制台 Tab 补全也不可用。
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {bridgeStatus.compatible && (
-                <button
-                  type="button"
-                  data-testid="bridge-auto-install-btn"
-                  onClick={() => void installBridgeArtifact()}
-                  disabled={deleteBlocked || bridgeBusy !== null}
-                  title={deleteBlocked ? '请先停止实例后再安装桥接模组' : '自动匹配并安装推荐桥接版本'}
-                  className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  {bridgeBusy === 'auto' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
-                  自动安装推荐版本
-                </button>
-              )}
-              <button
-                type="button"
-                data-testid="bridge-select-open-btn"
-                onClick={openBridgeSelector}
-                disabled={deleteBlocked || bridgeBusy !== null}
-                title={deleteBlocked ? '请先停止实例后再安装桥接模组' : '手动选择一个可用的桥接工件安装'}
-                className="mc-btn mc-btn-green text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <Package size={12} /> 手动选择桥接
-              </button>
-            </div>
-          </div>
-          {bridgeActionError && (
-            <div className="mt-2.5 border border-[#5c1f1f] bg-[#2a1212] px-2.5 py-1.5 text-[10px] text-[#ffb0b0]">
-              {bridgeActionError}
-            </div>
-          )}
-        </div>
-      )}
 
       {/* 手动选择 / 更换桥接模组对话框 */}
       {bridgeDialogOpen && (
-        <div
-          className="mc-dialog-overlay"
-          onClick={() => setBridgeDialogOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="选择桥接模组"
-            data-testid="bridge-selector-dialog"
-            onClick={(event) => event.stopPropagation()}
-            className="mc-dialog-surface mc-dialog-default max-h-[88vh]"
-          >
-            <div className="mc-dialog-header">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Package size={16} className="shrink-0 text-[#8fdf76]" />
-                <div className="min-w-0">
-                  <div className="mc-dialog-title">
-                    {bridgeStatus?.installed ? '更换或卸载桥接模组' : '手动选择桥接模组'}
-                  </div>
-                  <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
-                    为实例选择兼容的 MCS Bridge 工件（写入 mods/mcs-bridge-companion.jar）
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBridgeDialogOpen(false)}
-                aria-label="关闭桥接选择"
-                className="mc-btn mc-btn-gray shrink-0 !p-1.5"
-              >
-                <X size={16} />
+        <WorkspaceDialog title={bridgeStatus?.installed ? '管理已安装桥接模组' : '安装桥接模组'}
+          onClose={() => setBridgeDialogOpen(false)} footer={<>
+            {bridgeStatus?.installed ? (
+              <button type="button" className="ui-btn mc-btn-red" disabled={deleteBlocked || !!bridgeBusy} onClick={() => void uninstallBridge()}>
+                {bridgeBusy === 'uninstall' ? '正在卸载…' : '卸载桥接模组'}
               </button>
-            </div>
-
-            <div className="mc-dialog-body space-y-4">
+            ) : bridgeStatus?.compatible && (
+              <button type="button" className="ui-btn mc-btn-green" disabled={deleteBlocked || !!bridgeBusy} onClick={() => void installBridgeArtifact()}>
+                {bridgeBusy === 'auto' ? '正在安装…' : '安装推荐版本'}
+              </button>
+            )}
+            <button type="button" className="ui-btn" onClick={() => setBridgeDialogOpen(false)}>返回</button>
+          </>}>
+            <div className="space-y-4">
               {/* Instance environment summary */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono-code">
                 <div className="border border-black bg-[#151813] px-3 py-2">
@@ -1571,7 +1147,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 <div className="border border-black bg-[#151813] px-3 py-2">
                   <div className="text-[9px] text-[#717d6b]">模组加载器</div>
                   <div className="font-bold text-[#e5c158] flex items-center gap-1.5 flex-wrap">
-                    <span>{loader || 'Vanilla'}</span>
+                    <span>{loaderDisplay(instance.loader, instance.loader_version) || 'Vanilla'}</span>
                     {!instance.loader_version && !isVanilla && (
                       <span className="text-[9px] text-[#f0b0b0] font-normal">(未记录版本)</span>
                     )}
@@ -1579,14 +1155,19 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 </div>
                 <div className="border border-black bg-[#151813] px-3 py-2">
                   <div className="text-[9px] text-[#717d6b]">当前桥接状态</div>
-                  <div className="font-bold text-[#8fdf76] truncate">
+                  <div className="font-bold text-[#8fdf76] break-words">
                     {bridgeStatus?.installed
-                      ? `${bridgeStatus.artifact_id} (v${bridgeStatus.bridge_version})`
-                      : '未安装'}
+                      ? [bridgeStatus.artifact_id || '已安装', bridgeStatus.bridge_version && `v${bridgeStatus.bridge_version}`].filter(Boolean).join(' · ')
+                      : bridgeStatus ? '未安装' : '暂未获取状态'}
                   </div>
                 </div>
               </div>
 
+              <div className="space-y-1 text-xs text-[#a4ad9f]">
+                {bridgeStatus && !bridgeStatus.compatible && <p>{formatBridgeReason(bridgeStatus.reason, loaderSlug, instance.loader_version)}</p>}
+                {bridgeStatus?.installed && running && <p>遥测连接：{metrics?.bridge?.stale ? '数据已过期' : metrics?.bridge?.connected ? '已连接' : '等待连接'}</p>}
+                <p>{deleteBlocked ? '请先停止实例，再安装、更换或卸载桥接模组。' : '安装或更换的桥接模组将在实例下次启动时加载。'}</p>
+              </div>
               {bridgeActionError && (
                 <div className="border-2 border-[#5c1f1f] bg-[#2a1212] px-3 py-2 text-[11px] font-mono-code text-[#ffb0b0] flex items-center gap-2">
                   <AlertCircle size={14} className="text-[#ff6b6b] shrink-0" />
@@ -1697,7 +1278,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                                   type="button"
                                   data-testid="bridge-artifact-install-btn"
                                   data-artifact-id={art.artifact_id}
-                                  disabled={!sameLoader || deleteBlocked || bridgeBusy !== null}
+                                  disabled={!bridgeStatus || !sameLoader || deleteBlocked || bridgeBusy !== null}
                                   onClick={() => void installBridgeArtifact(art.artifact_id)}
                                   title={
                                     !sameLoader
@@ -1734,208 +1315,8 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               })()}
             </div>
 
-            <div className="mc-dialog-footer justify-between">
-              <div className="text-[10px] font-mono-code text-[#8e9988]">
-                {deleteBlocked
-                  ? '提示：实例运行中无法修改桥接模组，请先关停实例。'
-                  : '提示：安装或更换后将在下次启动实例时自动加载并建立遥测连接。'}
-              </div>
-              <div className="flex items-center gap-2">
-                {bridgeStatus?.installed && (
-                  <button
-                    type="button"
-                    data-testid="bridge-modal-uninstall-btn"
-                    onClick={() => {
-                      void uninstallBridge().then(() => setBridgeDialogOpen(false));
-                    }}
-                    disabled={deleteBlocked || bridgeBusy !== null}
-                    className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    <Trash2 size={12} /> 卸载当前桥接
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setBridgeDialogOpen(false)}
-                  className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3"
-                >
-                  关闭
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        </WorkspaceDialog>
       )}
-      {/* 启动参数（只读）对话框 */}
-      {launchDialogOpen && (
-        <div
-          className="mc-dialog-overlay"
-          onClick={() => setLaunchDialogOpen(false)}
-        >
-          <div
-            ref={launchDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="launch-params-title"
-            tabIndex={-1}
-            onClick={(event) => event.stopPropagation()}
-            className="mc-dialog-surface mc-dialog-default max-h-[88vh] my-auto outline-none"
-          >
-            <div className="mc-dialog-header">
-              <div className="flex items-center gap-2 min-w-0">
-                <SlidersHorizontal size={16} className="shrink-0 text-[#8fdf76]" />
-                <div className="min-w-0">
-                  <div id="launch-params-title" className="mc-dialog-title">
-                    启动参数
-                  </div>
-                  <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
-                    只读预览，暂不支持编辑
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLaunchDialogOpen(false)}
-                aria-label="关闭启动参数"
-                className="mc-btn mc-btn-gray shrink-0 !p-1.5"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="mc-dialog-body space-y-4">
-              {/* Context: MC version + loader/loader-version, when available. */}
-              <div className="flex flex-wrap gap-2 text-[11px] font-mono-code">
-                <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                  <div className="text-[9px] text-[#717d6b]">实例</div>
-                  <div className="font-bold text-[#e2e8dd] break-all">{instance.name}</div>
-                </div>
-                <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                  <div className="text-[9px] text-[#717d6b]">Minecraft</div>
-                  <div className="font-bold text-[#e2e8dd]">{instance.mc_version || '—'}</div>
-                </div>
-                <div className="border border-black bg-[#171a15] px-2.5 py-2">
-                  <div className="text-[9px] text-[#717d6b]">加载器</div>
-                  <div className="font-bold text-[#e5c158]">{loader || 'Vanilla'}</div>
-                </div>
-              </div>
-
-              {!launchSpec && !jvmOptions ? (
-                <div className="border-2 border-black bg-[#1b1e19] px-3 py-4 text-[11px] font-mono-code text-[#8e9988] flex items-center gap-2">
-                  <AlertCircle size={14} className="text-[#e5c158]" /> 暂无启动参数数据
-                </div>
-              ) : (
-                <>
-                  {launchSpec && (
-                    <>
-                      {(launchSpec.working_dir || launchSpec.java_path) && (
-                        <div className="grid grid-cols-1 gap-2 text-[11px] font-mono-code sm:grid-cols-2">
-                          {launchSpec.working_dir && (
-                            <div className="border-2 border-black bg-[#1b1e19] px-2.5 py-2">
-                              <div className="text-[9px] text-[#717d6b]">工作目录</div>
-                              <div className="text-[#e2e8dd] break-all">{launchSpec.working_dir}</div>
-                            </div>
-                          )}
-                          {launchSpec.java_path && (
-                            <div className="border-2 border-black bg-[#1b1e19] px-2.5 py-2">
-                              <div className="text-[9px] text-[#717d6b]">Java 路径</div>
-                              <div className="text-[#e2e8dd] break-all">{launchSpec.java_path}</div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      <div>
-                        <div className="mb-1.5 text-[9px] font-pixel text-[#cdd6c6]">
-                          JVM 参数
-                          {Array.isArray(launchSpec.jvm_args) && launchSpec.jvm_args.length > 0
-                            ? `（${launchSpec.jvm_args.length} 项）`
-                            : ''}
-                        </div>
-                        {Array.isArray(launchSpec.jvm_args) && launchSpec.jvm_args.length > 0 ? (
-                          <pre className="max-h-64 overflow-auto mc-scrollbar border-2 border-black bg-[#121411] px-3 py-2 text-[11px] font-mono-code leading-relaxed text-[#8fdf76] whitespace-pre-wrap break-all">
-                            {launchSpec.jvm_args.join('\n')}
-                          </pre>
-                        ) : (
-                          <div className="text-[11px] font-mono-code text-[#8e9988]">无</div>
-                        )}
-                      </div>
-
-                      {launchSpec.env && Object.keys(launchSpec.env).length > 0 && (
-                        <div>
-                          <div className="mb-1.5 text-[9px] font-pixel text-[#cdd6c6]">环境变量</div>
-                          <div className="max-h-40 overflow-auto mc-scrollbar border-2 border-black bg-[#121411] px-3 py-2 space-y-1 text-[11px] font-mono-code">
-                            {Object.entries(launchSpec.env).map(([key, value]) => (
-                              <div key={key} className="break-all">
-                                <span className="text-[#8e9988]">{key}</span>
-                                <span className="text-[#717d6b]"> = </span>
-                                <span className="text-[#e2e8dd]">{value}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </>
-                  )}
-
-                  {jvmOptions && (
-                    <div className="space-y-3">
-                      <div className="text-[9px] font-pixel text-[#cdd6c6]">结构化 JVM 配置</div>
-                      <div className="grid grid-cols-1 gap-2 text-[11px] font-mono-code sm:grid-cols-2">
-                        {jvmOptions.java_path && (
-                          <div className="border-2 border-black bg-[#1b1e19] px-2.5 py-2">
-                            <div className="text-[9px] text-[#717d6b]">Java 路径</div>
-                            <div className="text-[#e2e8dd] break-all">{jvmOptions.java_path}</div>
-                          </div>
-                        )}
-                        {jvmOptions.xms && (
-                          <div className="border-2 border-black bg-[#1b1e19] px-2.5 py-2">
-                            <div className="text-[9px] text-[#717d6b]">初始堆 (-Xms)</div>
-                            <div className="text-[#e2e8dd]">{jvmOptions.xms}</div>
-                          </div>
-                        )}
-                        {jvmOptions.xmx && (
-                          <div className="border-2 border-black bg-[#1b1e19] px-2.5 py-2">
-                            <div className="text-[9px] text-[#717d6b]">最大堆 (-Xmx)</div>
-                            <div className="text-[#e2e8dd]">{jvmOptions.xmx}</div>
-                          </div>
-                        )}
-                      </div>
-                      {Array.isArray(jvmOptions.custom_flags) && jvmOptions.custom_flags.length > 0 && (
-                        <div>
-                          <div className="mb-1.5 text-[9px] font-pixel text-[#cdd6c6]">自定义 JVM Flags</div>
-                          <pre className="max-h-40 overflow-auto mc-scrollbar border-2 border-black bg-[#121411] px-3 py-2 text-[11px] font-mono-code text-[#8fdf76] whitespace-pre-wrap break-all">
-                            {jvmOptions.custom_flags.join('\n')}
-                          </pre>
-                        </div>
-                      )}
-                      {Array.isArray(jvmOptions.game_args) && jvmOptions.game_args.length > 0 && (
-                        <div>
-                          <div className="mb-1.5 text-[9px] font-pixel text-[#cdd6c6]">游戏参数</div>
-                          <pre className="max-h-40 overflow-auto mc-scrollbar border-2 border-black bg-[#121411] px-3 py-2 text-[11px] font-mono-code text-[#8fdf76] whitespace-pre-wrap break-all">
-                            {jvmOptions.game_args.join('\n')}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-
-            <div className="mc-dialog-footer">
-              <button
-                type="button"
-                onClick={() => setLaunchDialogOpen(false)}
-                className="mc-btn mc-btn-gray text-xs py-1.5 px-4"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* 删除实例确认对话框 */}
       {deleteDialogOpen && (
         <div
@@ -1963,7 +1344,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 disabled={deleting}
                 onClick={() => setDeleteDialogOpen(false)}
                 aria-label="关闭"
-                className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50"
+                className="ui-btn ui-btn-icon shrink-0"
               >
                 <X size={16} />
               </button>
@@ -1992,7 +1373,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 type="button"
                 onClick={() => setDeleteDialogOpen(false)}
                 disabled={deleting}
-                className="mc-btn mc-btn-gray py-2 px-4 text-xs disabled:opacity-50"
+                className="ui-btn"
               >
                 取消
               </button>
@@ -2000,7 +1381,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 type="button"
                 onClick={() => void deleteInstance()}
                 disabled={deleting}
-                className="mc-btn mc-btn-red py-2 px-4 text-xs flex items-center gap-1.5 disabled:opacity-50"
+                className="ui-btn mc-btn mc-btn-red"
               >
                 {deleting ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
                 {deleting ? '删除中…' : '确认删除'}

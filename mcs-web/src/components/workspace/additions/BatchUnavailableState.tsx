@@ -4,14 +4,10 @@ import type { BatchView } from './batchTypes';
 
 interface BatchUnavailableStateProps {
   batch: BatchView;
-  onReset: () => void;
-  onClose?: () => void;
 }
 
 export const BatchUnavailableState: React.FC<BatchUnavailableStateProps> = ({
   batch,
-  onReset,
-  onClose,
 }) => {
   const isRestarted = batch.issues.some(i => i.code === 'process_restarted');
   const isExpired = batch.phase === 'expired';
@@ -55,8 +51,6 @@ export const BatchUnavailableState: React.FC<BatchUnavailableStateProps> = ({
     : isRecoveryRequired
     ? '实例存在未决恢复要求，无法继续操作。请先前往实例管理处理恢复。'
     : '当前批次已不可继续，请重新发起。';
-
-  const shouldBlockReinstall = isRecoveryRequired || hasChangedFiles || hasRefreshError || hasExecutionTask || isExecutionUnavailable;
 
   return (
     <div className="space-y-4 py-3 text-xs">
@@ -136,29 +130,40 @@ export const BatchUnavailableState: React.FC<BatchUnavailableStateProps> = ({
           </div>
         )}
       </div>
+    </div>
+  );
+};
 
-      <div className="flex justify-end pt-1 gap-2">
+export function BatchUnavailableFooter({ batch, onReset, onClose }: {
+  batch: BatchView;
+  onReset: () => void;
+  onClose: () => void;
+}) {
+  const shouldBlockReinstall = batch.phase === 'recovery_required' ||
+    Boolean(batch.changed_files?.length || batch.refresh_error || batch.execution_task_id);
+  return (
+      <div className="flex flex-wrap gap-2">
         {shouldBlockReinstall ? (
-          onClose && (
-            <button
+          <button
               type="button"
               onClick={onClose}
-              className="mc-btn mc-btn-gray !px-4 !py-2 text-xs"
+              className="ui-btn mc-btn mc-btn-gray"
             >
               关闭并查看当前模组
-            </button>
-          )
+          </button>
         ) : (
+          <>
+            <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">关闭</button>
           <button
             type="button"
             onClick={onReset}
-            className="mc-btn mc-btn-green gap-2 !px-4 !py-2 text-xs font-bold"
+            className="ui-btn mc-btn mc-btn-green"
           >
             <RefreshCw size={13} />
             重新选择模组
           </button>
+          </>
         )}
       </div>
-    </div>
   );
-};
+}

@@ -404,23 +404,23 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
 
   return (
     <div role="dialog" aria-modal="true" aria-label="新建服务端" className="fixed inset-0 z-50 bg-[#1b2019] text-[#e8ece1] flex flex-col w-full h-[100dvh] overflow-hidden" data-testid="installer-wizard">
-      <header className="shrink-0 bg-[#1a1e18] border-b-2 border-black">
-        <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3.5 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><div><h2 className="font-pixel text-sm text-[#e5c158]">新建服务端</h2><p className="text-xs text-[#8e9988] mt-1">挑选整合包，确认版本信息</p></div></div>
+      <header className="mc-dialog-header">
+        <div className="w-full max-w-[1600px] mx-auto flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><div><h2 className="mc-dialog-title">新建服务端</h2><p className="text-xs text-[#8e9988] mt-1">挑选整合包，确认版本信息</p></div></div>
           <div className="flex items-center gap-1.5">
-            <button type="button" aria-label="最小化安装向导" title="最小化" onClick={handleMinimize} className="mc-btn mc-btn-gray !p-1.5 flex items-center gap-1.5 text-xs"><Minus size={16} /><span className="hidden sm:inline">最小化</span></button>
-            <button type="button" aria-label={installId && !completedInstance ? '后台运行安装' : '取消并关闭安装向导'} disabled={submitting} onClick={handleClose} className="mc-btn mc-btn-gray !p-1.5">{installId && !completedInstance ? <Minus size={18} /> : <X size={18} />}</button>
+            <button type="button" aria-label="最小化安装向导" title="最小化" onClick={handleMinimize} className="ui-btn"><Minus size={16} /><span className="hidden sm:inline">最小化</span></button>
+            <button type="button" aria-label={installId && !completedInstance ? '后台运行安装' : '取消并关闭安装向导'} disabled={submitting} onClick={handleClose} className="ui-btn ui-btn-icon">{installId && !completedInstance ? <Minus size={18} /> : <X size={18} />}</button>
           </div>
         </div>
-        <nav aria-label="安装步骤" className="border-t border-[#293125]">
-          <ol className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 flex items-center gap-3 sm:gap-6 text-xs sm:text-sm">
+      </header>
+
+      <main className="mc-dialog-body-no-padding mc-scrollbar flex flex-col">
+        <nav aria-label="安装步骤" className="w-full shrink-0 border-b border-[#293125] px-4 sm:px-8">
+          <ol className="max-w-[1600px] mx-auto py-2 flex items-center gap-3 sm:gap-6 text-xs sm:text-sm">
             {stepItems.map((item, index) => <li key={item.id} aria-current={step === item.id ? 'step' : undefined} className={`flex items-center gap-2 ${step === item.id ? 'text-[#a4dd87]' : 'text-[#7e8977]'}`}><span className={`w-6 h-6 border grid place-items-center text-xs ${step === item.id ? 'border-[#598044] bg-[#2b4020]' : 'border-[#3a4434]'}`}>{stepIndex > index ? <Check size={13} /> : index + 1}</span><span className={step === item.id ? '' : 'hidden sm:inline'}>{item.label}</span></li>)}
           </ol>
         </nav>
-      </header>
-
-      <main className="flex-1 min-h-0 overflow-y-auto mc-scrollbar">
-        <div className={`max-w-[1600px] mx-auto px-4 sm:px-8 py-5 sm:py-7 ${step === 'SELECT' && isPack ? 'h-full min-h-0 flex flex-col' : ''}`}>
+        <div className={`w-full max-w-[1600px] mx-auto px-4 sm:px-8 py-5 sm:py-7 ${step === 'SELECT' && isPack ? 'flex-1 min-h-0 flex flex-col' : ''}`}>
           {step === 'TYPE' && <section className="max-w-5xl mx-auto py-4 sm:py-10 space-y-6">
             <div><h3 className="text-xl font-bold">从哪里开始？</h3><p className="text-sm text-[#8e9988] mt-2">浏览社区整合包、导入本地文件，或选择原版与模组服务端。</p></div>
             <button type="button" onClick={() => { setMode('remote'); setStep('SELECT'); }} className="w-full text-left bg-[#242f1f] border-2 border-[#455c36] hover:border-[#80bf62] p-6 sm:p-8 flex items-center gap-5 group">
@@ -472,16 +472,16 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             {completedInstance && (
               <div className="max-w-4xl mx-auto border-2 border-[#3f632d] bg-[#1d2918] p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4" data-testid="install-success">
                 <div><h4 className="font-bold text-[#c8edb6]">实例创建成功</h4><p className="text-xs text-[#9bb78d] mt-1">{completedInstance.name}（{completedInstance.id}）</p></div>
-                <button type="button" onClick={handleClose} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2"><Check size={14} />完成</button>
+                <button type="button" onClick={handleClose} className="ui-btn mc-btn mc-btn-green"><Check size={14} />完成</button>
               </div>
             )}
           </div>}
         </div>
       </main>
 
-      <footer className="shrink-0 bg-[#171a15] border-t-2 border-black">
-        <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 sm:py-4 flex flex-wrap items-center gap-3 sm:gap-5">
-          {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} disabled={submitting} className="text-xs text-[#a4ad9f] hover:text-white flex items-center gap-1.5 py-2"><ArrowLeft size={15} /><span>上一步</span></button>}
+      <footer className="mc-dialog-footer">
+        <div className="w-full max-w-[1600px] mx-auto flex flex-wrap items-center gap-3 sm:gap-5">
+          {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} disabled={submitting} className="ui-btn"><ArrowLeft size={15} /><span>上一步</span></button>}
           {isPack && pack && step === 'SELECT' ? <div className="flex items-center gap-3 flex-1 min-w-0 basis-full sm:basis-auto order-first sm:order-none">
             <button type="button" title="查看已选整合包详情" aria-label={`查看 ${pack.name} 详情`} onClick={() => setDetailOpen(true)} className="flex items-center gap-3 text-left min-w-0 group">
               {packIcon('w-11 h-11')}<span className="min-w-0"><span className="block text-[10px] text-[#8e9988]">已选整合包 · {sourceLabel(pack.provider)}</span><strong className="block text-xs sm:text-sm text-[#dce8d2] group-hover:text-[#a4dd87] truncate max-w-[180px] lg:max-w-[320px]">{pack.name}</strong></span>
@@ -492,11 +492,11 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             </div>
           </div> : <div className="flex-1 text-xs text-[#8e9988]">{step === 'SELECT' && !isPack ? '请选择服务端版本' : step === 'ANALYZE' ? '正在分析…' : step === 'INSTALL' ? '正在安装…' : ''}</div>}
           {versionsError && isPack && step === 'SELECT' && <span role="alert" className="text-xs text-[#ff9e88]">{versionsError}</span>}
-          <div className="ml-auto flex items-center gap-3 shrink-0">
-            <button type="button" onClick={handleMinimize} className="mc-btn mc-btn-gray py-2 px-4 text-xs flex items-center gap-2"><Minus size={14} /><span>最小化</span></button>
-            <button type="button" onClick={handleClose} disabled={submitting} className="mc-btn mc-btn-gray py-2 px-4 text-xs disabled:opacity-40">{installId && !completedInstance ? '后台运行' : '取消'}</button>
-            {step === 'SELECT' && isPack && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2 disabled:opacity-40"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
-            {step === 'SELECT' && mode === 'base' && <button type="button" disabled={!ready} onClick={() => setStep('CONFIRM')} className="mc-btn mc-btn-green py-2 px-5 text-xs flex items-center gap-2 disabled:opacity-40"><span>下一步：信息确认</span><ArrowRight size={14} /></button>}
+          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-3">
+            <button type="button" onClick={handleMinimize} className="ui-btn"><Minus size={14} /><span>最小化</span></button>
+            <button type="button" onClick={handleClose} disabled={submitting} className={`ui-btn ${!installId && step !== 'TYPE' ? 'ui-btn-danger' : ''}`}>{installId && !completedInstance ? '后台运行' : '取消'}</button>
+            {step === 'SELECT' && isPack && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="ui-btn mc-btn mc-btn-green"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
+            {step === 'SELECT' && mode === 'base' && <button type="button" disabled={!ready} onClick={() => setStep('CONFIRM')} className="ui-btn mc-btn mc-btn-green"><span>下一步：信息确认</span><ArrowRight size={14} /></button>}
           </div>
         </div>
       </footer>

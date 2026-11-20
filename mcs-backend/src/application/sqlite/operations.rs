@@ -217,22 +217,24 @@ impl SqliteStore {
         }).await
     }
 
-    pub(super) async fn operation_complete_delete(&self, instance: String, id: String, success: bool) -> Result<(), StoreError> {
+    pub(super) async fn operation_complete_delete(&self, instance: String, id: String, success: bool) -> Result<usize, StoreError> {
         self.execute(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(database_error)?;
             let mut op = find(&tx,&instance,&id)?;
             if op.status!=OperationStatus::Finished || op.cleanup==Cleanup::Retained { return Err(StoreError::Conflict("cleanup was not prepared".into())); }
+            let mut cleared_events = 0;
             if success {
                 tx.execute("INSERT OR IGNORE INTO operation_tombstones(id,instance_id) VALUES(?1,?2)", params![id,instance]).map_err(database_error)?;
                 // Remove linked internal events only if no other operation references them.
-                tx.execute("DELETE FROM instance_events WHERE id IN (SELECT event_id FROM operation_events WHERE operation_id=?1)
+                cleared_events = tx.execute("DELETE FROM instance_events WHERE id IN (SELECT event_id FROM operation_events WHERE operation_id=?1)
                     AND id NOT IN (SELECT event_id FROM operation_events WHERE operation_id!=?1)", [&id]).map_err(database_error)?;
                 tx.execute("DELETE FROM operations WHERE id=?1", [&id]).map_err(database_error)?;
             } else {
                 op.cleanup=Cleanup::Failed;
                 tx.execute("UPDATE operations SET cleanup='failed',document=?2 WHERE id=?1", params![id,serde_json::to_string(&op).map_err(unavailable)?]).map_err(database_error)?;
             }
-            tx.commit().map_err(database_error)
+            tx.commit().map_err(database_error)?;
+            Ok(cleared_events)
         }).await
     }
 
@@ -245,9 +247,9 @@ impl SqliteStore {
                 rows.collect::<Result<Vec<_>,_>>().map_err(database_error)?
             };
             for op in &mut ops {
-                if matches!(op.kind.as_str(),"run"|"mod_sync"|"mod_diagnose") {
+                if matches!(op.kind.as_str(),"run"|"mod_sync"|"mod_diagnose"|"lifecycle_stop"|"lifecycle_restart") {
                     op.finish("interrupted",json!({"reason":"supervisor_restarted"}),&crate::application::now());
-                } else if op.kind=="installation" || Operation::new(&op.instance_id,"short",&op.source_id,&op.kind,"").id==op.id {
+                } else if matches!(op.kind.as_str(),"installation"|"backup_create"|"backup_restore"|"patch_apply") || Operation::new(&op.instance_id,"short",&op.source_id,&op.kind,"").id==op.id {
                     // Exact short-factory namespace, not a guessed event/time
                     // group. These executors cannot resume after process loss.
                     op.finish("outcome_unknown",json!({"reason":"supervisor_restarted","requires_reload":true,"changes_may_have_committed":true}),&crate::application::now());

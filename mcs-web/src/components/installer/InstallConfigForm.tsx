@@ -253,7 +253,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
             <button
               type="submit"
               disabled={submitting || !(isImport ? importId : isBase)}
-              className="mc-btn mc-btn-green py-2.5 px-6 text-sm flex items-center gap-2 disabled:opacity-40"
+              className="ui-btn mc-btn mc-btn-green"
             >
               <CheckCircle2 size={15} />
               <span>{submitting ? '正在提交…' : '确认安装'}</span>

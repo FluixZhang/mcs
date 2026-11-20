@@ -20,7 +20,9 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
+import { lifecycleEventSummary, lifecycleKindLabels, lifecycleOperationSummary, lifecycleResultSummary } from './lifecyclePresentation';
 import { eventKindLabel, getEventVisual } from './EventVisual';
+import { PatchOperationPanel } from './files/PatchTaskPanel';
 import { LogsPanel } from './LogsPanel';
 import { OperationLog } from './OperationLog';
 import { WorkspaceDialog } from './WorkspaceDialog';
@@ -504,13 +506,9 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
     setCancelling(false);
     setCancelError('');
     setCancelNotice('');
-    if (operation?.logs && operation.logs.length > 0) {
-      const first = operation.logs[0];
-      setSelectedLogKey(`${first.kind}:${first.id}`);
-    } else {
-      setSelectedLogKey(null);
-    }
-  }, [operation?.id, operation?.logs?.length]);
+    // A poll may add linked logs; keep the reader's choice within this operation.
+    setSelectedLogKey(null);
+  }, [operation?.id]);
 
   const handleDelete = async () => {
     if (!operation || !operation.capabilities.delete || deleting) return;
@@ -584,6 +582,9 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
     );
   }
 
+  const lifecycleSummary = lifecycleOperationSummary(operation);
+  const lifecycleResult = lifecycleResultSummary(operation);
+  const isLifecycle = Object.hasOwn(lifecycleKindLabels, operation.kind);
   const statusMeta = operationStatusMeta(operation.status);
   const fileSummary = extractOperationFiles(operation);
   const cleanupMeta = cleanupLabel(operation.cleanup);
@@ -630,6 +631,12 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
               <span>操作 ID：{operation.id}</span>
               <span>序号：#{operation.sequence}</span>
               <span>来源：{operation.source_id}</span>
+              {isLifecycle && typeof operation.context?.actor === 'string' && (
+                <span>触发者：{operation.context.trigger === 'daily' ? '定时调度器' : operation.context.actor}</span>
+              )}
+              {isLifecycle && typeof operation.context?.run_id === 'string' && (
+                <span className="break-all">原运行 ID：{operation.context.run_id}</span>
+              )}
               {typeof operation.context?.batch_id === 'string' && operation.context.batch_id && (
                 <span>批次：{operation.context.batch_id}</span>
               )}
@@ -662,7 +669,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 {resumeButtonLabel}
               </button>
             )}
-            {operation.status !== 'finished' && cancelAction && (
+            {operation.kind !== 'patch_apply' && operation.status !== 'finished' && cancelAction && (
               <button
                 type="button"
                 data-testid="operation-cancel-btn"
@@ -701,6 +708,8 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
           </div>
         </div>
 
+        {lifecycleSummary && <p className="text-xs text-[#b4c6a9]">{lifecycleSummary}</p>}
+
         {/* Timestamps */}
         <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono-code text-[11px]">
           <div className="border border-black bg-[#141712] px-2.5 py-1.5">
@@ -722,7 +731,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
         </dl>
 
         {/* Progress */}
-        {operation.progress && (
+        {operation.kind !== 'patch_apply' && operation.progress && (
           <div className="border border-black bg-[#141712] p-2.5 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-mono-code text-[#cad8c2]">
               <span>进度（{operationPhaseLabel(operation.phase)}）</span>
@@ -781,8 +790,9 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
           </div>
         )}
 
+        {operation.kind === 'patch_apply' && <PatchOperationPanel key={operation.id} instanceId={instanceId} operationId={operation.id} writable={serverState === 'STOPPED'} />}
         {/* Authoritative capabilities note when running/blocked */}
-        {operation.status !== 'finished' && (
+        {operation.kind !== 'patch_apply' && operation.status !== 'finished' && (
           <div className="border border-[#384234] bg-[#151813] p-2.5 text-[11px] font-mono-code text-[#a4ad9f] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-start gap-2 min-w-0">
               <Info size={13} className="shrink-0 mt-0.5 text-[#6cdbf0]" />
@@ -840,7 +850,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             </div>
           </div>
 
-          {isNonEmptyPlainObject(operation.result.payload) ||
+          {lifecycleResult ? <p className="text-xs text-[#cdd6c6]">{lifecycleResult}</p> : isNonEmptyPlainObject(operation.result.payload) ||
           (operation.result.payload !== null &&
             operation.result.payload !== undefined &&
             typeof operation.result.payload !== 'object') ||
@@ -1016,7 +1026,6 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             instanceId={instanceId}
             serverState={serverState}
             focusedLogId={activeLog.id}
-            onLogFocusHandled={() => {}}
           />
         ) : (
           <div className="border border-[#46543b] bg-[#141712] p-3 text-xs font-mono-code text-[#a4ad9f]">
@@ -1048,6 +1057,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             {detail.events.map((ev) => {
               const visual = getEventVisual(ev.kind);
               const Icon = visual.Icon;
+              const eventSummary = lifecycleEventSummary(ev);
               const hasDetails = isNonEmptyPlainObject(ev.details);
               const matchedLog = ev.log_id
                 ? operation.logs.find((l) => l.id === ev.log_id)
@@ -1067,6 +1077,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                   </div>
                   <div className="text-[#cdd6c6] whitespace-pre-wrap break-words leading-relaxed">
                     {ev.message}
+                    {eventSummary && <p>{eventSummary}</p>}
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
                     {matchedLog && (

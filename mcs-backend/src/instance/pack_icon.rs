@@ -3,7 +3,7 @@ use std::{ffi::{CString, OsStr}, io::{Read, Write}, os::fd::AsRawFd, path::Path}
 use sha2::Digest;
 use crate::mod_enrichment::{AssetBytes, EnrichmentConfig, EnrichmentService, sniff_image_mime};
 use super::{manager::{open_directory_nofollow, open_relative, require_single_link_regular}, ModpackOriginInfo};
-const LIMIT: u64 = 512 * 1024;
+pub(crate) const LIMIT: u64 = 512 * 1024;
 const FILE: &str = "pack-icon";
 
 pub fn route(id: &str) -> String { format!("/api/instances/{id}/icon") }
@@ -11,6 +11,26 @@ fn image(bytes: Vec<u8>) -> std::io::Result<AssetBytes> {
     if bytes.len() as u64 > LIMIT { return Err(std::io::Error::other("icon too large")) }
     let mime = sniff_image_mime(&bytes).ok_or_else(|| std::io::Error::other("unsupported icon format"))?;
     Ok(AssetBytes { key: format!("{:x}", sha2::Sha256::digest(&bytes)), bytes, mime: mime.into() })
+}
+pub(crate) fn upload(bytes: Vec<u8>, content_type: &str) -> std::io::Result<AssetBytes> {
+    let icon = image(bytes)?;
+    if !matches!(content_type, "image/png" | "image/jpeg" | "image/webp") || icon.mime != content_type {
+        return Err(std::io::Error::other("unsupported or mismatched icon type"));
+    }
+    Ok(icon)
+}
+
+/// A presentation icon is independent of whether this server is a modpack.
+/// Only expose instance-local URLs. GET revalidates the bytes and type.
+pub(crate) fn display_url(meta: &super::InstanceMetadata) -> Option<String> {
+    if meta.modpack_info.as_ref().is_some_and(|o| !o.disabled && o.icon_url.is_some()) {
+        return Some(route(&meta.id));
+    }
+    let root = open_directory_nofollow(&meta.instance_dir).ok()?;
+    let folder = open_relative(&root, OsStr::new(".mcs"), libc::O_RDONLY | libc::O_DIRECTORY).ok()?;
+    let file = open_relative(&folder, OsStr::new(FILE), libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+    require_single_link_regular(&file).ok()?;
+    (file.metadata().ok()?.len() <= LIMIT).then(|| route(&meta.id))
 }
 fn read_file(dir: &Path, internal: bool, name: &str) -> std::io::Result<Option<AssetBytes>> {
     let root = open_directory_nofollow(dir)?;
@@ -46,6 +66,13 @@ pub(crate) fn save(dir: &Path, icon: &AssetBytes) -> std::io::Result<()> {
     })();
     if result.is_err() { unsafe { libc::unlinkat(folder.as_raw_fd(), temporary.as_ptr(), 0); } }
     result
+}
+/// Must run under the lifecycle gate. A download only fills an empty cache;
+/// an explicit upload (or a faster request) may have completed during the fetch.
+pub(crate) fn finish_lazy_download(dir: &Path, downloaded: AssetBytes) -> std::io::Result<AssetBytes> {
+    if let Some(current) = read(dir)? { return Ok(current); }
+    save(dir, &downloaded)?;
+    Ok(downloaded)
 }
 /// Download bounded bytes without touching the destination's persistent files.
 pub async fn download(scratch_root: &Path, source: Option<&str>) -> Option<AssetBytes> {
@@ -89,6 +116,17 @@ pub fn project(metadata: &mut super::InstanceMetadata) {
 mod tests {
     use super::*;
     fn png() -> Vec<u8> { b"\x89PNG\r\n\x1a\nfixture image".to_vec() }
+    #[test]
+    fn late_download_returns_uploaded_icon_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reproduce the interleaving deterministically without a CDN or sleeps.
+        assert!(read(dir.path()).unwrap().is_none());
+        let stale = image(png()).unwrap();
+        let uploaded = upload(include_bytes!("../../testdata/presentation.png").to_vec(), "image/png").unwrap();
+        save(dir.path(), &uploaded).unwrap();
+        assert_eq!(finish_lazy_download(dir.path(), stale).unwrap().key, uploaded.key);
+        assert_eq!(read(dir.path()).unwrap().unwrap().bytes, uploaded.bytes);
+    }
     #[tokio::test]
     async fn archive_icon_is_persisted_and_source_is_not_needed_after_restart() {
         let temp = tempfile::tempdir().unwrap(); std::fs::write(temp.path().join("icon.png"), png()).unwrap();

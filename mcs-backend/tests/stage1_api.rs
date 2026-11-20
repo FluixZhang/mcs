@@ -71,6 +71,7 @@ done
 echo "$$" > fixture.pid
 if [ -f crash ]; then echo 'fixture crash' >&2; exit 7; fi
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> fixture.stdin
   if [ "$line" = stop ]; then echo stop > fixture.stopped; exit 0; fi
 done
 exit 7
@@ -137,6 +138,109 @@ async fn pack_icons_are_local_authenticated_persistent_and_deleted_with_the_inst
     h.close().await;
 }
 
+#[tokio::test]
+async fn countdown_restart_is_exclusive_and_daily_settings_round_trip() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    let id = "daily-test";
+    let base = format!("/api/instances/{id}");
+    let config = format!("{base}/restart-settings");
+    let action = format!("{base}/lifecycle-action");
+    h.register(fixture.registration(id)).await;
+    let defaults = h.json(Method::GET, &config, None, 200).await;
+    assert_eq!(defaults["enabled"], false);
+    assert_eq!(defaults["delay_options"], json!([10,30,60,300,600]));
+    assert_eq!(defaults["timezone"], "Asia/Shanghai");
+    for (time, seconds) in [("24:00", 10), ("02:99", 30), ("01:00", 17)] {
+        h.json(Method::PUT, &config, Some(json!({"enabled":true,"time":time,"delay_seconds":seconds})), 400).await;
+    }
+    // Disabled schedules still retain their chosen time/delay. Never schedule a real test clock minute.
+    let settings = json!({"enabled":false,"time":"02:00","delay_seconds":30});
+    let saved = h.json(Method::PUT, &config, Some(settings), 200).await;
+    let restart = json!({"action":"restart","delay_seconds":10});
+    h.json(Method::POST, &action, Some(restart.clone()), 409).await;
+    h.action(id,"start",200).await;
+    let first = h.wait_state(id,"running").await;
+    let accepted = h.json(Method::POST,&action,Some(restart.clone()),202).await;
+    let op = accepted["operation_id"].as_str().unwrap();
+    h.json(Method::POST,&action,Some(json!({"action":"stop","delay_seconds":0})),409).await;
+    h.action(id,"stop",409).await;
+    let detail = format!("{base}/operations/{op}");
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if h.json(Method::GET,&detail,None,200).await["operation"]["status"] == "finished" { break; }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }).await.expect("restart did not finish");
+    let next = h.wait_state(id,"running").await;
+    assert_ne!(first["metadata"]["pid"],next["metadata"]["pid"]);
+    assert_eq!(h.runs(id).await.as_array().unwrap().len(),2);
+    let commands = fs::read_to_string(fixture.config.instances_root.join(id).join("fixture.stdin")).unwrap();
+    let lines: Vec<_> = commands.lines().collect();
+    assert!(lines.first().is_some_and(|s| s.starts_with("say ") && s.contains("10") && s.contains("重启")), "{commands}");
+    assert_eq!(lines.last(), Some(&"stop"));
+    h.json(Method::POST, &action, Some(json!({"action":"stop","delay_seconds":0})), 202).await;
+    h.wait_state(id,"stopped").await;
+    h.close().await;
+    let h = fixture.open().await;
+    assert_eq!(h.json(Method::GET,&config,None,200).await,saved);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn presentation_edits_are_bounded_live_and_durable() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    let registration = fixture.registration("presentation");
+    let directory = fixture.config.instances_root.join("presentation");
+    fs::create_dir(directory.join("world")).unwrap();
+    fs::write(directory.join("world/level.dat"), b"test-world").unwrap();
+    h.register(registration).await;
+    let path = "/api/instances/presentation";
+    let icon = "/api/instances/presentation/icon";
+    h.action("presentation", "start", 200).await;
+    let before = h.wait_state("presentation", "running").await;
+    // Start applies its own server-properties defaults; compare after start.
+    let properties = fs::read(directory.join("server.properties")).unwrap();
+    for invalid in [json!({"name":"   "}), json!({"name":"bad\nname"}), json!({"name":"界".repeat(86)}), json!({"name":"x","id":"moved"})] {
+        h.json(Method::PATCH, path, Some(invalid), 400).await;
+    }
+    assert_eq!(h.request(Method::PATCH, path).json(&json!({"name":"新名称"})).send().await.unwrap().status(), 204);
+    // Valid 1x1 PNG with an ancillary text chunk, above the general JSON
+    // request limit but inside the icon route's separate 512 KiB limit.
+    let mut bytes = include_bytes!("../testdata/presentation.png").to_vec();
+    let end = bytes.split_off(bytes.len() - 12);
+    bytes.extend_from_slice(&70005u32.to_be_bytes());
+    bytes.extend_from_slice(b"tEXtNote\0");
+    bytes.extend(std::iter::repeat_n(b'a', 70000));
+    bytes.extend_from_slice(&0xf2250200u32.to_be_bytes());
+    bytes.extend(end);
+    assert_eq!(h.request(Method::PUT, icon).header("content-type", "image/png").body(bytes.clone()).send().await.unwrap().status(), 204);
+    for (mime, bad, status) in [("image/jpeg", bytes.clone(), 400), ("image/png", b"<svg/>".to_vec(), 400), ("image/png", vec![0; 512*1024+1], 413)] {
+        assert_eq!(h.request(Method::PUT, icon).header("content-type", mime).body(bad).send().await.unwrap().status().as_u16(), status);
+    }
+    let after = h.detail("presentation").await;
+    let mut expected = before["metadata"].clone();
+    expected["name"] = json!("新名称");
+    expected["updated_at"] = after["metadata"]["updated_at"].clone();
+    assert_eq!(after["metadata"], expected); // Includes live PID and launch spec.
+    assert_eq!(after["icon_url"], icon);
+    assert_eq!(h.runs("presentation").await.as_array().unwrap().len(), 1);
+    h.action("presentation", "stop", 200).await;
+    h.close().await;
+    let h = fixture.open().await;
+    let list = h.json(Method::GET, "/api/instances", None, 200).await;
+    assert_eq!(list[0]["metadata"]["name"], "新名称");
+    assert_eq!(list[0]["icon_url"], icon);
+    assert_eq!(&h.request(Method::GET, icon).send().await.unwrap().bytes().await.unwrap()[..], &bytes);
+    assert_eq!(fs::read(directory.join("server.properties")).unwrap(), properties);
+    assert_eq!(fs::read(directory.join("world/level.dat")).unwrap(), b"test-world");
+    h.close().await;
+}
+
+// Opt-in real Java integration suite; uses only disposable copies, never a registered world.
+#[path = "support/backup_live.rs"]
+mod backup_live;
 struct Fixture {
     _temp: TempDir,
     config: ApplicationConfig,
@@ -381,6 +485,8 @@ async fn authentication_and_csrf_fail_closed_on_every_api() {
         (Method::POST, "/api/instances"),
         (Method::GET, "/api/instances/a"),
         (Method::DELETE, "/api/instances/a"),
+        (Method::PATCH, "/api/instances/a"),
+        (Method::PUT, "/api/instances/a/icon"),
         (Method::GET, "/api/instances/a/preflight"),
         (Method::GET, "/api/instances/a/runs"),
         (Method::POST, "/api/instances/a/start"),

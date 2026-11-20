@@ -1,6 +1,11 @@
-import { AlertCircle, Cpu, FileSearch, FileText, Package, Play, PowerOff, RefreshCw, ScrollText, Trash2, type LucideIcon } from 'lucide-react';
+import { lifecycleEventLabels } from './lifecyclePresentation.ts';
+import { AlertCircle, Clock, Cpu, FileSearch, FileText, Package, Play, PowerOff, RefreshCw, ScrollText, Trash2, type LucideIcon } from 'lucide-react';
 
 export const EVENT_KIND_LABELS: Record<string, string> = {
+  ...lifecycleEventLabels,
+  patch_apply: '整合包 Patch',
+  backup: '创建备份',
+  rollback: '回滚存档',
   install: '安装',
   register: '注册',
   start: '启动',
@@ -61,12 +66,14 @@ export function eventKindLabel(kind: string): string {
 /** Compact event icon scheme; raw event kinds remain unchanged. */
 export function getEventVisual(kind: string): { Icon: LucideIcon; color: string } {
   if (kind.includes('crash') || kind.includes('fail') || kind === 'killed') return { Icon: AlertCircle, color: '#ff6b6b' };
+  if (Object.hasOwn(lifecycleEventLabels, kind)) return { Icon: Clock, color: '#6cdbf0' };
   if (['start', 'started', 'mod_enable'].includes(kind)) return { Icon: Play, color: '#8fdf76' };
   if (['stop', 'stopped', 'mod_disable', 'mod_disable_clients', 'mod_impact', 'mod_impact_disable'].includes(kind)) return { Icon: PowerOff, color: '#e5c158' };
   if (kind === 'mod_diagnose' || kind === 'mod_add_required_scan') return { Icon: FileSearch, color: '#6cdbf0' };
   if (['recover', 'mod_sync', 'mod_scan', 'mod_refresh', 'mod_recovery_accept_intent', 'mod_recovery_confirmed'].includes(kind) || kind.startsWith('mod_recovery')) return { Icon: RefreshCw, color: '#8fdf76' };
   if (['mod_delete', 'mod_metadata_clear', 'mod_impact_delete', 'file_delete'].includes(kind)) return { Icon: Trash2, color: '#ff8888' };
   if (kind.startsWith('bridge_') || ['jvm_config', 'jvm_import', 'java_runtime'].includes(kind)) return { Icon: Cpu, color: '#cca2f7' };
+  if (kind === 'patch_apply') return { Icon: Package, color: '#6cdbf0' };
   if (kind.startsWith('file_')) return { Icon: FileText, color: '#7dd3fc' };
   if (['install', 'register', 'mod_install', 'mod_upload', 'mod_additions', 'upload_inspect', 'community_prepare', 'mod_add_prepare', 'mod_upload_inspect', 'mod_install_success'].includes(kind) || kind.startsWith('mod_addition') || kind.startsWith('mod_install') || kind.startsWith('mod_add_')) return { Icon: Package, color: '#6cdbf0' };
   return { Icon: ScrollText, color: '#a4ad9f' };

@@ -1,0 +1,9 @@
+<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>操作与事件测试</title><body><main id="root"></main><script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { EventsPanel } from '../../src/components/workspace/EventsPanel.tsx';
+import { OperationLog } from '../../src/components/workspace/OperationLog.tsx';
+import '../../src/index.css';
+const log = location.search === '?live';
+createRoot(document.querySelector('#root')).render(React.createElement(log ? OperationLog : EventsPanel, log ? {instanceId:'fixture', logId:'scan1', live:true} : {instanceId:'fixture', serverState:'STOPPED'}));
+</script></body></html>

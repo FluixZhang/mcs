@@ -53,6 +53,7 @@
   user-select: text;
 }
 .mc-log-output { cursor: text; }
+.mc-operation-log:fullscreen .mc-log-output { max-height: none; flex: 1; }
 ::selection { background: #426b38; color: #f4ffec; }
 /* MC 经典面板 */
 .mc-panel {
@@ -77,10 +78,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  text-transform: uppercase;
-  font-family: 'Press Start 2P', monospace;
-  font-size: 11px;
-  padding: 8px 16px;
+  font-family: var(--mc-font-sans);
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 18px;
+  gap: 6px;
+  padding: 5px 12px;
   cursor: pointer;
   user-select: none;
   transition: filter 0.05s ease;
@@ -128,6 +131,14 @@
     inset -2px -2px 0px #6eb553;
 }
 
+.mc-btn-gold {
+  background: #ddb64e;
+  color: #241e0d;
+  box-shadow: inset 2px 2px #ffe29a, inset -2px -2px #866927;
+}
+.mc-btn-gold:hover:not(:disabled) { background: #edca67; }
+.mc-btn-gold:active:not(:disabled) { transform: translateY(2px); }
+
 /* 红色危险按钮 (停止/击杀) */
 .mc-btn-red {
   background-color: #8c3232;
@@ -165,10 +176,40 @@
   outline-offset: 1px;
 }
 
-.mc-btn-sm {
-  padding: 4px 10px !important;
-  font-size: 9px !important;
+/* Three action sizes. List-row selection is intentionally separate from actions. */
+.ui-btn {
+  --btn-height: 32px;
+  --btn-px: 12px;
+  --btn-font: 13px;
+  --btn-icon: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--btn-height);
+  padding: 3px var(--btn-px);
+  border: 2px solid #10120f;
+  font: 600 var(--btn-font)/1.25 var(--mc-font-sans);
+  white-space: nowrap;
+  cursor: pointer;
 }
+.ui-btn:not(.mc-btn):not(.ui-btn-danger) {
+  color: #f1f3ec;
+  background: #4b5247;
+  box-shadow: inset 1px 1px #707a6b, inset -1px -1px #272a24;
+}
+.ui-btn.ui-btn-sm { --btn-height: 26px; --btn-font: 12px; --btn-icon: 14px; --btn-px: 8px; }
+.ui-btn.ui-btn-lg { --btn-height: 40px; --btn-font: 15px; --btn-icon: 18px; --btn-px: 16px; }
+.ui-btn.ui-btn-icon { width: var(--btn-height); padding-inline: 0; flex-shrink: 0; }
+.ui-btn > svg { width: var(--btn-icon); height: var(--btn-icon); flex-shrink: 0; }
+.ui-btn.ui-btn-danger { color: #fff; background: #8c3232; box-shadow: inset 1px 1px #c24848, inset -1px -1px #4d1c1c; }
+.ui-btn:hover:not(:disabled) { filter: brightness(1.12); }
+.ui-btn:disabled { opacity: .5; cursor: not-allowed; }
+.ui-btn:focus-visible, .ui-choice:focus-visible { outline: 2px solid #8fdf76; outline-offset: -2px; }
+.mc-btn-sm { padding: 2px 8px; font-size: 12px; min-height: 26px; }
+.ui-choice { border-left: 2px solid transparent; transition: background-color .12s; }
+.ui-choice:hover { background-color: #2e352b; }
+.ui-choice:is(.active, [aria-pressed="true"], [aria-selected="true"]) { background-color: #2a3524; border-left-color: #87cf69; }
 
 /* 物品槽位 Item Slot */
 .mc-slot {
@@ -271,24 +312,28 @@
 }
 
 /* 面板/分区块头部 */
-.mc-section-header {
-  background-color: var(--mc-bg-panel-sub, #1a1e18);
-  border-bottom: 2px solid var(--mc-border-dark, #10120f);
-  padding: 8px 14px;
+/* Shared full-width workspace heading. Actions wrap on narrow screens. */
+.mc-section-header, .ui-page-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
   flex-shrink: 0;
+  gap: 8px 12px;
+  min-height: 50px;
+  padding: 8px 14px;
+  background: var(--mc-bg-panel-sub);
+  border-bottom: 2px solid var(--mc-border-dark);
 }
 
-/* 区域像素标题 */
-.mc-section-title {
-  font-family: var(--mc-font-pixel, monospace);
-  font-size: 11px;
-  color: var(--mc-accent-gold, #e5c158);
-  letter-spacing: -0.3px;
+.mc-section-title, .ui-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mc-accent-gold);
+  font: 700 15px/1.4 var(--mc-font-sans);
 }
+.ui-panel-title > svg { width: 18px; height: 18px; flex-shrink: 0; }
 
 /* 次级嵌套卡片 */
 .mc-card {
@@ -382,11 +427,18 @@ div.mc-dialog-surface {
   position: relative;
 }
 
+
 }
 /* 保护原生 dialog 的隐藏与定位机制 */
 dialog.mc-dialog-surface:not([open]) {
   display: none !important;
 }
+/* Legacy action call-sites share the medium size without losing danger/primary colors. */
+.mc-dialog-footer .mc-btn:not(.ui-btn) {
+  min-height: 32px;
+  font: 600 13px/1.25 var(--mc-font-sans);
+}
+.mc-dialog-footer :where(.flex) { flex-wrap: wrap; }
 
 dialog.mc-dialog-surface {
   position: fixed;
@@ -448,7 +500,9 @@ dialog.mc-dialog-surface.mc-dialog-fullscreen {
 .mc-dialog-header {
   background-color: #1a1e18;
   border-bottom: 2px solid #10120f;
-  padding: 12px 16px;
+  height: 56px;
+  box-sizing: border-box;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -457,7 +511,7 @@ dialog.mc-dialog-surface.mc-dialog-fullscreen {
 }
 @media (min-width: 640px) {
   .mc-dialog-header {
-    padding: 14px 20px;
+    padding-inline: 20px;
   }
 }
 
@@ -467,9 +521,7 @@ dialog.mc-dialog-surface.mc-dialog-fullscreen {
 }
 
 .mc-dialog-title {
-  font-family: var(--mc-font-pixel, monospace);
-  font-size: 11px;
-  line-height: 1.4;
+  font: 700 18px/1.35 var(--mc-font-sans);
   color: #e5c158;
   min-width: 0;
   overflow: hidden;
@@ -515,7 +567,7 @@ dialog.mc-dialog-surface.mc-dialog-fullscreen {
 }
 @media (min-width: 640px) {
   .mc-dialog-footer {
-    padding: 14px 20px;
+    padding-inline: 20px;
   }
 }
 

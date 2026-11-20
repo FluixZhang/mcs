@@ -17,6 +17,30 @@ pub enum StoreError {
 
 #[async_trait]
 pub trait ApplicationStore: Send + Sync {
+    async fn backup_settings(&self, _id: &str) -> Result<super::BackupSettings, StoreError> {
+        Err(StoreError::Unavailable("backup settings unsupported".into()))
+    }
+    async fn set_backup_settings(&self, _id: &str, _settings: super::BackupSettings, _now: i64) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("backup settings unsupported".into()))
+    }
+    /// Atomically advance the oldest overdue deadline, never more than one per tick.
+    async fn claim_backups(&self, _now: i64) -> Result<Vec<String>, StoreError> {
+        Err(StoreError::Unavailable("backup scheduler unsupported".into()))
+    }
+    /// Short retry for a failed admission; ignored if the user edited the schedule meanwhile.
+    async fn retry_backup_claim(&self, _id: &str, _claim: i64) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("backup scheduler unsupported".into()))
+    }
+    async fn restart_settings(&self, _id: &str) -> Result<super::RestartSettings, StoreError> {
+        Err(StoreError::Unavailable("restart settings unsupported".into()))
+    }
+    async fn set_restart_settings(&self, _id: &str, _settings: super::RestartSettings, _minute: i64) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("restart settings unsupported".into()))
+    }
+    /// Atomically consume this minute's attempts before dispatch (at most once).
+    async fn claim_restarts(&self, _minute: i64) -> Result<Vec<(String, u64)>, StoreError> {
+        Err(StoreError::Unavailable("restart settings unsupported".into()))
+    }
     async fn save_operation(&self, _operation: super::Operation) -> Result<(), StoreError> {
         Err(StoreError::Unavailable("operation storage unsupported".into()))
     }
@@ -35,8 +59,12 @@ pub trait ApplicationStore: Send + Sync {
     async fn prepare_operation_delete(&self, _instance: &str, _id: &str) -> Result<super::Operation, StoreError> {
         Err(StoreError::Unavailable("operation storage unsupported".into()))
     }
-    async fn complete_operation_delete(&self, _instance: &str, _id: &str, _success: bool) -> Result<(), StoreError> {
+    async fn complete_operation_delete(&self, _instance: &str, _id: &str, _success: bool) -> Result<usize, StoreError> {
         Err(StoreError::Unavailable("operation storage unsupported".into()))
+    }
+    /// Remove only old timeline rows with no surviving operation/log reference.
+    async fn clear_legacy_events(&self, _instance: &str, _through: i64, _live_log: Option<String>) -> Result<usize, StoreError> {
+        Err(StoreError::Unavailable("event history cleanup unsupported".into()))
     }
     /// Called only after the application's exclusive supervisor lock is held.
     async fn recover_operations(&self) -> Result<(), StoreError> { Ok(()) }

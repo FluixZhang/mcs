@@ -1,3 +1,4 @@
+import { lifecycleKindLabels } from './lifecyclePresentation.ts';
 import type { InstanceEvent } from './EventsPanel';
 import { generateClientRequestId } from './additions/batchTypes.ts';
 
@@ -102,6 +103,11 @@ export class OperationApiError extends Error {
   }
 }
 const KIND_LABELS: Record<string, string> = {
+  ...lifecycleKindLabels,
+  patch_apply: '整合包 Patch',
+  backup_create: '创建备份',
+  backup_restore: '回滚存档',
+  backup_delete: '删除备份',
   run: '实例运行',
   install: '实例安装',
   register: '实例注册',
@@ -152,6 +158,17 @@ export function operationKindLabel(kind: string): string {
 }
 
 const PHASE_LABELS: Record<string, string> = {
+  uploading: '上传文件',
+  extracting: '解压文件',
+  analyzing: '分析冲突',
+  awaiting_confirmation: '待确认',
+  copying: '复制文件',
+  reanalyzing: '依赖分析',
+  cleaning: '清理工作区',
+  archiving: '处理归档中',
+  resuming: '恢复自动保存',
+  notified: '已发送公告',
+  countdown: '倒计时中',
   queued: '排队中',
   running: '执行中',
   executing: '执行中',
@@ -413,6 +430,7 @@ export function prioritizeNonRunSummaries(items: Operation[], limit = 4): Operat
 }
 
 const ISSUE_CODE_LABELS: Record<string, string> = {
+  patch_confirmation_required: '等待确认 Patch 文件清单',
   selection_required: '待选择可选依赖',
   missing_files: '需人工补齐文件',
   confirmation_required: '待最终确认安装',

@@ -353,13 +353,9 @@ async fn post_console(
     payload: Result<Json<CommandInput>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AcceptedView>), ApiError> {
     let Json(input) = payload.map_err(|error| ApiError::App(AppError::Invalid(error.body_text())))?;
-    let instance = state.app.get(&id).await?;
+    // Dispatch checks the current child and the lifecycle lease together. A gated
+    // pre-read here could resume after a restart and target the replacement child.
     let command = prepare_command(&input.command).map_err(ApiError::App)?;
-    if instance.metadata.state != InstanceState::Running {
-        return Err(ApiError::App(AppError::Conflict(
-            "Instance is not running; console stdin is unavailable".into(),
-        )));
-    }
     state.app.send_console_command(&id, command).await?;
     Ok((StatusCode::ACCEPTED, Json(AcceptedView { accepted: true })))
 }

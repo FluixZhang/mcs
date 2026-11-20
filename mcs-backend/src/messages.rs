@@ -79,17 +79,20 @@ pub fn from_event(value: serde_json::Value) -> io::Result<GameMessage> {
         "player_advancement" => "advancement",
         _ => return Err(io::Error::other("Unknown event kind")),
     };
-    let player = &value["player"];
-    let name = player["name"]
-        .as_str()
-        .filter(|s| s.len() <= 512)
-        .ok_or_else(|| io::Error::other("Invalid player"))?
-        .to_owned();
-    let uuid = player["uuid"]
-        .as_str()
-        .filter(|s| s.len() <= 128)
-        .ok_or_else(|| io::Error::other("Invalid player"))?
-        .to_owned();
+    let (source, player_name, player_uuid) = match value.get("source") {
+        Some(source) if source == "server" && kind == "chat" && value.get("player").is_none() => {
+            ("server", None, None)
+        }
+        None => {
+            let player = &value["player"];
+            let field = |key: &str, max: usize| {
+                player[key].as_str().filter(|s| s.len() <= max)
+                    .ok_or_else(|| io::Error::other("Invalid player"))
+            };
+            ("bridge", Some(field("name", 512)?), Some(field("uuid", 128)?))
+        }
+        _ => return Err(io::Error::other("Invalid event source or actor")),
+    };
     let timestamp = value["timestamp"]
         .as_u64()
         .ok_or_else(|| io::Error::other("Invalid timestamp"))?;
@@ -103,8 +106,8 @@ pub fn from_event(value: serde_json::Value) -> io::Result<GameMessage> {
             .or(value["advancement_id"].as_str())
             .ok_or_else(|| io::Error::other("Missing advancement"))?
             .to_owned(),
-        "join" => format!("{name} joined the game"),
-        _ => format!("{name} left the game"),
+        "join" => format!("{} joined the game", player_name.unwrap_or_default()),
+        _ => format!("{} left the game", player_name.unwrap_or_default()),
     };
     if serde_json::to_vec(&value)?.len() > 65536 {
         return Err(io::Error::other("Oversized event"));
@@ -112,10 +115,10 @@ pub fn from_event(value: serde_json::Value) -> io::Result<GameMessage> {
     let message = GameMessage {
         kind: kind.into(),
         timestamp_ms: timestamp,
-        player_uuid: Some(uuid),
-        player_name: Some(name),
+        player_uuid: player_uuid.map(str::to_owned),
+        player_name: player_name.map(str::to_owned),
         text,
-        source: bridge_source(),
+        source: source.into(),
         details: Some(value),
     };
     MessageBatch {
@@ -183,7 +186,7 @@ fn root(path: &Path, create: bool) -> io::Result<File> {
 fn runs(path: &Path, create: bool) -> io::Result<File> {
     directory(&root(path, create)?, "runs", create)
 }
-fn valid_id(id: &str) -> io::Result<()> {
+pub(crate) fn valid_id(id: &str) -> io::Result<()> {
     if id.len() > 64 || !crate::instance::valid_run_log_id(id) {
         return Err(io::Error::other("Invalid message run id"));
     }
@@ -297,12 +300,45 @@ fn prune(dir: &File, keep: usize, current: Option<&str>) -> io::Result<()> {
     }
     Ok(())
 }
+pub(crate) fn delete_run(path: &Path, id: &str) -> io::Result<()> {
+    valid_id(id)?;
+    let dir = runs(path, false)?;
+    let name = format!("{id}.jsonl");
+    let file = open_relative(&dir, OsStr::new(&name), libc::O_PATH)?;
+    // Retention may already have removed this entry after openat.
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if metadata.nlink() == 0 {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::other("Expected a single-link regular file"));
+    }
+    let name = CString::new(name)?;
+    // SAFETY: pinned parent and validated single component; unlinkat never follows
+    // a replacement symlink or recurses into a replacement directory.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 pub fn history(path: &Path) -> io::Result<Vec<MessageRun>> {
     match runs(path, false) {
         Ok(dir) => list(&dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e),
     }
+}
+fn decode_archive_batch(line: &[u8], id: &str) -> io::Result<StoredBatch> {
+    let mut batch: StoredBatch = serde_json::from_slice(line)?;
+    batch.batch.validate()?;
+    if batch.run_id != id {
+        return Err(io::Error::other("Message run identity mismatch"));
+    }
+    // Older archives mixed stdin submissions into the game stream. Preserve
+    // the batch cursor and drop counts, but expose only game-origin messages.
+    batch.batch.messages.retain(|m| matches!(m.source.as_str(), "bridge" | "server"));
+    Ok(batch)
 }
 pub fn read_run(path: &Path, id: &str, after: u64, limit: usize) -> io::Result<Vec<StoredBatch>> {
     valid_id(id)?;
@@ -330,11 +366,7 @@ pub fn read_run(path: &Path, id: &str, after: u64, limit: usize) -> io::Result<V
         if line.last() != Some(&b'\n') {
             break;
         }
-        let batch: StoredBatch = serde_json::from_slice(&line)?;
-        batch.batch.validate()?;
-        if batch.run_id != id {
-            return Err(io::Error::other("Message run identity mismatch"));
-        }
+        let batch = decode_archive_batch(&line, id)?;
         if batch.sequence > after {
             batches.push(batch);
         }
@@ -374,11 +406,7 @@ pub fn read_tail(path: &Path, id: &str, limit: usize) -> io::Result<Vec<StoredBa
         if size > 1024 * 1024 {
             return Err(io::Error::other("Oversized message batch"));
         }
-        let batch: StoredBatch = serde_json::from_slice(&line)?;
-        batch.batch.validate()?;
-        if batch.run_id != id {
-            return Err(io::Error::other("Message run identity mismatch"));
-        }
+        let batch = decode_archive_batch(&line, id)?;
         batches.push_back(batch);
         if batches.len() > limit.clamp(1, 100) {
             batches.pop_front();
@@ -427,6 +455,13 @@ impl MessageWriter {
         Ok(writer)
     }
     fn make_room(&mut self, bytes: u64) -> io::Result<()> {
+        // Manual deletion can free space mid-run. Reconcile the cache only under
+        // pressure so stale sizes do not cause eviction of unrelated archives.
+        if !self.older.is_empty() && self.size + bytes + self.older.iter().map(|r| r.size_bytes).sum::<u64>()
+            > self.config.max_total_bytes
+        {
+            self.older = list(&self.dir)?.into_iter().filter(|r| r.run_id != self.run_id).collect();
+        }
         while self.size + bytes + self.older.iter().map(|r| r.size_bytes).sum::<u64>()
             > self.config.max_total_bytes
         {

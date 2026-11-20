@@ -11,7 +11,9 @@ import {
   ScrollText,
   Search,
 } from 'lucide-react';
+import { lifecycleEventSummary, lifecycleOperationSummary } from './lifecyclePresentation';
 import { eventKindLabel, getEventVisual } from './EventVisual';
+import { ConfirmHistoryDelete } from './ConfirmHistoryDelete';
 import { LogsPanel } from './LogsPanel';
 import { ModAdditionsDialog } from './ModAdditionsDialog';
 import { ModRecoveryDialog } from './ModRecoveryDialog';
@@ -90,6 +92,10 @@ export const EventsPanel: React.FC<Props> = ({
 }) => {
   const [viewMode, setViewMode] = useState<ViewMode>(() => (focusedLogId ? 'run-logs' : 'operations'));
 
+  const [clearInstance, setClearInstance] = useState<string | null>(null);
+  const [clearNotice, setClearNotice] = useState('');
+  const [runsRevision, setRunsRevision] = useState(0);
+
   // Unified operations state
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [opQuery, setOpQuery] = useState('');
@@ -144,6 +150,8 @@ export const EventsPanel: React.FC<Props> = ({
     resetListScope();
     setOpsError('');
     setOpQuery('');
+    setClearInstance(null);
+    setClearNotice('');
     setSelectedOpId(focusedOperationId ?? null);
     setOpDetail(null);
     setDetailError('');
@@ -504,7 +512,7 @@ export const EventsPanel: React.FC<Props> = ({
     return operations.filter((op) => {
       const fileSummary = extractOperationFiles(op);
       const fileText = fileSummary.files.join(' ');
-      const text = `${operationKindLabel(op.kind)} ${op.kind} ${operationPhaseLabel(op.phase)} ${op.phase} ${op.result?.code ?? ''} ${op.source_id} ${op.id} ${fileText}`.toLowerCase();
+      const text = `${operationKindLabel(op.kind)} ${op.kind} ${lifecycleOperationSummary(op)} ${operationPhaseLabel(op.phase)} ${op.phase} ${op.result?.code ?? ''} ${op.source_id} ${op.id} ${fileText}`.toLowerCase();
       return text.includes(q);
     });
   }, [operations, opQuery]);
@@ -512,11 +520,12 @@ export const EventsPanel: React.FC<Props> = ({
   const visibleLegacyEvents = useMemo(
     () =>
       events.filter((ev) =>
-        `${eventKindLabel(ev.kind)} ${ev.kind} ${ev.message}`.toLowerCase().includes(legacyQuery.trim().toLowerCase()),
+        `${eventKindLabel(ev.kind)} ${ev.kind} ${ev.message} ${lifecycleEventSummary(ev)}`.toLowerCase().includes(legacyQuery.trim().toLowerCase()),
       ),
     [events, legacyQuery],
   );
 
+  const selectedEventSummary = selectedEvent ? lifecycleEventSummary(selectedEvent) : '';
   const legacyIsScanOperation = Boolean(selectedEvent?.log_id && selectedEvent.log_kind === 'scan');
 
   return (
@@ -591,7 +600,7 @@ export const EventsPanel: React.FC<Props> = ({
           <button
             type="button"
             aria-label="刷新"
-            className="mc-btn mc-btn-gray !px-3 !py-1.5 !text-[10px]"
+            className="mc-btn mc-btn-gray ui-btn"
             onClick={() => {
               if (viewMode === 'operations') {
                 listEpochRef.current += 1;
@@ -603,7 +612,7 @@ export const EventsPanel: React.FC<Props> = ({
                 setDetailRevision((v) => v + 1);
               } else if (viewMode === 'legacy-events') {
                 setLegacyRevision((v) => v + 1);
-              }
+              } else setRunsRevision((v) => v + 1);
             }}
           >
             <RefreshCw
@@ -616,8 +625,18 @@ export const EventsPanel: React.FC<Props> = ({
             />
             刷新
           </button>
+          <button type="button" className="mc-btn mc-btn-gray ui-btn" onClick={() => { setClearInstance(instanceId); setClearNotice(''); }}>清理历史</button>
         </div>
       </header>
+      {clearNotice && <p role="status" className="text-xs text-[#a9da78]">{clearNotice}</p>}
+      {clearInstance === instanceId && <ConfirmHistoryDelete title="清理操作历史" url={`/api/instances/${encodeURIComponent(instanceId)}/operations`} onClose={() => setClearInstance(null)} onDone={(result) => {
+        setClearInstance(null);
+        resetListScope(); setSelectedOpId(null); setOpDetail(null); setActivity(null);
+        setEvents([]); setSelectedEvent(null); setRunFocus(null); setLegacyLimit(100);
+        setLegacyRevision(v => v + 1); setOpsRevision(v => v + 1); setDetailRevision(v => v + 1);
+        setClearNotice(`已清理操作记录 ${result?.cleared_operations ?? 0} 条、历史事件 ${result?.cleared_events ?? 0} 条。${result?.skipped_operations ? `已跳过受保护操作 ${result.skipped_operations} 条。` : ''}运行日志已保留。`);
+        onOperationsChanged?.();
+      }}>清理当前实例（{instanceId}）的操作历史和历史事件流？可删除的操作及其关联数据将按逐条删除处理；运行日志、进行中或受保护的操作会保留。此操作无法撤销。</ConfirmHistoryDelete>}
 
       {/* Mode 1: Unified Operations + Detail */}
       {viewMode === 'operations' && (
@@ -688,6 +707,7 @@ export const EventsPanel: React.FC<Props> = ({
                     const isSelected = selectedOpId === op.id;
                     const cleanupMeta = cleanupLabel(op.cleanup);
                     const fileSummary = extractOperationFiles(op);
+                    const lifecycleSummary = lifecycleOperationSummary(op);
                     const outcomeText =
                       op.status === 'finished' && op.result
                         ? operationResultLabel(op.result.code)
@@ -708,9 +728,7 @@ export const EventsPanel: React.FC<Props> = ({
                         aria-pressed={isSelected}
                         data-operation-id={op.id}
                         onClick={() => setSelectedOpId(op.id)}
-                        className={`block w-full min-w-0 border-b border-black border-l-2 px-3 py-2.5 text-left transition-colors hover:bg-[#2e352b] ${
-                          isSelected ? 'bg-[#2a3524] border-l-[#87cf69]' : 'border-l-transparent'
-                        }`}
+                        className="ui-choice block w-full min-w-0 border-b border-black px-3 py-2.5 text-left"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="flex items-center gap-1.5 min-w-0">
@@ -733,6 +751,8 @@ export const EventsPanel: React.FC<Props> = ({
                             </span>
                           )}
                         </div>
+
+                        {lifecycleSummary && <p className="mt-1 text-[11px] text-[#b4c6a9]">{lifecycleSummary}</p>}
 
                         {fileSummary.isFileOperation && fileSummary.files.length === 1 && (
                           <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono-code text-[#a4ad9f]">
@@ -865,6 +885,7 @@ export const EventsPanel: React.FC<Props> = ({
                   </div>
                 )}
                 {visibleLegacyEvents.map((event) => {
+                  const eventSummary = lifecycleEventSummary(event);
                   const visual = getEventVisual(event.kind);
                   const Icon = visual.Icon;
                   return (
@@ -888,6 +909,7 @@ export const EventsPanel: React.FC<Props> = ({
                         <span className="truncate font-medium">{eventKindLabel(event.kind)}</span>
                       </span>
                       <span className="mt-1 block truncate text-[11px] text-[#9cb195]">{event.message}</span>
+                      {eventSummary && <span className="block text-[10px] text-[#9cb195]">{eventSummary}</span>}
                       <span className="mt-1 block font-mono-code text-[9px] text-[#819176]">
                         {legacyTimestamp(event)}
                         {event.log_id && ` · ${event.log_kind === 'scan' ? '任务日志' : '运行日志'}`}
@@ -913,6 +935,7 @@ export const EventsPanel: React.FC<Props> = ({
                     {eventKindLabel(selectedEvent.kind)} · {legacyTimestamp(selectedEvent)}
                   </div>
                   <div className="mt-2 whitespace-pre-wrap break-words">{selectedEvent.message}</div>
+                  {selectedEventSummary && <p className="mt-2">{selectedEventSummary}</p>}
                   {typeof selectedEvent.details?.error === 'string' && (
                     <div className="mt-2 text-[#daa88f]">{selectedEvent.details.error}</div>
                   )}
@@ -948,6 +971,8 @@ export const EventsPanel: React.FC<Props> = ({
       {viewMode === 'run-logs' && (
         <LogsPanel
           embedded
+          manageRuns
+          refreshRevision={runsRevision}
           key={`${instanceId}:direct-runs`}
           instanceId={instanceId}
           serverState={serverState}

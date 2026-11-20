@@ -12,6 +12,7 @@ the existing authenticated/CSRF-protected lifecycle router; no new auth boundary
 | `GET /api/instances/:id/operations` | `OperationPage`; unknown instance 404 |
 | `GET /api/instances/:id/operations/:operation_id` | `{operation, events, events_truncated}` |
 | `DELETE /api/instances/:id/operations/:operation_id` | 204 only after cleanup and durable deletion |
+| `DELETE /api/instances/:id/operations` | 200 `{cleared_operations, cleared_events, skipped_operations}`; no query parameters |
 
 List query: optional `status=running|blocked|finished`, `before=<positive sequence>`,
 `limit` (default 100, clamped 1..500); global list additionally accepts `instance_id`.
@@ -83,6 +84,17 @@ for missing owned resources. Successful deletion commits a tombstone so retries,
 late writes and old lifecycle saves cannot resurrect the record. Internal events
 linked solely to the deleted operation are removed; shared/unlinked legacy events
 are retained. Underlying lifecycle run records remain the supervisor's history.
+
+Bulk clear applies the same deletion protocol to all actor-visible finished records
+in scope, **except it never unlinks runtime logs**. Running/blocked records are
+not candidates. `skipped_operations` counts terminal candidates guarded by live
+writers or unresolved run ownership. A cleanup failure stops the sweep, leaves
+the failed record retryable, and does not undo records already cleared. Clients
+should reload after failure or disconnect before retrying. Bulk clear also removes
+legacy events in this instance up to the timeline cursor captured at admission.
+Events linked to a remaining operation, carrying its exact source/log identity,
+or referring to the current run log are retained. Ambiguous legacy cleanup is
+deferred while a mod executor is busy or runtime ownership cannot be confirmed.
 
 ## Executor handoff and coverage boundaries
 

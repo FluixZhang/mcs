@@ -4,10 +4,10 @@ import { WorkspaceDialog } from './WorkspaceDialog';
 import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
 import { useAdditionBatch, type InstancePendingRequests } from './additions/useAdditionBatch';
 import type { BatchView } from './additions/batchTypes';
-import { BatchSelectionStage } from './additions/BatchSelectionStage';
+import { BatchSelectionStage, BatchSelectionFooter } from './additions/BatchSelectionStage';
 import { BatchAcquiringStage } from './additions/BatchAcquiringStage';
 import { BatchAwaitingFilesStage } from './additions/BatchAwaitingFilesStage';
-import { BatchUnavailableState } from './additions/BatchUnavailableState';
+import { BatchUnavailableState, BatchUnavailableFooter } from './additions/BatchUnavailableState';
 import type { CatalogProvider } from '../catalog/catalog-api';
 import { AdditionPlan, AdditionTask, PlanDependency, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible } from './modAdditionsTypes';
 
@@ -16,6 +16,9 @@ interface Props {
   mcVersion: string;
   loader: string;
   onClose: () => void;
+  /** Visibility only: the owner must keep this dialog mounted with the same key. */
+  minimized?: boolean;
+  onMinimize?: () => void;
   onTaskStarted: (task: AdditionTask) => void;
   initialMode?: 'menu' | 'catalog' | 'upload';
   initialProject?: { provider: CatalogProvider; project_id: string };
@@ -77,6 +80,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   mcVersion,
   loader,
   onClose,
+  minimized = false,
+  onMinimize,
   onTaskStarted,
   initialMode = 'menu',
   initialProject,
@@ -86,6 +91,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   onPendingLocksChange,
 }) => {
   const base = `/api/instances/${encodeURIComponent(instanceId)}/mods/additions`;
+  const [batchFooterTarget, setBatchFooterTarget] = useState<HTMLDivElement | null>(null);
   // Capture the initial recovery seed ONCE per instance scope mount.
   // Never re-derive dynamically from live in-flight mutation updates in this session!
   const lastSeedInstanceIdRef = useRef<string | null>(null);
@@ -1023,6 +1029,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   if (view === 'catalog' || catalogOpen) {
     return (
       <ModCatalogDialog
+        hidden={minimized}
+        onMinimize={onMinimize}
         key={`${instanceId}:${mcVersion}:${loader}:${initialProject ? `${initialProject.provider}:${initialProject.project_id}` : 'browse'}`}
         onClose={() => {
           setCatalogOpen(false);
@@ -1063,15 +1071,18 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     };
 
     const isDynamic = Boolean(batch && ['resolving_metadata', 'acquiring', 'inspecting'].includes(batch.phase));
+    const isUnavailable = Boolean(batch && ['unavailable', 'expired', 'stale', 'cancelled', 'failed', 'recovery_required'].includes(batch.phase));
 
     return (
       <WorkspaceDialog
+        hidden={minimized}
+        onMinimize={onMinimize}
         title={batchPhaseTitle()}
         wide={batch?.phase === 'selection_ready' || batch?.phase === 'awaiting_files'}
         compact={!batch || isDynamic}
         onClose={onClose}
         footer={
-          <div className="flex w-full items-center justify-between text-xs text-[#8e9988]">
+          <div className="flex w-full flex-wrap items-center justify-between gap-3 text-xs text-[#8e9988]">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -1094,26 +1105,39 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                     setView('menu');
                   }
                 }}
-                className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs disabled:opacity-50 disabled:cursor-not-allowed"
+                className="ui-btn mc-btn mc-btn-gray disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 返回重新选择
               </button>
-              {batch && batch.capabilities.can_cancel && ['selection_ready', 'resolving_metadata', 'inspecting'].includes(batch.phase) && (
+              {batch && batch.capabilities.can_cancel && ['selection_ready', 'resolving_metadata', 'acquiring', 'inspecting'].includes(batch.phase) && (
                 <button
                   type="button"
                   disabled={batchInFlightAction === 'cancel'}
                   onClick={cancelBatch}
-                  className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs text-[#e07a5f] hover:text-white"
+                  className="ui-btn mc-btn mc-btn-gray text-[#e07a5f] hover:text-white"
                 >
-                  {batchInFlightAction === 'cancel' ? '正在取消…' : '取消批次'}
+                  {batchInFlightAction === 'cancel' ? '正在取消…' : batch.phase === 'acquiring' ? '取消下载并排空' : '取消批次'}
                 </button>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
-                最小化
+            {!isUnavailable && <div className="flex flex-wrap items-center gap-2">
+              {/* Keep cancellation in the upload stage so it can stop its local sequential queue immediately. */}
+              {batch?.phase === 'awaiting_files' && <div className="flex flex-wrap gap-2" ref={setBatchFooterTarget} />}
+              {onMinimize && (
+                <button type="button" onClick={onMinimize} className="ui-btn mc-btn mc-btn-gray" title="隐藏对话框，后台处理与上传队列继续运行">
+                  最小化
+                </button>
+              )}
+              <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">
+                关闭
               </button>
-            </div>
+            </div>}
+            {batch?.phase === 'selection_ready' && <BatchSelectionFooter batch={batch} onConfirmAcquire={startAcquisition} isSubmitting={batchInFlightAction !== null} />}
+            {batch && isUnavailable && <BatchUnavailableFooter batch={batch} onClose={onClose} onReset={() => {
+              stopBatchPolling();
+              setCatalogOpen(true);
+              setView('catalog');
+            }} />}
           </div>
         }
       >
@@ -1168,7 +1192,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
             <BatchSelectionStage
               batch={batch}
               onToggleOptional={selectOptional}
-              onConfirmAcquire={startAcquisition}
               isSubmitting={batchInFlightAction !== null}
             />
           )}
@@ -1176,14 +1199,13 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           {batch && batch.phase === 'acquiring' && (
             <BatchAcquiringStage
               batch={batch}
-              onCancel={cancelBatch}
-              isCancelling={batchInFlightAction === 'cancel'}
             />
           )}
 
           {batch && batch.phase === 'awaiting_files' && (
             <BatchAwaitingFilesStage
               batch={batch}
+              footerTarget={batchFooterTarget}
               onUploadFile={uploadSingleFile}
               onSyncModrinth={syncModrinth}
               onRetryFiles={retryFiles}
@@ -1253,28 +1275,11 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 )}
               </div>
 
-              <div className="flex justify-end pt-1">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="mc-btn mc-btn-gray !px-4 !py-2 text-xs"
-                >
-                  关闭
-                </button>
-              </div>
             </div>
           )}
 
           {batch && ['unavailable', 'expired', 'stale', 'cancelled', 'failed', 'recovery_required'].includes(batch.phase) && (
-            <BatchUnavailableState
-              batch={batch}
-              onReset={() => {
-                stopBatchPolling();
-                setCatalogOpen(true);
-                setView('catalog');
-              }}
-              onClose={onClose}
-            />
+            <BatchUnavailableState batch={batch} />
           )}
         </div>
       </WorkspaceDialog>
@@ -1331,6 +1336,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
     return (
       <WorkspaceDialog
+        hidden={minimized}
+        onMinimize={onMinimize}
         title={activeTask?.kind === 'recovery_accept' ? '确认模组恢复' : activeTask?.kind === 'install' ? '模组安装进度' : '准备安装计划'}
         compact
         onClose={onClose}
@@ -1349,7 +1356,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                       setView('menu');
                     }
                   }}
-                  className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs"
+                  className="ui-btn mc-btn mc-btn-gray"
                 >
                   返回重选
                 </button>
@@ -1357,20 +1364,25 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={handleTransitionToUpload}
-                    className="mc-btn mc-btn-green !px-3 !py-1.5 text-xs font-bold"
+                    className="ui-btn mc-btn mc-btn-green font-bold"
                   >
                     我已下载去上传
                   </button>
                 )}
               </div>
-              <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
+              <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">
                 关闭
               </button>
             </div>
           ) : (
-            <div className="flex w-full items-center justify-end text-xs text-[#8e9988]">
-              <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1 text-xs">
-                最小化
+            <div className="flex w-full flex-wrap items-center justify-end gap-2 text-xs text-[#8e9988]">
+              {onMinimize && (
+                <button type="button" onClick={onMinimize} className="ui-btn mc-btn mc-btn-gray" title="隐藏对话框，后台处理继续运行">
+                  最小化
+                </button>
+              )}
+              <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">
+                关闭
               </button>
             </div>
           )
@@ -1540,6 +1552,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
     return (
       <WorkspaceDialog
+        hidden={minimized}
+        onMinimize={onMinimize}
         title={isPlanSubmitted ? '安装计划已提交' : '确认安装'}
         wide
         onClose={onClose}
@@ -1589,7 +1603,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                       setView('menu');
                     }
                   }}
-                  className="mc-btn mc-btn-gray !px-3.5 !py-2 text-xs"
+                  className="ui-btn mc-btn mc-btn-gray"
                 >
                   重新选择
                 </button>
@@ -1598,7 +1612,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 type="button"
                 disabled={committing}
                 onClick={onClose}
-                className="mc-btn mc-btn-gray !px-4 !py-2 text-xs"
+                className="ui-btn mc-btn mc-btn-gray"
               >
                 关闭
               </button>
@@ -1629,7 +1643,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   isBatchUnknownLocked
                 }
                 onClick={() => void handleCommit()}
-                className="mc-btn mc-btn-green gap-2 !px-4 !py-2 text-xs font-bold"
+                className="ui-btn mc-btn mc-btn-green gap-2 font-bold"
               >
                 {committing ? (
                   <>
@@ -1960,16 +1974,18 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
     return (
       <WorkspaceDialog
+        hidden={minimized}
+        onMinimize={onMinimize}
         title="自定义上传模组"
         compact
         onClose={onClose}
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-3">
-            <button type="button" onClick={() => setView('menu')} disabled={uploading} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
+            <button type="button" onClick={() => setView('menu')} disabled={uploading} className="ui-btn mc-btn mc-btn-gray">
               返回新增方式
             </button>
             <div className="flex items-center gap-2">
-              <button type="button" onClick={onClose} disabled={uploading} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
+              <button type="button" onClick={onClose} disabled={uploading} className="ui-btn mc-btn mc-btn-gray">
                 取消
               </button>
               <button
@@ -1986,7 +2002,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   )
                 }
                 onClick={handleUploadSubmit}
-                className="mc-btn mc-btn-green gap-2 !px-4 !py-1.5 text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+                className="ui-btn mc-btn mc-btn-green gap-2 font-bold disabled:opacity-50 disabled:cursor-not-allowed"
                 title={
                   isBatchUnknownLocked
                     ? '存在未确认完成的处理请求，为防重复操作已暂停上传，请先核实状态'
@@ -2112,12 +2128,14 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   // Initial Menu Choice Dialog
   return (
     <WorkspaceDialog
+      hidden={minimized}
+      onMinimize={onMinimize}
       title="新增模组"
       compact
       onClose={onClose}
       footer={
         <div className="flex w-full justify-end">
-          <button type="button" onClick={onClose} className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs">
+          <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">
             取消
           </button>
         </div>

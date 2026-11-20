@@ -176,6 +176,11 @@ export async function filesRequest<T>(base: string, route = '', method = 'GET', 
   if (method !== 'GET' && ['/text', '/create', '/move', '/delete'].includes(route)) return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
   return response.json();
 }
+export async function loadFileDirectory(base: string, path: string, signal: AbortSignal): Promise<Directory> {
+  const directory = await filesRequest<Directory>(base, `?${new URLSearchParams({ path })}`, 'GET', undefined, signal);
+  directory.entries.sort((a, b) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  return directory;
+}
 export const parentPath = (path: string) => path.split('/').slice(0, -1).join('/');
 export const joinPath = (parent: string, name: string) => parent ? `${parent}/${name}` : name;
 export const validPath = (path: string) => !!path && !path.startsWith('/') && !path.includes('\\') && !/[\x00-\x1f\x7f]/.test(path) && path.split('/').every(part => !!part && part !== '.' && part !== '..');

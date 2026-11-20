@@ -10,6 +10,12 @@ use std::{collections::HashMap, ffi::{CString, OsStr}, fs::File, io::{Read, Writ
 use tokio::sync::Mutex;
 
 mod operations;
+mod lifecycle_actions;
+mod backups;
+mod restart_scheduler;
+mod backup_scheduler;
+mod patches;
+pub(crate) use patches::Decision as PatchDecision;
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
@@ -174,6 +180,10 @@ pub struct Application {
     active: Mutex<HashMap<String, RunRecord>>,
     pending: Mutex<HashMap<String, PendingCommit>>,
     mod_operations: std::sync::OnceLock<Arc<crate::api_mods::operations::Operations>>,
+    patch_jobs: Mutex<HashMap<String, Arc<patches::Job>>>,
+    archive_slot: Arc<Mutex<()>>,
+    lifecycle_workers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    shutdown_signal: tokio::sync::watch::Sender<bool>,
     closing: AtomicBool,
     _supervisor_lock: File,
     _instance_root_lock: File,
@@ -205,6 +215,8 @@ impl Application {
         // config API, the fetcher and the installer for the whole process.
         let config_store = build_config_store(&config).await?;
         store.recover_operations().await?;
+        let patch_config=config.clone();
+        tokio::task::spawn_blocking(move||patches::cleanup_stale_workspaces(&patch_config)).await.map_err(|_|AppError::Unavailable)??;
         for mut instance in store.list_instances().await? {
             // Repair pre-existing synthetic base-server provenance before the
             // manager (and every later read) observes it. Persisting once here
@@ -231,7 +243,7 @@ impl Application {
             }
             manager.restore_instance(instance.metadata).await?;
         }
-        let app=Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), closing: AtomicBool::new(false), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
+        let app=Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
         app.mod_operations(); // Revalidate already-persisted executor-owned operations.
         Ok(app)
     }
@@ -279,6 +291,7 @@ impl Application {
     }
 
     pub(crate) async fn request_mod_operation(self: &Arc<Self>, id: &str, kind: crate::mod_operations::Kind, source: &str) -> Result<crate::mod_operations::View, AppError> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         let instance = self.store.get_instance(id).await?;
@@ -292,9 +305,22 @@ impl Application {
         }.map_err(AppError::Conflict)
     }
 
+    /// Pin the registered incarnation and its status under the lifecycle gate.
+    /// Tile fan-out does not reconcile every supervised process for every PNG.
+    pub(crate) async fn world_read_context(&self, id: &str, status: bool) -> Result<(File, StoredInstance, Option<String>), AppError> {
+        let _guard = self.gate.lock().await;
+        if status { self.reconcile().await?; }
+        let instance = self.store.get_instance(id).await?;
+        let fd = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir)
+            .map_err(|_| AppError::Conflict("实例目录不可访问".into()))?;
+        let run = if status { self.active_run_log_id(id).await } else { None };
+        Ok((fd, instance, run))
+    }
+
     /// Pin the request's instance incarnation while registration/deletion is
     /// excluded. Keeping this FD alive prevents inode reuse after deletion.
     pub(crate) async fn pin_mod_write_instance(&self, id: &str) -> Result<File, AppError> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         let instance = self.store.get_instance(id).await?;
@@ -327,6 +353,7 @@ impl Application {
     /// drain must run AFTER this gate is released; this does not authorize files
     /// publication or reading a cache concurrently with an active native writer.
     pub(crate) async fn mod_task_admission<T, F: std::future::Future<Output = Result<T, AppError>>>(&self, id: &str, pinned: &File, work: impl FnOnce(StoredInstance) -> F) -> Result<T, AppError> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         let instance = self.store.get_instance(id).await?;
@@ -338,6 +365,7 @@ impl Application {
     }
 
     pub(crate) async fn mod_files_write<T, E: From<AppError>, F: std::future::Future<Output = Result<T, E>>>(&self, id: &str, pinned: &File, work: impl FnOnce(StoredInstance) -> F) -> Result<T, E> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable().map_err(E::from)?;
         self.reconcile().await.map_err(E::from)?;
@@ -481,6 +509,38 @@ impl Application {
         Ok(instance)
     }
 
+    // Under the lifecycle gate: flush older pending commits first so they cannot
+    // subsequently overwrite a rename, and do not resurrect pending deletions.
+    async fn editable_presentation(&self, id: &str) -> Result<StoredInstance, AppError> {
+        self.writable()?;
+        self.reconcile().await?;
+        let instance = self.store.get_instance(id).await?;
+        if instance.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:")) {
+            return Err(AppError::Conflict("Instance is being deleted".into()));
+        }
+        Ok(instance)
+    }
+
+    pub(crate) async fn rename_instance(&self, id: &str, name: String) -> Result<(), AppError> {
+        super::registration::validate_name(&name)?;
+        let _guard = self.gate.lock().await;
+        let mut instance = self.editable_presentation(id).await?;
+        let updated_at = now();
+        instance.metadata.name = name.clone();
+        instance.metadata.updated_at = updated_at.clone();
+        self.store.save_instance(instance).await?;
+        self.manager.set_display_name(id, name, updated_at).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn replace_icon(&self, id: &str, icon: crate::mod_enrichment::AssetBytes) -> Result<(), AppError> {
+        let _guard = self.gate.lock().await;
+        let instance = self.editable_presentation(id).await?;
+        let directory = canonical_child(&instance.metadata.instance_dir, &self.config.instances_root)?;
+        if directory != instance.metadata.instance_dir { return Err(AppError::Conflict("Registered directory has changed".into())); }
+        crate::instance::pack_icon::save(&directory, &icon).map_err(|_| AppError::Unavailable)
+    }
+
     pub async fn pack_icon(&self, id: &str) -> Result<Option<crate::mod_enrichment::AssetBytes>, AppError> {
         let (directory, source) = {
             let _guard = self.gate.lock().await;
@@ -501,8 +561,8 @@ impl Application {
         let current = self.store.get_instance(id).await?;
         if current.metadata.instance_dir != directory || current.last_error.as_deref().is_some_and(|e| e.starts_with("delete_pending:"))
             || current.metadata.modpack_info.as_ref().filter(|o| !o.disabled).and_then(|o| o.icon_url.as_deref()) != source.as_deref() { return Err(AppError::NotFound) }
-        crate::instance::pack_icon::save(&directory, &icon).map_err(|_| AppError::NotFound)?;
-        Ok(Some(icon))
+        // Re-check local bytes *under the same gate as uploads*, after the CDN await.
+        crate::instance::pack_icon::finish_lazy_download(&directory, icon).map(Some).map_err(|_| AppError::NotFound)
     }
 
     pub async fn list(&self) -> Result<Vec<StoredInstance>, AppError> {
@@ -529,9 +589,24 @@ impl Application {
 
     pub async fn send_message(&self, id: &str, message: &str) -> Result<(), AppError> {
         self.manager.send_say(id,message).await.map_err(|error| match error {
+            InstanceError::ServerChatUnavailable=>AppError::Conflict(error.to_string()),
             InstanceError::NotFound(_)=>AppError::NotFound,
             error if console_dispatch_unavailable(&error)=>AppError::Conflict("Instance is not running; console stdin is unavailable".into()),
             _=>AppError::Unavailable,
+        })
+    }
+    pub(crate) async fn delete_message_run(&self, id: &str, run_id: &str) -> Result<(), AppError> {
+        crate::messages::valid_id(run_id).map_err(|_| AppError::Invalid("Invalid message run id".into()))?;
+        // Keep start and instance deletion/re-registration excluded through unlink. Do not
+        // detach filesystem work that could outlive this guard on request cancellation.
+        let _guard = self.gate.lock().await;
+        self.writable()?;
+        let instance = self.store.get_instance(id).await?;
+        if self.manager.message_capture(id).await.is_some_and(|c| c.run_id == run_id) {
+            return Err(AppError::Conflict("Cannot delete the current message run".into()));
+        }
+        crate::messages::delete_run(&instance.metadata.instance_dir, run_id).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { AppError::NotFound } else { AppError::Unavailable }
         })
     }
     pub async fn message_capture(&self, id: &str) -> Option<Arc<crate::messages::MessageCapture>> {
@@ -562,19 +637,17 @@ impl Application {
         }
     }
 
-    /// Write one console command line to a running instance's child stdin.
-    ///
-    /// A thin passthrough like [`Self::bridge_telemetry`]: no lifecycle gate and
-    /// no persisted-state mutation. `NotFound` means the manager does not know
-    /// the instance; a failure that means the child is gone / stdin is
-    /// unavailable is a `Conflict` (the API layer's 409), never a fabricated
-    /// acceptance or a misleading 503. Every other manager failure stays
-    /// `Unavailable`. The API layer also checks the running state first so a
-    /// stopped instance is rejected as a conflict before this is reached.
-    pub async fn send_console_command(&self, id: &str, command: &str) -> Result<(), AppError> {
+    /// Ordinary console input goes to the current child. Route the literal
+    /// vanilla stop command through owned lifecycle admission; acknowledging an
+    /// input line alone would release its lease before the child had exited.
+    pub async fn send_console_command(self: &Arc<Self>, id: &str, command: &str) -> Result<(), AppError> {
+        if crate::instance::manager::is_console_stop(command) {
+            return self.submit_lifecycle_action(id, "stop", 0, "console", false).await.map(|_| ());
+        }
         match self.manager.send_command(id, command).await {
             Ok(()) => Ok(()),
             Err(InstanceError::NotFound(_)) => Err(AppError::NotFound),
+            Err(InstanceError::LifecycleBusy) => Err(InstanceError::LifecycleBusy.into()),
             Err(error) if console_dispatch_unavailable(&error) => Err(AppError::Conflict(
                 "Instance is not running; console stdin is unavailable".into(),
             )),
@@ -683,6 +756,7 @@ impl Application {
     pub(crate) async fn install_bridge_with_operation(
         &self, id: &str, operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -716,6 +790,7 @@ impl Application {
         &self, id: &str, artifact_id: &str,
         operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -747,6 +822,7 @@ impl Application {
     pub(crate) async fn uninstall_bridge_with_operation(
         &self, id: &str, operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<bool, AppError> {
+        let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -879,6 +955,30 @@ impl Application {
         self.bridge_artifacts.remove(artifact_id).map_err(bridge_artifact_error)
     }
 
+    pub(crate) async fn active_run_log_id(&self, id: &str) -> Option<String> {
+        self.manager.active_run_log_id(id).await
+    }
+
+    pub(crate) async fn delete_run_log(&self, id: &str, log_id: &str) -> Result<(), AppError> {
+        if !crate::instance::valid_run_log_id(log_id) {
+            return Err(AppError::Invalid("Invalid run log id".into()));
+        }
+        // Keep start/delete/re-registration excluded until unlink completes,
+        // including on request cancellation. Do not detach this operation.
+        let _guard = self.gate.lock().await;
+        self.writable()?;
+        let instance = self.store.get_instance(id).await?;
+        if self.active_run_log_id(id).await.as_deref() == Some(log_id) {
+            return Err(AppError::Conflict("Cannot delete the active run log".into()));
+        }
+        crate::api_logs::unlink_run_log(&instance.metadata.instance_dir, log_id).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound { AppError::NotFound } else {
+                tracing::warn!(%error, "Run log deletion failed");
+                AppError::Unavailable
+            }
+        })
+    }
+
     pub async fn runs(&self, id: &str) -> Result<Vec<RunRecord>, AppError> {
         let _guard = self.gate.lock().await;
         self.reconcile().await?;
@@ -992,7 +1092,12 @@ impl Application {
     }
 
     pub async fn start(&self, id: &str, actor_sub: &str) -> Result<StoredInstance, AppError> {
+        let _lease = self.manager.lifecycle_lease(id)?;
         let _guard = self.gate.lock().await;
+        self.start_locked(id, actor_sub).await
+    }
+
+    async fn start_locked(&self, id: &str, actor_sub: &str) -> Result<StoredInstance, AppError> {
         self.writable()?;
         self.reconcile().await?;
         let mut instance = self.store.get_instance(id).await?;
@@ -1044,7 +1149,7 @@ impl Application {
             Ok(false) => {}
             Err(error) => tracing::warn!(%error, instance = id, "Best-effort pause-when-empty patch failed; start continues"),
         }
-        match self.manager.start_instance(id).await {
+        match self.manager.start_instance_owned(id).await {
             Ok(pid) => {
                 run.pid = Some(pid);
                 run.process_identity = self.inspector.identity(pid);
@@ -1062,7 +1167,7 @@ impl Application {
                 // If persistence is lost after spawning, reap our owned process
                 // rather than acknowledge an untracked successful launch.
                 if let Err(error) = self.reconcile().await {
-                    let _ = self.manager.stop_instance(id).await;
+                    let _ = self.manager.stop_instance_owned(id).await;
                     let _ = self.reconcile().await;
                     return Err(error);
                 }
@@ -1083,7 +1188,12 @@ impl Application {
     }
 
     pub async fn stop(&self, id: &str) -> Result<StoredInstance, AppError> {
+        let _lease = self.manager.lifecycle_lease(id)?;
         let _guard = self.gate.lock().await;
+        self.stop_locked(id).await
+    }
+
+    async fn stop_locked(&self, id: &str) -> Result<StoredInstance, AppError> {
         self.writable()?;
         self.reconcile().await?;
         let mut instance = self.store.get_instance(id).await?;
@@ -1099,7 +1209,7 @@ impl Application {
         instance.metadata.state = InstanceState::Stopping;
         instance.metadata.updated_at = now();
         if let Some(run) = self.active.lock().await.get(id).cloned() { self.store.save_state(&instance, &run).await?; }
-        self.manager.stop_instance(id).await?;
+        self.manager.stop_instance_owned(id).await?;
         self.reconcile().await?;
         let stopped = self.store.get_instance(id).await?;
         self.record_event(id, "stop", "实例已停止", log_id, json!({"pid": previous_pid, "unified_operation_id":operation_id, "operation_log_reliable":operation_log_reliable}))
@@ -1109,6 +1219,7 @@ impl Application {
 
     /// Explicit administrative acknowledgement, not automatic adoption or kill.
     pub async fn recover(&self, id: &str) -> Result<StoredInstance, AppError> {
+        let _lease = self.manager.lifecycle_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -1134,6 +1245,7 @@ impl Application {
     }
 
     pub async fn apply_recommended_java(&self, id: &str, revision: &str, java: &Path, major: u32, mc_version: &str) -> Result<crate::instance::jvm_parameters::ParameterView, AppError> {
+        let _lease = self.mutation_lease(id)?;
         use crate::jvm::{JvmProbe, SystemProcessProbe};
         let _guard = self.gate.lock().await;
         self.writable()?; self.reconcile().await?;
@@ -1162,6 +1274,7 @@ impl Application {
     }
 
     pub async fn update_launch_parameters(&self, id: &str, change: crate::instance::jvm_parameters::ParameterChange) -> Result<crate::instance::jvm_parameters::ParameterView, AppError> {
+        let _lease = self.mutation_lease(id)?;
         use crate::instance::jvm_parameters as parameters;
         let _guard = self.gate.lock().await;
         self.writable()?;
@@ -1206,6 +1319,7 @@ impl Application {
     /// A persisted intent blocks starts/recovery after a partial failure or crash;
     /// retrying DELETE can finish it, even if the tree is already absent.
     pub async fn delete(&self, id: &str, delete_files: bool) -> Result<(), AppError> {
+        let _lease = self.manager.lifecycle_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?; self.reconcile().await?;
         if self.mod_operations.get().is_some_and(|ops| ops.tasks.busy(id) || ops.additions.busy(id)) {
@@ -1410,7 +1524,15 @@ impl Application {
     }
 
     pub async fn shutdown(&self) -> Result<(), AppError> {
+        self.manager.inhibit_starts();
         self.closing.store(true, Ordering::Release);
+        self.shutdown_signal.send_replace(true);
+        // No new worker can be registered after this admission barrier.
+        let workers = {
+            let _guard = self.gate.lock().await;
+            std::mem::take(&mut *self.lifecycle_workers.lock().unwrap())
+        };
+        for worker in workers { let _ = worker.await; }
         if let Some(operations) = self.mod_operations.get() {
             operations.tasks.cancel_all();
             operations.additions.shutdown().await;
@@ -1670,7 +1792,7 @@ mod tests {
 
     /// An application with one stopped Forge instance (`forge-one`) and an empty
     /// bridge artifact store, seeded directly so no installer or network runs.
-    async fn application_with_bridge_instance() -> (Arc<Application>, tempfile::TempDir) {
+    pub(super) async fn application_with_bridge_instance() -> (Arc<Application>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let instances_root = root.join("instances");
@@ -1928,7 +2050,7 @@ exit 7
         (temp, config, dir, java)
     }
 
-    async fn lifecycle_application() -> (Arc<Application>, tempfile::TempDir) {
+    pub(super) async fn lifecycle_application() -> (Arc<Application>, tempfile::TempDir) {
         let (temp, config, dir, java) = lifecycle_fixture().await;
         let store: Arc<dyn ApplicationStore> =
             Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
@@ -1958,6 +2080,20 @@ exit 7
         })
         .await
         .expect("lifecycle state did not converge");
+    }
+
+    #[tokio::test]
+    async fn deleting_run_log_checks_supervisor_identity_not_newest_filename() {
+        let (app, temp) = lifecycle_application().await;
+        app.start("life", "user:test").await.unwrap();
+        let active = app.active_run_log_id("life").await.unwrap();
+        let runs = temp.path().join("instances/life/.mcs/runs");
+        std::fs::write(runs.join("9999999999999.log"), "other").unwrap();
+        assert!(matches!(app.delete_run_log("life", &active).await, Err(AppError::Conflict(_))));
+        app.delete_run_log("life", "9999999999999").await.unwrap();
+        app.stop("life").await.unwrap();
+        app.delete_run_log("life", &active).await.unwrap();
+        assert!(!runs.join(format!("{active}.log")).exists());
     }
 
     #[tokio::test]

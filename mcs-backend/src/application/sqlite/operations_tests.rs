@@ -4,6 +4,35 @@ use super::tests::{instance,run,event};
 use crate::application::operation::*;
 use serde_json::json;
 
+use axum::{body::{Body,to_bytes},http::Request};
+use tower::ServiceExt;
+
+async fn http_fixture() -> (tempfile::TempDir, Arc<SqliteStore>, Arc<crate::application::Application>, axum::Router) {
+    use crate::{application::{Application,ApplicationConfig,ProcessInspector,AppError},auth::{Actor,Authenticator,AuthError}};
+    struct Inspector;
+    impl ProcessInspector for Inspector {
+        fn ensure_stopped(&self,_:&Path)->Result<(),AppError>{Ok(())}
+        fn identity(&self,_:u32)->Option<String>{None}
+    }
+    struct Auth;
+    #[async_trait]
+    impl Authenticator for Auth {
+        async fn authenticate(&self,_:&str)->Result<Actor,AuthError>{Ok(Actor{sub:"test".into(),username:"test".into()})}
+    }
+    let (temp,db,_)=fixture().await;
+    let db=Arc::new(db);
+    let app=Application::initialize_with_inspector(ApplicationConfig{database_path:temp.path().join("state/db.sqlite"),instances_root:temp.path().join("instances"),java_roots:vec![]},db.clone(),Arc::new(Inspector)).await.unwrap();
+    let router=crate::api::router(app.clone(),Arc::new(Auth),"http://test".into());
+    (temp, db, app, router)
+}
+
+fn make(method:&str,path:&str,auth:bool,csrf:bool) -> Request<Body> {
+    let mut request=Request::builder().method(method).uri(path);
+    if auth { request=request.header("Cookie","auth_session=test"); }
+    if csrf { request=request.header("Origin","http://test").header("X-MCS-Request","1"); }
+    request.body(Body::empty()).unwrap()
+}
+
 async fn fixture() -> (tempfile::TempDir,SqliteStore,StoredInstance) {
     let temp=tempfile::tempdir().unwrap();
     let db=SqliteStore::open(temp.path().join("state/db.sqlite")).await.unwrap();
@@ -102,6 +131,18 @@ async fn operation_shared_log_is_preserved_and_ownership_cannot_be_dropped() {
 }
 
 #[tokio::test]
+async fn legacy_sweep_keeps_live_log_and_events_appended_after_admission() {
+    let (_temp, db, _) = fixture().await;
+    db.append_event(event("one", "retired", None, json!({}))).await.unwrap();
+    let watermark = db.append_event(event("one", "current_log", Some("17"), json!({}))).await.unwrap().id;
+    db.append_event(event("one", "later", None, json!({}))).await.unwrap();
+    assert_eq!(db.clear_legacy_events("one", watermark, Some("17".into())).await.unwrap(), 1);
+    assert_eq!(db.clear_legacy_events("one", watermark, Some("17".into())).await.unwrap(), 0);
+    let remaining = db.list_events("one", 10).await.unwrap();
+    assert_eq!(remaining.iter().map(|e|e.kind.as_str()).collect::<Vec<_>>(), ["later", "current_log"]);
+}
+
+#[tokio::test]
 async fn operation_recovery_never_invents_crash_and_keeps_finished_result() {
     let (_temp,db,instance)=fixture().await;
     let run=run("known-run","one"); db.begin_run(&instance,&run).await.unwrap();
@@ -125,7 +166,7 @@ async fn operation_v2_migration_groups_only_exact_run_evidence() {
     db.append_event(event("one","start",Some("12345"),json!({}))).await.unwrap();
     db.append_event(event("one","stop",Some("12345"),json!({"run_id":"run-id"}))).await.unwrap();
     db.append_event(event("one","delete_failed",None,json!({}))).await.unwrap();
-    db.execute(|db| { db.execute_batch("DROP TABLE operation_events; DROP TABLE operation_logs; DROP TABLE operations; DROP TABLE operation_tombstones; PRAGMA user_version=2;").map_err(database_error) }).await.unwrap();
+    db.execute(|db| { db.execute_batch("DROP TABLE backup_settings; DROP TABLE daily_restart_settings; DROP TABLE operation_owners; DROP TABLE operation_events; DROP TABLE operation_logs; DROP TABLE operations; DROP TABLE operation_tombstones; PRAGMA user_version=2;").map_err(database_error) }).await.unwrap();
     drop(db);
     let db=SqliteStore::open(temp.path().join("state/db.sqlite")).await.unwrap();
     let all=db.list_operations(OperationQuery::default()).await.unwrap(); assert_eq!(all.items.len(),1);
@@ -145,30 +186,74 @@ async fn operation_run_write_rollback_keeps_lifecycle_atomic() {
 }
 
 #[tokio::test]
+async fn bulk_clear_preserves_live_work_and_runtime_logs() {
+    let (temp, db, app, router) = http_fixture().await;
+    let one = db.get_instance("one").await.unwrap();
+    let two = instance(&temp.path().join("instances"), "two");
+    db.insert_instance(two).await.unwrap();
+    let root = &one.metadata.instance_dir;
+    std::fs::create_dir_all(root.join(".mcs/runs")).unwrap();
+    std::fs::create_dir_all(root.join(".mcs/scan-logs")).unwrap();
+    let runtime = root.join(".mcs/runs/1.log");
+    let scan = root.join(".mcs/scan-logs/modsync-1-1.log");
+    for path in [&runtime, &scan] { std::fs::write(path, b"contents").unwrap(); }
+    let mut historical = Operation::new("one", "run", "1", "run", "1");
+    historical.logs.push(OperationLog { kind:"run".into(), id:"1".into(), owned:true });
+    historical.finish("stopped", json!({}), "2");
+    db.save_operation(historical.clone()).await.unwrap();
+    db.append_event(event("one", "stop", Some("1"), json!({"unified_operation_id": historical.id}))).await.unwrap();
+    db.append_event(event("one", "legacy", None, json!({}))).await.unwrap();
+    for n in 0..102 {
+        let mut op = Operation::new("one", "test", &n.to_string(), "sync", "1");
+        if n == 0 { op.logs.push(OperationLog { kind:"scan".into(), id:"modsync-1-1".into(), owned:true }); }
+        op.finish("succeeded", json!({}), "2");
+        db.save_operation(op).await.unwrap();
+    }
+    for (id, instance, owner) in [("other", "two", None), ("private", "one", Some("another-user"))] {
+        let mut op = Operation::new(instance, "test", id, "sync", "1");
+        op.owner_sub = owner.map(str::to_owned); op.finish("succeeded", json!({}), "2");
+        db.save_operation(op).await.unwrap();
+    }
+    let live = Operation::new("one", "test", "live", "sync", "1");
+    db.save_operation(live.clone()).await.unwrap();
+    db.append_event(event("one", "old_format", None, json!({"operation_id":live.source_id}))).await.unwrap();
+    db.append_event(event("two", "other_instance_legacy", None, json!({}))).await.unwrap();
+    db.append_event(event("one", "sync", None, json!({"unified_operation_id":live.id}))).await.unwrap();
+    let mut blocked = Operation::new("one", "test", "blocked", "sync", "1");
+    blocked.status = OperationStatus::Blocked;
+    blocked.blockers.push(Issue { code:"review".into(), payload:json!({}) });
+    db.save_operation(blocked).await.unwrap();
+    let endpoint = "/api/instances/one/operations";
+    for (path, auth, csrf, status) in [(endpoint,false,false,401), (endpoint,true,false,403),
+        ("/api/instances/one/operations?status=finished",true,true,400), ("/api/operations",true,true,405),
+        ("/api/instances/unknown/operations",true,true,404)] {
+        assert_eq!(router.clone().oneshot(make("DELETE", path, auth, csrf)).await.unwrap().status(), status);
+    }
+    let workspace = temp.path().join("state/operation-workspaces").join(&historical.id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let response = router.clone().oneshot(make("DELETE", endpoint, true, true)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),4096).await.unwrap()).unwrap();
+    assert_eq!(body, json!({"cleared_operations":103,"cleared_events":2,"skipped_operations":0}));
+    assert_eq!(std::fs::read(runtime).unwrap(), b"contents");
+    assert!(!scan.exists()); assert!(!workspace.exists());
+    assert!(app.persist_operation(historical).await.is_err(), "cleared operations cannot be resurrected");
+    let remaining = db.list_events("one", 500).await.unwrap();
+    assert_eq!(remaining.iter().map(|e|e.kind.as_str()).collect::<Vec<_>>(), ["sync", "old_format"]);
+    assert_eq!(db.list_events("two", 500).await.unwrap().len(), 1);
+    assert_eq!(db.operation_detail("one", &live.id).await.unwrap().events.len(), 1);
+    for expected in [1,0] {
+        let response = router.clone().oneshot(make("DELETE", "/api/instances/two/operations", true, true)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(body["cleared_operations"], expected);
+    }
+    assert_eq!(db.list_operations(OperationQuery::default()).await.unwrap().items.len(), 3);
+}
+
+#[tokio::test]
 async fn operation_http_auth_csrf_scope_and_terminal_delete() {
-    use crate::{application::{Application,ApplicationConfig,ProcessInspector,AppError},auth::{Actor,Authenticator,AuthError}};
-    use axum::{body::{Body,to_bytes},http::Request};
-    use tower::ServiceExt;
-    struct Inspector;
-    impl ProcessInspector for Inspector {
-        fn ensure_stopped(&self,_:&Path)->Result<(),AppError>{Ok(())}
-        fn identity(&self,_:u32)->Option<String>{None}
-    }
-    struct Auth;
-    #[async_trait]
-    impl Authenticator for Auth {
-        async fn authenticate(&self,_:&str)->Result<Actor,AuthError>{Ok(Actor{sub:"test".into(),username:"test".into()})}
-    }
-    let (temp,db,_)=fixture().await;
-    let db=Arc::new(db);
-    let app=Application::initialize_with_inspector(ApplicationConfig{database_path:temp.path().join("state/db.sqlite"),instances_root:temp.path().join("instances"),java_roots:vec![]},db.clone(),Arc::new(Inspector)).await.unwrap();
-    let router=crate::api::router(app.clone(),Arc::new(Auth),"http://test".into());
-    let make=|method:&str,path:&str,auth:bool,csrf:bool| {
-        let mut request=Request::builder().method(method).uri(path);
-        if auth { request=request.header("Cookie","auth_session=test"); }
-        if csrf { request=request.header("Origin","http://test").header("X-MCS-Request","1"); }
-        request.body(Body::empty()).unwrap()
-    };
+    let (_temp, db, app, router) = http_fixture().await;
     assert_eq!(router.clone().oneshot(make("GET","/api/operations",false,false)).await.unwrap().status(),401);
     let mut op=Operation::new("one","test","a","run","1"); app.persist_operation(op.clone()).await.unwrap();
     let path=format!("/api/instances/one/operations/{}",op.id);
@@ -242,4 +327,19 @@ async fn operation_recovery_finishes_short_namespace_and_installation_with_verif
         assert!(result.issues.iter().any(|i|i.code=="verify_state"));
         db.prepare_operation_delete("one",&op.id).await.unwrap(); db.complete_operation_delete("one",&op.id,true).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn lifecycle_actions_crash_recovery_terminalizes_each_inflight_phase_without_replay() {
+    let (_temp, db, _) = fixture().await;
+    for (kind, phase) in [("lifecycle_stop", "countdown"), ("lifecycle_restart", "stopping"), ("lifecycle_restart", "starting")] {
+        let mut action = Operation::new("one", "lifecycle", phase, kind, "1");
+        action.phase = phase.into();
+        db.save_operation(action.clone()).await.unwrap();
+        db.recover_operations().await.unwrap();
+        let op = db.operation_detail("one", &action.id).await.unwrap().operation;
+        assert_eq!(op.status, OperationStatus::Finished);
+        assert_eq!(op.result.unwrap().code, "interrupted");
+    }
+    assert!(db.list_runs("one",10).await.unwrap().is_empty());
 }

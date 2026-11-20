@@ -1,6 +1,7 @@
 //! Bounded, non-executing JAR inspection and batch dependency validation.
 //! This checks declared metadata and ZIP CRCs, not bytecode safety or malware.
 mod inspection;
+pub(crate) use inspection::preflight_directory;
 mod resolution;
 #[cfg(test)]
 mod tests;

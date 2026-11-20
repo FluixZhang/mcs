@@ -476,22 +476,16 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
 
   return (
     <div className="mc-panel h-full min-h-0 flex flex-col">
-      <div className="mc-section-header shrink-0">
-        <div className="flex items-center gap-2">
-          <Terminal size={14} className="text-[#55ff55]" />
-          <span className="mc-section-title text-[11px] text-[#f0f3eb]">{instanceName} - LOGS</span>
-          <span className="text-[10px] bg-[#121411] text-[#6eb553] px-1.5 py-0.5 border border-[#2b3327] font-mono-code">
-            {running ? '进程在线 · 不代表游戏已就绪' : serverState === 'CRASHED' ? '进程异常退出 · 日志已保留' : '进程离线 · 保留最近一次日志'}
-          </span>
-        </div>
+      <header className="ui-page-header">
+        <h2 className="ui-panel-title min-w-0"><Terminal size={18} className="shrink-0" /><span className="truncate">{instanceName} - LOGS</span></h2>
         <button
           type="button"
           onClick={() => setLogs([])}
-          className="mc-btn mc-btn-gray !py-0.5 !px-2 text-xs"
+          className="ui-btn"
         >
           清屏
         </button>
-      </div>
+      </header>
 
       {!running && (
         <div className={`px-3 py-2 border-b border-black text-[11px] font-mono-code ${lastError ? 'bg-[#2a1212] text-[#ffb0b0]' : 'bg-[#1b1e19] text-[#b9c2b4]'}`}>

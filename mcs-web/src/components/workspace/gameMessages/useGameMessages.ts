@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { messageEndpoint, messageRequest, messageRows, mergeMessageRows, parseMessageSnapshot, type MessageRow, type MessageStatus } from './messageApi';
 
 export const HISTORY_BATCH_LIMIT = 5;
-export function useGameMessages(instanceId: string, selectedRun: string | null, after: number, revision: number) {
+export function useGameMessages(instanceId: string, selectedRun: string | null | undefined, revision: number, archiveSize?: number) {
   const [rows, setRows] = useState<MessageRow[]>([]);
   const [status, setStatus] = useState<MessageStatus | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
@@ -12,14 +12,25 @@ export function useGameMessages(instanceId: string, selectedRun: string | null, 
   const [error, setError] = useState('');
   const [connection, setConnection] = useState('连接中');
   const [batchDropped, setBatchDropped] = useState(0);
+  const loadMoreRef = useRef<() => void>(() => {});
+  const loadMore = useCallback(() => loadMoreRef.current(), []);
 
-  useEffect(() => {
+  // Teardown and reset before painting a different run/mode: its rows, cursor
+  // and send capability must never be presented under the new selection.
+  useLayoutEffect(() => {
+    setRows([]); setStatus(null); setRunId(null); setNextAfter(0); setHasMore(false);
+    setError(''); setLoading(selectedRun !== undefined); setBatchDropped(0);
+    setConnection(selectedRun === null ? '连接中' : '历史记录');
+    loadMoreRef.current = () => {};
+    // undefined waits for the archive index; only null means live transport.
+    if (selectedRun === undefined) return;
     const controller = new AbortController();
     let disposed = false;
     let socket: WebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let poll: ReturnType<typeof setTimeout> | undefined;
-    let cursor = selectedRun === null ? 0 : after;
+    let cursor = 0;
+    let more = false;
     let knownRun: string | null | undefined;
     let attempts = 0;
     let reading = false;
@@ -30,25 +41,28 @@ export function useGameMessages(instanceId: string, selectedRun: string | null, 
       if (selectedRun !== null) params.set('run_id', selectedRun);
       return params;
     };
-    setRows([]); setStatus(null); setRunId(null); setNextAfter(0); setHasMore(false);
-    setError(''); setLoading(true); setBatchDropped(0); setConnection(selectedRun === null ? '连接中' : '历史记录');
 
     const apply = (raw: unknown) => {
       const snapshot = parseMessageSnapshot(raw, instanceId, selectedRun);
       if (disposed) return;
       const changed = knownRun !== snapshot.run_id;
       knownRun = snapshot.run_id;
+      const previousCursor = cursor;
       cursor = snapshot.next_after;
-      const incoming = messageRows(snapshot.batches);
-      if (incoming.length || changed || selectedRun !== null) setRows(previous => selectedRun !== null ? incoming : mergeMessageRows(changed ? [] : previous, incoming));
+      // Live transport can replay batches; archive continuation is strictly after its cursor.
+      const batches = selectedRun === null ? snapshot.batches : snapshot.batches.filter(batch => batch.sequence > previousCursor);
+      const incoming = messageRows(batches);
+      if (incoming.length || changed || selectedRun !== null) setRows(previous => selectedRun !== null ? [...(changed ? [] : previous), ...incoming] : mergeMessageRows(changed ? [] : previous, incoming));
       setStatus(snapshot.status); setRunId(snapshot.run_id); setNextAfter(cursor);
-      setHasMore(snapshot.batches.length === HISTORY_BATCH_LIMIT);
-      if (selectedRun !== null) setBatchDropped(snapshot.batches.reduce((sum, batch) => sum + batch.dropped, 0));
+      more = snapshot.batches.length === HISTORY_BATCH_LIMIT && cursor > previousCursor;
+      setHasMore(more);
+      if (selectedRun !== null) setBatchDropped(previous => (changed ? 0 : previous) + batches.reduce((sum, batch) => sum + batch.dropped, 0));
       setError(''); setLoading(false);
     };
     const read = async () => {
       if (reading || disposed) return;
       reading = true;
+      if (selectedRun !== null) setLoading(true);
       const version = streamVersion;
       try {
         let raw = await messageRequest<unknown>(`${base}?${query()}`, { signal: controller.signal });
@@ -61,9 +75,10 @@ export function useGameMessages(instanceId: string, selectedRun: string | null, 
         if (disposed || version !== streamVersion) return;
         apply(raw);
       } catch (reason) {
-        if (!disposed) { setError(reason instanceof Error ? reason.message : '游戏消息加载失败。'); setLoading(false); }
+        if (!disposed && version === streamVersion) { setError(reason instanceof Error ? reason.message : '游戏消息加载失败。'); setLoading(false); }
       } finally { reading = false; }
     };
+    loadMoreRef.current = () => { if (selectedRun !== null && more) void read(); };
     const schedulePoll = () => {
       if (disposed || selectedRun !== null || poll !== undefined) return;
       poll = setTimeout(async () => {
@@ -113,11 +128,12 @@ export function useGameMessages(instanceId: string, selectedRun: string | null, 
     void read().then(() => { if (!disposed && selectedRun === null) connect(); });
     return () => {
       disposed = true;
+      loadMoreRef.current = () => {};
       controller.abort();
       if (retry !== undefined) clearTimeout(retry);
       if (poll !== undefined) clearTimeout(poll);
       if (socket) { socket.onmessage = null; socket.onclose = null; socket.onerror = null; socket.close(); }
     };
-  }, [instanceId, selectedRun, after, revision]);
-  return { rows, status, runId, nextAfter, hasMore, loading, error, connection, batchDropped };
+  }, [instanceId, selectedRun, revision, archiveSize]);
+  return { rows, status, runId, nextAfter, hasMore, loading, error, connection, batchDropped, loadMore };
 }

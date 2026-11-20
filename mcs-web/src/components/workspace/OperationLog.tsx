@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { LogFullscreen } from './LogFullscreen';
 import { Check, Copy, RefreshCw } from 'lucide-react';
 
 function selectingLog(node: HTMLElement | null): boolean {
@@ -19,6 +20,7 @@ export const OperationLog: React.FC<{
   const [revision, setRevision] = useState(0);
   const [autoFollow, setAutoFollow] = useState(true);
   const [copied, setCopied] = useState(false);
+  const viewer = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const pending = useRef<{ lines: string[]; truncated: boolean } | null>(null);
@@ -39,13 +41,14 @@ export const OperationLog: React.FC<{
   useEffect(() => { pending.current = null; setLines([]); setTruncated(false); }, [instanceId, logId]);
   useEffect(() => {
     const release = () => {
-      if (!selectingLog(end.current) && pending.current) {
+      if (following.current && !selectingLog(end.current) && pending.current) {
         setLines(pending.current.lines); setTruncated(pending.current.truncated); pending.current = null;
       }
     };
+    release();
     document.addEventListener('selectionchange', release);
     return () => document.removeEventListener('selectionchange', release);
-  }, []);
+  }, [autoFollow]);
   useEffect(() => { following.current = true; setAutoFollow(true); }, [instanceId, logId]);
   useEffect(() => {
     const controller = new AbortController();
@@ -74,7 +77,7 @@ export const OperationLog: React.FC<{
         if (!Array.isArray(body.lines)) throw new Error('日志内容格式无法识别，请重试');
         if (!controller.signal.aborted) {
           const next = { lines: body.lines.map(String), truncated: !!body.truncated };
-          if (selectingLog(end.current)) pending.current = next;
+          if (!following.current || selectingLog(end.current)) pending.current = next;
           else { pending.current = null; setLines(next.lines); setTruncated(next.truncated); }
           setError('');
         }
@@ -91,7 +94,7 @@ export const OperationLog: React.FC<{
 
   useEffect(() => { if (following.current && end.current && !window.getSelection()?.toString()) end.current.scrollTop = end.current.scrollHeight; }, [lines]);
 
-  return <div className="overflow-hidden border-2 border-black bg-[#0d100c]">
+  return <div ref={viewer} className="mc-operation-log flex flex-col overflow-hidden border-2 border-black bg-[#0d100c]">
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black bg-[#1a1e18] px-3 py-2 text-xs text-[#a5b69c]">
       <span className="truncate font-mono-code">{displayTitle} {live && <span className="text-[#8ed16c]">· 实时</span>}{truncated && ' · 仅显示最近记录'}</span>
       <div className="flex shrink-0 items-center gap-2">
@@ -107,6 +110,7 @@ export const OperationLog: React.FC<{
         </button>
         <button type="button" aria-pressed={autoFollow} className="mc-btn mc-btn-gray !px-2 !py-1 !text-[9px]" onClick={() => { following.current = !autoFollow; setAutoFollow(!autoFollow); if (!autoFollow && end.current) end.current.scrollTop = end.current.scrollHeight; }}>{autoFollow ? '自动跟随' : '恢复跟随'}</button>
         <button type="button" className="mc-btn mc-btn-gray !px-2 !py-1" aria-label="刷新操作日志" onClick={() => setRevision(value => value + 1)} title="刷新日志"><RefreshCw size={13} className={loading ? 'animate-spin' : ''} /></button>
+        <LogFullscreen target={viewer} />
       </div>
     </div>
     {error && <div role="alert" className="border-b border-[#684333] bg-[#2b211a] px-3 py-2 text-xs text-[#edb49a] font-mono-code">{error}</div>}

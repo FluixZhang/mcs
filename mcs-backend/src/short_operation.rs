@@ -5,7 +5,7 @@ use crate::application::{AppError, Application, Operation};
 use crate::application::operation::Issue;
 use serde_json::{json, Value};
 
-pub(crate) struct ShortOperation(Operation, Vec<&'static str>);
+pub(crate) struct ShortOperation(Operation, Vec<&'static str>, Option<tokio::sync::OwnedRwLockReadGuard<()>>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Outcome {
@@ -73,12 +73,13 @@ impl ShortOperation {
         let source = crate::mod_operations::operation_id("short");
         let mut operation = Operation::new(instance, "short", &source, kind, &crate::application::now());
         operation.phase = "executing".into();
-        Self(operation, Vec::new())
+        Self(operation, Vec::new(), None)
     }
 
     pub(crate) fn id(&self) -> &str { &self.0.id }
     pub(crate) async fn begin(app: &Application, instance: &str, kind: &'static str) -> Result<Self, AppError> {
-        let operation = Self::new(instance, kind);
+        let mut operation = Self::new(instance, kind);
+        operation.2 = Some(app.mutation_lease(instance)?);
         app.persist_operation(operation.0.clone()).await?;
         Ok(operation)
     }

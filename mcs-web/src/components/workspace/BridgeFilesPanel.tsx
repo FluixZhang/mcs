@@ -210,14 +210,7 @@ export function BridgeFilesSection() {
     >
         {/* Header */}
         <div className="mc-section-header px-4 py-3">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <Wrench size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
-            <div className="min-w-0">
-              <h2 id="bridge-files-title" className="mc-section-title text-xs">
-                Bridge 文件管理
-              </h2>
-            </div>
-          </div>
+          <h2 id="bridge-files-title" className="ui-panel-title"><Wrench />Bridge 文件管理</h2>
         </div>
 
         {/* Toolbar: filter + refresh */}
@@ -234,7 +227,7 @@ export function BridgeFilesSection() {
             type="button"
             onClick={() => void loadArtifacts()}
             disabled={loadState === 'loading'}
-            className="mc-btn mc-btn-gray text-[9px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
+            className="mc-btn mc-btn-gray ui-btn"
           >
             {loadState === 'loading' ? (
               <Loader2 size={12} className="animate-spin" />

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -25,6 +26,7 @@ interface BatchAwaitingFilesStageProps {
   onSyncModrinth: (fileIds: string[]) => void;
   onRetryFiles: (fileIds: string[]) => void;
   onCancel: () => void;
+  footerTarget: HTMLElement | null;
   isCancelling: boolean;
   inFlightAction: string | null;
   unknownPostLocked?: boolean;
@@ -37,6 +39,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
   onSyncModrinth,
   onRetryFiles: _onRetryFiles,
   onCancel,
+  footerTarget,
   isCancelling,
   inFlightAction,
   unknownPostLocked = false,
@@ -404,7 +407,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
       {/* Cancel Footer Notice */}
       <div className="flex items-center justify-between text-[11px] text-[#8e9988] pt-2 border-t border-[#2b3b23]">
         <span>待补齐项清空后将自动进行结构检查；关闭弹窗不取消批次。</span>
-        {batch.capabilities.can_cancel && (
+        {batch.capabilities.can_cancel && footerTarget && createPortal(
           <button
             type="button"
             disabled={isCancelling}
@@ -412,11 +415,11 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
               cancelRequestedLocalRef.current = true;
               onCancel();
             }}
-            className="mc-btn mc-btn-gray !px-3 !py-1 text-xs text-[#e07a5f] hover:text-white"
+            className="ui-btn mc-btn mc-btn-gray text-[#e07a5f] hover:text-white"
           >
             {isCancelling ? '正在取消…' : '取消批次并排空'}
           </button>
-        )}
+        , footerTarget)}
       </div>
     </div>
   );

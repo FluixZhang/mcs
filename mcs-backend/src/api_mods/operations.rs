@@ -26,11 +26,15 @@ impl Operations {
     pub fn new(app: Weak<Application>) -> Arc<Self> {
         let additions = crate::api_mods::additions::Service::new(app.clone());
         let native = Arc::new(Native {
-            app, handles: Mutex::new(HashMap::new()), operation_parents:std::sync::Mutex::new(HashMap::new()),owned_logs:std::sync::Mutex::new(HashMap::new()),
+            app, handles: Mutex::new(HashMap::new()), operation_parents:std::sync::Mutex::new(HashMap::new()),external_operation_parents:std::sync::Mutex::new(HashMap::new()),owned_logs:std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             progress_write_gate: std::sync::Mutex::new(None),
         });
         Arc::new(Self { tasks: mod_operations::Service::new(native.clone()), native, additions })
+    }
+    pub(crate) fn bind_external_parent(&self, source:&str, parent:Option<&str>) {
+        let mut parents=self.native.external_operation_parents.lock().unwrap();
+        if let Some(parent)=parent {parents.insert(source.into(),parent.into());} else {parents.remove(source);}
     }
     pub(crate) async fn forget_instance(&self, id: &str) {
         self.additions.forget(id);
@@ -57,6 +61,7 @@ pub(super) struct Native {
     app: Weak<Application>,
     handles: Mutex<HashMap<String, Arc<Cache>>>,
     operation_parents:std::sync::Mutex<HashMap<String,Option<String>>>,
+    external_operation_parents:std::sync::Mutex<HashMap<String,String>>,
     /// Entry exists only after exclusive creation; bool means durable link recorded.
     owned_logs:std::sync::Mutex<HashMap<String,bool>>,
     #[cfg(test)]

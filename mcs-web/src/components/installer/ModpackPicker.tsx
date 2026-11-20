@@ -209,7 +209,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
               type="button"
               disabled={isLoading}
               onClick={() => handlePerformSearch(searchQuery, 0)}
-              className="mc-btn mc-btn-green shrink-0 text-xs !py-2 !px-3 flex items-center gap-2"
+              className="ui-btn mc-btn mc-btn-green shrink-0"
             >
               {isLoading ? <RefreshCw size={12} className="animate-spin" /> : <Search size={12} />}
               <span>搜索</span>
@@ -296,7 +296,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
                 disabled={page <= 0 || isLoading}
                 onClick={() => handlePerformSearch(searchQuery, page - 1)}
                 aria-label="上一页"
-                className="p-2 bg-[#121411] border border-black hover:bg-[#22271f] disabled:opacity-40"
+                className="ui-btn ui-btn-sm ui-btn-icon"
               >
                 <ChevronLeft size={13} />
               </button>
@@ -305,7 +305,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
                 disabled={!hasNextPage || isLoading}
                 onClick={() => handlePerformSearch(searchQuery, page + 1)}
                 aria-label="下一页"
-                className="p-2 bg-[#121411] border border-black hover:bg-[#22271f] disabled:opacity-40"
+                className="ui-btn ui-btn-sm ui-btn-icon"
               >
                 <ChevronRight size={13} />
               </button>
@@ -371,7 +371,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
                           setDetailModpack(pack);
                           setIsDetailOpen(true);
                         }}
-                        className="pointer-events-auto relative px-3 py-1.5 text-xs text-[#badca9] border border-[#45553a] bg-[#20291b] hover:bg-[#314329] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#8cdb70]"
+                        className="ui-btn ui-btn-sm pointer-events-auto relative"
                       >
                         详情
                       </button>

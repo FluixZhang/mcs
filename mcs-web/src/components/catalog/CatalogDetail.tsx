@@ -15,6 +15,8 @@ export function CatalogDetail({
   initialGames,
   initialLoaders,
   onClose,
+  hidden = false,
+  onMinimize,
   installContext,
 }: {
   provider: CatalogProvider;
@@ -24,6 +26,8 @@ export function CatalogDetail({
   initialGames: string[];
   initialLoaders: string[];
   onClose: () => void;
+  hidden?: boolean;
+  onMinimize?: () => void;
   installContext?: CatalogInstallContext;
 }) {
   const [tab, setTab] = useState<'description' | 'versions'>(installContext ? 'versions' : 'description');
@@ -69,7 +73,7 @@ export function CatalogDetail({
     });
   };
   return (
-    <WorkspaceDialog title="模组详情" layout="detail" fullscreen onClose={onClose}>
+    <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title="模组详情" layout="detail" fullscreen onClose={onClose} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>返回模组列表</button>}>
       <section className="border-b-2 border-black bg-[#1d231b] px-4 py-5 sm:px-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex min-w-0 flex-1 items-start gap-4">
@@ -106,9 +110,6 @@ export function CatalogDetail({
                 选择安装版本
               </button>
             )}
-            <button type="button" className={catalogButton} onClick={onClose}>
-              返回模组列表
-            </button>
           </div>
         </div>
       </section>
@@ -149,9 +150,6 @@ export function CatalogDetail({
               官方项目链接
             </button>
           )}
-          <button className={`${catalogButton} mt-3 w-full`} onClick={onClose}>
-            返回模组列表
-          </button>
         </aside>
 
         <main className="min-w-0">
@@ -374,7 +372,7 @@ export function CatalogDetail({
           )}
         </main>
       </div>
-      {external && <CatalogExternalLink url={external} onClose={() => setExternal(null)} />}
+      {external && <CatalogExternalLink hidden={hidden} onMinimize={onMinimize} url={external} onClose={() => setExternal(null)} />}
     </WorkspaceDialog>
   );
 }

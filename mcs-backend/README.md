@@ -14,6 +14,12 @@ Rust 后端单体服务。
 
 本轮真实服矩阵固定为 Vanilla 1.7.10/1.12.2/1.20.4、NeoForge 1.20.4/20.4.237、Forge 1.12.2/14.23.5.2860（不存在 NeoForge 1.12）。**隔离 Compose 五组合真实服 API 验收通过，自动测试 100 lib + 5 binary + 10 API = 115 项通过**，见 [结果](../test-scripts/stage1/results.json) 与 [验收 README](../test-scripts/stage1/README.md)。NeoForge 复用有 115 文件 SHA-256 inventory 的既有 runtime，非 fresh install 通过；认证上游是隔离 mock，未验收生产 Mini-Auth SSO。正常重建保留注册/run、真实 Vanilla SIGKILL 后隔离/显式恢复/新 Done+TCP/stop 通过，专用测试项目已 down 清零。生产 Compose 未更新，本轮未部署或改动生产。
 
+## 实例首页展示设置
+
+- `PATCH /api/instances/:id` 仅接受 JSON `{"name":"新名称"}`；名称非空白、无控制字符，最多 256 字节（UTF-8）。修改展示名称不会改 ID、目录、世界或启动参数。
+- `PUT /api/instances/:id/icon` 接受不超过 512 KiB 的原始图片字节（不是 multipart），`Content-Type` 必须与 PNG/JPEG/WebP 的文件签名匹配。不接收 URL、SVG、路径或文件名。文件原子替换到实例 `.mcs/pack-icon`，不改游戏的 `server-icon.png` 或整合包来源。
+- 两个写接口均需上述管理员会话和写请求头，成功返回 `204`，不重启运行中的进程。刷新 list/detail，从 `metadata.name`、顶层 `icon_url`（本地受保护地址或 `null`）读取。`GET /api/instances/:id/icon` 保留 ETag 和私有缓存重新验证。
+
 ## 本地开发与构建
 
 从仓库根目录执行（需 Node/npm、Rust/Cargo 1.89+（文件排他锁 API）；Bridge IPC 使用 Unix）：

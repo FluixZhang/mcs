@@ -90,7 +90,7 @@ test('readonly: protects five root entries and running serverState while preserv
   }
 });
 
-test('context-menu: right-click works normally and inside fullscreen modal, respecting readonly', async () => {
+test('context-menu: right-click respects readonly actions in the file tree', async () => {
   const session = await harness.openSession();
   try {
     const { page, pageErrors, consoleErrors } = session;
@@ -122,22 +122,10 @@ test('context-menu: right-click works normally and inside fullscreen modal, resp
     await page.keyboard.press('Escape');
     await menu.waitFor({ state: 'hidden' });
 
-    // 3. Fullscreen modal right-click: menu must portal into dialog[open] top-layer and respond to click
-    await page.getByRole('button', { name: '展开为全屏窗口' }).click();
-    const fsDialog = page.locator('dialog[open]').first();
-    await fsDialog.waitFor({ state: 'visible' });
-
-    const fsNotesRow = fsDialog.locator('.file-tree-row', { hasText: 'notes.txt' }).first();
-    await fsNotesRow.click({ button: 'right' });
-
-    const fsMenu = fsDialog.locator('.file-context-menu[role="menu"]');
-    await fsMenu.waitFor({ state: 'visible' });
-    const box = await fsMenu.boundingBox();
-    assert.ok(box && box.width > 100 && box.height > 80, 'Fullscreen context menu must have visible bounding box inside dialog');
-
-    await fsMenu.getByRole('menuitem', { name: /^复制/ }).click();
-    await fsMenu.waitFor({ state: 'hidden' });
-    await fsDialog.locator('.file-tree-status-strip', { hasText: /已复制 1 项/ }).waitFor({ state: 'visible' });
+    await notesRow.click({ button: 'right' });
+    await menu.getByRole('menuitem', { name: /^复制/ }).click();
+    await menu.waitFor({ state: 'hidden' });
+    await page.locator('.file-tree-status-strip', { hasText: /已复制 1 项/ }).waitFor({ state: 'visible' });
 
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
@@ -317,10 +305,15 @@ test('paste-conflict: enforces skip/overwrite decisions, skip_only guard, and ov
   try {
     const { page, api, pageErrors, consoleErrors } = session;
 
-    await page.locator('.file-tree-row', { hasText: /^data$/ }).click();
-    const alphaRow = page.locator('.file-tree-row', { hasText: 'alpha.txt' }).first();
-    const existingRow = page.locator('.file-tree-row', { hasText: 'existing.txt' }).first();
-    const serverPropsRow = page.locator('.file-tree-row', { hasText: 'server.properties' }).first();
+    // Transfer completion reveals the destination. Never collapse an already-open ancestor.
+    const row = path => page.locator(`.file-tree-row[data-path="${path}"]`);
+    const expand = async path => {
+      if (await row(path).getAttribute('aria-expanded') === 'false') await row(path).click();
+    };
+    await expand('data');
+    const alphaRow = row('data/alpha.txt');
+    const existingRow = row('data/existing.txt');
+    const serverPropsRow = row('server.properties');
     await alphaRow.waitFor({ state: 'visible' });
 
     await alphaRow.click();
@@ -332,8 +325,8 @@ test('paste-conflict: enforces skip/overwrite decisions, skip_only guard, and ov
     await menu.waitFor({ state: 'visible' });
     await menu.getByRole('menuitem', { name: /^复制 \(3 项\)/ }).click();
 
-    await page.locator('.file-tree-row', { hasText: /^config$/ }).click();
-    const nestedRow = page.locator('.file-tree-row', { hasText: /^nested$/ }).first();
+    await expand('config');
+    const nestedRow = row('config/nested');
     await nestedRow.waitFor({ state: 'visible' });
     await nestedRow.click({ button: 'right' });
     await menu.waitFor({ state: 'visible' });
@@ -372,7 +365,7 @@ test('paste-conflict: enforces skip/overwrite decisions, skip_only guard, and ov
     ]);
 
     // Redo copy after first completed transfer cleared the clipboard
-    await page.locator('.file-tree-row', { hasText: /^data$/ }).click();
+    await expand('data');
     await alphaRow.click();
     await existingRow.click({ modifiers: ['Control'] });
     await serverPropsRow.click({ modifiers: ['Control'] });
@@ -381,7 +374,7 @@ test('paste-conflict: enforces skip/overwrite decisions, skip_only guard, and ov
     await menu.getByRole('menuitem', { name: /^复制 \(3 项\)/ }).click();
 
     // Paste again into config/nested
-    await page.locator('.file-tree-row', { hasText: /^config$/ }).click();
+    await expand('config');
     await nestedRow.waitFor({ state: 'visible' });
     await nestedRow.click({ button: 'right' });
     await menu.waitFor({ state: 'visible' });

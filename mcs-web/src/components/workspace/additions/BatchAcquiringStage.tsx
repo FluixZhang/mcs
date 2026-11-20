@@ -4,14 +4,10 @@ import type { BatchView } from './batchTypes';
 
 interface BatchAcquiringStageProps {
   batch: BatchView;
-  onCancel: () => void;
-  isCancelling: boolean;
 }
 
 export const BatchAcquiringStage: React.FC<BatchAcquiringStageProps> = ({
   batch,
-  onCancel,
-  isCancelling,
 }) => {
   const { completed, total, current_file } = batch.progress;
   const percentage = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
@@ -52,16 +48,6 @@ export const BatchAcquiringStage: React.FC<BatchAcquiringStageProps> = ({
 
       <div className="flex items-center justify-between text-[11px] text-[#8e9988]">
         <span>关闭此弹窗不会取消下载任务，下载完成后可在任务列表或重新打开继续确认。</span>
-        {batch.capabilities.can_cancel && (
-          <button
-            type="button"
-            disabled={isCancelling}
-            onClick={onCancel}
-            className="mc-btn mc-btn-gray text-xs !px-3 !py-1 text-[#e07a5f] hover:text-white"
-          >
-            {isCancelling ? '正在取消…' : '取消下载并排空'}
-          </button>
-        )}
       </div>
     </div>
   );

@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Folder,
-  Maximize2,
   RefreshCw,
   Search,
   Download,
@@ -36,6 +35,7 @@ import {
 import { TextEditor, ChangeComparison, editorText, originalText, mixedNewlines } from './TextEditor';
 import { SearchHitRow, formatMtime } from './FileVisuals';
 import { FileTree, readOnlyEntry, type FileTreeActionCallbacks } from './FileTree';
+import { PatchToolbar } from './PatchToolbar';
 import { TransferConfirmDialog } from './TransferConfirmDialog';
 import {
   entryReadOnlyReason,
@@ -47,6 +47,7 @@ import { ImagePreview } from './ImagePreview';
 import { OpenWith, VIEWER_LABELS } from './OpenWith';
 import { NbtPreview } from './NbtPreview';
 import type { ViewerMode } from './api';
+import { useFileSidebarResize } from './useFileSidebarResize';
 import './files.css';
 
 export type LeaveGuard = (next: () => void) => boolean;
@@ -57,6 +58,7 @@ const isDirectory = (entry: FileEntry) => entry.kind === 'directory';
 const UNKNOWN_MUTATION_WARNING = '请求已发出，但提交结果未知，请核对；请勿重复提交';
 
 export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }: Props) {
+  const { sidebarId, workspaceProps, resizeHandle } = useFileSidebarResize();
   const base = `/api/instances/${encodeURIComponent(instanceId)}/files`;
   const [path, setPath] = useState('');
   const [treeRevision, setTreeRevision] = useState(0);
@@ -99,7 +101,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const alive = useRef(true);
-  const [fullscreen, setFullscreen] = useState(false);
   const [compare, setCompare] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
@@ -726,18 +727,18 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const imageSequence = textRequest.current.sequence;
   const activeEntry = viewerEntry || selected;
   const ui = (
-    <div className={`instance-files ${fullscreen ? 'is-fullscreen' : ''}`} onKeyDown={event => { if (!event.defaultPrevented && document && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); setEditorSearchOpen(true); event.currentTarget.querySelector<HTMLInputElement>('.file-editor-find-input')?.focus(); } }}>
+    <div className="instance-files" onKeyDown={event => { if (!event.defaultPrevented && document && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); setEditorSearchOpen(true); event.currentTarget.querySelector<HTMLInputElement>('.file-editor-find-input')?.focus(); } }}>
 
 
       {/* Workspace Grid */}
-      <div className="file-workspace">
+      <div {...workspaceProps}>
         {/* Left Column: File Browser */}
-        <section className={`file-browser file-sidebar ${mobileView === 'editor' ? 'mobile-hidden' : ''}`} aria-label="目录和文件列表">
+        <section id={sidebarId} className={`file-browser file-sidebar ${mobileView === 'editor' ? 'mobile-hidden' : ''}`} aria-label="目录和文件列表">
           <div className="file-sidebar-tabs" aria-label="侧栏视图">
             <button type="button" aria-pressed={sidebarTab === 'explorer'} className={`file-sidebar-tab ${sidebarTab === 'explorer' ? 'is-active' : ''}`} onClick={() => { cancelSearch(); setSidebarTab('explorer'); setPage(0); }}><Folder size={13} />文件浏览</button>
-            <button type="button" aria-pressed={sidebarTab === 'search'} className={`file-sidebar-tab ${sidebarTab === 'search' ? 'is-active' : ''}`} onClick={() => { setSidebarTab('search'); setPage(0); }}><Search size={13} />搜索</button>
             {(selected || document) && <button type="button" className="file-sidebar-tab file-mobile-back" onClick={() => setMobileView('editor')} aria-label="返回已打开的文件">编辑器{dirty ? ' ●' : ''}</button>}
-            {!fullscreen && <button type="button" className="file-sidebar-tab" disabled={busy} onClick={() => setFullscreen(true)} aria-label="展开为全屏窗口" title="展开为全屏窗口"><Maximize2 size={13} /></button>}
+            <button type="button" aria-pressed={sidebarTab === 'search'} className={`file-sidebar-tab ${sidebarTab === 'search' ? 'is-active' : ''}`} onClick={() => { setSidebarTab('search'); setPage(0); }}><Search size={13} />搜索</button>
+            <PatchToolbar key={instanceId} instanceId={instanceId} writable={serverState === 'STOPPED' && !recoveryNeeded && !effectiveBusy} onFinished={() => { setTreeRevision(v => v + 1); void loadDirectory(); }} />
           </div>
 
           {sidebarTab === 'search' && <>
@@ -1008,6 +1009,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             )}
         </section>
 
+        {resizeHandle}
         {/* Right Column: Preview & Editor */}
         <section className={`file-preview ${mobileView === 'sidebar' ? 'mobile-hidden' : ''}`} aria-label="文件预览和编辑">
           <div className="file-toolbar file-preview-heading">
@@ -1243,18 +1245,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
   return (
     <div className="file-manager-host">
-      {fullscreen ? (
-        <WorkspaceDialog
-          title="实例文件"
-          fullscreen
-          layout="detail"
-          onClose={() => guard(() => setFullscreen(false))}
-        >
-          {ui}
-        </WorkspaceDialog>
-      ) : (
-        ui
-      )}
+      {ui}
 
       {compare && document && (
         <WorkspaceDialog title="比较改动" wide onClose={() => setCompare(false)}>
@@ -1279,21 +1270,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           onClose={() => {
             if (!submitting.current) setPendingLeave(null);
           }}
-        >
-          <div className="instance-files file-modal">
-            <div className="file-modal-alert-card is-danger">
-              <AlertTriangle size={18} className="text-[#f08570] shrink-0 mt-0.5" />
-              <div className="file-modal-alert-content">
-                <p className="font-semibold text-[#ffc5b8]">当前文件有未保存的修改</p>
-                <p className="text-xs text-[#d19c90] mt-1">离开前如何处理当前编辑内容？</p>
-              </div>
-            </div>
-            {auditWarning && <p className="file-warning">{auditWarning}</p>}
-            {error && <p className="file-error" role="alert">{error}</p>}
-            <div className="file-modal-actions">
+          footer={<>
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-gray"
+                className="ui-btn mc-btn mc-btn-gray"
                 disabled={busy}
                 onClick={() => setPendingLeave(null)}
               >
@@ -1301,7 +1281,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               </button>
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-red"
+                className="ui-btn mc-btn mc-btn-red"
                 disabled={busy}
                 onClick={() => {
                   const next = pendingLeave;
@@ -1315,7 +1295,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               </button>
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-green"
+                className="ui-btn mc-btn mc-btn-green"
                 disabled={busy || !canEdit || conflict}
                 onClick={async () => {
                   if (await save()) {
@@ -1327,7 +1307,19 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               >
                 保存并继续
               </button>
+          </>}
+        >
+          <div className="instance-files file-modal">
+            <div className="file-modal-alert-card is-danger">
+              <AlertTriangle size={18} className="text-[#f08570] shrink-0 mt-0.5" />
+              <div className="file-modal-alert-content">
+                <p className="font-semibold text-[#ffc5b8]">当前文件有未保存的修改</p>
+                <p className="text-xs text-[#d19c90] mt-1">离开前如何处理当前编辑内容？</p>
+              </div>
             </div>
+            {auditWarning && <p className="file-warning">{auditWarning}</p>}
+            {error && <p className="file-error" role="alert">{error}</p>}
+
             {(!canEdit || conflict) && (
               <p className="file-hint">当前无法保存，可留在此处复制内容或放弃修改。</p>
             )}
@@ -1350,6 +1342,51 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           compact={operation.kind !== 'move'}
           danger={operation.kind === 'delete'}
           onClose={closeOperation}
+          footer={<>
+            {operationConflict && (
+              <button
+                type="button"
+                className="ui-btn mc-btn mc-btn-gray"
+                disabled={busy}
+                onClick={() => void refreshOperation()}
+              >
+                {operationOutcome ? '刷新并核对提交结果' : '刷新版本并重新核对'}
+              </button>
+            )}
+
+              <button
+                type="button"
+                className="ui-btn mc-btn mc-btn-gray"
+                disabled={busy}
+                onClick={closeOperation}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className={`ui-btn ${operation.kind === 'delete' ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'}`}
+                disabled={
+                  busy || !operationAllowed || operationConflict || !!operationOutcome
+                }
+                onClick={() => void submitOperation()}
+              >
+                {busy
+                  ? '处理中，请勿关闭…'
+                  : operationOutcome
+                  ? '提交结果待核对'
+                  : operationError
+                  ? '核对后重试'
+                  : operation.kind === 'delete'
+                  ? '永久删除'
+                  : operation.kind === 'rename'
+                  ? '重命名'
+                  : operation.kind === 'upload'
+                  ? '上传'
+                  : operation.kind === 'move'
+                  ? '移动'
+                  : '创建'}
+              </button>
+          </>}
         >
           <div className={operation.kind === 'rename' ? 'file-modal file-rename-form' : 'instance-files file-modal'}>
             {operation.kind === 'rename' ? (
@@ -1570,57 +1607,28 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 </div>
               </div>
             )}
-            {operationConflict && (
-              <button
-                type="button"
-                className="file-button mc-btn mc-btn-gray w-full justify-center"
-                disabled={busy}
-                onClick={() => void refreshOperation()}
-              >
-                {operationOutcome ? '刷新并核对提交结果' : '刷新版本并重新核对'}
-              </button>
-            )}
 
-            <div className="file-modal-actions">
-              <button
-                type="button"
-                className="file-button mc-btn mc-btn-gray"
-                disabled={busy}
-                onClick={closeOperation}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className={`file-button ${operation.kind === 'delete' ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'}`}
-                disabled={
-                  busy || !operationAllowed || operationConflict || !!operationOutcome
-                }
-                onClick={() => void submitOperation()}
-              >
-                {busy
-                  ? '处理中，请勿关闭…'
-                  : operationOutcome
-                  ? '提交结果待核对'
-                  : operationError
-                  ? '核对后重试'
-                  : operation.kind === 'delete'
-                  ? '永久删除'
-                  : operation.kind === 'rename'
-                  ? '重命名'
-                  : operation.kind === 'upload'
-                  ? '上传'
-                  : operation.kind === 'move'
-                  ? '移动'
-                  : '创建'}
-              </button>
-            </div>
+
           </div>
         </WorkspaceDialog>
       )}
 
       {picker && operation && (
-        <WorkspaceDialog title="选择目标目录" onClose={() => setPicker(false)}>
+        <WorkspaceDialog title="选择目标目录" onClose={() => setPicker(false)} footer={<>
+          <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={() => setPicker(false)}>取消</button>
+              <button
+                type="button"
+                className="ui-btn mc-btn mc-btn-green"
+                disabled={!pickerDirectory?.capabilities.create}
+                onClick={() => {
+                  setInput(joinPath(pickerPath, operation.entry!.name));
+                  setConfirmed(false);
+                  setPicker(false);
+                }}
+              >
+                使用此目录
+              </button>
+        </>}>
           <div className="instance-files file-modal">
             <div className="file-modal-card">
               <div className="file-modal-meta">
@@ -1645,18 +1653,6 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 onClick={() => setPickerPath(parentPath(pickerPath))}
               >
                 上级
-              </button>
-              <button
-                type="button"
-                className="file-button mc-btn mc-btn-green"
-                disabled={!pickerDirectory?.capabilities.create}
-                onClick={() => {
-                  setInput(joinPath(pickerPath, operation.entry!.name));
-                  setConfirmed(false);
-                  setPicker(false);
-                }}
-              >
-                使用此目录
               </button>
             </div>
 
@@ -1730,25 +1726,17 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           title="确认打开方式"
           compact
           onClose={() => setPendingModeConfirm(null)}
-        >
-          <div className="space-y-3">
-            <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#dce8d3' }}>
-              该文件默认推荐以「<strong style={{ color: '#55ff55' }}>{VIEWER_LABELS[viewerEntry.default_viewer || 'info']}</strong>」打开。
-            </p>
-            <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#ffaaaa' }}>
-              确定要以「<strong style={{ color: '#e5c158' }}>{VIEWER_LABELS[pendingModeConfirm.mode]}</strong>」打开吗？若文件格式不匹配可能无法正常显示。
-            </p>
-            <div className="file-dialog-actions mt-4">
+          footer={<>
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-gray"
+                className="ui-btn mc-btn mc-btn-gray"
                 onClick={() => setPendingModeConfirm(null)}
               >
                 取消
               </button>
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-green"
+                className="ui-btn mc-btn mc-btn-green"
                 onClick={() => {
                   const mode = pendingModeConfirm.mode;
                   setPendingModeConfirm(null);
@@ -1757,7 +1745,16 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               >
                 确认切换
               </button>
-            </div>
+          </>}
+        >
+          <div className="space-y-3">
+            <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#dce8d3' }}>
+              该文件默认推荐以「<strong style={{ color: '#55ff55' }}>{VIEWER_LABELS[viewerEntry.default_viewer || 'info']}</strong>」打开。
+            </p>
+            <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#ffaaaa' }}>
+              确定要以「<strong style={{ color: '#e5c158' }}>{VIEWER_LABELS[pendingModeConfirm.mode]}</strong>」打开吗？若文件格式不匹配可能无法正常显示。
+            </p>
+
           </div>
         </WorkspaceDialog>
       )}
@@ -1824,6 +1821,15 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           compact
           danger
           onClose={() => setErrorDialog(null)}
+          footer={<>
+              <button
+                type="button"
+                className="ui-btn mc-btn mc-btn-green"
+                onClick={() => setErrorDialog(null)}
+              >
+                确定
+              </button>
+          </>}
         >
           <div className="instance-files file-modal">
             <div className="file-modal-alert-card is-danger">
@@ -1834,15 +1840,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 </p>
               </div>
             </div>
-            <div className="file-modal-actions">
-              <button
-                type="button"
-                className="file-button mc-btn mc-btn-green !px-4"
-                onClick={() => setErrorDialog(null)}
-              >
-                确定
-              </button>
-            </div>
+
           </div>
         </WorkspaceDialog>
       )}

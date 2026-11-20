@@ -22,9 +22,13 @@ const emptyPlatforms = (): Record<CatalogProvider, FilterValues> => ({ curseforg
 
 export function ModCatalogDialog({
   onClose,
+  hidden = false,
+  onMinimize,
   installContext,
 }: {
   onClose: () => void;
+  hidden?: boolean;
+  onMinimize?: () => void;
   installContext?: CatalogInstallContext;
 }) {
   const contextKey = installContext ? `${installContext.instanceId}:${installContext.mcVersion}:${installContext.loader}:${installContext.initialProject?.provider || ''}:${installContext.initialProject?.project_id || ''}` : '';
@@ -152,7 +156,9 @@ export function ModCatalogDialog({
 
   const retryDictionaries = () => setDictionaryRevision(value => value + 1);
 
-  return <WorkspaceDialog title={installContext ? "社区模组下载" : "浏览平台模组"} layout="detail" fullscreen onClose={onClose}>
+  return <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={installContext ? "社区模组下载" : "浏览平台模组"} layout="detail" fullscreen onClose={onClose} footer={installContext ? <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>
+    {installContext.initialProject ? '关闭' : '返回新增方式'}
+  </button> : undefined}>
     <section className="border-b-2 border-black bg-[#1d231b] px-4 py-3 sm:px-6">
       <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
       <div role="group" aria-label="模组平台" className="flex flex-wrap items-center gap-1 self-start border-2 border-black bg-[#151813] p-1">{(['curseforge', 'modrinth'] as const).map(source => <button type="button" key={source} className={`px-3 py-2 text-xs font-mono-code transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#87cf69] ${provider === source ? 'bg-[#31482a] text-[#b5f59d] font-bold' : 'text-[#9ea898] hover:text-white hover:bg-[#22271f]'}`} aria-pressed={provider === source} onClick={() => switchProvider(source)}>{platformLabel(source)}</button>)}</div>
@@ -168,9 +174,6 @@ export function ModCatalogDialog({
               点击模组卡片的「选择版本安装」挑选兼容版本
             </span>
           </div>
-          <button type="button" className={catalogButton} onClick={onClose}>
-            {installContext.initialProject ? '关闭' : '返回新增方式'}
-          </button>
         </div>
       )}
       {notice && <p role="status" className="mt-3 text-xs leading-6 text-[#d6b893]">{notice}</p>}
@@ -192,6 +195,8 @@ export function ModCatalogDialog({
     </main>
     {project && (
       <CatalogDetail
+        hidden={hidden}
+        onMinimize={onMinimize}
         provider={provider}
         hit={project}
         initialGames={installContext ? [installContext.mcVersion] : common.game_versions || []}

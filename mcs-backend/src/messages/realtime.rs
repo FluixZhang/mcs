@@ -12,11 +12,13 @@ use std::{
 pub struct MessageCapture {
     pub run_id: String,
     pub config: MessageConfig,
-    pending: Mutex<(Vec<GameMessage>, usize)>,
+    pending: Mutex<Option<(Vec<GameMessage>, usize)>>,
     ring: Mutex<(u64, usize, VecDeque<(StoredBatch, usize)>)>,
     changed: tokio::sync::watch::Sender<u64>,
     disk: Mutex<Option<std::sync::mpsc::SyncSender<StoredBatch>>>,
-    writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    // One reserved slot for the last partial batch, consumed after the FIFO drains.
+    final_batch: Arc<Mutex<Option<StoredBatch>>>,
+    writer_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub dropped: AtomicU64,
     pub storage_failed: Arc<AtomicBool>,
 }
@@ -26,22 +28,16 @@ impl MessageCapture {
         let capture = Arc::new(Self {
             run_id,
             config: MessageConfig::default(),
-            pending: Mutex::new((Vec::new(), 0)),
+            pending: Mutex::new(Some((Vec::new(), 0))),
             ring: Mutex::new((0, 0, VecDeque::new())),
             changed,
             disk: Mutex::new(None),
-            writer_task: Mutex::new(None),
+            final_batch: Arc::default(),
+            writer_task: Default::default(),
             dropped: AtomicU64::new(0),
             storage_failed: Arc::new(AtomicBool::new(true)),
         });
-        let weak = Arc::downgrade(&capture);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let Some(capture) = weak.upgrade() else { break };
-                capture.flush();
-            }
-        });
+        Self::start_batch_timer(&capture);
         capture
     }
     pub fn new(mut writer: MessageWriter) -> Arc<Self> {
@@ -49,17 +45,10 @@ impl MessageCapture {
         let (changed, _) = tokio::sync::watch::channel(0);
         let storage_failed = Arc::new(AtomicBool::new(false));
         let failed = storage_failed.clone();
-        let capture = Arc::new(Self {
-            run_id: writer.run_id.clone(),
-            config: writer.config.clone(),
-            pending: Mutex::new((Vec::new(), 0)),
-            ring: Mutex::new((0, 0, VecDeque::new())),
-            changed,
-            disk: Mutex::new(Some(disk)),
-            writer_task: Mutex::new(None),
-            dropped: AtomicU64::new(0),
-            storage_failed,
-        });
+        let final_batch: Arc<Mutex<Option<StoredBatch>>> = Arc::default();
+        let tail = final_batch.clone();
+        let run_id = writer.run_id.clone();
+        let config = writer.config.clone();
         let task = tokio::task::spawn_blocking(move || {
             let mut last_flush = std::time::Instant::now();
             loop {
@@ -82,6 +71,11 @@ impl MessageCapture {
                     last_flush = std::time::Instant::now();
                 }
             }
+            if let Some(batch) = tail.lock().unwrap().take() {
+                if writer.append_stored(&batch).is_err() || writer.failed {
+                    failed.store(true, Relaxed);
+                }
+            }
             if writer
                 .flush_buffer()
                 .and_then(|_| writer.file.sync_data())
@@ -90,34 +84,50 @@ impl MessageCapture {
                 failed.store(true, Relaxed);
             }
         });
-        *capture.writer_task.lock().unwrap() = Some(task);
-        let weak = Arc::downgrade(&capture);
+        let capture = Arc::new(Self {
+            run_id,
+            config,
+            pending: Mutex::new(Some((Vec::new(), 0))),
+            ring: Mutex::new((0, 0, VecDeque::new())),
+            changed,
+            disk: Mutex::new(Some(disk)),
+            final_batch,
+            writer_task: tokio::sync::Mutex::new(Some(task)),
+            dropped: AtomicU64::new(0),
+            storage_failed,
+        });
+        Self::start_batch_timer(&capture);
+        capture
+    }
+    fn start_batch_timer(capture: &Arc<Self>) {
+        let weak = Arc::downgrade(capture);
         let interval = std::time::Duration::from_millis(capture.config.batch_interval_ms);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 let Some(capture) = weak.upgrade() else { break };
-                capture.flush();
-                if capture.disk.lock().unwrap().is_none() {
-                    break;
-                }
+                let mut guard = capture.pending.lock().unwrap();
+                let Some(pending) = guard.as_mut() else { break };
+                capture.flush_pending(pending, false);
             }
         });
-        capture
     }
     pub fn ingest(&self, message: GameMessage) {
         let size = serde_json::to_vec(&message).map_or(0, |bytes| bytes.len());
         let mut pending = self.pending.lock().unwrap();
+        let Some(pending) = pending.as_mut() else { return };
         pending.0.push(message);
         pending.1 += size;
         if pending.0.len() >= MAX_BATCH || pending.1 >= 256 * 1024 {
-            self.flush_pending(&mut pending);
+            self.flush_pending(pending, false);
         }
     }
     pub fn flush(&self) {
-        self.flush_pending(&mut self.pending.lock().unwrap());
+        if let Some(pending) = self.pending.lock().unwrap().as_mut() {
+            self.flush_pending(pending, false);
+        }
     }
-    fn flush_pending(&self, pending: &mut (Vec<GameMessage>, usize)) {
+    fn flush_pending(&self, pending: &mut (Vec<GameMessage>, usize), final_flush: bool) {
         if pending.0.is_empty() {
             return;
         }
@@ -134,7 +144,9 @@ impl MessageCapture {
             },
         };
         let size = serde_json::to_vec(&stored).map_or(0, |b| b.len());
-        if self
+        if final_flush && self.disk.lock().unwrap().is_some() {
+            *self.final_batch.lock().unwrap() = Some(stored.clone());
+        } else if self
             .disk
             .lock()
             .unwrap()
@@ -157,19 +169,21 @@ impl MessageCapture {
         self.changed.send_replace(ring.0);
     }
     pub fn close(&self) {
-        self.flush();
-        self.disk.lock().unwrap().take();
+        let mut guard = self.pending.lock().unwrap();
+        if let Some(mut pending) = guard.take() {
+            self.flush_pending(&mut pending, true);
+            self.disk.lock().unwrap().take();
+        }
     }
     pub async fn finish(&self) {
         self.close();
-        let task = self.writer_task.lock().unwrap().take();
-        if let Some(task) = task {
-            if !matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), task).await,
-                Ok(Ok(()))
-            ) {
+        // Keep the handle until completion, even if a waiter is cancelled.
+        let mut guard = self.writer_task.lock().await;
+        if let Some(task) = guard.as_mut() {
+            if task.await.is_err() {
                 self.storage_failed.store(true, Relaxed);
             }
+            guard.take();
         }
     }
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, FileInput, Lock, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, FileInput, Lock, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { memoryPayload, rawFlagProblem, splitMemory, type MemoryUnit } from '../../utils/jvm-input';
 
 type Row = { index: number; value: string; kind: string; editable: boolean; source: string; file: string | null; line: number | null; lock_reason: string | null };
@@ -97,10 +97,10 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
     } catch (e) { setNotice(''); setError(e instanceof Error ? e.message : '切换失败'); }
     finally { setBusy(false); }
   };
-  return <section className="mc-panel p-5 space-y-5 font-mono-code">
-    <header className="mc-section-header -mx-5 -mt-5 mb-5 px-5 py-3">
-      <h2 className="mc-section-title text-sm">JVM 启动参数</h2>
-      <button className="mc-btn mc-btn-gray px-3 py-1.5 flex gap-2 text-xs" disabled={busy || loading} onClick={() => { setNotice(''); void load(); void loadJava(); }}><RefreshCw size={14} />刷新</button>
+  return <section className="mc-panel min-w-0 p-5 space-y-5 font-mono-code">
+    <header className="mc-section-header flex-wrap gap-3 -mx-5 -mt-5 mb-5 px-5 py-3">
+      <h2 className="ui-panel-title flex items-center gap-2"><Cpu size={16} className="shrink-0 text-[#e5c158]" />JVM 启动参数</h2>
+      <button type="button" className="ui-btn ui-btn-icon mc-btn-gray" aria-label="刷新 JVM 启动参数" title="刷新 JVM 启动参数" disabled={busy || loading} onClick={() => { setNotice(''); void load(); void loadJava(); }}><RefreshCw size={16} className={loading ? 'animate-spin' : ''} /></button>
     </header>
     {error && <div role="alert" className="border border-[#7b3333] bg-[#2a1515] p-3 text-xs text-[#ffb0b0] whitespace-pre-wrap flex gap-2"><AlertTriangle size={16} className="shrink-0" />{error}</div>}
     {notice && <div role="status" className="border border-[#456534] bg-[#172313] p-3 text-xs text-[#a6db8e] flex gap-2"><CheckCircle2 size={16} />{notice}</div>}
@@ -110,34 +110,56 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
       {javaInfo && <div className="border border-[#343d2d] p-3 space-y-2 text-xs text-[#b6c6a9]">
         <p>当前 Java：{javaInfo.actual_major ?? '未知'} · 推荐 Java：{javaInfo.recommended_major} · 来源：{javaInfo.source === 'mojang' ? 'Mojang javaVersion' : '内置规则（降级）'}</p>
         {javaInfo.warnings.map((w, i) => <p key={i} className="text-[#e5c158]">{w}</p>)}
-        {javaInfo.actual_major !== javaInfo.recommended_major && <button className="mc-btn mc-btn-gray px-3 py-2 text-xs" disabled={!editable} onClick={() => { setConfirmJava(true); setConfirmImport(false); }}>切换到推荐 Java {javaInfo.recommended_major}</button>}
+        {javaInfo.actual_major !== javaInfo.recommended_major && <button className="ui-btn mc-btn-gray" disabled={!editable} onClick={() => { setConfirmJava(true); setConfirmImport(false); }}>切换到推荐 Java {javaInfo.recommended_major}</button>}
       </div>}
       {javaError && <p className="text-xs text-[#e5c158]">Java 版本信息暂不可用：{javaError}</p>}
-      {confirmJava && <div role="alert" className="border border-[#6e561c] p-3 space-y-3 text-xs text-[#e5c158]"><p>切换到 Java {javaInfo?.recommended_major}，缺失时下载。未保存的修改将丢弃。</p><div className="flex gap-2"><button disabled={!editable} className="mc-btn mc-btn-green px-3 py-1" onClick={() => void switchJava()}>确认切换</button><button className="mc-btn mc-btn-gray px-3 py-1" onClick={() => setConfirmJava(false)}>取消</button></div></div>}
+      {confirmJava && <div role="alert" className="border border-[#6e561c] p-3 space-y-3 text-xs text-[#e5c158]"><p>切换到 Java {javaInfo?.recommended_major}，缺失时下载。未保存的修改将丢弃。</p><div className="flex flex-wrap gap-2"><button disabled={!editable} className="ui-btn mc-btn mc-btn-green" onClick={() => void switchJava()}>确认切换</button><button className="ui-btn mc-btn-gray" onClick={() => setConfirmJava(false)}>取消</button></div></div>}
       {!view.editable && <p className="text-xs text-[#e5c158]">请先停止实例并完成中断恢复，再编辑参数。</p>}
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <MemoryControl label="初始堆内存 (-Xms)" memory={xms} onChange={setXms} disabled={!editable} />
         <MemoryControl label="最大堆内存 (-Xmx)" memory={xmx} onChange={setXmx} disabled={!editable} />
       </div>
-      <div className="space-y-2"><div className="flex justify-between items-center"><h3 className="text-sm text-[#e6eddf]">JVM 调优参数</h3><button className="mc-btn mc-btn-gray flex gap-1 px-2 py-1 text-[11px]" disabled={!editable} onClick={() => setFlags([...flags, { value: '' }])}><Plus size={12} />添加参数</button></div>
-        <div className="grid grid-cols-[minmax(0,1fr)_240px_40px] gap-2 px-2 text-[10px] text-[#8c9882]"><span>参数</span><span>来源</span><span /></div>
-        {flags.map((flag, index) => <div key={index} className="border border-[#343d2d] p-2">
-          <div className="grid grid-cols-[minmax(0,1fr)_240px_40px] items-center gap-2">
-            <input aria-label={`JVM 参数 ${index + 1}`} value={flag.value} disabled={!editable} className={`${inputClass} w-full ${flagErrors[index] ? 'border-red-500' : ''}`} placeholder="-XX:+UseG1GC" onChange={e => setFlags(flags.map((f, i) => i === index ? { ...f, value: e.target.value } : f))} />
-            <span className="text-[10px] break-all text-[#b6c6a9]">{sourceLabel(flag.origin, !!flag.origin && flag.origin.value !== flag.value)}</span>
-            <button aria-label={`删除参数 ${index + 1}`} title="移除该调优参数" className="text-[#c68b84] disabled:opacity-30 p-2" disabled={!editable} onClick={() => setFlags(flags.filter((_, i) => i !== index))}><Trash2 size={14} /></button>
-          </div>{flagErrors[index] && <p className="text-[10px] text-[#ff9090] mt-1">{flagErrors[index]}</p>}
-        </div>)}
-      </div>
-      <details className="space-y-2"><summary className="cursor-pointer text-sm text-[#a6b099]">启动参数预览</summary>
-        {view.rows.filter(r => r.kind !== 'jvm_flag').map(row => <div key={row.index} className="grid grid-cols-[minmax(0,1fr)_240px] gap-3 border border-[#343d2d] bg-[#151912] p-3 text-[11px]">
-          <div className="min-w-0"><code className="break-all text-[#c4cdbd]">{row.value}</code><div className="mt-1 flex items-center gap-1 text-[#8c9882]"><Lock size={10} />{row.lock_reason}</div></div><span className="text-[#b6c6a9]">{sourceLabel(row)}</span>
-        </div>)}
-      </details>
+      <section className="space-y-3" aria-labelledby="jvm-flags-title">
+        <div className="flex flex-wrap justify-between items-center gap-3">
+          <h3 id="jvm-flags-title" className="text-sm text-[#e6eddf]">JVM 调优参数</h3>
+          <button type="button" className="ui-btn ui-btn-sm mc-btn-gray" disabled={!editable} onClick={() => setFlags([...flags, { value: '' }])}><Plus size={14} />添加参数</button>
+        </div>
+        <div className="overflow-x-auto border-2 border-black mc-scrollbar">
+          <table className="w-full min-w-[560px] text-left text-xs" aria-label="JVM 调优参数">
+            <thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th scope="col" className="p-3">参数</th><th scope="col" className="w-60 p-3">来源</th><th scope="col" className="w-20 p-3 text-right">操作</th></tr></thead>
+            <tbody>
+              {flags.map((flag, index) => <tr key={index} className="border-t border-black hover:bg-[#1a1e18]/70">
+                <td className="p-3">
+                  <input aria-label={`JVM 参数 ${index + 1}`} aria-invalid={!!flagErrors[index]} aria-describedby={flagErrors[index] ? `jvm-flag-error-${index}` : undefined} value={flag.value} disabled={!editable} className={`${inputClass} w-full ${flagErrors[index] ? 'border-red-500' : ''}`} placeholder="-XX:+UseG1GC" onChange={e => setFlags(flags.map((f, i) => i === index ? { ...f, value: e.target.value } : f))} />
+                  {flagErrors[index] && <p id={`jvm-flag-error-${index}`} className="text-[10px] text-[#ff9090] mt-1">{flagErrors[index]}</p>}
+                </td>
+                <td className="p-3 break-all text-[#9cae91]">{sourceLabel(flag.origin, !!flag.origin && flag.origin.value !== flag.value)}</td>
+                <td className="p-3 text-right"><button type="button" aria-label={`删除参数 ${index + 1}`} title="移除该调优参数" className="ui-btn ui-btn-icon ui-btn-danger" disabled={!editable} onClick={() => setFlags(flags.filter((_, i) => i !== index))}><Trash2 size={16} /></button></td>
+              </tr>)}
+              {flags.length === 0 && <tr className="border-t border-black"><td colSpan={3} className="p-8 text-center text-[#86947b]">暂无 JVM 调优参数</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section className="space-y-3" aria-labelledby="jvm-preview-title">
+        <h3 id="jvm-preview-title" className="text-sm text-[#a6b099]">启动参数预览</h3>
+        <div className="overflow-x-auto border-2 border-black mc-scrollbar">
+          <table className="w-full min-w-[560px] text-left text-xs" aria-label="启动参数预览">
+            <thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th scope="col" className="p-3">参数</th><th scope="col" className="w-60 p-3">来源</th></tr></thead>
+            <tbody>
+              {view.rows.filter(r => r.kind !== 'jvm_flag').map(row => <tr key={row.index} className="border-t border-black hover:bg-[#1a1e18]/70">
+                <td className="p-3"><code className="break-all text-[#cad8c2]">{row.value}</code>{row.lock_reason && <div className="mt-1 flex items-center gap-1 text-[10px] text-[#7b8a72]"><Lock size={12} className="shrink-0" />{row.lock_reason}</div>}</td>
+                <td className="p-3 break-all text-[#9cae91]">{sourceLabel(row)}</td>
+              </tr>)}
+              {!view.rows.some(row => row.kind !== 'jvm_flag') && <tr className="border-t border-black"><td colSpan={2} className="p-8 text-center text-[#86947b]">暂无启动参数</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
       {view.warnings.length > 0 && <div className="border border-[#6e561c] p-3 text-[11px] text-[#e5c158] space-y-1"><strong>未导入的参数</strong>{view.warnings.map((w, i) => <p key={i}>{w}</p>)}</div>}
-      {confirmImport && <div role="alert" className="border border-[#6e561c] p-3 text-xs text-[#e5c158] space-y-3"><p>导入 user_jvm_args.txt，将替换重复参数及内存设置。未保存的修改将丢弃。</p><div className="flex gap-2"><button className="mc-btn mc-btn-green px-3 py-1" disabled={!editable} onClick={() => void submit(true)}>确认导入并校验</button><button className="mc-btn mc-btn-gray px-3 py-1" onClick={() => setConfirmImport(false)}>取消</button></div></div>}
+      {confirmImport && <div role="alert" className="border border-[#6e561c] p-3 text-xs text-[#e5c158] space-y-3"><p>导入 user_jvm_args.txt，将替换重复参数及内存设置。未保存的修改将丢弃。</p><div className="flex flex-wrap gap-2"><button className="ui-btn mc-btn mc-btn-green" disabled={!editable} onClick={() => void submit(true)}>确认导入并校验</button><button className="ui-btn mc-btn-gray" onClick={() => setConfirmImport(false)}>取消</button></div></div>}
       <footer className="flex items-center justify-end gap-4 border-t border-[#343d2d] pt-4">
-        <div className="flex gap-2 shrink-0">{view.has_argfile && <button className="mc-btn mc-btn-gray px-3 py-2 text-xs flex gap-2 items-center" disabled={!editable} onClick={() => setConfirmImport(true)}><FileInput size={14} />从文件导入</button>}<button className="mc-btn mc-btn-green px-4 py-2 text-xs flex gap-2 items-center" disabled={!editable || flagErrors.some(Boolean)} onClick={() => void submit(false)}><Save size={14} />{busy ? '校验与保存中…' : '校验并保存'}</button></div>
+        <div className="flex flex-wrap gap-2">{view.has_argfile && <button className="ui-btn mc-btn-gray" disabled={!editable} onClick={() => setConfirmImport(true)}><FileInput size={14} />从文件导入</button>}<button className="ui-btn mc-btn mc-btn-green" disabled={!editable || flagErrors.some(Boolean)} onClick={() => void submit(false)}><Save size={14} />{busy ? '校验与保存中…' : '校验并保存'}</button></div>
       </footer>
     </>}
   </section>;

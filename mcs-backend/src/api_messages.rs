@@ -26,6 +26,7 @@ pub fn router(
     let routes = Router::new()
         .route("/api/instances/:id/messages", get(snapshot).post(say))
         .route("/api/instances/:id/messages/runs", get(history))
+        .route("/api/instances/:id/messages/runs/:run_id", axum::routing::delete(delete_run))
         .route(
             "/api/instances/:id/messages/config",
             get(config).put(save_config),
@@ -141,6 +142,13 @@ async fn history(
             .map_err(storage_error)?;
     Ok(Json(json!({"runs":runs,"current_run_id":status["run_id"]})))
 }
+async fn delete_run(
+    State(app): State<Arc<Application>>,
+    Path((id, run_id)): Path<(String, String)>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    app.delete_message_run(&id, &run_id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
 async fn config(
     State(app): State<Arc<Application>>,
     Path(id): Path<String>,
@@ -196,7 +204,7 @@ async fn say(
     say_command(&input.message)?;
     app.get(&id).await?;
     app.send_message(&id, &input.message).await?;
-    // Panel sends are archived once as panel_accepted, never as confirmed broadcasts.
+    // A flushed stdin command is not proof of a broadcast. Only ingest bridge events.
     Ok(Json(json!({"accepted":true})))
 }
 async fn upgrade(

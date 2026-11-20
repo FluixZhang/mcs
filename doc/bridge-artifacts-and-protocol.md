@@ -190,3 +190,5 @@ MCS_BRIDGE_SERVER_SEED=prepared237 MCS_ACCEPT_EULA=true bash test-scripts/15_tes
 Final Rust-manager evidence is preserved at **`/data/srv/mcs/logs/bridge-manager-acceptance.log`**. The no-auth run measured **22 ticks over 1.014479987 s**, reported TPS **20** and MSPT **18.97508086**, with initial TPS null before a measurable sample window. This is a successful functional smoke sample, not a realistic-load benchmark or sustained-20-TPS guarantee. Java evidence is in [mc-bridge/TESTING.md](../mc-bridge/TESTING.md). Disposable test roots/worlds and intermediates are cleaned after runs while service logs and the reusable libraries template are retained. No production service was restarted.
 
 Operational correctness gates: no hot dimension deletion; SIGKILL is not proof of OOM (Unix `ExitStatus.signal()` differs from shell `128+signal`); local SLP is not proof of public reachability; Minecraft owns `latest.log`; unavailable telemetry is unknown/stale, never invented. See [runtime design](instance-runtime-and-monitoring-design.md) for lifecycle background.
+
+Offline fallback for digest-pinned retirement and rollback: [bridge-retirement.md](bridge-retirement.md).

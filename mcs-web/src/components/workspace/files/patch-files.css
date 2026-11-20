@@ -1,0 +1,20 @@
+.patch-files { min-width: 0; border: 1px solid #36432e; background: #131811; }
+.patch-crumbs, .patch-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 7px 10px; background: #1b2318; }
+.patch-crumbs { border-bottom: 1px solid #36432e; color: #99af8d; }
+.patch-crumbs span { display: inline-flex; align-items: center; min-width: 0; gap: 4px; }
+.patch-crumbs button { color: #a8be9d; overflow-wrap: anywhere; text-align: left; padding: 3px; }
+.patch-crumbs button:hover, .patch-crumbs button[aria-current] { color: #dcf2d1; }
+.patch-list { list-style: none; margin: 0; padding: 0; max-height: min(43vh, 440px); overflow: auto; }
+.patch-list li + li { border-top: 1px solid #293325; }
+.patch-folder, .patch-file-row { display: flex; align-items: center; gap: 8px; padding: 8px 11px; min-height: 36px; }
+.patch-folder { width: 100%; text-align: left; }
+.patch-folder:hover, .patch-folder:focus-visible { background: #212e1c; }
+.patch-entry-name { display: flex; align-items: center; flex: 1; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.patch-entry-name svg { flex-shrink: 0; color: #93a98a; }
+.patch-folder .patch-entry-name svg { color: #a0d579; }
+.patch-list small { color: #a0ad98; white-space: nowrap; }
+.patch-unresolved { padding: 1px 5px; background: #302917; color: #f0c960; }
+.patch-pages { justify-content: center; gap: 12px; border-top: 1px solid #36432e; }
+.patch-files button:focus-visible { outline: 2px solid #90ce73; outline-offset: -2px; }
+.patch-files .file-transfer-action-btn.is-active-overwrite { color: #f5d18c; border-color: #9e783c; background: #352c1b; }
+@media (max-width: 480px) { .patch-file-row { flex-wrap: wrap; } .patch-file-row .patch-entry-name { flex-basis: 65%; } }

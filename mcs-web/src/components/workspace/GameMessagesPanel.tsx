@@ -1,21 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, History, MessageSquare, RefreshCw, Send, Settings } from 'lucide-react';
+import { AlertTriangle, History, MessageSquare, RefreshCw, Send, Settings, Trash2 } from 'lucide-react';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import { MessageConfigDialog } from './gameMessages/MessageConfigDialog';
 import { MessageRichText } from './gameMessages/MessageRichText';
-import { messageDisplayText, messageDescription, MESSAGE_CAPABILITIES, messageSourceLabel, messageEndpoint, messageKindLabel, messageRequest, messageSendError, type MessageRun, parseMessageConfig, type MessageConfig } from './gameMessages/messageApi';
+import { messageLine, messageViewRun, supportsMessageCapability, MESSAGE_CAPABILITIES, messageEndpoint, messageRequest, messageSendError, type MessageRun, parseMessageConfig, type MessageConfig } from './gameMessages/messageApi';
 import { useGameMessages } from './gameMessages/useGameMessages';
 
-function timeLabel(timestamp: number): string {
-  const date = new Date(timestamp);
-  return Number.isNaN(date.getTime()) ? '时间未知' : date.toLocaleString('zh-CN', { hour12: false });
+function timeLabel(timestamp: number, clockOnly = false): string {
+  const d = new Date(timestamp);
+  if (!Number.isSafeInteger(timestamp) || Number.isNaN(d.getTime())) return '时间未知';
+  const two = (value: number) => String(value).padStart(2, '0');
+  const clock = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+  return clockOnly ? clock : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${clock}`;
+}
+function runTime(runId: string): string {
+  const match = /^(\d+)(?:-\d+)?$/.exec(runId);
+  return match ? timeLabel(Number(match[1])) : '时间未知';
 }
 function sizeLabel(size: number): string { return size < 1048576 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1048576).toFixed(1)} MiB`; }
 
-export function GameMessagesPanel({ instanceId, serverState, onManageBridge }: { instanceId: string; serverState: string; onManageBridge?: () => void }) {
-  const [selectedRun, setSelectedRun] = useState<string | null>(null);
-  const [pages, setPages] = useState([0]);
+export function GameMessagesPanel({ instanceId, serverState }: { instanceId: string; serverState: string }) {
+  const [pinnedRun, setPinnedRun] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [runs, setRuns] = useState<MessageRun[]>([]);
+  const [currentArchive, setCurrentArchive] = useState<string | null>(null);
+  const [lastLiveRun, setLastLiveRun] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [installed, setInstalled] = useState<boolean | null>(null);
   const [runsLoading, setRunsLoading] = useState(true);
   const [runsError, setRunsError] = useState('');
   const [config, setConfig] = useState<MessageConfig | null>(null);
@@ -30,28 +44,66 @@ export function GameMessagesPanel({ instanceId, serverState, onManageBridge }: {
   const mounted = useRef(true);
   const sendController = useRef<AbortController | null>(null);
   const base = messageEndpoint(instanceId);
-  const after = pages[pages.length - 1];
-  const feed = useGameMessages(instanceId, selectedRun, after, revision);
-  const realtime = selectedRun === null;
   const running = serverState.toUpperCase() === 'RUNNING';
-  const supportedKinds = MESSAGE_CAPABILITIES.filter(([capability]) => feed.status?.capabilities?.includes(capability));
-  const missingKinds = MESSAGE_CAPABILITIES.filter(([capability]) => !feed.status?.capabilities?.includes(capability));
+  // An explicit archive selection survives server state changes. In automatic mode
+  // follow live while running, and the newest entry in the (newest-first) index otherwise.
+  const selectedRun = messageViewRun(running, pinnedRun, runs);
+  const realtime = selectedRun === null;
+  const archiveSize = selectedRun ? runs.find(run => run.run_id === selectedRun)?.size_bytes : undefined;
+  const feed = useGameMessages(instanceId, selectedRun, revision, archiveSize);
+  const activeRun = realtime ? feed.status?.run_id : null;
+  const serverChat = supportsMessageCapability(feed.status, 'event_server_chat');
+  const canSend = running && feed.status?.connected && serverChat && feed.status.can_send === true;
+  const supportedKinds = MESSAGE_CAPABILITIES.filter(([capability]) => supportsMessageCapability(feed.status, capability));
+  const missingKinds = MESSAGE_CAPABILITIES.filter(([capability]) => !supportsMessageCapability(feed.status, capability));
+  const disconnected = feed.status?.connected === false;
+  const limited = realtime && feed.status?.connected && (!feed.status.supported || missingKinds.length > 0);
+  const reason = disconnected ? (installed === false ? 'Bridge 未安装' : 'Bridge 未连接') : limited ? 'Bridge 能力受限' : '';
+  const isCurrent = (run: string) => run === currentArchive || run === activeRun;
+  useEffect(() => {
+    setInstalled(null);
+    if (!realtime || !disconnected) return;
+    const controller = new AbortController();
+    void messageRequest<{ installed: boolean }>(`/api/instances/${encodeURIComponent(instanceId)}/bridge`, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted && typeof data?.installed === 'boolean') setInstalled(data.installed); }).catch(() => {});
+    return () => controller.abort();
+  }, [instanceId, realtime, disconnected, revision]);
+  useEffect(() => { if (!limited) setDetailsOpen(false); }, [limited]);
 
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; sendController.current?.abort(); };
   }, []);
+  // A new live run invalidates the index, but leaving live (or resetting its
+  // feed during refresh) does not. Keep selection changes out of index loading.
+  useEffect(() => { if (activeRun) setLastLiveRun(activeRun); }, [activeRun]);
   useEffect(() => {
     const controller = new AbortController();
     setRunsLoading(true); setRunsError('');
-    void messageRequest<{ runs: MessageRun[] }>(`${base}/runs`, { signal: controller.signal }).then(result => {
+    let timer: ReturnType<typeof setTimeout>;
+    let delay = running ? 30000 : 1000;
+    const refresh = () => messageRequest<{ runs: MessageRun[]; current_run_id: string | null }>(`${base}/runs`, { signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
-      if (!Array.isArray(result.runs) || result.runs.some(run => typeof run.run_id !== 'string' || typeof run.size_bytes !== 'number')) throw new Error('历史运行列表响应格式错误。');
-      setRuns(result.runs);
+      if (!Array.isArray(result.runs) || result.runs.some(run => !run || typeof run.run_id !== 'string' || typeof run.size_bytes !== 'number')) throw new Error('历史运行列表响应格式错误。');
+      if (!(result.current_run_id === null || typeof result.current_run_id === 'string')) throw new Error('当前运行状态未知。');
+      setCurrentArchive(result.current_run_id); setRuns(result.runs);
+      // Reconcile against the selection at response time, including clicks
+      // made while this request was in flight; do not close over pinnedRun.
+      setPinnedRun(pinned => pinned && !result.runs.some(run => run.run_id === pinned) ? null : pinned);
+      setRunsError('');
     }).catch(reason => { if (!controller.signal.aborted) setRunsError(reason instanceof Error ? reason.message : '历史运行列表加载失败。'); })
-      .finally(() => { if (!controller.signal.aborted) setRunsLoading(false); });
-    return () => controller.abort();
-  }, [base, revision, feed.status?.run_id]);
+      .finally(() => {
+        if (controller.signal.aborted) return;
+        setRunsLoading(false);
+        // A stop (or a quick restart) can precede the final archive flush.
+        // Reconcile even after successful empty/unchanged responses. Only a
+        // change in the selected archive's size invalidates its current page.
+        timer = setTimeout(refresh, delay);
+        delay = Math.min(delay * 2, 30000);
+      });
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [base, revision, serverState, running, lastLiveRun]);
   useEffect(() => {
     const controller = new AbortController();
     setConfigError('');
@@ -64,18 +116,43 @@ export function GameMessagesPanel({ instanceId, serverState, onManageBridge }: {
   useEffect(() => {
     if (realtime && follow && viewport.current && !window.getSelection()?.toString()) viewport.current.scrollTop = viewport.current.scrollHeight;
   }, [feed.rows, follow, realtime]);
-  useEffect(() => { if (!realtime && viewport.current) viewport.current.scrollTop = 0; }, [feed.rows, realtime]);
+  useEffect(() => {
+    setFollow(true);
+    if (viewport.current) viewport.current.scrollTop = realtime ? viewport.current.scrollHeight : 0;
+  }, [selectedRun, revision, realtime]);
+  // Fill a short archive viewport automatically; continue longer archives on scroll.
+  useEffect(() => {
+    const node = viewport.current;
+    if (!realtime && node && !feed.loading && !feed.error && feed.hasMore && node.scrollHeight - node.scrollTop - node.clientHeight < 80) feed.loadMore();
+  }, [realtime, feed.rows, feed.loading, feed.error, feed.hasMore, feed.loadMore]);
 
-  const select = (run: string | null) => { setSelectedRun(run); setPages([0]); setSendError(''); setNotice(''); };
+  const select = (run: string | null) => { setPinnedRun(run); setSendError(''); setNotice(''); };
+  useEffect(() => {
+    if (!realtime) { setSending(false); setSendError(''); }
+    return () => sendController.current?.abort();
+  }, [realtime]);
+  const remove = async () => {
+    if (!deleteTarget || deleting || isCurrent(deleteTarget)) return;
+    setDeleting(true); setDeleteError('');
+    try {
+      await messageRequest<void>(`${base}/runs/${encodeURIComponent(deleteTarget)}`, { method: 'DELETE' });
+      if (!mounted.current) return;
+      setRuns(existing => existing.filter(run => run.run_id !== deleteTarget));
+      if (selectedRun === deleteTarget) select(null);
+      setDeleteTarget(null); setNotice('历史消息已删除'); setRevision(value => value + 1);
+    } catch (error) {
+      if (mounted.current) setDeleteError(error instanceof Error ? error.message : '删除失败，请重试。');
+    } finally { if (mounted.current) setDeleting(false); }
+  };
   const saveConfig = async (next: MessageConfig) => {
     const response = await messageRequest<{ config: MessageConfig; effective: string }>(`${base}/config`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next),
     });
-    if (mounted.current) { setConfig(parseMessageConfig(response.config)); setNotice('设置已保存；保留规则可能立即清理旧记录，批次设置在下次运行生效。'); setRevision(value => value + 1); }
+    if (mounted.current) { setConfig(parseMessageConfig(response.config)); setNotice('设置已保存'); setRevision(value => value + 1); }
   };
   const send = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (sending || !realtime || !running) return;
+    if (sending || !realtime || !canSend) return;
     const invalid = messageSendError(draft);
     if (invalid) { setSendError(invalid); return; }
     const controller = new AbortController();
@@ -85,91 +162,97 @@ export function GameMessagesPanel({ instanceId, serverState, onManageBridge }: {
       const result = await messageRequest<{ accepted: boolean }>(base, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: draft }), signal: controller.signal,
       });
-      if (!mounted.current) return;
+      if (controller.signal.aborted || !mounted.current) return;
       if (result.accepted !== true) throw new Error('服务端未确认接收消息，请检查后重试。');
-      setDraft(''); setNotice('消息已提交至服务器输入；是否实际广播以游戏内或捕获到的消息为准。');
+      setDraft('');
     } catch (reason) {
-      if (mounted.current) setSendError(reason instanceof Error ? reason.message : '发送失败，请重试。');
-    } finally { if (mounted.current) setSending(false); }
+      if (!controller.signal.aborted && mounted.current) setSendError(reason instanceof Error ? reason.message : '发送失败，请重试。');
+    } finally { if (!controller.signal.aborted && mounted.current) setSending(false); }
   };
 
   return <section aria-label="游戏消息" className="mc-panel flex flex-col flex-1 min-h-0 min-w-0 overflow-y-auto lg:overflow-hidden bg-[#1f241d]">
-    <header className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-black bg-[#171a15] p-3 shrink-0">
-      <h2 className="flex items-center gap-2 text-[#e5c158] font-bold"><MessageSquare size={18} />游戏消息</h2>
+    <header className="ui-page-header">
+      <h2 className="ui-panel-title"><MessageSquare size={18} />游戏消息</h2>
       <div className="flex items-center flex-wrap gap-2 text-xs">
-        <span role="status" className="text-[#b7bdb0]">{feed.connection}</span>
-        <button type="button" className="mc-btn mc-btn-gray !p-2" onClick={() => setRevision(value => value + 1)} aria-label="刷新游戏消息"><RefreshCw size={14} /></button>
-        <button type="button" className="mc-btn mc-btn-gray flex items-center gap-1" disabled={!config} onClick={() => setConfigOpen(true)}><Settings size={14} />设置</button>
+        {realtime && feed.connection.startsWith('连接中断') && <span role="status" className="text-[#e5c158]">{feed.connection}</span>}
+        <button type="button" className="ui-btn ui-btn-icon" onClick={() => setRevision(value => value + 1)} aria-label="刷新游戏消息"><RefreshCw size={16} /></button>
+        <button type="button" className="ui-btn ui-btn-icon" aria-label="设置" title="设置" disabled={!config} onClick={() => setConfigOpen(true)}><Settings size={16} /></button>
       </div>
     </header>
     <div className="flex flex-col lg:flex-row flex-1 min-h-0 min-w-0">
       <aside aria-label="消息运行列表" className="shrink-0 lg:w-60 border-b-2 lg:border-b-0 lg:border-l-2 lg:order-2 border-black bg-[#191d17] flex flex-col min-h-0">
-        <button type="button" aria-pressed={realtime} onClick={() => select(null)} className={`m-2 p-2 text-sm text-left border-2 ${realtime ? 'border-[#87bf67] bg-[#2a3b22] text-[#d7edca]' : 'border-[#424a3b] text-[#c4cbbf]'}`}>
+        {running && <button type="button" aria-pressed={realtime} onClick={() => select(null)} className="ui-choice px-3 py-3 text-sm text-left border-b border-black">
           <span className="flex items-center gap-2"><MessageSquare size={15} />实时消息</span>
-          <span className="text-xs text-[#b7bdb0] block mt-1">跟随当前运行 · 窗口最多 1000 条</span>
-        </button>
-        <h3 className="flex gap-2 items-center px-3 py-2 text-xs text-[#b7bdb0]"><History size={14} />历史运行</h3>
-        <div className="overflow-y-auto mc-scrollbar px-2 pb-2 max-h-36 lg:max-h-none lg:flex-1 space-y-1">
+        </button>}
+        <h3 className="flex gap-2 items-center px-3 py-3 text-xs text-[#8ea083] bg-[#1a1e18] border-b border-black"><History size={14} />历史运行</h3>
+        <div className="overflow-y-auto mc-scrollbar max-h-36 lg:max-h-none lg:flex-1">
           {runsLoading && <p role="status" className="p-2 text-xs text-[#b7bdb0]">加载运行列表…</p>}
           {runsError && <p role="alert" className="p-2 text-xs text-[#ff9696] break-words">{runsError}</p>}
           {!runsLoading && !runsError && !runs.length && <p className="p-2 text-xs text-[#b7bdb0]">暂无已归档运行</p>}
-          {runs.map(run => <button type="button" key={run.run_id} aria-pressed={selectedRun === run.run_id} onClick={() => select(run.run_id)} className={`w-full border p-2 text-left ${selectedRun === run.run_id ? 'border-[#87bf67] bg-[#2a3b22]' : 'border-[#414839] hover:bg-[#292f24]'}`}>
-            <span className="text-xs text-[#e8ece1] break-all block">{run.run_id}</span>
-            <span className="text-xs text-[#b7bdb0] block mt-1">{sizeLabel(run.size_bytes)}{run.run_id === feed.status?.run_id ? ' · 当前运行' : ''}</span>
-          </button>)}
+          {runs.map(run => <div key={run.run_id} className={`ui-choice flex items-center border-b border-black ${selectedRun === run.run_id ? 'active' : ''}`}>
+            <button type="button" aria-pressed={selectedRun === run.run_id} onClick={() => select(run.run_id)} className="flex-1 min-w-0 p-3 text-left focus-visible:outline-2 focus-visible:outline-[#87cf69]">
+              <span className="text-sm text-[#e8ece1] tabular-nums block">{runTime(run.run_id)}</span>
+              <span className="text-xs text-[#b7bdb0] block mt-1">{sizeLabel(run.size_bytes)}{running && isCurrent(run.run_id) ? ' · 当前运行' : ''}</span>
+            </button>
+            {!isCurrent(run.run_id) && !runsLoading && !runsError && <button type="button" aria-label={`删除 ${runTime(run.run_id)} 的历史消息`} onClick={() => { setDeleteTarget(run.run_id); setDeleteError(''); }} className="ui-btn ui-btn-icon ui-btn-danger shrink-0 mr-2"><Trash2 size={16} /></button>}
+          </div>)}
         </div>
       </aside>
       <div className="flex flex-col flex-1 min-w-0 min-h-0">
-        <div className="px-3 py-2 border-b border-black text-xs space-y-2 shrink-0">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[#c5cebe] break-all">{realtime ? '实时消息' : `历史记录 · 第 ${pages.length} 页`}{feed.runId ? ` / ${feed.runId}` : ''}</span>
-            {realtime && <label className="flex items-center gap-2 text-[#c5cebe]"><input type="checkbox" checked={follow} onChange={event => setFollow(event.target.checked)} />跟随最新</label>}
-          </div>
-          {feed.status && (!feed.status.connected || !feed.status.supported) && <p className="text-[#e5c158] flex items-start gap-2"><AlertTriangle size={15} className="shrink-0" /><span>游戏消息捕获不可用：{!feed.status.connected ? 'Bridge 未连接或实例未运行。' : '当前 Bridge 不支持游戏消息，请升级支持此功能的 Bridge。'}历史归档仍可查看；此页不会从控制台日志猜测消息。</span></p>}
-          {feed.status?.connected && <p className="text-[#b7bdb0]">当前运行已支持：{supportedKinds.map(([, label]) => label).join('、') || '暂无已声明的事件'}。{missingKinds.length > 0 && `部分能力不可用：${missingKinds.map(([, label]) => label).join('、')}。`}能力以当前 Bridge 握手为准，不同版本可能不同。</p>}
-          {feed.status && (!feed.status.connected || missingKinds.length > 0) && <div className="text-[#b7bdb0] space-y-1">
-            <p>请停止实例后，前往「首页」的桥接模组管理，安装或更换支持游戏消息的受管 Bridge 工件，再重新启动实例。请勿直接覆盖运行中的模组文件。</p>
-            {onManageBridge && <button type="button" onClick={onManageBridge} className="mc-btn mc-btn-gray text-xs">前往首页管理 Bridge</button>}
+        {((realtime && reason) || feed.status?.storage_failed || ((realtime ? feed.status?.dropped : feed.batchDropped) ?? 0) > 0 || feed.error || configError) && <div className="px-3 py-2 border-b border-black text-xs space-y-2 shrink-0">
+          {realtime && reason && <div role="status" className="flex flex-wrap items-center gap-2 text-[#e5c158]">
+            <AlertTriangle size={14} />{reason}
+            {limited && <button type="button" className="underline underline-offset-2 text-[#d7edca]" onClick={() => setDetailsOpen(true)}>查看详情</button>}
           </div>}
-          {realtime && feed.runId && !feed.status?.run_id && <p className="text-[#b7bdb0]">当前没有活跃运行，显示的是最近一次归档，并非新的实时消息。</p>}
           {feed.status?.storage_failed && <p role="alert" className="text-[#ff9696]">消息归档写入失败，记录可能不完整。</p>}
-          {((realtime ? feed.status?.dropped : feed.batchDropped) ?? 0) > 0 && <p className="text-[#e5c158]">{realtime ? '当前运行' : '本页批次'}报告丢弃消息 {realtime ? feed.status?.dropped : feed.batchDropped} 条，记录不完整。</p>}
-          {feed.error && <p role="alert" className="text-[#ff9696] break-words">{feed.error} 已显示的记录可能不是最新状态。</p>}
+          {((realtime ? feed.status?.dropped : feed.batchDropped) ?? 0) > 0 && <p className="text-[#e5c158]">{realtime ? '当前运行' : '已加载批次'}报告丢弃消息 {realtime ? feed.status?.dropped : feed.batchDropped} 条，记录不完整。</p>}
+          {feed.error && <p role="alert" className="text-[#ff9696] break-words">{feed.error}</p>}
           {configError && <p role="alert" className="text-[#ff9696] break-words">设置读取失败：{configError}</p>}
-        </div>
+        </div>}
         <div ref={viewport} role="log" aria-label={realtime ? '实时游戏消息' : '历史游戏消息'} aria-live="off" aria-busy={feed.loading} tabIndex={0}
-          onScroll={() => { const node = viewport.current; if (realtime && node && node.scrollHeight - node.scrollTop - node.clientHeight > 80) setFollow(false); }}
-          className="flex-1 min-h-64 lg:min-h-0 overflow-y-auto mc-scrollbar bg-[#121510] p-3 space-y-2 text-sm">
-          {feed.loading && <p role="status" className="text-[#b7bdb0]">加载消息…</p>}
-          {!feed.loading && !feed.error && !feed.rows.length && <p className="text-[#b7bdb0]">{realtime ? '暂无捕获到的游戏消息。' : '此页没有消息。可返回上一页或选择其他运行。'}</p>}
-          {feed.rows.map(message => <article key={message.key} className="border-b border-[#2e3528] pb-2 last:border-0">
-            <div className="text-xs text-[#9eab94] flex flex-wrap gap-x-2 mb-1">
-              <time>{timeLabel(message.timestamp_ms)}</time><span>{messageKindLabel(message.type)}</span>
-              <span className={message.source === 'panel_accepted' ? 'text-[#e5c158]' : 'text-[#9eab94]'}>{messageSourceLabel(message.source)}</span>
-              {message.player_name && <span className="text-[#a9da78] break-all">{message.player_name}</span>}
-              {message.details?.truncated === true && <span className="text-[#e5c158]">内容已截断</span>}
-            </div>
-            <div className="text-[#e8ece1]"><MessageRichText component={messageDisplayText(message)} fallback={message.text} /></div>
-            {messageDescription(message) && <p className="text-xs text-[#b7bdb0] mt-1"><MessageRichText component={messageDescription(message)} fallback="" /></p>}
-          </article>)}
+          onScroll={() => {
+            const node = viewport.current;
+            if (!node) return;
+            const remaining = node.scrollHeight - node.scrollTop - node.clientHeight;
+            if (realtime) setFollow(remaining <= 80);
+            if (!realtime && remaining < 80 && !feed.loading && !feed.error && feed.hasMore) feed.loadMore();
+          }}
+          className="flex-1 min-h-64 lg:min-h-0 overflow-auto mc-scrollbar mc-log-output bg-[#0c0e0b] p-3 font-mono-code text-[12px] leading-relaxed">
+          {feed.loading && !feed.rows.length && <p role="status" className="text-[#b7bdb0]">加载消息…</p>}
+          {!feed.loading && !feed.error && !feed.rows.length && <p className="text-[#b7bdb0]">{realtime ? '暂无游戏消息' : runsLoading ? '加载运行列表…' : '暂无历史消息'}</p>}
+          {feed.rows.map(message => {
+            const { prefix, body, suffix, description } = messageLine(message);
+            return <article key={message.key} className="flex items-baseline gap-2 px-1 py-0.5 hover:bg-[#151913]">
+              <time className="shrink-0 tabular-nums text-[#9eab94]" title={timeLabel(message.timestamp_ms)}>[{timeLabel(message.timestamp_ms, true)}]</time>
+              <span className="text-[#e8ece1] whitespace-nowrap">{prefix}<MessageRichText component={body} fallback={message.text} />{suffix}{description && <><span className="whitespace-pre">{'  '}</span><MessageRichText component={description} fallback="" /></>}</span>
+            </article>;
+          })}
+          {!realtime && feed.loading && feed.rows.length > 0 && <p role="status" className="text-[#b7bdb0]">加载更多消息…</p>}
         </div>
-        {!realtime && <nav aria-label="历史消息分页" className="p-3 flex flex-wrap items-center justify-between gap-2 border-t border-black text-xs shrink-0">
-          <button type="button" className="mc-btn mc-btn-gray" disabled={feed.loading || pages.length <= 1} onClick={() => setPages(previous => previous.slice(0, -1))}>上一页</button>
-          <span className="text-[#b7bdb0]">按批次从旧到新 · 本页 {feed.rows.length} 条</span>
-          <button type="button" className="mc-btn mc-btn-gray" disabled={feed.loading || !!feed.error || !feed.hasMore || feed.nextAfter <= after} onClick={() => setPages(previous => [...previous, feed.nextAfter])}>下一页</button>
-        </nav>}
         {realtime && <form onSubmit={send} className="p-3 border-t-2 border-black space-y-2 shrink-0">
-          <label htmlFor="game-message-input" className="text-xs text-[#c5cebe] block">以服务器身份广播（say），不会执行输入中的命令</label>
           <div className="flex flex-wrap sm:flex-nowrap gap-2">
-            <input id="game-message-input" className="mc-input flex-1 min-w-0 w-full text-sm" value={draft} disabled={sending || !running} onChange={event => setDraft(event.target.value)} placeholder={running ? '输入游戏消息…' : '服务器运行后可发送消息'} autoComplete="off" />
-            <button type="submit" disabled={sending || !running || !draft.trim()} className="mc-btn mc-btn-green flex items-center gap-2 shrink-0"><Send size={14} />{sending ? '发送中…' : '发送'}</button>
+            <input id="game-message-input" aria-label="游戏消息内容" className="mc-input flex-1 min-w-0 w-full text-sm" value={draft} disabled={sending || !canSend} onChange={event => setDraft(event.target.value)} placeholder={canSend ? '输入游戏消息…' : '当前无法发送游戏消息'} autoComplete="off" />
+            <button type="submit" disabled={sending || !canSend || !draft.trim()} className="mc-btn mc-btn-green flex items-center gap-2 shrink-0"><Send size={14} />{sending ? '发送中…' : '发送'}</button>
           </div>
-          <p className="text-xs text-[#9eab94]">{[...draft].length}/996 字符 · 仅提交服务器输入，实际广播不保证回执。</p>
+          {running && feed.status?.connected && !serverChat && <p className="text-xs text-[#e5c158]">当前 Bridge 不支持服务器聊天，无法发送游戏消息。</p>}
           {sendError && <p role="alert" className="text-xs text-[#ff9696] break-words">{sendError}</p>}
         </form>}
         {notice && <p role="status" className="px-3 pb-3 text-xs text-[#a9da78] break-words shrink-0">{notice}</p>}
       </div>
     </div>
+    {detailsOpen && limited && <WorkspaceDialog title="Bridge 能力详情" compact onClose={() => setDetailsOpen(false)}>
+      <dl className="space-y-3 text-sm">
+        <div><dt className="text-[#a9da78]">已支持</dt><dd>{supportedKinds.map(([, label]) => label).join('、') || '无'}</dd></div>
+        <div><dt className="text-[#e5c158]">未支持</dt><dd>{missingKinds.map(([, label]) => label).join('、') || '无'}</dd></div>
+      </dl>
+    </WorkspaceDialog>}
+    {deleteTarget && <WorkspaceDialog title="删除历史消息" compact danger onClose={() => { if (!deleting) setDeleteTarget(null); }} footer={<>
+      <button type="button" className="mc-btn mc-btn-gray" disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button>
+      <button type="button" className="mc-btn mc-btn-red" disabled={deleting || isCurrent(deleteTarget)} onClick={remove}>{deleting ? '删除中…' : '确认删除'}</button>
+    </>}>
+      <p className="text-sm">删除 {runTime(deleteTarget)} 的游戏消息？此操作无法撤销。</p>
+      {deleteError && <p role="alert" className="mt-2 text-sm text-[#ff9696]">{deleteError}</p>}
+    </WorkspaceDialog>}
     {configOpen && config && <MessageConfigDialog config={config} onSave={saveConfig} onClose={() => setConfigOpen(false)} />}
   </section>;
 }

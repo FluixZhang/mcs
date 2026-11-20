@@ -79,6 +79,31 @@ async fn fixture() -> (Arc<Application>, tempfile::TempDir) {
         .unwrap();
     (app, temp)
 }
+#[tokio::test]
+async fn delete_message_archive_is_protected_scoped_and_serialized() {
+    let (app, temp) = fixture().await;
+    let router = router(app, Arc::new(Auth), "http://localhost:3000".into());
+    let dir = temp.path().join("instances/srv");
+    drop(crate::messages::MessageWriter::create(&dir, "1000").unwrap());
+    drop(crate::messages::MessageWriter::create(&dir, "1000-2").unwrap());
+    let delete = |instance: &str, run: &str, auth, csrf| {
+        let path = format!("/api/instances/{instance}/messages/runs/{run}");
+        router.clone().oneshot(request("DELETE", &path, Value::Null, auth, csrf))
+    };
+    for (instance, run, auth, csrf, expected) in [
+        ("srv", "1000", false, false, StatusCode::UNAUTHORIZED),
+        ("srv", "1000", true, false, StatusCode::FORBIDDEN),
+        ("srv", "..%2F1000", true, true, StatusCode::BAD_REQUEST),
+        ("ghost", "1000", true, true, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(delete(instance, run, auth, csrf).await.unwrap().status(), expected);
+    }
+    let (first, second) = tokio::join!(delete("srv", "1000", true, true), delete("srv", "1000", true, true));
+    let mut statuses = [first.unwrap().status().as_u16(), second.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [204, 404]);
+    assert_eq!(crate::messages::history(&dir).unwrap().into_iter().map(|r| r.run_id).collect::<Vec<_>>(), ["1000-2"]);
+}
 fn request(
     method: &str,
     path: &str,

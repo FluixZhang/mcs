@@ -1,0 +1,287 @@
+//! Read-only Fabric squaremap default publication. Never honor a path supplied
+//! by server YAML or proxy the mod's embedded web server.
+use super::{reply, value};
+use crate::{
+    application::Application,
+    instance_files::{self as fs, Error, Result, Root},
+};
+use axum::{
+    extract::{Path, State},
+    http::header,
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use serde_json::Value;
+use std::{collections::BTreeSet, sync::Arc};
+use tokio::sync::Semaphore;
+mod status;
+const TILES: &str = "squaremap/web/tiles";
+const INDEX: &str = "squaremap/web/tiles/settings.json";
+const INDEX_LIMIT: u64 = 256 * 1024;
+static ASSETS: Semaphore = Semaphore::const_new(12);
+static STATUS: Semaphore = Semaphore::const_new(2);
+
+pub(super) fn routes() -> Router<Arc<Application>> {
+    Router::new()
+        .route("/api/instances/:id/world/status", get(status_route))
+        .route("/api/instances/:id/world/occupancy", get(occupancy))
+        .route("/api/instances/:id/world/region", get(region))
+        .route("/api/instances/:id/world/map/:kind", get(global))
+        .route("/api/instances/:id/world/map/:map/:kind", get(per_world))
+        .route(
+            "/api/instances/:id/world/map/:map/tiles/:zoom/:x/:z",
+            get(tile),
+        )
+}
+async fn status_route(
+    State(app): State<Arc<Application>>,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let permit = STATUS
+        .try_acquire()
+        .map_err(|_| Error(429, "世界读取繁忙"))?;
+    let (fd, instance, run) = app.world_read_context(&id, true).await?;
+    let state = instance.metadata.state;
+    let pid = instance.metadata.pid;
+    let recovery = instance.recovery_required;
+    let created = instance.metadata.created_at.clone();
+    let disk_run = run.clone();
+    // The permit travels with the blocking task on disconnect, and returns
+    // with its result so it also bounds simultaneous bridge round trips.
+    let (_permit, mut view) = tokio::task::spawn_blocking(move || {
+        let view = status::snapshot(&Root::new(fd)?, &instance, disk_run.as_deref());
+        Ok::<_, Error>((permit, view))
+    })
+    .await
+    .map_err(|_| Error(503, "世界读取失败"))??;
+    if status::probe_eligible(
+        state,
+        pid,
+        recovery,
+        run.as_deref(),
+        view["installed"].as_bool(),
+    ) && app.active_run_log_id(&id).await == run
+    {
+        // Only cancel the async completion (BridgeRuntime's PendingGuard cleans
+        // up its request ID), never a blocking disk scan. No command is sent.
+        let completion = tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            app.complete_console_command(&id, "squarema", 8),
+        )
+        .await;
+        if completion.is_ok_and(|r| r.is_ok_and(|r| status::squaremap_completion(&r))) {
+            // A response to a different run/instance must not upgrade evidence.
+            let (_, current, current_run) = app.world_read_context(&id, true).await?;
+            if current_run == run
+                && current.metadata.created_at == created
+                && current.metadata.pid == pid
+                && current.metadata.state == state
+                && !current.recovery_required
+            {
+                view["runtime_evidence"] = Value::from("bridge_command");
+                view["squaremap_running"] = Value::from(true);
+            }
+        }
+    }
+    Ok(value(view))
+}
+async fn asset(
+    app: Arc<Application>,
+    id: String,
+    f: impl FnOnce(Root) -> Result<Response> + Send + 'static,
+) -> Result<Response> {
+    let permit = ASSETS
+        .try_acquire()
+        .map_err(|_| Error(429, "地图读取繁忙"))?;
+    let (fd, instance, _) = app.world_read_context(&id, false).await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(Root::new(fd)?.scoped(&id, &instance.metadata.created_at))
+    })
+    .await
+    .map_err(|_| Error(503, "地图读取失败"))?
+}
+fn json_file(r: &Root, path: &str, limit: u64) -> Result<Value> {
+    let (b, _) = fs::read_stable_limit(&mut r.open(path)?, limit, "地图元数据过大")?;
+    serde_json::from_slice(&b).map_err(|_| Error(422, "地图元数据格式错误"))
+}
+fn component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+fn valid_map(s: &str) -> bool {
+    s.len() <= 255 && s.split('/').count() <= 8 && s.split('/').all(component)
+}
+fn published(r: &Root) -> Result<(Value, BTreeSet<String>)> {
+    let v = json_file(r, INDEX, INDEX_LIMIT)?;
+    let worlds = v["worlds"]
+        .as_array()
+        .ok_or(Error(422, "地图缺少世界列表"))?;
+    if worlds.len() > 128 {
+        return Err(Error(413, "发布的地图世界过多"));
+    }
+    let mut names = BTreeSet::new();
+    for w in worlds {
+        let n = w["name"]
+            .as_str()
+            .filter(|n| valid_map(n))
+            .ok_or(Error(422, "世界名称无效"))?;
+        if !names.insert(n.to_owned()) {
+            return Err(Error(422, "地图名称重复"));
+        }
+    }
+    Ok((v, names))
+}
+fn require_map(r: &Root, map: &str) -> Result<()> {
+    if !valid_map(map) {
+        return Err(Error(400, "地图名称无效"));
+    }
+    if !published(r)?.1.contains(map) {
+        return Err(Error(404, "世界未发布"));
+    }
+    Ok(())
+}
+async fn global(
+    State(app): State<Arc<Application>>,
+    Path((id, kind)): Path<(String, String)>,
+) -> Result<Response> {
+    asset(app, id, move |r| {
+        Ok(value(match kind.as_str() {
+            "settings" => published(&r)?.0,
+            "players" => json_file(&r, &format!("{TILES}/players.json"), 1024 * 1024)?,
+            _ => return Err(Error(404, "地图资源不存在")),
+        }))
+    })
+    .await
+}
+async fn per_world(
+    State(app): State<Arc<Application>>,
+    Path((id, map, kind)): Path<(String, String, String)>,
+) -> Result<Response> {
+    asset(app, id, move |r| {
+        let limit = match kind.as_str() {
+            "settings" => 64 * 1024,
+            "markers" => 2 * 1024 * 1024,
+            _ => return Err(Error(404, "地图资源不存在")),
+        };
+        require_map(&r, &map)?;
+        Ok(value(json_file(
+            &r,
+            &format!("{TILES}/{map}/{kind}.json"),
+            limit,
+        )?))
+    })
+    .await
+}
+async fn tile(
+    State(app): State<Arc<Application>>,
+    Path((id, map, zoom, x, z)): Path<(String, String, u8, i32, i32)>,
+) -> Result<Response> {
+    asset(app, id, move |r| {
+        if zoom > 30 {
+            return Err(Error(400, "地图缩放级别无效"));
+        }
+        require_map(&r, &map)?;
+        let (bytes, mime) = r.image(&format!("{TILES}/{map}/{zoom}/{x}_{z}.png"))?;
+        if mime != "image/png" {
+            return Err(Error(415, "地图瓦片不是 PNG"));
+        }
+        Ok(reply(
+            (
+                [
+                    (header::CONTENT_TYPE, "image/png"),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    ),
+                ],
+                bytes,
+            )
+                .into_response(),
+        ))
+    })
+    .await
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionQuery {
+    dimension: String,
+    rx: i32,
+    rz: i32,
+}
+impl RegionQuery {
+    fn directory(&self, root: &Root) -> Result<String> {
+        if self.rx.unsigned_abs() > 58_594 || self.rz.unsigned_abs() > 58_594 {
+            return Err(Error(400, "区域坐标超出世界边界"));
+        }
+        let (ns, key) = self
+            .dimension
+            .split_once(':')
+            .ok_or(Error(400, "需要维度标识"))?;
+        if !component(ns)
+            || !valid_map(key)
+            || key.split('/').count() > 7
+            || key
+                .split('/')
+                .skip(1)
+                .any(|s| matches!(s, "region" | "data" | "entities" | "poi"))
+        {
+            return Err(Error(400, "维度标识无效"));
+        }
+        let modern = format!("world/dimensions/{ns}/{key}");
+        for marker in ["region", "data", "entities", "poi"] {
+            match root.open(&format!("{modern}/{marker}")) {
+                Ok(f) if f.metadata()?.is_dir() => return Ok(format!("{modern}/region")),
+                Ok(_) | Err(Error(404, _)) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let old = match self.dimension.as_str() {
+            "minecraft:overworld" => "world/region",
+            "minecraft:the_nether" => "world/DIM-1/region",
+            "minecraft:the_end" => "world/DIM1/region",
+            _ => return Err(Error(404, "维度不存在")),
+        };
+        if !root.open(old)?.metadata()?.is_dir() {
+            return Err(Error(404, "维度不存在"));
+        }
+        Ok(old.into())
+    }
+}
+async fn occupancy(
+    State(app): State<Arc<Application>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<RegionQuery>,
+) -> Result<Response> {
+    asset(app, id, move |r| {
+        Ok(value(crate::world_occupancy::region(
+            &r,
+            &q.directory(&r)?,
+            q.rx,
+            q.rz,
+        )?))
+    })
+    .await
+}
+async fn region(
+    State(app): State<Arc<Application>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<RegionQuery>,
+) -> Result<Response> {
+    asset(app, id, move |r| {
+        let path = format!("{}/r.{}.{}.mca", q.directory(&r)?, q.rx, q.rz);
+        let mut f = r.open(&path)?;
+        if !f.metadata()?.is_file() {
+            return Err(Error(415, "不是区域文件"));
+        }
+        Ok(value(
+            serde_json::json!({"revision":r.revision(&path,&mut f,false)?,"path":path}),
+        ))
+    })
+    .await
+}

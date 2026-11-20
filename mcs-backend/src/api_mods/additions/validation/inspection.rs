@@ -267,8 +267,8 @@ fn check_relation_shapes<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metad
 // Bound the central directory before ZipArchive allocates its index. Some ZIP
 // readers collapse duplicate names in that index; reject duplicates beforehand.
 // ZIP64 and multi-disk layouts are deliberately unsupported here.
-fn preflight_directory(file: &mut File, remaining_members: usize) -> Result<(), String> {
-    let length = file.metadata().map_err(|e| e.to_string())?.len();
+pub(crate) fn preflight_directory(file: &mut (impl Read + Seek), remaining_members: usize) -> Result<(), String> {
+    let length = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let tail_len = length.min(65_557) as usize;
     if tail_len < 22 { return Err("ZIP 缺少目录结束记录".into()); }
     file.seek(SeekFrom::End(-(tail_len as i64))).map_err(|e| e.to_string())?;

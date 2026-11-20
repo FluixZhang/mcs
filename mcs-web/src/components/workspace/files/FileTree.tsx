@@ -30,7 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  filesRequest,
+  loadFileDirectory,
   failureMessage,
   parentPath,
   type Directory,
@@ -202,14 +202,13 @@ export function FileTree({
       void (async () => {
         const valid = () => mounted.current && !job.controller.signal.aborted && job.generation === generation.current && jobs.current.get(job.path) === job;
         try {
-          const directory = await filesRequest<Directory>(base, `?${new URLSearchParams({ path: job.path })}`, 'GET', undefined, job.controller.signal);
+          const directory = await loadFileDirectory(base, job.path, job.controller.signal);
           if (!valid()) return;
           const total = Object.entries(cache.current).reduce((sum, [key, node]) => sum + (key === job.path ? 0 : node.directory?.entries.length || 0), directory.entries.length);
           if (total > MAX_ENTRIES) {
             publish({ ...cache.current, [job.path]: { error: '条目较多，请折叠部分目录后重试。', count: PAGE } });
             return;
           }
-          directory.entries.sort((a, b) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || a.name.localeCompare(b.name, undefined, { numeric: true }));
           const next = { ...cache.current, [job.path]: { directory, count: cache.current[job.path]?.count || PAGE } };
           if (!directory.incomplete) {
             const children = new Set(directory.entries.filter(entry => entry.kind === 'directory' && entry.capabilities.browse).map(entry => entry.path));

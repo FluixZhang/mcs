@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>Management pages fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import WorldPanel from '../../src/components/workspace/world/WorldPanel.tsx';
+      import BackupPanel from '../../src/components/workspace/backups/BackupPanel.tsx';
+      import RestartSettingsPanel from '../../src/components/workspace/RestartSettingsPanel.tsx';
+      import '../../src/index.css';
+      createRoot(document.getElementById('root')).render(
+        React.createElement('main', { className: 'p-4 space-y-6 min-w-0' },
+          React.createElement(WorldPanel, { instanceId: 'fixture', version: '1.21', instanceState: 'STOPPED' }),
+          React.createElement(BackupPanel, { instanceId: 'fixture', state: 'STOPPED', recoveryRequired: false }),
+          React.createElement(RestartSettingsPanel, { instanceId: 'fixture' }),
+        ),
+      );
+    </script>
+  </body>
+</html>

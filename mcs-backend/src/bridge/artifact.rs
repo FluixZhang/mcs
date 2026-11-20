@@ -193,7 +193,14 @@ impl BridgeArtifactManifest {
             && matches_version(&self.mc_versions, &target.mc_version)
             && matches_version(&self.loader_versions, &target.loader_version)
     }
-    fn validate(&self, max: u64) -> Result<()> {
+    /// Read-only release verification used by import and offline rollback preparation.
+    pub fn verify_release(&self, bytes: &[u8]) -> Result<()> {
+        verify(bytes, self)?;
+        let metadata = jar_identity(bytes)?.ok_or_else(|| invalid("missing bridge mod identity"))?;
+        if metadata != self.bridge_version { return Err(invalid("bridge version mismatch")); }
+        Ok(())
+    }
+    pub fn validate(&self, max: u64) -> Result<()> {
         if self.schema != 1
             || self.protocol != 1
             || !matches!(self.loader.as_str(), "neoforge" | "forge" | "fabric")
@@ -252,12 +259,7 @@ impl BridgeArtifactManager {
             return Err(invalid("jar basename differs from manifest"));
         }
         let bytes = bounded_read(jar_path.as_ref(), self.config.max_jar_bytes)?;
-        verify(&bytes, &manifest)?;
-        let metadata =
-            jar_identity(&bytes)?.ok_or_else(|| invalid("missing bridge mod identity"))?;
-        if metadata != manifest.bridge_version {
-            return Err(invalid("bridge version mismatch"));
-        }
+        manifest.verify_release(&bytes)?;
         let path = self.manifest_path(&manifest.artifact_id)?;
         if let Some(previous) = optional_read(&path, MAX_MANIFEST)? {
             if json::<BridgeArtifactManifest>(&previous)? != manifest {

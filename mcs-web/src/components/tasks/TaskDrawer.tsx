@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronsRight, ListChecks, Loader2, Maximize2, PauseCircle, PlayCircle, X } from 'lucide-react';
 import type { TaskRecord } from './taskTypes';
 import { ManualModsPanel } from './ManualModsPanel';
@@ -166,12 +167,12 @@ const TaskLogs: React.FC<{
   scrollRef?: React.RefObject<HTMLDivElement | null>;
 }> = ({ logs, scrollRef }) => {
   if (!logs || logs.length === 0) {
-    return <div className="px-3 py-2 text-[10px] italic text-[#717d6b]">暂无日志输出。</div>;
+    return <div className="px-3 py-2 text-xs italic text-[#717d6b]">暂无日志输出。</div>;
   }
   return (
     <div
       ref={scrollRef}
-      className="mc-log-output max-h-[50vh] overflow-y-auto mc-scrollbar bg-[#0c0e0b] border border-black p-2 font-mono-code text-[10px] leading-relaxed space-y-0.5"
+      className="mc-log-output max-h-[50vh] overflow-y-auto mc-scrollbar bg-[#0c0e0b] border border-black p-2 font-mono-code text-xs leading-relaxed space-y-0.5"
     >
       {logs.map((entry, index) => (
         <div key={entry.seq ?? index} className="flex items-start gap-1.5">
@@ -205,17 +206,18 @@ const ProgressBar: React.FC<{ phase: TaskPhase; progress?: number; detailText?: 
         )}
       </div>
       {detailText ? (
-        <span className="shrink-0 text-right text-[9px] font-mono-code text-[#7d8777]">{detailText}</span>
+        <span className="shrink-0 text-right text-xs font-mono-code text-[#7d8777]">{detailText}</span>
       ) : null}
-      <span className="w-10 shrink-0 text-right text-[10px] font-mono-code text-[#a4ad9f]">
+      <span className="w-10 shrink-0 text-right text-xs font-mono-code text-[#a4ad9f]">
         {percent === null ? (active ? '…' : phase === 'succeeded' ? '100%' : '—') : `${percent}%`}
       </span>
     </div>
   );
 };
 
-const TaskItem: React.FC<{ task: TaskRecord; onOpen: (task: TaskRecord) => void }> = ({
+const TaskItem: React.FC<{ task: TaskRecord; selected: boolean; onOpen: (task: TaskRecord) => void }> = ({
   task,
+  selected,
   onOpen,
 }) => {
   const phase = normalizePhase(task.status);
@@ -227,29 +229,30 @@ const TaskItem: React.FC<{ task: TaskRecord; onOpen: (task: TaskRecord) => void 
       onClick={() => onOpen(task)}
       title={label.text}
       aria-label={`查看任务详情：${label.text}`}
-      className="w-full text-left border-2 border-black bg-[#1b2118] p-2.5 hover:bg-[#222b1d] focus:outline-none focus:border-[#55ff55] transition-colors"
+      aria-pressed={selected}
+      className={`ui-choice task-list-item ${selected ? 'is-selected' : ''}`}
     >
       <div className="flex items-start gap-2">
         <Maximize2 size={13} className="mt-0.5 shrink-0 text-[#a4ad9f]" />
-        <span className="min-w-0 flex-1 truncate text-[11px] font-mono-code text-[#e8ece1]">
+        <span className="min-w-0 flex-1 truncate text-xs font-mono-code text-[#e8ece1]">
           {label.text}
         </span>
       </div>
       <div className="mt-2 flex items-center gap-2 pl-5">
-        <span className={`shrink-0 border px-1.5 py-0.5 text-[9px] font-pixel ${style.badge}`}>
+        <span className={`shrink-0 border px-1.5 py-0.5 text-xs font-mono-code ${style.badge}`}>
           {phaseLabel[phase]}
         </span>
         <div className="min-w-0 flex-1">
           <ProgressBar phase={phase} progress={task.progress} />
         </div>
         <span
-          className="shrink-0 text-[9px] font-mono-code text-[#7d8777]"
+          className="shrink-0 text-xs font-mono-code text-[#7d8777]"
           title={formatTaskTime(task.created)}
         >
           {formatRelativeTime(task.created)}
         </span>
       </div>
-      <div className="mt-1 truncate pl-5 text-[9px] font-mono-code text-[#7d8777]">
+      <div className="mt-1 truncate pl-5 text-xs font-mono-code text-[#7d8777]">
         {task.stage || task.id}
       </div>
     </button>
@@ -284,6 +287,14 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
         event.preventDefault();
         onClose();
       }
+      if (event.key === 'Tab') {
+        const items = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]') ?? []).filter(node => node.getClientRects().length > 0);
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (!first) { event.preventDefault(); panelRef.current?.focus(); }
+        else if (event.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
@@ -295,7 +306,7 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
     if (element && !window.getSelection()?.toString()) element.scrollTop = element.scrollHeight;
   }, [logs.length, task.id]);
 
-  return (
+  return createPortal(
     <div
       className="mc-dialog-overlay"
       onClick={onClose}
@@ -305,38 +316,37 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
         role="dialog"
         aria-modal="true"
         aria-labelledby="task-detail-title"
+        aria-describedby="task-detail-label"
         tabIndex={-1}
         data-testid="task-detail-modal"
         onClick={(event) => event.stopPropagation()}
         className="mc-dialog-surface mc-dialog-default max-h-[calc(100dvh-2rem)] outline-none"
       >
         <header className="mc-dialog-header">
-          <div className="min-w-0">
-            <div className="font-pixel text-[10px] text-[#8e9988]">任务详情</div>
-            <h2 id="task-detail-title" className="mt-1 break-words font-mono-code text-[13px] leading-relaxed text-[#e5c158]">
-              {label.text}
-            </h2>
-          </div>
+          <h2 id="task-detail-title" className="mc-dialog-title">任务详情</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="关闭任务详情"
-            className="mc-btn mc-btn-gray shrink-0 !p-1.5"
+            className="ui-btn ui-btn-icon shrink-0"
           >
             <X size={16} />
           </button>
         </header>
 
         <div className="mc-dialog-body space-y-3">
+          <p id="task-detail-label" className="break-words font-mono-code text-[13px] leading-relaxed text-[#e5c158]">
+            {label.text}
+          </p>
           <div className="space-y-2 border-2 border-black bg-[#1b2118] p-3">
             <div className="flex items-center justify-between gap-2">
-              <span className={`border px-1.5 py-0.5 text-[9px] font-pixel ${style.badge}`}>
+              <span className={`border px-1.5 py-0.5 text-xs font-mono-code ${style.badge}`}>
                 {phaseLabel[phase]}
               </span>
-              <span className="text-[10px] font-mono-code text-[#8e9988]">{kindLabel(task.kind)}</span>
+              <span className="text-xs font-mono-code text-[#8e9988]">{kindLabel(task.kind)}</span>
             </div>
             <ProgressBar phase={phase} progress={task.progress} detailText={detailText} />
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[11px] font-mono-code">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs font-mono-code">
               <dt className="text-[#8e9988]">阶段</dt>
               <dd className="break-words text-[#dfe7d6]">{task.stage || '—'}</dd>
               {label.version && (
@@ -360,22 +370,22 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
 
           <ManualModsPanel key={task.id} task={task} />
           {(task.error || phase === 'failed') && (
-            <div className="border border-[#6b2b2b] bg-[#241717] p-3 text-[11px] text-[#f0b0b0] break-words">
-              <div className="mb-1 font-pixel text-[10px] text-[#ff6b6b]">错误</div>
+            <div className="border border-[#6b2b2b] bg-[#241717] p-3 text-xs text-[#f0b0b0] break-words">
+              <div className="mb-1 font-mono-code text-xs text-[#ff6b6b]">错误</div>
               {task.error || '任务失败'}
             </div>
           )}
 
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <span className="font-pixel text-[10px] text-[#8e9988]">日志</span>
-              <span className="text-[9px] font-mono-code text-[#717d6b]">{logs.length} 条</span>
+              <span className="font-mono-code text-xs text-[#8e9988]">日志</span>
+              <span className="text-xs font-mono-code text-[#717d6b]">{logs.length} 条</span>
             </div>
             <TaskLogs logs={task.logs} scrollRef={logRef} />
           </div>
 
           <div>
-            <div className="mb-1 font-pixel text-[10px] text-[#8e9988]">结果</div>
+            <div className="mb-1 font-mono-code text-xs text-[#8e9988]">结果</div>
             <div className="border border-[#2a3124] bg-[#151913] p-2">
               <TaskResultView task={task} />
             </div>
@@ -386,13 +396,14 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
           <button
             type="button"
             onClick={onClose}
-            className="mc-btn mc-btn-gray py-1.5 px-4 text-xs"
+            className="ui-btn"
           >
             关闭
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };
 
@@ -400,20 +411,20 @@ const InstallerSessionItem: React.FC<{ session: InstallerSession; onResume: () =
   <div className="border-2 border-[#5a4a20] bg-[#241f18] p-2.5" data-testid="installer-session-entry">
     <div className="flex items-center gap-2">
       <PlayCircle size={13} className="shrink-0 text-[#e5c158]" />
-      <span className="min-w-0 flex-1 truncate text-[11px] font-mono-code text-[#e8ece1]">
+      <span className="min-w-0 flex-1 truncate text-xs font-mono-code text-[#e8ece1]">
         进行中的新建{session.label ? ` · ${session.label}` : ''}
       </span>
-      <span className="shrink-0 border border-[#5a4a20] bg-[#33260f] px-1.5 py-0.5 text-[9px] font-pixel text-[#e5c158]">
+      <span className="shrink-0 border border-[#5a4a20] bg-[#33260f] px-1.5 py-0.5 text-xs font-mono-code text-[#e5c158]">
         未完成
       </span>
     </div>
-    <div className="mt-1 pl-5 text-[9px] font-mono-code text-[#8e9988]">
+    <div className="mt-1 pl-5 text-xs font-mono-code text-[#8e9988]">
       {session.step ? `当前步骤：${session.step}` : '安装向导进行中'}
     </div>
     <button
       type="button"
       onClick={onResume}
-      className="mc-btn mc-btn-green mt-2 w-full py-1.5 px-3 text-[10px] flex items-center justify-center gap-1.5"
+      className="ui-btn mc-btn mc-btn-green mt-2 w-full"
     >
       <ChevronsRight size={12} /> 继续
     </button>
@@ -429,50 +440,36 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
   onResumeInstaller,
 }) => {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const activeCount = tasks.filter((task) => isActivePhase(normalizePhase(task.status))).length;
+  const [detailOpen, setDetailOpen] = useState(false);
   const showSession = !!installerSession?.active;
   const selectedTask = selectedTaskId ? tasks.find((task) => task.id === selectedTaskId) ?? null : null;
 
   // Collapsing the drawer hides the list, so drop any open detail view.
   useEffect(() => {
-    if (!isOpen) setSelectedTaskId(null);
+    if (!isOpen) setDetailOpen(false);
   }, [isOpen]);
 
-  if (!isOpen) {
-    return (
-      <aside className="shrink-0 w-10 border-l-4 border-black bg-[#1f241d] flex flex-col items-center py-3 gap-3">
-        <button
-          type="button"
-          onClick={onToggle}
-          title="展开任务面板"
-          className="relative p-1.5 text-[#a4ad9f] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors"
-        >
-          <ListChecks size={16} />
-          {(activeCount > 0 || showSession) && (
-            <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 grid place-items-center bg-[#e5c158] text-[#121411] text-[8px] font-pixel border border-black">
-              {activeCount + (showSession ? 1 : 0)}
-            </span>
-          )}
-        </button>
-        <span className="font-pixel text-[9px] text-[#717d6b] [writing-mode:vertical-rl]">任务</span>
-      </aside>
-    );
-  }
+  if (!isOpen) return null;
 
   return (
-    <aside className="shrink-0 w-[420px] sm:w-[480px] max-w-[100vw] border-l-4 border-black bg-[#1f241d] flex flex-col overflow-hidden">
-      <div className="bg-[#171a15] px-3 py-2.5 border-b-2 border-black flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <ListChecks size={14} className="shrink-0 text-[#55ff55]" />
-          <span className="font-pixel text-[11px] text-[#e5c158] truncate">任务</span>
+    <>
+    <button type="button" className="workspace-task-backdrop" aria-label="关闭任务面板" onClick={onToggle} />
+    <aside id="task-drawer" aria-label="任务" className="task-drawer" onKeyDown={event => {
+      if (event.key === 'Escape' && !detailOpen) { event.preventDefault(); onToggle(); }
+    }}>
+      <div className="workspace-panel-heading">
+        <div className="ui-panel-title">
+          <ListChecks size={16} />
+          <h2>任务</h2>
         </div>
         <button
           type="button"
           onClick={onToggle}
           title="收起任务面板"
-          className="p-1 text-[#97a391] hover:text-white hover:bg-[#2b3327] border border-transparent hover:border-black transition-colors"
+          aria-label="收起任务面板"
+          className="ui-btn ui-btn-icon"
         >
-          <ChevronsRight size={14} />
+          <ChevronsRight size={16} />
         </button>
       </div>
 
@@ -481,25 +478,26 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
           <InstallerSessionItem session={installerSession} onResume={onResumeInstaller} />
         )}
         {tasks.length === 0 && !showSession ? (
-          <div className="flex flex-col items-center gap-2 py-10 text-center text-[11px] text-[#717d6b] font-mono-code">
+          <div className="flex flex-col items-center gap-2 py-10 text-center text-xs text-[#717d6b] font-mono-code">
             <PauseCircle size={20} className="text-[#5a6355]" />
             <span>暂无后台任务</span>
-            <span className="text-[10px] text-[#5a6355]">导入或安装任务会实时显示在这里</span>
+            <span className="text-xs text-[#5a6355]">导入或安装任务会实时显示在这里</span>
           </div>
         ) : (
           tasks.map((task) => (
-            <TaskItem key={task.id} task={task} onOpen={(opened) => setSelectedTaskId(opened.id)} />
+            <TaskItem key={task.id} task={task} selected={selectedTaskId === task.id} onOpen={(opened) => { setSelectedTaskId(opened.id); setDetailOpen(true); }} />
           ))
         )}
         {mode === 'polling' && tasks.length > 0 && (
-          <div className="flex items-center justify-center gap-1.5 pt-1 text-[9px] font-mono-code text-[#8e9988]">
+          <div className="flex items-center justify-center gap-1.5 pt-1 text-xs font-mono-code text-[#8e9988]">
             <Loader2 size={11} className="animate-spin" />
             实时通道不可用，正在轮询任务列表
           </div>
         )}
       </div>
 
-      {selectedTask && <TaskDetailModal task={selectedTask} onClose={() => setSelectedTaskId(null)} />}
+      {detailOpen && selectedTask && <TaskDetailModal task={selectedTask} onClose={() => setDetailOpen(false)} />}
     </aside>
+    </>
   );
 };

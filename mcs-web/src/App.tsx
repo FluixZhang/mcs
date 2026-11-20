@@ -1,10 +1,17 @@
+import './workspace-shell.css';
+import { PlusSquare } from 'lucide-react';
+import { InstanceHeaderInfo } from './components/layout/InstanceHeaderInfo';
+import { isActivePhase, normalizePhase } from './components/tasks/taskStatus';
 import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
+  Archive,
   Info,
   History,
+  Clock3,
   Home,
   ListChecks,
   Package,
+  Earth,
   Folder,
   Settings,
   ShieldCheck,
@@ -14,25 +21,26 @@ import {
 
 import type { ModpackItem } from './types/installer';
 import { InstanceSelector, type InstanceSelectItem } from './components/layout/InstanceSelector';
-import { InstanceSidebar } from './components/layout/InstanceSidebar';
 import { SystemAdminPage } from './components/admin/SystemAdminPage';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { fetchOperationActivity, type ActivitySummary } from './components/workspace/operationsTypes';
 import type { InstancePendingRequests } from './components/workspace/additions/useAdditionBatch';
 import type { LeaveGuard } from './components/workspace/files/FileManager';
-import { WorkspaceDialog } from './components/workspace/WorkspaceDialog';
+import { DialogVisibility, WorkspaceDialog } from './components/workspace/WorkspaceDialog';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
 
-const ModCatalogDialog = lazy(() => import('./components/catalog/ModCatalogDialog').then(module => ({ default: module.ModCatalogDialog })));
 const ModpackDetailModal = lazy(() => import('./components/installer/ModpackDetailModal').then(module => ({ default: module.ModpackDetailModal })));
 const ModpackInstallerModal = lazy(() => import('./components/installer/ModpackInstallerModal').then(module => ({ default: module.ModpackInstallerModal })));
 const ConsolePanel = lazy(() => import('./components/workspace/ConsolePanel').then(module => ({ default: module.ConsolePanel })));
 const GameMessagesPanel = lazy(() => import('./components/workspace/GameMessagesPanel').then(module => ({ default: module.GameMessagesPanel })));
 const EventsPanel = lazy(() => import('./components/workspace/EventsPanel').then(module => ({ default: module.EventsPanel })));
 const ServiceConfigPanel = lazy(() => import('./components/workspace/ServiceConfigPanel').then(module => ({ default: module.ServiceConfigPanel })));
+const WorldPanel = lazy(() => import('./components/workspace/world/WorldPanel'));
 const ModsPanel = lazy(() => import('./components/workspace/ModsPanel').then(module => ({ default: module.ModsPanel })));
 const JvmParametersPanel = lazy(() => import('./components/workspace/JvmParametersPanel').then(module => ({ default: module.JvmParametersPanel })));
+const BackupPanel = lazy(() => import('./components/workspace/backups/BackupPanel'));
+const RestartSettingsPanel = lazy(() => import('./components/workspace/RestartSettingsPanel'));
 const FileManager = lazy(() => import('./components/workspace/files/FileManager').then(module => ({ default: module.FileManager })));
 const TOAST_DURATION_MS = 3000;
 const INSTANCE_SELECTION_KEY = 'mcs.selectedInstanceId';
@@ -43,7 +51,10 @@ const WORKSPACE_TABS = [
   { id: 'game-messages', label: '游戏消息', icon: MessageSquare },
   { id: 'service-config', label: '服务配置', icon: Settings },
   { id: 'jvm', label: '启动参数', icon: ListChecks },
+  { id: 'world', label: '世界管理', icon: Earth },
   { id: 'mods', label: '模组管理', icon: Package },
+  { id: 'backups', label: '备份管理', icon: Archive },
+  { id: 'restart-settings', label: '定时重启', icon: Clock3 },
   { id: 'files', label: '实例文件', icon: Folder },
   { id: 'events', label: '操作与事件', icon: History },
 ] as const;
@@ -68,16 +79,32 @@ export default function App() {
   const missingInstancePrompted = useRef<string | null>(null);
   const registerFileGuard = useCallback((guard: LeaveGuard | null) => { fileLeaveGuard.current = guard; }, []);
   const leaveFiles = (next: () => void) => { if (fileLeaveGuard.current) fileLeaveGuard.current(next); else next(); };
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('home');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => {
+    try {
+      const tab = sessionStorage.getItem('mcs.workspace.taskTab');
+      if (tab === 'mods' || tab === 'backups') return tab;
+      return sessionStorage.getItem('mcs.workspace.backups') === '1' ? 'backups' : 'home';
+    } catch { return 'home'; }
+  });
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem('mcs.workspace.backups');
+      if (activeTab === 'backups' || activeTab === 'mods') sessionStorage.setItem('mcs.workspace.taskTab', activeTab);
+      else sessionStorage.removeItem('mcs.workspace.taskTab');
+    } catch { /* restricted browser storage */ }
+  }, [activeTab]);
   const [instanceList, setInstanceList] = useState<InstanceWithError[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
+  // A minimized additions wizard can still own browser File objects and an upload queue.
+  const [mountedModsInstance, setMountedModsInstance] = useState('');
+  const keepModsMounted = useCallback((keep: boolean) => {
+    setMountedModsInstance(id => keep ? selectedInstanceId : id === selectedInstanceId ? '' : id);
+  }, [selectedInstanceId]);
   const [serverState, setServerState] = useState<ServerState>('STOPPED');
   const [installerVisibility, setInstallerVisibility] = useState<'unopened' | 'open' | 'hidden'>('unopened');
   const [installerSession, setInstallerSession] = useState<InstallerSession | null>(null);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   // Default collapsed: the drawer is opened on demand from the header 任务 button.
   const [isTaskDrawerOpen, setIsTaskDrawerOpen] = useState(false);
-  const [isModCatalogOpen, setIsModCatalogOpen] = useState(false);
   const [activeView, setActiveView] = useState<'workspace' | 'admin'>('workspace');
   const [detailModpack, setDetailModpack] = useState<(ModpackItem & { raw_id: string }) | null>(null);
   // Log id to focus in the 日志 tab when jumping from an event (e.g. a crash).
@@ -93,6 +120,7 @@ export default function App() {
   // `selectedInstanceIdRef` mirrors the current selection so an in-flight
   // response can be dropped if the user switched instances meanwhile.
   const refreshSeqRef = useRef(0);
+  const iconRevisions = useRef(new Map<string, number>());
   const selectedInstanceIdRef = useRef(selectedInstanceId);
   useEffect(() => {
     selectedInstanceIdRef.current = selectedInstanceId;
@@ -103,6 +131,7 @@ export default function App() {
 
   // Live background-task feed (WebSocket with polling fallback).
   const { tasks, mode: taskMode } = useTaskStream();
+  const activeTaskCount = tasks.filter(task => isActivePhase(normalizePhase(task.status))).length + (installerSession?.active ? 1 : 0);
 
   // 模态弹窗状态
   const [dialogInfo, setDialogInfo] = useState<{ open: boolean; title: string; desc: string; onConfirm?: () => void } | null>(null);
@@ -152,6 +181,8 @@ export default function App() {
         const data = await res.json();
         const list: InstanceWithError[] = (Array.isArray(data) ? data : []).map((item: any) => {
           const meta = item?.metadata ?? item ?? {};
+          const revision = iconRevisions.current.get(meta.id);
+          const iconUrl = item?.icon_url && revision ? `${item.icon_url}?v=${revision}` : item?.icon_url ?? null;
           return {
             id: String(meta.id ?? ''),
             name: String(meta.name ?? meta.id ?? ''),
@@ -162,8 +193,9 @@ export default function App() {
             pid: meta.pid ?? null,
             syncing_mod_info: item?.syncing_mod_info === true,
             recovery_required: item?.recovery_required === true,
-            modpack_info: meta.modpack_info ?? null,
-            launch_spec: meta.launch_spec ?? null,
+            icon_url: iconUrl,
+            modpack_info: item?.icon_url && item.icon_url === meta.modpack_info?.icon_url
+              ? { ...meta.modpack_info, icon_url: iconUrl } : meta.modpack_info ?? null,
             last_error:
               typeof item?.last_error === 'string'
                 ? item.last_error
@@ -357,33 +389,6 @@ export default function App() {
     void startInstance();
   };
 
-  // 真实停止实例
-  const handleStopServer = async () => {
-    if (!selectedInstanceId) return;
-    showToastMsg('正在发送停服请求…');
-
-    try {
-      const res = await fetch(`/api/instances/${selectedInstanceId}/stop`, {
-        method: 'POST',
-        headers: {
-          Origin: window.location.origin,
-          'X-MCS-Request': '1',
-        },
-        credentials: 'include',
-      });
-      if (res.ok) {
-        showToastMsg('停服请求已受理，正在刷新实例状态。');
-        refreshInstances();
-      } else {
-        const err = await res.json().catch(() => ({}));
-        showToastMsg(`停服响应: ${err.message || '操作未执行'}`);
-      }
-    } catch (e: any) {
-      showToastMsg(`停服结果尚未确认，请查看实例状态或日志：${e.message}`);
-      void refreshInstances();
-    }
-  };
-
   // After a successful delete, clear the selection if the deleted instance was
   // selected, then refresh the authoritative list (picking another instance or
   // the empty state). `force` bypasses the selection-changed guard because we
@@ -397,81 +402,48 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen overflow-hidden bg-[#121411] text-[#e8ece1] flex flex-col">
+    <div className="workspace-shell h-screen overflow-hidden bg-[#121411] text-[#e8ece1] flex flex-col">
       {activeView === 'admin' ? (
         <SystemAdminPage onBack={() => setActiveView('workspace')} />
       ) : (
         <>
       {/* 顶部主导航栏 (Top Bar) */}
-      <header className="bg-[#242823] border-b-4 border-[#10120f] shadow-md px-4 py-3 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 bg-[#447a32] border-2 border-black flex items-center justify-center shadow-inner font-pixel text-lg text-white">
-              ⛏
-            </div>
-            <div>
-              <div className="font-pixel text-sm text-[#e5c158] flex items-center gap-1.5">
-                MCS
-                <span className="text-[9px] bg-[#1a1c18] text-[#55ff55] px-1.5 py-0.5 border border-[#10120f]">CONSOLE</span>
-              </div>
-              <div className="text-[11px] text-[#8e9988] font-mono-code">Minecraft Server Management Platform</div>
-            </div>
-          </div>
-
-          <div className="h-6 w-[2px] bg-[#3b4238] hidden sm:block" />
-
+      <header className="workspace-header">
+        <div className="workspace-header-context">
           <InstanceSelector
             instances={instanceList}
             selectedId={selectedInstanceId}
             onSelect={handleSelectInstance}
-            onOpenNewInstance={() => setInstallerVisibility('open')}
             globalActivity={globalActivity}
           />
+          {currentInstance && <InstanceHeaderInfo key={currentInstance.id} instance={currentInstance} onOpenDetail={setDetailModpack} />}
         </div>
-        <div className="flex items-center gap-3">
-          <div className="h-6 w-[2px] bg-[#3b4238]" />
-
-          <button type="button" onClick={() => setIsModCatalogOpen(true)} className="mc-panel-sub px-2.5 py-1.5 border-2 border-black flex items-center gap-1.5 text-[10px] font-pixel text-[#a4ad9f] hover:text-white hover:border-[#55ff55] transition-colors">
-            <Package size={13} /> 浏览平台模组
-          </button>
-
-          {/* 任务面板切换 */}
+        <div className="workspace-header-actions">
           <button
             type="button"
-            onClick={() => setIsTaskDrawerOpen((v) => !v)}
-            className="mc-panel-sub px-2.5 py-1.5 border-2 border-black flex items-center gap-1.5 text-[10px] font-pixel text-[#a4ad9f] hover:text-white hover:border-[#55ff55] transition-colors"
+            onClick={() => setIsTaskDrawerOpen(v => !v)}
+            className="ui-btn"
+            aria-expanded={isTaskDrawerOpen}
+            aria-controls="task-drawer"
             title="切换任务面板"
           >
-            <ListChecks size={13} /> 任务
+            <ListChecks size={16} /><span className="workspace-action-label">任务</span>
+            {activeTaskCount > 0 && <span className="workspace-task-count" aria-label={`${activeTaskCount} 个进行中的任务`}>{activeTaskCount}</span>}
           </button>
-
-          {/* 系统管理（系统配置 / Bridge 文件） */}
-          <button
-            type="button"
-            onClick={() => leaveFiles(() => setActiveView('admin'))}
-            className="mc-panel-sub px-2.5 py-1.5 border-2 border-black flex items-center gap-1.5 text-[10px] font-pixel text-[#a4ad9f] hover:text-white hover:border-[#55ff55] transition-colors"
-            title="系统管理（系统配置 / Bridge 文件）"
-          >
-            <ShieldCheck size={13} /> 系统管理
+          <button type="button" onClick={() => leaveFiles(() => setActiveView('admin'))} className="ui-btn" title="系统管理（系统配置 / Bridge 文件）">
+            <ShieldCheck size={16} /><span className="workspace-action-label">系统管理</span>
+          </button>
+          <button type="button" onClick={() => setInstallerVisibility('open')} className="ui-btn mc-btn mc-btn-green">
+            <PlusSquare size={16} />新建实例
           </button>
         </div>
       </header>
 
-      {/* 核心内容区：左侧实例概览 + 右侧列（实例菜单 + 内容） */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="workspace-body flex-1 min-h-0 flex overflow-hidden">
         {currentInstance ? (
-          <>
-          <InstanceSidebar
-            instance={currentInstance}
-            isOpen={isSidebarOpen}
-            onToggle={() => setIsSidebarOpen(!isSidebarOpen)}
-            activity={instanceActivity}
-            onOpenOperations={() => leaveFiles(() => setActiveTab('events'))}
-          />
 
           <div className="flex-1 min-w-0 flex flex-col min-h-0">
-            {/* 实例菜单：位于实例概览右侧、内容之上 */}
-            <nav className="bg-[#1b1e19] px-4 border-b-2 border-black flex gap-1 overflow-x-auto mc-scrollbar shrink-0">
+            <nav aria-label="实例管理" className="workspace-tabs bg-[#1b1e19] px-4 border-b-2 border-black flex gap-1 overflow-x-auto mc-scrollbar shrink-0">
               {WORKSPACE_TABS.map((tab) => {
                 const Icon = tab.icon;
                 const isActive = activeTab === tab.id;
@@ -482,6 +454,8 @@ export default function App() {
                 return (
                   <button
                     key={tab.id}
+                    type="button"
+                    aria-current={isActive ? 'page' : undefined}
                     onClick={() => { if (tab.id !== activeTab) leaveFiles(() => setActiveTab(tab.id)); }}
                     className={`px-4 py-2.5 text-xs font-mono-code flex items-center gap-2 border-b-2 transition-all cursor-pointer whitespace-nowrap ${
                       isActive
@@ -509,29 +483,46 @@ export default function App() {
 
             <div className="flex-1 min-h-0 flex overflow-hidden">
               <main
-                className={`flex-1 mc-scrollbar ${
-                  activeTab === 'files'
+                className={`flex-1 min-w-0 mc-scrollbar ${
+                  (activeTab === 'files' || activeTab === 'world')
                     ? 'flex flex-col min-h-0 overflow-hidden p-0'
                     : (activeTab === 'console' || activeTab === 'game-messages') ? 'flex flex-col min-h-0 overflow-hidden p-4' : 'overflow-y-auto p-4'
                 }`}
               >
                 <div
                   className={`w-full mx-auto flex flex-col ${
-                    activeTab === 'files'
+                    (activeTab === 'files' || activeTab === 'world')
                       ? 'flex-1 min-h-0 max-w-none h-full'
                       : `gap-4 max-w-6xl ${(activeTab === 'console' || activeTab === 'game-messages') ? 'flex-1 min-h-0' : ''}`
                   }`}
                 >
+                  {(activeTab === 'mods' || mountedModsInstance === currentInstance.id) && (
+                    <div hidden={activeTab !== 'mods'}>
+                      <DialogVisibility visible={activeTab === 'mods'}>
+                        <Suspense fallback={<p role="status">加载模组管理…</p>}>
+                          <ModsPanel key={currentInstance.id} instanceId={currentInstance.id}
+                            onKeepMountedChange={keepModsMounted} serverState={serverState}
+                            recoveryNeeded={currentInstance.recovery_required === true}
+                            externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
+                            onExternalPendingLocksChange={locks => setPendingLocksByInstance(prev => ({
+                              ...prev, [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
+                            }))} />
+                        </Suspense>
+                      </DialogVisibility>
+                    </div>
+                  )}
                   <Suspense fallback={<p role="status" className="text-sm text-[#8e9988]">加载工作区…</p>}>
                     {activeTab === 'home' && (
                       <HomePanel
                         instance={currentInstance}
                         serverState={serverState}
                         onStart={handleStartServer}
-                        onStop={handleStopServer}
-                        onOpenModpackDetail={setDetailModpack}
+                        onLifecycleAccepted={() => { void refreshInstances(); setActivityNonce(v => v + 1); }}
                         onOpenLogs={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
-                        onManageJvm={() => setActiveTab('jvm')}
+                        onBasicInfoSaved={(iconChanged) => {
+                          if (iconChanged) iconRevisions.current.set(currentInstance.id, Date.now());
+                          void refreshInstances();
+                        }}
                         onManageMods={() => setActiveTab('mods')}
                         showToast={showToastMsg}
                         onInstanceDeleted={handleInstanceDeleted}
@@ -572,22 +563,13 @@ export default function App() {
                       <ServiceConfigPanel instanceId={currentInstance.id} serverState={serverState} />
                     )}
 
-                    {activeTab === 'mods' && (
-                      <ModsPanel
-                        key={currentInstance.id}
-                        instanceId={currentInstance.id}
-                        serverState={serverState}
-                        recoveryNeeded={currentInstance.recovery_required === true}
-                        externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
-                        onExternalPendingLocksChange={(locks) =>
-                          setPendingLocksByInstance((prev) => ({
-                            ...prev,
-                            [currentInstance.id]: { ...locks, instanceId: currentInstance.id },
-                          }))
-                        }
-                      />
+                    {activeTab === 'world' && (
+                      <WorldPanel key={`${currentInstance.id}:${currentInstance.state}`} instanceId={currentInstance.id} version={currentInstance.mc_version} instanceState={currentInstance.state} />
                     )}
 
+
+                    {activeTab === 'backups' && <BackupPanel key={currentInstance.id} instanceId={currentInstance.id} state={currentInstance.state} recoveryRequired={!!currentInstance.recovery_required} />}
+                    {activeTab === 'restart-settings' && <RestartSettingsPanel key={currentInstance.id} instanceId={currentInstance.id} />}
                     {activeTab === 'files' && (
                       <FileManager key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard} />
                     )}
@@ -602,7 +584,7 @@ export default function App() {
                       />
                     )}
                     {activeTab === 'game-messages' && (
-                      <GameMessagesPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onManageBridge={() => setActiveTab('home')} />
+                      <GameMessagesPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} />
                     )}
                   </Suspense>
 
@@ -611,7 +593,6 @@ export default function App() {
 
             </div>
           </div>
-          </>
         ) : (
         /* 未选择实例时的优雅空状态占位 */
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
@@ -649,22 +630,22 @@ export default function App() {
 
       {/* 确认执行对话框 */}
       {dialogInfo && dialogInfo.open && (
-        <WorkspaceDialog title={dialogInfo.title} compact danger onClose={() => setDialogInfo(null)}>
-            <p className="text-sm text-[#bdc7b7] leading-7">{dialogInfo.desc}</p>
-            <div className="mt-5 flex flex-wrap justify-end gap-3">
-              <button onClick={() => setDialogInfo(null)} className="mc-btn mc-btn-gray py-2 px-4 text-xs">
-                取消
-              </button>
-              <button
-                onClick={() => {
-                  dialogInfo.onConfirm?.();
-                  setDialogInfo(null);
-                }}
-                className="mc-btn mc-btn-red py-2 px-4 text-xs"
-              >
-                确认执行
-              </button>
-            </div>
+        <WorkspaceDialog title={dialogInfo.title} compact danger onClose={() => setDialogInfo(null)} footer={<>
+          <button type="button" onClick={() => setDialogInfo(null)} className="ui-btn mc-btn mc-btn-gray">
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              dialogInfo.onConfirm?.();
+              setDialogInfo(null);
+            }}
+            className="ui-btn mc-btn mc-btn-red"
+          >
+            确认执行
+          </button>
+        </>}>
+          <p className="text-sm text-[#bdc7b7] leading-7">{dialogInfo.desc}</p>
         </WorkspaceDialog>
       )}
 
@@ -677,7 +658,6 @@ export default function App() {
       )}
 
       <Suspense fallback={<p role="status" className="fixed bottom-6 right-6 z-50 mc-panel p-3 text-sm">加载中…</p>}>
-        {isModCatalogOpen && <ModCatalogDialog onClose={() => setIsModCatalogOpen(false)} />}
 
         {/* 整合包详情（只读浏览，不触发安装） */}
         {detailModpack && (

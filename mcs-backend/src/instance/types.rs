@@ -82,6 +82,8 @@ pub struct InstanceMetadata {
 /// 实例管理统一错误
 #[derive(Debug, thiserror::Error)]
 pub enum InstanceError {
+    #[error("Instance lifecycle action or conflicting work in progress")]
+    LifecycleBusy,
     #[error("Instance not found: {0}")]
     NotFound(String),
 
@@ -96,6 +98,9 @@ pub enum InstanceError {
 
     #[error("Launch failed: {0}")]
     LaunchFailed(String),
+
+    #[error("Game messaging requires a connected bridge with server chat capture")]
+    ServerChatUnavailable,
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

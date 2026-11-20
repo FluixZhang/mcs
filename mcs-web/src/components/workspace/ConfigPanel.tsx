@@ -367,6 +367,7 @@ export const ConfigSection: React.FC = () => {
           <button
             type="button"
             role="switch"
+            aria-label={`${checked ? '禁用' : '启用'} ${entry.key}`}
             aria-checked={checked}
             disabled={disabled}
             onClick={() => updateEntry(namespace, entry, !checked)}
@@ -517,9 +518,8 @@ export const ConfigSection: React.FC = () => {
     <div className="flex flex-col bg-[#242823] text-[#e8ece1]">
         <div className="mc-section-header px-4 py-3">
           <div className="flex items-center gap-2 min-w-0">
-            <Settings size={16} className="shrink-0 text-[#e5c158]" />
             <div className="min-w-0">
-              <div className="mc-section-title text-xs">系统配置</div>
+              <h2 className="ui-panel-title"><Settings />系统配置</h2>
               <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
                 系统 / 全局配置（服务端配置中心）· 非实例级 服务配置
               </div>
@@ -529,7 +529,7 @@ export const ConfigSection: React.FC = () => {
             type="button"
             onClick={() => void load()}
             disabled={saving}
-            className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="mc-btn mc-btn-gray ui-btn ui-btn-icon"
             title="重新读取配置"
           >
             <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />

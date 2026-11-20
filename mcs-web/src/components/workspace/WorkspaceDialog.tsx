@@ -1,39 +1,63 @@
-import React, { useEffect, useId, useRef } from 'react';
-import { X } from 'lucide-react';
+import React, { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
+import { Minus, X } from 'lucide-react';
 
+// Native dialogs occupy the top layer in showModal() order. Restore an outer
+// wizard before its nested detail dialogs, even when React runs child effects first.
+const ParentDialogPresented = createContext(true);
+
+/** Suspend modal presentation for a background workspace without pausing its work. */
+export function DialogVisibility({ visible, children }: { visible: boolean; children: React.ReactNode }) {
+  const allowed = useContext(ParentDialogPresented);
+  return <ParentDialogPresented.Provider value={allowed && visible}>{children}</ParentDialogPresented.Provider>;
+}
 /** Native modal focus isolation, Escape and focus restoration, with the unified MC panel chrome. */
 export const WorkspaceDialog: React.FC<{
   title: string;
   wide?: boolean;
   fullscreen?: boolean;
+  /** Preferred dimensions; viewport limits still apply. Fullscreen takes precedence. */
+  width?: React.CSSProperties['width'];
+  height?: React.CSSProperties['height'];
   compact?: boolean;
   danger?: boolean;
   layout?: 'default' | 'detail';
   onClose: () => void;
+  /** Hide the native modal without unmounting in-flight work or its state. */
+  hidden?: boolean;
+  onMinimize?: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }> = ({
   title,
   wide = false,
   fullscreen = false,
+  width,
+  height,
   compact = false,
   danger = false,
   layout = 'default',
   onClose,
+  hidden = false,
+  onMinimize,
   children,
   footer,
 }) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const parentPresented = useContext(ParentDialogPresented);
+  const visible = parentPresented && !hidden;
+  const [presented, setPresented] = useState(false);
   useEffect(() => {
+    if (!visible) { setPresented(false); return; }
     const node = dialog.current;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     node?.showModal();
+    setPresented(true);
     return () => {
       node?.close();
       if (previous?.isConnected) previous.focus();
     };
-  }, []);
+  }, [visible]);
 
   const sizeClass = fullscreen
     ? 'mc-dialog-fullscreen'
@@ -54,6 +78,7 @@ export const WorkspaceDialog: React.FC<{
         event.stopPropagation();
         onClose();
       }}
+      style={fullscreen ? undefined : { maxWidth: width, height }}
       className={`mc-dialog-surface ${sizeClass} m-auto p-0 text-[#e8ece1] backdrop:bg-black/80 backdrop:backdrop-blur-xs`}
     >
       <div
@@ -70,23 +95,19 @@ export const WorkspaceDialog: React.FC<{
           >
             {title}
           </h2>
-          <button
-            type="button"
-            aria-label={`关闭${title}`}
-            onClick={onClose}
-            className="mc-btn mc-btn-gray shrink-0 !p-1.5"
-          >
-            <X size={16} />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {onMinimize && <button type="button" className="ui-btn ui-btn-icon" title="最小化" aria-label={`最小化${title}`} onClick={onMinimize}><Minus size={16} /></button>}
+            <button type="button" className="ui-btn ui-btn-icon" title={`关闭${title}`} aria-label={`关闭${title}`} onClick={onClose}><X size={16} /></button>
+          </div>
         </header>
         <div
           className={`mc-scrollbar min-h-0 flex-1 overflow-y-auto ${
             layout === 'detail' ? 'mc-dialog-body-no-padding' : 'mc-dialog-body'
           }`}
         >
-          {children}
+          <ParentDialogPresented.Provider value={presented && visible}>{children}</ParentDialogPresented.Provider>
         </div>
-        {footer && <footer className="mc-dialog-footer">{footer}</footer>}
+        <footer className="mc-dialog-footer">{footer || <button type="button" className="ui-btn" onClick={onClose}>关闭</button>}</footer>
       </div>
     </dialog>
   );

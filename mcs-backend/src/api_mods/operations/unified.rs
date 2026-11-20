@@ -7,7 +7,8 @@ impl Native {
         let app=self.app()?;
         let mut parents=self.operation_parents.lock().unwrap_or_else(|e|e.into_inner());
         let parent=parents.entry(view.id.clone()).or_insert_with(||
-            app.mod_operations().additions.operation_for_task(&view.instance_id,&view.source)).clone();
+            self.external_operation_parents.lock().unwrap().get(&view.source).cloned().or_else(||
+                app.mod_operations().additions.operation_for_task(&view.instance_id,&view.source))).clone();
         Ok(parent.unwrap_or_else(||Operation::new(&view.instance_id,"mod_native",&view.id,native_kind(view.kind),"").id))
     }
 

@@ -1,5 +1,7 @@
 //! External HTTP integration: only private temporary instances, no host process scan.
 #![cfg(target_os = "linux")]
+#[path = "support/world_http.rs"]
+mod world_http;
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
@@ -31,6 +33,146 @@ use tower::ServiceExt;
 const BASE: &str = "/api/instances/files-test/files";
 const ORIGIN: &str = "http://files.test";
 const ACTOR: &str = "user:files-admin";
+
+/// A real multi-entry archive, passed through the normal authenticated HTTP transport.
+fn patch_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for &(path, content) in entries {
+        zip.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(content).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+const PATCHES: &str = "/api/instances/files-test/patches";
+
+async fn patch_request(f: &Fixture, method: &str, url: &str, body: Value) -> Value {
+    let response = f.send(f.request(method, url, body)).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap();
+    assert!(status.is_success(), "{method} {url}: {status} {}", String::from_utf8_lossy(&bytes));
+    if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() }
+}
+
+async fn submit_patch_zip(f: &Fixture, entries: &[(&str, &[u8])]) -> String {
+    let archive = patch_zip(entries);
+    let created = patch_request(f, "POST", PATCHES, json!({"filename":"localization.zip","size":archive.len()})).await;
+    let id = created["operation_id"].as_str().unwrap();
+    let req = Request::builder().method("PUT").uri(format!("{PATCHES}/{id}/upload"))
+        .header("cookie", "auth_session=admin").header("origin", ORIGIN).header("x-mcs-request", "1")
+        .header("content-type", "application/zip").body(Body::from(archive)).unwrap();
+    let response = f.send(req).await;
+    assert!(response.status().is_success(), "upload: {}", response.status());
+    id.to_string()
+}
+
+async fn wait_patch(f: &Fixture, id: &str, phase: &str) -> Value {
+    let url = format!("{PATCHES}/{id}");
+    for _ in 0..250 {
+        let task = patch_request(f, "GET", &url, Value::Null).await;
+        if task["phase"] == phase { return task; }
+        assert!(!matches!(task["phase"].as_str(), Some("failed" | "succeeded" | "cancelled")), "unexpected terminal task: {task}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timeout waiting for {id} to reach {phase}");
+}
+
+#[tokio::test]
+async fn patch_http_review_apply_and_history() {
+    let f = Fixture::new().await;
+    fs::create_dir(f.dir.join("config")).unwrap();
+    fs::write(f.dir.join("config/settings.toml"), "old").unwrap();
+    fs::write(f.dir.join("config/keep.toml"), "keep").unwrap();
+    let id = submit_patch_zip(&f, &[("config/settings.toml", b"localized"), ("config/keep.toml", b"replace?"), ("lang/zh.json", b"{}")]).await;
+    wait_patch(&f, &id, "awaiting_confirmation").await;
+    assert_eq!(fs::read(f.dir.join("config/settings.toml")).unwrap(), b"old");
+    assert!(!f.dir.join("lang").exists());
+    let history = format!("/api/instances/files-test/operations/{id}");
+    let blocked = patch_request(&f, "GET", &history, Value::Null).await;
+    assert_eq!(blocked["operation"]["status"], "blocked");
+    patch_request(&f, "POST", &format!("{PATCHES}/{id}/confirm"), json!({"decisions":[
+        {"path":"config/settings.toml","resolution":"overwrite"}, {"path":"config/keep.toml","resolution":"skip"}
+    ]})).await;
+    wait_patch(&f, &id, "succeeded").await;
+    assert_eq!(fs::read(f.dir.join("lang/zh.json")).unwrap(), b"{}");
+    assert_eq!(fs::read(f.dir.join("config/settings.toml")).unwrap(), b"localized");
+    assert_eq!(fs::read(f.dir.join("config/keep.toml")).unwrap(), b"keep");
+    let finished = patch_request(&f, "GET", &history, Value::Null).await;
+    assert_eq!(finished["operation"]["result"]["code"], "succeeded");
+    assert!(!finished["events"].as_array().unwrap().is_empty());
+    assert!(!finished["operation"]["logs"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn patch_http_refuses_busy_and_rejects_whole_protected_archive() {
+    let f = Fixture::new().await;
+    f.busy.store(true, Ordering::SeqCst);
+    let req = f.request("POST", PATCHES, json!({"filename":"x.zip","size":256}));
+    assert_eq!(f.send(req).await.status(), StatusCode::CONFLICT);
+    f.busy.store(false, Ordering::SeqCst);
+    let original = fs::read(f.dir.join("server.properties")).unwrap();
+    let id = submit_patch_zip(&f, &[("config/new.txt", b"must not appear"), ("server.properties", b"forbidden")]).await;
+    wait_patch(&f, &id, "failed").await;
+    assert!(!f.dir.join("config/new.txt").exists());
+    assert_eq!(fs::read(f.dir.join("server.properties")).unwrap(), original);
+}
+
+#[tokio::test]
+async fn patch_http_mod_resource_triggers_dependency_report() {
+    let f = Fixture::new().await;
+    let id = submit_patch_zip(&f, &[("mods/resources/zh_cn.json", b"{}")]).await;
+    wait_patch(&f, &id, "awaiting_confirmation").await;
+    patch_request(&f, "POST", &format!("{PATCHES}/{id}/confirm"), json!({"decisions":[]})).await;
+    wait_patch(&f, &id, "succeeded").await;
+    assert_eq!(fs::read(f.dir.join("mods/resources/zh_cn.json")).unwrap(), b"{}");
+    assert!(f.dir.join(".mcs/mod-diagnostics/latest.json").is_file(), "a committed mods change must refresh diagnostics");
+}
+
+#[tokio::test]
+async fn patch_http_upload_reports_bytes_from_another_request() {
+    let f = Fixture::new().await;
+    let archive = patch_zip(&[("config/lang.json", b"{}")]);
+    let created = patch_request(&f, "POST", PATCHES, json!({"filename":"upload.zip","size":archive.len()})).await;
+    let id = created["operation_id"].as_str().unwrap();
+    let split = archive.len() / 2;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
+    }));
+    let req = Request::builder().method("PUT").uri(format!("{PATCHES}/{id}/upload"))
+        .header("cookie", "auth_session=admin").header("origin", ORIGIN).header("x-mcs-request", "1")
+        .header("content-type", "application/zip").body(body).unwrap();
+    let pending = tokio::spawn(f.router.clone().oneshot(req));
+    tx.send(archive[..split].to_vec()).await.unwrap();
+    let url = format!("{PATCHES}/{id}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let view = patch_request(&f, "GET", &url, Value::Null).await;
+            if view["completed"] == split { assert_eq!(view["phase"], "uploading"); break; }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    }).await.expect("task should report bytes while PUT body is still open");
+    tx.send(archive[split..].to_vec()).await.unwrap();
+    drop(tx);
+    assert!(pending.await.unwrap().unwrap().status().is_success());
+    wait_patch(&f, id, "awaiting_confirmation").await;
+    patch_request(&f, "POST", &format!("{PATCHES}/{id}/cancel"), json!({})).await;
+    wait_patch(&f, id, "cancelled").await;
+    assert!(!f.dir.join("config/lang.json").exists());
+}
+
+#[tokio::test]
+async fn patch_http_rejects_managed_bridge_without_writing_sibling_mod() {
+    let f = Fixture::new().await;
+    fs::create_dir(f.dir.join("mods")).unwrap();
+    let bridge = f.dir.join("mods/mcs-bridge-companion.jar");
+    fs::write(&bridge, b"managed").unwrap();
+    let id = submit_patch_zip(&f, &[("mods/localized.jar", b"ordinary"), ("mods/mcs-bridge-companion.jar", b"replacement")]).await;
+    wait_patch(&f, &id, "failed").await;
+    assert_eq!(fs::read(bridge).unwrap(), b"managed");
+    assert!(!f.dir.join("mods/localized.jar").exists());
+}
 // Independent HTTP fixtures still share process-wide file-operation quotas.
 // These tests assert authentication/path/revision semantics, not saturation;
 // keep unrelated fixtures from consuming upload admission before those checks.

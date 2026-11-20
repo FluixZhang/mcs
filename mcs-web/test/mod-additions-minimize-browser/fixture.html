@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>Additions minimize fixture</title></head>
+<body><div id="root"></div><script type="module">
+import React, {useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {ModAdditionsDialog} from '../../src/components/workspace/ModAdditionsDialog.tsx';
+import '../../src/index.css';
+const root = createRoot(document.getElementById('root'));
+window.fixtureEvents = {closed: 0, minimized: 0, tasks: []};
+function Owner({seed}) {
+  const [minimized, setMinimized] = useState(false);
+  const [open, setOpen] = useState(true);
+  return React.createElement(React.Fragment, null,
+    React.createElement('button', {onClick: () => setMinimized(false)}, '恢复添加模组'),
+    React.createElement('output', {'data-testid': 'visibility'}, minimized ? 'minimized' : 'visible'),
+    open && React.createElement(ModAdditionsDialog, {
+      instanceId: 'fixture', mcVersion: '1.20.1', loader: 'fabric', ...seed,
+      minimized,
+      onMinimize: () => { window.fixtureEvents.minimized++; setMinimized(true); },
+      onClose: () => { window.fixtureEvents.closed++; setOpen(false); },
+      onTaskStarted: task => window.fixtureEvents.tasks.push(task.id),
+    })
+  );
+}
+window.openFixture = seed => root.render(React.createElement(Owner, {seed}));
+</script></body></html>

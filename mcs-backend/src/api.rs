@@ -9,16 +9,20 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
     let routes = Router::new()
         .route("/api/me", get(me))
         .route("/api/instances", get(list).post(register))
-        .route("/api/instances/:id", get(detail).delete(delete_instance))
-        .route("/api/instances/:id/icon", get(pack_icon))
+        .route("/api/instances/:id", get(detail).patch(rename_instance).delete(delete_instance))
+        .route("/api/instances/:id/icon", get(pack_icon).put(replace_icon).layer(DefaultBodyLimit::max(crate::instance::pack_icon::LIMIT as usize)))
         .route("/api/instances/:id/preflight", get(preflight))
         .route("/api/instances/:id/launch-parameters", get(launch_parameters).put(update_launch_parameters))
         .route("/api/instances/:id/launch-parameters/import", post(import_launch_parameters))
         .route("/api/instances/:id/runs", get(runs))
         .route("/api/instances/:id/start", post(start))
         .route("/api/instances/:id/stop", post(stop))
+        .route("/api/instances/:id/lifecycle-action", post(lifecycle_action))
+        .route("/api/instances/:id/restart-settings", get(restart_settings).put(update_restart_settings))
         .route("/api/instances/:id/recover", post(recover))
+        .merge(crate::api_backups::routes())
         .merge(crate::api_operations::routes())
+        .merge(crate::api_patches::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(app);
     auth::protected_router(routes, authenticator, origin)
@@ -48,16 +52,35 @@ struct InstanceView {
     #[serde(flatten)]
     instance: StoredInstance,
     syncing_mod_info: bool,
+    icon_url: Option<String>,
 }
 fn displayed(app: &Application, mut instance: StoredInstance) -> InstanceView {
     crate::instance::pack_icon::project(&mut instance.metadata);
-    InstanceView { syncing_mod_info: app.syncing_mod_info(&instance.metadata.id), instance }
+    let icon_url = crate::instance::pack_icon::display_url(&instance.metadata);
+    InstanceView { icon_url, syncing_mod_info: app.syncing_mod_info(&instance.metadata.id), instance }
 }
 async fn list(State(app): State<Arc<Application>>) -> Result<Json<Vec<InstanceView>>, ApiError> {
     Ok(Json(app.list().await?.into_iter().map(|instance| displayed(&app, instance)).collect()))
 }
 async fn detail(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<InstanceView>, ApiError> {
     Ok(Json(displayed(&app, app.get(&id).await?)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameEdit { name: String }
+
+async fn rename_instance(State(app): State<Arc<Application>>, Path(id): Path<String>, payload: Result<Json<NameEdit>, JsonRejection>) -> Result<StatusCode, ApiError> {
+    let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
+    mutation(async move { app.rename_instance(&id, input.name).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn replace_icon(State(app): State<Arc<Application>>, Path(id): Path<String>, headers: axum::http::HeaderMap, bytes: axum::body::Bytes) -> Result<StatusCode, ApiError> {
+    let content_type = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let icon = crate::instance::pack_icon::upload(bytes.to_vec(), content_type)
+        .map_err(|_| ApiError(AppError::Invalid("Expected a PNG, JPEG or WebP icon (at most 512 KiB) with matching Content-Type".into())))?;
+    mutation(async move { app.replace_icon(&id, icon).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn pack_icon(State(app): State<Arc<Application>>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
     let icon = app.pack_icon(&id).await?.ok_or(ApiError(AppError::NotFound))?;
@@ -128,6 +151,39 @@ async fn start(State(app): State<Arc<Application>>, Path(id): Path<String>, Exte
     let view_app = app.clone();
     Ok(Json(displayed(&view_app, mutation(async move { app.start(&id, &actor.sub).await }).await?)))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleRequest { action: String, delay_seconds: u64 }
+
+async fn lifecycle_action(
+    State(app): State<Arc<Application>>, Path(id): Path<String>, Extension(actor): Extension<Actor>,
+    payload: Result<Json<LifecycleRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
+    let operation_id = mutation(async move {
+        app.submit_lifecycle_action(&id, &input.action, input.delay_seconds, &actor.sub, false).await
+    }).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"operation_id": operation_id}))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartSettingsUpdate { enabled: bool, time: String, delay_seconds: u64 }
+
+async fn restart_settings(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(app.restart_settings(&id).await?))
+}
+
+async fn update_restart_settings(
+    State(app): State<Arc<Application>>, Path(id): Path<String>,
+    payload: Result<Json<RestartSettingsUpdate>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(input) = payload.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
+    Ok(Json(mutation(async move {
+        app.update_restart_settings(&id, input.enabled, input.time, input.delay_seconds).await
+    }).await?))
+}
+
 async fn stop(State(app): State<Arc<Application>>, Path(id): Path<String>) -> Result<Json<InstanceView>, ApiError> {
     let view_app = app.clone();
     Ok(Json(displayed(&view_app, mutation(async move { app.stop(&id).await }).await?)))

@@ -279,9 +279,9 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="modpack-detail-title" className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#1b2019] text-[#e8ece1] outline-none">
         <header className="mc-dialog-header">
           <span className="mc-dialog-title">整合包详情</span>
-          <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="mc-btn mc-btn-gray shrink-0 !p-1.5"><X size={16} /></button>
+          <button type="button" onClick={onClose} aria-label="关闭整合包详情" className="ui-btn ui-btn-icon"><X size={16} /></button>
         </header>
-        <div className="mc-scrollbar min-h-0 flex-1 overflow-y-auto">
+        <div className="mc-dialog-body-no-padding mc-scrollbar">
           <section className="border-b-2 border-black bg-[#1d231b] px-4 py-4 sm:px-6">
             <div className="mx-auto flex max-w-[1600px] items-start gap-4">
               {modpack.iconUrl ? <img src={modpack.iconUrl} alt="" className="h-16 w-16 shrink-0 border-2 border-black object-contain sm:h-20 sm:w-20" /> : <div className="flex h-16 w-16 shrink-0 items-center justify-center border-2 border-black bg-[#151813] sm:h-20 sm:w-20"><Box size={32} className="text-[#718465]" /></div>}
@@ -305,8 +305,6 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                 <div className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">Minecraft</dt><dd className="break-words text-right">{gameVersions(selectedVer)}</dd></div>
                 <div className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">加载器</dt><dd className="text-right">{loaderTypes(selectedVer)}</dd></div>
               </dl>
-              {onSelectAndInstall && <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="mc-btn mc-btn-green mt-4 w-full px-4 py-2 text-sm">使用此版本</button>}
-              <button type="button" onClick={onClose} className="mc-btn mc-btn-gray mt-3 w-full !py-2 !text-xs">{onSelectAndInstall ? '返回列表' : '关闭详情'}</button>
             </aside>
             <main className="min-w-0">
               <div role="tablist" aria-label="整合包内容" className="mb-4 flex gap-1 border-b-2 border-black">
@@ -357,7 +355,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                             </li>;
                           })}
                         </ul>}
-                        <button type="button" onClick={() => handleToggleChangelog(ver)} aria-expanded={expanded} className="flex items-center gap-1 px-4 pb-3 text-xs text-[#b5c4a9] hover:text-[#e5c158]">{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}更新日志</button>
+                        <button type="button" onClick={() => handleToggleChangelog(ver)} aria-expanded={expanded} className="ui-btn ui-btn-sm mx-4 mb-3">{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}更新日志</button>
                         {expanded && <div className="border-t border-[#35402e] bg-[#151a12] p-4 text-xs">{log?.loading ? <span className="flex items-center gap-2 text-[#97a58d]"><RefreshCw size={14} className="animate-spin" />正在获取更新日志…</span> : log?.format === 'html' || log?.format === 'markdown' ? <div className={proseClass} dangerouslySetInnerHTML={{ __html: log.format === 'html' ? sanitizeHtmlLinks(log.content) : renderMarkdownToHtml(log.content) }} /> : <p className="whitespace-pre-wrap break-words leading-6 text-[#a4b09e]">{log?.content || '暂无更新日志。'}</p>}</div>}
                       </article>;
                     })}
@@ -370,14 +368,14 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                       <label htmlFor="included-mods-search" className="sr-only">搜索名称或作者</label>
                       <div className="flex gap-2">
                         <input id="included-mods-search" type="search" aria-label="搜索包含模组" data-testid="included-mods-search" value={modSearch} onChange={(event) => { setModSearch(event.target.value); setModsPage(1); }} disabled={loadingDeps || !selectedVer} placeholder="输入模组名称或作者…" className="min-w-0 flex-1 border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-sm text-[#e8ece1] placeholder:text-[#74816a] focus:border-[#87cf69] focus:outline-none disabled:opacity-50" />
-                        {modSearch && <button type="button" onClick={() => { setModSearch(''); setModsPage(1); }} aria-label="清空模组搜索" className="border border-[#46543b] px-3 text-xs text-[#bdc7b7] hover:bg-[#2c3825]">清空</button>}
+                        {modSearch && <button type="button" onClick={() => { setModSearch(''); setModsPage(1); }} aria-label="清空模组搜索" className="ui-btn">清空</button>}
                       </div>
                       {!loadingDeps && !metadataError && selectedVer && <p role="status" className="text-xs text-[#8e9988]">{query ? `匹配 ${filteredMods.length} / 共 ${dependencies.length} 个模组` : `共 ${dependencies.length} 个模组`}{filteredMods.length > 0 && ` · 显示 ${modsStart + 1}–${Math.min(modsStart + MODS_PER_PAGE, filteredMods.length)}`}</p>}
                     </div>
                     {loadingDeps ? (
                       <div role="status" className="flex items-center gap-3 py-10 text-[#a4b298]"><RefreshCw size={20} className="shrink-0 animate-spin" />正在读取模组清单…</div>
                     ) : metadataError ? (
-                      <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-[#edb49a]"><p>无法读取该版本模组清单：{metadataError}</p><button type="button" onClick={() => setRetryDeps((n) => n + 1)} className="mc-btn mc-btn-gray mt-3 !px-3 !py-2 !text-xs">重试</button></div>
+                      <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-[#edb49a]"><p>无法读取该版本模组清单：{metadataError}</p><button type="button" onClick={() => setRetryDeps((n) => n + 1)} className="ui-btn ui-btn-sm mt-3">重试</button></div>
                     ) : !selectedVer ? <p className="py-8 text-[#8e9988]">请先选择整合包版本。</p> : filteredMods.length ? (
                       <div data-testid="included-mods">
                         <div data-testid="included-mods-grid" className="grid gap-2 sm:grid-cols-2">
@@ -392,7 +390,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                               </div>
                               <div className="min-w-0 flex-1">
                                 <h4 className="break-words text-sm font-bold leading-5 text-[#dce5d5]">{website ? <a href={website} target="_blank" rel="noopener noreferrer" className="hover:text-[#87cf69] hover:underline" aria-label={`查看 ${name} 项目（新窗口）`}>{name}</a> : name}</h4>
-                                {name === '信息暂不可用' && modpack.provider !== 'local' && <button type="button" onClick={() => setRetryDeps(n => n + 1)} className="mt-1 text-xs text-[#87cf69] hover:underline">重试</button>}
+                                {name === '信息暂不可用' && modpack.provider !== 'local' && <button type="button" onClick={() => setRetryDeps(n => n + 1)} className="ui-btn ui-btn-sm mt-1">重试</button>}
                                 <p className="mt-1 break-words text-xs leading-5 text-[#8e9988]">{authors.length ? authors.join(', ') : ''}</p>
                               </div>
                             </article>;
@@ -401,8 +399,8 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
                         <nav aria-label="包含模组分页" data-testid="included-mods-pagination" className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#35402e] pt-4 text-xs">
                           <span aria-live="polite" className="text-[#9aa68f]">第 {currentModsPage} / {totalModsPages} 页 · 每页 {MODS_PER_PAGE} 个</span>
                           <div className="flex gap-2">
-                            <button type="button" aria-label="包含模组上一页" disabled={currentModsPage <= 1} onClick={() => setModsPage(currentModsPage - 1)} className="border border-[#46543b] bg-[#1b2118] px-3 py-2 text-[#c8d6bf] hover:bg-[#2c3825] disabled:cursor-not-allowed disabled:opacity-40">上一页</button>
-                            <button type="button" aria-label="包含模组下一页" disabled={currentModsPage >= totalModsPages} onClick={() => setModsPage(currentModsPage + 1)} className="border border-[#46543b] bg-[#1b2118] px-3 py-2 text-[#c8d6bf] hover:bg-[#2c3825] disabled:cursor-not-allowed disabled:opacity-40">下一页</button>
+                            <button type="button" aria-label="包含模组上一页" disabled={currentModsPage <= 1} onClick={() => setModsPage(currentModsPage - 1)} className="ui-btn ui-btn-sm">上一页</button>
+                            <button type="button" aria-label="包含模组下一页" disabled={currentModsPage >= totalModsPages} onClick={() => setModsPage(currentModsPage + 1)} className="ui-btn ui-btn-sm">下一页</button>
                           </div>
                         </nav>
                       </div>
@@ -413,6 +411,13 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
             </main>
           </div>
         </div>
+        <footer className="mc-dialog-footer">
+          <div className="mx-auto flex w-full max-w-[1600px] flex-wrap items-center justify-end gap-3">
+            {selectedVer && <span className="mr-auto min-w-0 break-words text-xs text-[#96a58c]">已选版本：{versionName(selectedVer)}</span>}
+            <button type="button" onClick={onClose} className="ui-btn">{onSelectAndInstall ? '返回列表' : '关闭详情'}</button>
+            {onSelectAndInstall && <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="ui-btn mc-btn mc-btn-green">使用此版本</button>}
+          </div>
+        </footer>
       </div>
     </div>
   );

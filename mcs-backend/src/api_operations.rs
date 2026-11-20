@@ -10,8 +10,19 @@ pub(crate) fn routes() -> Router<Arc<Application>> {
     Router::new()
         .route("/api/operations",get(global))
         .route("/api/operations/activity",get(activity))
-        .route("/api/instances/:id/operations",get(instance))
+        .route("/api/instances/:id/operations",get(instance).delete(clear_instance))
         .route("/api/instances/:id/operations/:operation_id",get(detail).delete(delete))
+}
+
+use crate::application::operation::ClearHistoryResult;
+use axum::extract::RawQuery;
+
+async fn clear_instance(State(app):State<Arc<Application>>, Extension(actor):Extension<Actor>, Path(id):Path<String>, RawQuery(query):RawQuery) -> Result<Json<ClearHistoryResult>,ApiError> {
+    // Never silently turn a filtered DELETE into an unfiltered sweep.
+    if query.is_some_and(|q| !q.is_empty()) { return Err(ApiError(AppError::Invalid("clear does not accept query filters".into()))); }
+    let result = tokio::spawn(async move { app.clear_operation_history(id, actor.sub).await })
+        .await.map_err(|_|ApiError(AppError::Unavailable))??;
+    Ok(Json(result))
 }
 
 fn query(input: Result<Query<OperationQuery>,QueryRejection>) -> Result<OperationQuery,ApiError> {

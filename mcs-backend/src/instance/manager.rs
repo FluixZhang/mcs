@@ -13,6 +13,8 @@ use crate::bridge::artifact::{BridgeArtifactManager, BridgeCompatibility, Bridge
 pub struct RuntimeExit {
     pub pid: u32,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub graceful_stop: bool,
     pub error: Option<String>,
 }
 
@@ -30,7 +32,10 @@ pub struct ModpackInstanceManager {
     snapshots: Arc<RwLock<HashMap<String, RuntimeSnapshot>>>,
     /// Current run log id per instance, set on spawn and cleared on exit.
     current_run_logs: Arc<RwLock<HashMap<String, String>>>,
-    shutting_down: std::sync::atomic::AtomicBool,
+    // Lifecycle and world operations take exclusive leases. Ordinary short
+    // editors take shared leases, still subject to their existing write gates.
+    leases: std::sync::Mutex<HashMap<String, std::sync::Weak<RwLock<()>>>>,
+    shutting_down: std::sync::Mutex<bool>,
     bridge_runtimes: Arc<RwLock<HashMap<String, Arc<BridgeRuntime>>>>,
     message_captures: Arc<RwLock<HashMap<String, Arc<crate::messages::MessageCapture>>>>,
     bridge_config: BridgeConfig,
@@ -67,6 +72,13 @@ fn bridge_failure(_error: impl std::fmt::Display) -> InstanceError {
 /// looks like a server error.
 pub const CONSOLE_UNAVAILABLE: &str = "Instance is not running";
 
+/// Recognize the ordinary vanilla stop command, including its namespace. Do not
+/// reinterpret `say stop`, arbitrary plugin names, or other console commands.
+pub(crate) fn is_console_stop(command: &str) -> bool {
+    let command = command.trim();
+    command.eq_ignore_ascii_case("stop") || command.eq_ignore_ascii_case("minecraft:stop")
+}
+
 enum ProcessStop { Requested }
 
 struct ProcessRun {
@@ -81,6 +93,25 @@ impl Default for ModpackInstanceManager {
 }
 
 impl ModpackInstanceManager {
+    pub(crate) fn inhibit_starts(&self) { *self.shutting_down.lock().unwrap() = true; }
+
+    fn action_lock(&self, id: &str) -> Arc<RwLock<()>> {
+        let mut leases = self.leases.lock().unwrap();
+        if let Some(lock) = leases.get(id).and_then(|weak| weak.upgrade()) { return lock; }
+        leases.retain(|_, weak| weak.strong_count() != 0);
+        let lock = Arc::new(RwLock::new(()));
+        leases.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn lifecycle_lease(&self, id: &str) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, InstanceError> {
+        self.action_lock(id).try_write_owned().map_err(|_| InstanceError::LifecycleBusy)
+    }
+
+    pub(crate) fn mutation_lease(&self, id: &str) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, InstanceError> {
+        self.action_lock(id).try_read_owned().map_err(|_| InstanceError::LifecycleBusy)
+    }
+
     pub fn new() -> Self { Self::new_with_bridge_config(BridgeConfig::default()) }
 
     /// Timeouts and queue limits are supplied by the service, never by a child.
@@ -97,7 +128,8 @@ impl ModpackInstanceManager {
             processes: Arc::new(RwLock::new(HashMap::new())),
             snapshots: Arc::new(RwLock::new(HashMap::new())),
             current_run_logs: Arc::new(RwLock::new(HashMap::new())),
-            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            leases: Default::default(),
+            shutting_down: Default::default(),
             bridge_runtimes: Arc::new(RwLock::new(HashMap::new())),
             message_captures: Arc::new(RwLock::new(HashMap::new())),
             bridge_config,
@@ -110,6 +142,15 @@ impl ModpackInstanceManager {
     /// Convenience accessor for application persistence.
     pub async fn last_exit(&self, id: &str) -> Option<RuntimeExit> {
         self.runtime_snapshot(id).await.ok().and_then(|snapshot| snapshot.last_exit)
+    }
+
+    /// Update only durable presentation fields, never replace a live runtime snapshot.
+    pub(crate) async fn set_display_name(&self, id: &str, name: String, updated_at: String) -> Result<(), InstanceError> {
+        let mut instances = self.instances.write().await;
+        let meta = instances.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
+        meta.name = name;
+        meta.updated_at = updated_at;
+        Ok(())
     }
 
     /// Restore metadata only. No process ownership or PID-based signalling is restored.
@@ -128,6 +169,11 @@ impl ModpackInstanceManager {
         let instances = self.instances.read().await;
         if !instances.contains_key(id) { return Err(InstanceError::NotFound(id.into())); }
         Ok(self.snapshots.read().await.get(id).cloned().unwrap_or_default())
+    }
+
+    /// Supervisor identity, independent of the state of the file on disk.
+    pub(crate) async fn active_run_log_id(&self, id: &str) -> Option<String> {
+        self.current_run_logs.read().await.get(id).cloned()
     }
 
     /// The run log the manager is currently supervising for `id`, if any. A
@@ -164,9 +210,9 @@ impl ModpackInstanceManager {
     /// Permanently reject new starts, then stop every owned child (not stored PIDs).
     /// Call and await this before shutting down the Tokio runtime.
     pub async fn shutdown_all(&self) -> Result<(), InstanceError> {
+        self.inhibit_starts();
         let ids = {
             let mut guard = self.instances.write().await;
-            self.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
             let processes = self.processes.read().await;
             for (id, run) in processes.iter() {
                 if let Some(inst) = guard.get_mut(id) { inst.state = InstanceState::Stopping; }
@@ -177,7 +223,7 @@ impl ModpackInstanceManager {
         let mut errors = Vec::new();
         for id in ids {
             // A child can finish naturally between the snapshot and this call.
-            if let Err(error) = self.stop_instance(&id).await {
+            if let Err(error) = self.stop_instance_owned(&id).await {
                 if self.processes.read().await.contains_key(&id) { errors.push(error.to_string()); }
             }
         }
@@ -453,20 +499,15 @@ impl ModpackInstanceManager {
         let instances = self.instances.read().await;
         let inst=instances.get(id).ok_or_else(||InstanceError::NotFound(id.into()))?;
         let mut status=self.bridge_runtimes.read().await.get(id).map(|r| r.message_status()).unwrap_or_else(||
-            serde_json::json!({"connected":false,"supported":false,"capabilities":[]}));
+            serde_json::json!({"connected":false,"supported":false,"partial":false,"capabilities":[],
+                "event_capabilities":crate::bridge::message_event_capabilities(&[])}));
         let capture=self.message_capture(id).await;
         status["run_id"]=serde_json::json!(capture.as_ref().map(|c|&c.run_id));
         status["dropped"]=serde_json::json!(capture.as_ref().map_or(0,|c|c.dropped.load(std::sync::atomic::Ordering::Relaxed)));
         status["storage_failed"]=serde_json::json!(capture.as_ref().is_some_and(|c|c.storage_failed.load(std::sync::atomic::Ordering::Relaxed)));
-        status["can_send"]=serde_json::json!(inst.state==InstanceState::Running);
-        let mut events=serde_json::Map::new();
-        for event in ["chat","player_join","player_leave","player_death","player_advancement"] {
-            let supported=status["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c.as_str()==Some(&format!("event_{event}"))));
-            events.insert(event.into(),serde_json::json!(supported));
-        }
-        let count=events.values().filter(|v|v.as_bool()==Some(true)).count();
-        status["partial"]=serde_json::json!(count>0 && count<5);
-        status["event_capabilities"]=serde_json::Value::Object(events);
+        let server_chat = status["event_capabilities"]["server_chat"] == true;
+        status["can_send"] = serde_json::json!(inst.state == InstanceState::Running && server_chat
+            && self.stdin_handles.read().await.contains_key(id));
         Ok(status)
     }
     /// Bridge calls hold the instance read guard for the bounded request, preventing
@@ -713,8 +754,13 @@ impl ModpackInstanceManager {
 
     /// 统一启动实例 (适用于 Vanilla / Paper / NeoForge / Fabric 各类服务端)
     pub async fn start_instance(&self, id: &str) -> Result<u32, InstanceError> {
+        let _lease = self.lifecycle_lease(id)?;
+        self.start_instance_owned(id).await
+    }
+
+    pub(crate) async fn start_instance_owned(&self, id: &str) -> Result<u32, InstanceError> {
         let mut lock = self.instances.write().await;
-        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if *self.shutting_down.lock().unwrap() {
             return Err(InstanceError::LaunchFailed("Instance manager is shutting down".into()));
         }
         let inst = lock.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
@@ -771,7 +817,12 @@ impl ModpackInstanceManager {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
-        let mut child = match cmd.spawn() {
+        let spawn = {
+            // Linearize shutdown with the actual OS spawn, not preflight.
+            let inhibited = self.shutting_down.lock().unwrap();
+            if *inhibited { Err(std::io::Error::other("Instance manager is shutting down")) } else { cmd.spawn() }
+        };
+        let mut child = match spawn {
             Ok(child) => child,
             Err(error) => {
                 // A run that never spawned must not leave an empty log behind.
@@ -815,6 +866,7 @@ impl ModpackInstanceManager {
         let stop_grace = self.bridge_config.request_timeout;
         tokio::spawn(async move {
             let mut stop_requested = false;
+            let mut graceful_stop = false;
             let status = tokio::select! {
                 result = child.wait() => result,
                 _ = stop_rx.recv() => {
@@ -824,14 +876,17 @@ impl ModpackInstanceManager {
                     let graceful = async {
                         let mut handles = stdins.write().await;
                         if let Some(stdin) = handles.get_mut(&instance_id) {
-                            let _ = stdin.write_all(b"stop\n").await;
-                            let _ = stdin.flush().await;
+                            stdin.write_all(b"stop\n").await?;
+                            stdin.flush().await?;
+                        } else {
+                            return Err(std::io::Error::other("No stdin for graceful stop"));
                         }
                         drop(handles);
                         child.wait().await
                     };
-                    if let Ok(result) = tokio::time::timeout(stop_grace, graceful).await {
-                        result
+                    if let Ok(Ok(status)) = tokio::time::timeout(stop_grace, graceful).await {
+                        graceful_stop = status.success();
+                        Ok(status)
                     } else {
                     // Graceful termination, then bounded escalation, always wait/reap.
                     #[cfg(unix)]
@@ -847,6 +902,18 @@ impl ModpackInstanceManager {
                     }
                 }
             };
+            // Reaped but still finalizing: reject commands/restarts and retain the
+            // current run until its data is readable from disk. A later stop waiter
+            // must not turn a previously observed crash into a clean exit.
+            let stopped = {
+                let mut lock = instances.write().await;
+                let mut requested = stop_requested;
+                if let Some(inst) = lock.get_mut(&instance_id).filter(|inst| inst.pid == Some(pid)) {
+                    requested |= inst.state == InstanceState::Stopping;
+                    inst.state = InstanceState::Stopping;
+                }
+                requested || status.as_ref().is_ok_and(|s| s.success())
+            };
             let exit_reason = process_exit_description(&status, stop_requested);
             let unexpected = !stop_requested && !status.as_ref().is_ok_and(|s| s.success());
             let footer = format!("\n[MCS/{}] {exit_reason}\n", if unexpected { "ERROR" } else { "INFO" });
@@ -857,11 +924,17 @@ impl ModpackInstanceManager {
                 Ok(Err(error)) => Some(format!("Process log task failed: {error}")),
                 Err(_) => { log_task.abort(); Some("Process log drain timed out".into()) }
             };
+            // The child owner retains its PID/run binding until the IPC producer and
+            // disk worker have finished. Do not hide the live capture or hold the
+            // global instance lock across socket drain / potentially slow fsync.
+            if let Some(runtime) = runtime { close_bridge(&runtime).await; }
+            message_capture.finish().await;
+            if message_capture.storage_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(instance = %instance_id, run = %message_capture.run_id, "Message archive incomplete at run end");
+            }
             let mut lock = instances.write().await;
             if let Some(inst) = lock.get_mut(&instance_id) {
                 if inst.pid == Some(pid) {
-                    if let Some(runtime) = runtime { close_bridge(&runtime).await; }
-                    message_capture.finish().await;
                     message_captures.write().await.remove(&instance_id);
                     runtimes.write().await.remove(&instance_id);
                     stdins.write().await.remove(&instance_id);
@@ -874,10 +947,10 @@ impl ModpackInstanceManager {
                     };
                     snapshots.write().await.insert(instance_id.clone(), RuntimeSnapshot {
                         pid: None,
-                        last_exit: Some(RuntimeExit { pid, exit_code: status.as_ref().ok().and_then(|s| s.code()), error }),
+                        last_exit: Some(RuntimeExit { pid, graceful_stop, exit_code: status.as_ref().ok().and_then(|s| s.code()), error }),
                     });
                     inst.pid = None;
-                    inst.state = if inst.state == InstanceState::Stopping || status.as_ref().is_ok_and(|s| s.success()) {
+                    inst.state = if stopped {
                         InstanceState::Stopped
                     } else { InstanceState::Crashed };
                 }
@@ -893,14 +966,13 @@ impl ModpackInstanceManager {
         let instances=self.instances.read().await;
         let inst=instances.get(id).ok_or_else(||InstanceError::NotFound(id.into()))?;
         if inst.state!=InstanceState::Running {return Err(InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into()));}
+        if !self.bridge_runtimes.read().await.get(id).is_some_and(|r| r.supports_server_chat()) {
+            return Err(InstanceError::ServerChatUnavailable);
+        }
         let mut handles=self.stdin_handles.write().await;
         let stdin=handles.get_mut(id).ok_or_else(||InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into()))?;
         stdin.write_all(format!("say {message}\n").as_bytes()).await?;
         stdin.flush().await?;
-        if let Some(capture)=self.message_capture(id).await {
-            capture.ingest(crate::messages::GameMessage{kind:"system".into(),timestamp_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-                player_uuid:None,player_name:None,text:message.into(),source:"panel_accepted".into(),details:None});
-        }
         Ok(())
     }
     /// 向正在运行的实例控制台发送指令。
@@ -919,6 +991,18 @@ impl ModpackInstanceManager {
     /// The command is forwarded verbatim: the API layer already validates it and
     /// strips a single leading `/`, so this method never re-interprets it.
     pub async fn send_command(&self, id: &str, command: &str) -> Result<(), InstanceError> {
+        if is_console_stop(command) {
+            let _lease = self.lifecycle_lease(id)?;
+            if self.get_instance(id).await.ok_or_else(|| InstanceError::NotFound(id.into()))?.state != InstanceState::Running {
+                return Err(InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into()));
+            }
+            return self.stop_instance_owned(id).await;
+        }
+        let _lease = self.mutation_lease(id)?;
+        self.dispatch_command(id, command, false).await
+    }
+
+    pub(crate) async fn dispatch_command(&self, id: &str, command: &str, require_stdin: bool) -> Result<(), InstanceError> {
         use tokio::io::AsyncWriteExt;
         let lock = self.instances.read().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
@@ -956,6 +1040,7 @@ impl ModpackInstanceManager {
                 return Ok(());
             }
         }
+        if require_stdin { return Err(InstanceError::LaunchFailed(CONSOLE_UNAVAILABLE.into())); }
         // No usable stdin handle: only now fall back to the bridge. Its captured
         // output is not routed to the console stream, so this is a last resort for
         // a bridge-only deployment, never the default path.
@@ -1140,6 +1225,11 @@ impl ModpackInstanceManager {
 
     /// Mark Stopping under the state guard; only the child owner may mark Stopped.
     pub async fn stop_instance(&self, id: &str) -> Result<(), InstanceError> {
+        let _lease = self.lifecycle_lease(id)?;
+        self.stop_instance_owned(id).await
+    }
+
+    pub(crate) async fn stop_instance_owned(&self, id: &str) -> Result<(), InstanceError> {
         let (stop, mut done) = {
             let mut lock = self.instances.write().await;
             let inst = lock.get_mut(id).ok_or_else(|| InstanceError::NotFound(id.to_owned()))?;
@@ -1171,6 +1261,7 @@ impl ModpackInstanceManager {
 
     /// 2. 独立重置某个指定维度 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许重置)
     pub async fn reset_instance_dimension(&self, id: &str, dimension_rel_path: &str) -> Result<usize, InstanceError> {
+        let _lease = self.lifecycle_lease(id)?;
         let lock = self.instances.read().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
 
@@ -1187,6 +1278,7 @@ impl ModpackInstanceManager {
         id: &str,
         note: Option<&str>,
     ) -> Result<crate::instance::world_manager::BackupRecord, InstanceError> {
+        let _lease = self.lifecycle_lease(id)?;
         let lock = self.instances.read().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
         let is_live = inst.state == InstanceState::Running;
@@ -1203,6 +1295,7 @@ impl ModpackInstanceManager {
 
     /// 5. 安全回滚世界备份 (受 State Guard 强互斥保护: 只有 Stopped 状态才允许回滚)
     pub async fn restore_instance_backup(&self, id: &str, backup_id: &str) -> Result<(), InstanceError> {
+        let _lease = self.lifecycle_lease(id)?;
         let lock = self.instances.read().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
 
@@ -2223,6 +2316,25 @@ mod managed_lifecycle_tests {
             modpack_info: None, created_at: String::new(), updated_at: String::new(),
         });
         (manager, root)
+    }
+
+    #[tokio::test]
+    async fn lifecycle_actions_world_backup_restore_reset_refuse_each_other_before_io() {
+        let (manager, _root) = instance("true").await;
+        // Suspend each real world entrypoint between lease acquisition and I/O.
+        let _barrier = manager.instances.write().await;
+        for mut work in [
+            Box::pin(async { let _ = manager.create_instance_backup("test", None).await; }) as std::pin::Pin<Box<dyn std::future::Future<Output=()>>>,
+            Box::pin(async { let _ = manager.restore_instance_backup("test", "old").await; }),
+            Box::pin(async { let _ = manager.reset_instance_dimension("test", "DIM1").await; }),
+        ] {
+            assert!(futures_util::poll!(&mut work).is_pending());
+            assert!(matches!(manager.start_instance("test").await, Err(InstanceError::LifecycleBusy)));
+            assert!(matches!(manager.stop_instance("test").await, Err(InstanceError::LifecycleBusy)));
+            assert!(matches!(manager.create_instance_backup("test", None).await, Err(InstanceError::LifecycleBusy)));
+            assert!(matches!(manager.restore_instance_backup("test", "old").await, Err(InstanceError::LifecycleBusy)));
+            assert!(matches!(manager.reset_instance_dimension("test", "DIM1").await, Err(InstanceError::LifecycleBusy)));
+        }
     }
 
     #[tokio::test]

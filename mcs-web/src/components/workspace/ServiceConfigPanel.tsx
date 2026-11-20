@@ -301,15 +301,6 @@ function formatBytes(bytes: number): string {
   return `${(kb / 1024).toFixed(2)} MB`;
 }
 
-function formatTime(ms: number): string {
-  if (!ms) return '未知';
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return '未知';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
 
 interface BadgeProps {
   tone: string;
@@ -815,24 +806,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       <div className="mc-section-header px-4 py-3 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           <Settings size={16} className="shrink-0 text-[#e5c158]" />
-          <div className="min-w-0">
-            <div className="mc-section-title text-xs">服务配置 · server.properties</div>
-            <div className="text-[10px] font-mono-code text-[#8e9988] flex items-center gap-2 flex-wrap">
-              {data ? (
-                <>
-                  <span>MC 版本 {data.mc_version || '未知'}</span>
-                  <span>·</span>
-                  <span>
-                    {data.file.exists
-                      ? `${formatBytes(data.file.size)} · 修改于 ${formatTime(data.file.modified_ms)}`
-                      : '文件不存在（保存后创建）'}
-                  </span>
-                </>
-              ) : (
-                <span>实例级服务端配置（非系统配置）</span>
-              )}
-            </div>
-          </div>
+          <h2 className="ui-panel-title">服务配置</h2>
         </div>
         <button
           type="button"
@@ -841,10 +815,11 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             if (tab === 'raw') void loadRaw();
           }}
           disabled={state === 'loading' || saving || rawLoading}
-          className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="ui-btn mc-btn-gray shrink-0"
           title="重新从服务端读取"
         >
           <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />
+          刷新
         </button>
       </div>
 
@@ -897,7 +872,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               <button
                 type="button"
                 onClick={() => void load()}
-                className="mc-btn mc-btn-gray !text-[10px] !px-3 !py-1.5 mt-2"
+                className="ui-btn mc-btn-gray mt-2"
               >
                 重试
               </button>
@@ -1032,7 +1007,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                       type="button"
                       onClick={() => void loadRaw()}
                       disabled={rawLoading || rawSaving}
-                      className="mc-btn mc-btn-gray !text-[9px] !px-2.5 !py-1 flex items-center gap-1.5 disabled:opacity-50"
+                      className="ui-btn ui-btn-sm mc-btn-gray"
                     >
                       {rawLoading ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
                       重新加载
@@ -1044,7 +1019,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                         setConfirmRawSave(true);
                       }}
                       disabled={rawLoading || rawSaving || transitioning}
-                      className="mc-btn mc-btn-green !text-[9px] !px-2.5 !py-1 flex items-center gap-1.5 disabled:opacity-50"
+                      className="ui-btn ui-btn-sm mc-btn mc-btn-green"
                     >
                       {rawSaving ? <Loader2 size={11} className="animate-spin" /> : <Save size={11} />}
                       保存
@@ -1126,7 +1101,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 type="button"
                 onClick={resetDirty}
                 disabled={dirty.size === 0 || saving}
-                className="mc-btn mc-btn-gray !text-[10px] !px-3 !py-1.5 flex items-center gap-1.5"
+                className="ui-btn mc-btn-gray"
               >
                 <RotateCcw size={12} /> 重置
               </button>
@@ -1134,7 +1109,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 type="button"
                 onClick={() => void save()}
                 disabled={dirty.size === 0 || saving || transitioning}
-                className="mc-btn mc-btn-green !text-[10px] !px-3 !py-1.5 flex items-center gap-1.5"
+                className="ui-btn mc-btn mc-btn-green"
               >
                 {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
                 {saving ? '保存中…' : '保存'}
@@ -1157,14 +1132,14 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             <div className="mc-dialog-header">
               <div className="flex items-center gap-2 min-w-0">
                 <AlertTriangle size={16} className="text-[#e5c158] shrink-0" />
-                <span className="mc-dialog-title">确认保存原始文件？</span>
+                <h2 className="mc-dialog-title">确认保存原始文件？</h2>
               </div>
               <button
                 type="button"
                 onClick={() => setConfirmRawSave(false)}
                 disabled={rawSaving}
                 aria-label="关闭"
-                className="mc-btn mc-btn-gray shrink-0 !p-1.5 disabled:opacity-50"
+                className="ui-btn ui-btn-icon shrink-0"
               >
                 <X size={16} />
               </button>
@@ -1190,7 +1165,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 type="button"
                 onClick={() => setConfirmRawSave(false)}
                 disabled={rawSaving}
-                className="mc-btn mc-btn-gray py-2 px-4 text-xs"
+                className="ui-btn"
               >
                 取消
               </button>
@@ -1198,7 +1173,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 type="button"
                 onClick={() => void saveRaw()}
                 disabled={rawSaving}
-                className="mc-btn mc-btn-red py-2 px-4 text-xs"
+                className="ui-btn ui-btn-danger"
               >
                 {rawSaving ? '保存中…' : '确认保存'}
               </button>

@@ -193,35 +193,6 @@ test('menu-layout: removes top create bar and shows exact menus for file, folder
   }
 });
 
-test('fullscreen-portal: right-click context menu works inside native fullscreen <dialog>.showModal() and Escape closes only the menu', async () => {
-  const session = await harness.openSession();
-  try {
-    const { page, pageErrors, consoleErrors } = session;
-
-    await page.getByRole('button', { name: '展开为全屏窗口' }).click();
-    const fsDialog = page.locator('dialog[open].mc-dialog-fullscreen');
-    await fsDialog.waitFor({ state: 'visible' });
-
-    await fsDialog.locator('.file-tree-row', { hasText: 'notes.txt' }).first().click({ button: 'right' });
-    const menuInDialog = fsDialog.locator('.file-context-menu');
-    await menuInDialog.waitFor({ state: 'visible' });
-
-    await page.keyboard.press('Escape');
-    await menuInDialog.waitFor({ state: 'hidden' });
-    assert.equal(await fsDialog.isVisible(), true);
-
-    await fsDialog.locator('.file-tree-row', { hasText: 'notes.txt' }).first().click({ button: 'right' });
-    await menuInDialog.waitFor({ state: 'visible' });
-    await menuInDialog.locator('[role="menuitem"]', { hasText: /^复制/ }).click();
-    await fsDialog.locator('.file-tree-status-strip', { hasText: /已复制 1 项/ }).waitFor({ state: 'visible' });
-
-    assert.deepEqual(pageErrors, []);
-    assert.deepEqual(consoleErrors, []);
-  } finally {
-    await session.close();
-  }
-});
-
 test('readonly-clipboard: readonly source can copy, cannot cut, and Ctrl+V into collapsed readonly folder is blocked', async () => {
   const session = await harness.openSession();
   try {
@@ -378,7 +349,7 @@ test('root-create-and-nonempty-rename: root allows blank file creation and non-e
 
     await opDialog.waitFor({ state: 'visible' });
     await opDialog.getByLabel('新名称').fill('config_renamed');
-    await opDialog.getByRole('button', { name: '重命名' }).click();
+    await opDialog.getByRole('button', { name: '重命名', exact: true }).click();
     await opDialog.waitFor({ state: 'hidden', timeout: 5000 });
 
     assert.equal(api.directories.config, undefined);
@@ -472,7 +443,7 @@ test('naming-experience: rename conflict preserves modal and input, overlays err
 
     // 3. Rename to existing item 'data' -> triggers conflict
     await nameInput.fill('data');
-    await opDialog.getByRole('button', { name: '重命名' }).click();
+    await opDialog.getByRole('button', { name: '重命名', exact: true }).click();
 
     // Error dialog overlays on top
     const errDialog = page.getByRole('dialog', { name: '操作失败' });

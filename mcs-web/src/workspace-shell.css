@@ -1,0 +1,102 @@
+/* Shell-only layout: shared button/choice primitives remain in index.css. */
+.workspace-shell { height: 100dvh; }
+.workspace-header {
+  position: relative;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 8px 12px;
+  background: #242823;
+  border-bottom: 3px solid #10120f;
+}
+.workspace-header-context { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; }
+.workspace-header-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
+.workspace-task-count { min-width: 19px; padding: 1px 5px; background: #e5c158; color: #121411; border: 1px solid #10120f; font-size: 12px; }
+.instance-selector { position: relative; min-width: 0; flex: 0 1 220px; }
+.instance-selector .instance-selector-trigger { width: 100%; min-height: 38px; text-align: left; justify-content: space-between; padding-block: 3px; }
+.instance-selector-state { display: block; padding-left: 14px; font-size: 11px; line-height: 1.3; }
+.instance-selector-list {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  width: 400px;
+  max-width: calc(100vw - 24px);
+  max-height: min(420px, 65dvh);
+  overflow-y: auto;
+  padding: 6px;
+  background: #1f241d;
+  box-shadow: 0 8px 24px #0009;
+}
+.instance-selector-option { display: flex; align-items: center; width: 100%; padding: 10px; text-align: left; border-bottom: 1px solid #10120f; }
+.instance-header-info { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; font-size: 12px; }
+.instance-runtime { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 12px; min-width: 0; color: #bdc7b7; }
+.instance-runtime > span { display: inline-flex; align-items: center; gap: 5px; overflow-wrap: anywhere; }
+.instance-runtime svg { flex-shrink: 0; color: #8e9988; }
+.instance-header-pack { min-width: 0; flex: 0 1 260px; border-left: 1px solid #46503f; padding-left: 12px; }
+.instance-pack-trigger { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; list-style: none; color: #dfe7d6; }
+.instance-pack-trigger::-webkit-details-marker { display: none; }
+.instance-pack-trigger:focus-visible { outline: 2px solid #8fdf76; outline-offset: 3px; }
+.instance-pack-trigger > img { width: 32px; height: 32px; object-fit: cover; border: 1px solid #10120f; flex-shrink: 0; }
+.instance-pack-caption { display: flex; flex-direction: column; min-width: 0; line-height: 1.4; }
+.instance-pack-caption > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.instance-pack-caption > span { color: #8e9988; font-size: 11px; }
+.instance-pack-popover { position: absolute; top: calc(100% - 3px); right: 12px; width: 360px; max-width: calc(100vw - 24px); max-height: 65dvh; overflow-y: auto; background: #1f241d; padding: 12px; box-shadow: 0 8px 24px #0009; }
+.instance-info-card { padding: 12px; margin-top: 8px; display: flex; flex-direction: column; gap: 12px; }
+.instance-pack-identity { display: flex; align-items: center; gap: 10px; }
+.instance-pack-icon { width: 48px; height: 48px; object-fit: cover; border: 2px solid #10120f; flex-shrink: 0; }
+.instance-fact { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.instance-fact dt { color: #8e9988; flex-shrink: 0; }
+.instance-fact dd { text-align: right; overflow-wrap: anywhere; }
+.instance-pack-summary { color: #a4ad9f; line-height: 1.6; overflow-wrap: anywhere; }
+.instance-pack-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.instance-update-notice { padding: 8px; background: #151913; border: 1px solid #46503f; color: #d4ddcd; overflow-wrap: anywhere; }
+.workspace-body { position: relative; }
+.workspace-panel-heading { min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; background: #171a15; border-bottom: 2px solid #10120f; flex-shrink: 0; }
+.workspace-panel-heading .ui-panel-title { display: flex; align-items: center; gap: 8px; font: 600 13px/1.4 var(--mc-font-sans, sans-serif); color: #e8ece1; }
+.workspace-panel-heading .ui-panel-title svg { width: 16px; height: 16px; color: #a4ad9f; flex-shrink: 0; }
+.workspace-tabs > button { font-size: 13px; }
+.workspace-tabs > button > svg { width: 16px; height: 16px; flex-shrink: 0; }
+.task-drawer { display: flex; flex-direction: column; flex-shrink: 0; width: clamp(320px, 29vw, 440px); min-width: 0; max-width: 100%; overflow: hidden; border-left: 3px solid #10120f; background: #1f241d; }
+.task-list-item { display: block; width: 100%; min-width: 0; padding: 12px; border-bottom: 1px solid #10120f; text-align: left; }
+.task-list-item > div:first-child > svg { width: 16px; height: 16px; }
+.task-list-item > div:first-child > span { font-size: 13px; }
+.task-list-item > div:nth-child(2) { flex-wrap: wrap; }
+.task-list-item > div:nth-child(2) > div { min-width: 70px; }
+.workspace-task-backdrop { display: none; }
+@media (max-width: 1100px) {
+  .workspace-header { flex-wrap: wrap; gap: 8px; }
+  .workspace-header-context { flex-basis: calc(100% - 340px); }
+  .instance-header-info { gap: 8px; flex-wrap: wrap; }
+  .instance-header-pack { flex-basis: 100%; border-left: 0; padding-left: 0; }
+  .instance-pack-trigger > img { width: 28px; height: 28px; }
+  .instance-pack-popover { right: 12px; }
+  .task-drawer { position: absolute; top: 0; bottom: 0; z-index: 20; width: min(400px, calc(100% - 24px)); box-shadow: 0 8px 30px #0009; }
+  .task-drawer { right: 0; }
+  .workspace-task-backdrop { display: block; position: absolute; inset: 0; z-index: 19; background: #0008; border: 0; }
+}
+@media (max-width: 760px) {
+  .workspace-header { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; padding: 6px 8px; }
+  .workspace-header-context { display: contents; }
+  .workspace-header-actions { grid-area: 1 / 2; gap: 4px; }
+  .instance-selector { grid-area: 1 / 1; }
+  .instance-header-info { grid-column: 1 / -1; flex-wrap: nowrap; font-size: 11px; }
+  .instance-runtime { gap: 2px 8px; }
+  .instance-header-pack { flex: 1; min-width: 0; }
+  .instance-pack-caption { flex-direction: row; gap: 5px; }
+  .instance-pack-caption strong { max-width: 140px; }
+  .instance-pack-caption > span { max-width: 100px; }
+  .instance-pack-popover { right: 8px; max-width: calc(100vw - 16px); }
+  .workspace-tabs { padding-inline: 8px; }
+  .workspace-tabs > button { padding-inline: 10px; }
+}
+@media (max-width: 440px) {
+  .workspace-action-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .workspace-header-actions .ui-btn { padding-inline: 7px; }
+  .instance-header-pack { flex: 0 1 45%; }
+  .instance-pack-caption { flex-direction: column; gap: 0; }
+}

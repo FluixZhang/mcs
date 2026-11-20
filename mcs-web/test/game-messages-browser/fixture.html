@@ -1,7 +1,12 @@
 <!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>Game messages component test</title><body><main id="root" style="height:100vh;display:flex"></main><script type="module">
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { ConsolePanel } from '../../src/components/workspace/ConsolePanel.tsx';
 import { GameMessagesPanel } from '../../src/components/workspace/GameMessagesPanel.tsx';
 import '../../src/index.css';
-createRoot(document.querySelector('#root')).render(React.createElement(GameMessagesPanel, { instanceId: 'fixture', serverState: 'RUNNING' }));
+const root = createRoot(document.querySelector('#root'));
+window.renderState = serverState => root.render(new URLSearchParams(location.search).get('panel') === 'console'
+  ? React.createElement(ConsolePanel, { instanceId: 'fixture', instanceName: '测试实例', serverState, isActive: true })
+  : React.createElement(GameMessagesPanel, { instanceId: 'fixture', serverState }));
+window.renderState(new URLSearchParams(location.search).get('state') || 'RUNNING');
 </script></body></html>

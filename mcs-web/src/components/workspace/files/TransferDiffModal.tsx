@@ -48,6 +48,7 @@ export function TransferDiffModal({
       ref={dialogRef}
       className="mc-dialog-surface file-transfer-diff-dialog-surface m-auto p-0 text-[#e8ece1] backdrop:bg-black/80 backdrop:backdrop-blur-xs"
       aria-labelledby="transfer-diff-dialog-title"
+      aria-describedby="transfer-diff-dialog-path"
       onCancel={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -61,20 +62,21 @@ export function TransferDiffModal({
             className="mc-dialog-title flex items-center gap-2"
           >
             <FileDiff size={14} className="text-[#89e589] shrink-0" />
-            <span className="truncate">文本差异对比 · {item.destination}</span>
+            <span className="truncate">文本差异对比</span>
           </h2>
           <button
             type="button"
             aria-label={`关闭文本差异对比 · ${item.destination}`}
             onClick={onClose}
-            className="mc-btn mc-btn-gray shrink-0 !p-1.5"
+            className="ui-btn ui-btn-icon shrink-0"
           >
             <X size={16} />
           </button>
         </header>
 
         {/* 单个滚动正文：确切高度（≤视口），消除多层滚动与零高度空白 */}
-        <div className="file-transfer-diff-dialog-body mc-scrollbar flex-1 min-h-0 overflow-y-auto p-4">
+        <div className="mc-dialog-body file-transfer-diff-dialog-body mc-scrollbar">
+          <p id="transfer-diff-dialog-path" className="shrink-0 break-all font-mono-code text-xs text-[#8e9988]">{item.destination}</p>
           {loading ? (
             <div
               className="file-transfer-diff-state file-transfer-banner is-info font-mono-code p-8 text-center"
@@ -110,12 +112,12 @@ export function TransferDiffModal({
             <div className="font-mono-code text-[11px] text-[#8a9981]">
               {metaNotice}
             </div>
-            <div className="flex items-center gap-2 font-mono-code">
+            <div className="flex flex-wrap items-center gap-2 font-mono-code">
               {item.status === 'conflict' && (
                 <>
                   <button
                     type="button"
-                    className={`file-button mc-btn ${
+                    className={`ui-btn mc-btn ${
                       resolution === 'overwrite' ? 'mc-btn-green' : 'mc-btn-gray'
                     }`}
                     onClick={() => onSetResolution(item, 'overwrite')}
@@ -124,7 +126,7 @@ export function TransferDiffModal({
                   </button>
                   <button
                     type="button"
-                    className={`file-button mc-btn ${
+                    className={`ui-btn mc-btn ${
                       resolution === 'skip' ? 'mc-btn-green' : 'mc-btn-gray'
                     }`}
                     onClick={() => onSetResolution(item, 'skip')}
@@ -135,7 +137,7 @@ export function TransferDiffModal({
               )}
               <button
                 type="button"
-                className="file-button mc-btn mc-btn-gray"
+                className="ui-btn"
                 onClick={onClose}
               >
                 关闭对比

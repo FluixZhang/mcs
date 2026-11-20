@@ -408,14 +408,31 @@
 }
 
 .file-browser {
-  width: 320px;
-  min-width: 270px;
-  max-width: 380px;
+  width: var(--file-sidebar-width, 420px);
   flex-shrink: 0;
-  border-right: 2px solid #0f130e;
   background: #151a12;
   overflow: hidden;
 }
+
+.file-sidebar-resizer {
+  flex: 0 0 8px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: #0f130e;
+  position: relative;
+}
+.file-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  inset: 0 3px;
+  background: #36422d;
+}
+.file-sidebar-resizer:hover::after,
+.file-sidebar-resizer:focus-visible::after,
+.file-workspace.is-resizing .file-sidebar-resizer::after { background: #72bb51; }
+.file-sidebar-resizer:focus-visible { outline: 2px solid #72bb51; outline-offset: -2px; }
+.file-workspace.is-resizing, .file-workspace.is-resizing * { cursor: col-resize !important; user-select: none !important; }
 
 .file-preview {
   flex: 1;
@@ -446,6 +463,11 @@
   border-bottom: 2px solid transparent;
   cursor: pointer;
   transition: all 0.1s ease;
+}
+
+.file-sidebar-tab:disabled {
+  opacity: .45;
+  cursor: not-allowed;
 }
 
 .file-sidebar-tab:hover:not(:disabled) {
@@ -1024,19 +1046,6 @@
   gap: 4px 12px;
   justify-content: space-between;
   align-items: center;
-}
-
-/* Fullscreen Mode */
-.instance-files.is-fullscreen {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.is-fullscreen .file-workspace {
-  height: auto;
-  flex: 1;
-  min-height: 0;
 }
 
 /* Modals & Dialogs */
@@ -1746,6 +1755,7 @@
 }
 /* Responsive adjustments */
 @media (max-width: 768px) {
+  .file-sidebar-resizer { display: none; }
   .file-workspace {
     flex-direction: column;
   }

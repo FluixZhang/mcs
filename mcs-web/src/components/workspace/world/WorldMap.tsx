@@ -1,0 +1,244 @@
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Crosshair, Minus, Plus } from 'lucide-react';
+import { coords, limit, projection, type Camera, type Point } from './geometry';
+import type { MapMeta, WorldSettings } from './worldApi';
+import { TileLayer } from './TileLayer';
+import { MapOverlays } from './MapOverlays';
+
+const BORDER = 30_000_000;
+function saneZoom(value: number | undefined, fallback: number) {
+  return Number.isFinite(value) ? limit(Math.floor(value!), 0, 30) : fallback;
+}
+const within = (n: number) => (Number.isFinite(n) ? limit(n, -BORDER, BORDER) : 0);
+export function WorldMap({
+  base,
+  map,
+  settings,
+  live,
+  meta,
+  selected,
+  onSelect,
+  toolsHost,
+  tileEpoch,
+}: {
+  base: string;
+  map: string | null;
+  settings?: WorldSettings;
+  live: boolean;
+  meta: MapMeta | null;
+  selected: Point | null;
+  toolsHost: HTMLDivElement | null;
+  tileEpoch: number;
+  onSelect: (p: Point) => void;
+}) {
+  const min = saneZoom(meta?.min_zoom, 0),
+    max = Math.max(min, saneZoom(meta?.max_zoom, 4));
+  const ceiling = max + Math.min(saneZoom(meta?.extra_zoom, 2), 8);
+  const spawn = {
+    x: within(meta?.spawn_x ?? 0),
+    z: within(meta?.spawn_z ?? 0),
+    zoom: limit(saneZoom(meta?.default_zoom, max), min, ceiling),
+  };
+  const [camera, setCamera] = useState<Camera>(spawn),
+    [size, setSize] = useState({ w: 0, h: 0 });
+  const [hover, setHover] = useState<Point | null>(null),
+    [grid, setGrid] = useState(true);
+  const ref = useRef<HTMLDivElement>(null),
+    drag = useRef<{ id: number; x: number; y: number; camera: Camera; moved: boolean } | null>(null);
+  const patternId = useId(),
+    g = useMemo(() => projection(camera, max, size.w, size.h), [camera, max, size]);
+  useLayoutEffect(() => {
+    const view = ref.current!;
+    const update = () => setSize({ w: view.clientWidth, h: view.clientHeight });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(view);
+    return () => observer.disconnect();
+  }, []);
+  // Anchor wheel zoom at the pointer. Native non-passive handler keeps scrolling inside the map.
+  useEffect(() => {
+    const view = ref.current!;
+    function wheel(e: WheelEvent) {
+      e.preventDefault();
+      if (!e.deltaY) return;
+      const rect = view.getBoundingClientRect(),
+        dx = e.clientX - rect.left - view.clientWidth / 2,
+        dz = e.clientY - rect.top - view.clientHeight / 2;
+      setCamera((c) => {
+        const zoom = limit(c.zoom - Math.sign(e.deltaY), min, ceiling);
+        const change = 2 ** (max - c.zoom) - 2 ** (max - zoom);
+        return { zoom, x: within(c.x + dx * change), z: within(c.z + dz * change) };
+      });
+    }
+    view.addEventListener('wheel', wheel, { passive: false });
+    return () => view.removeEventListener('wheel', wheel);
+  }, [max, min, ceiling]);
+  const worldAt = (e: React.PointerEvent) => {
+    const r = ref.current!.getBoundingClientRect();
+    const p = g.world(e.clientX - r.left, e.clientY - r.top);
+    return { x: within(p.x), z: within(p.z) };
+  };
+  const zoomBy = (d: number) => setCamera((c) => ({ ...c, zoom: limit(c.zoom + d, min, ceiling) }));
+  const cur = coords(hover || camera),
+    sel = selected && coords(selected);
+  function gridLayer(step: number, color: string) {
+    const pixels = step * g.scale;
+    if (pixels < (step === 512 ? 5 : 9)) return null;
+    const id = `${patternId}-${step}`;
+    return (
+      <g key={step}>
+        <defs>
+          <pattern
+            id={id}
+            x={(-g.left * g.scale) % pixels}
+            y={(-g.top * g.scale) % pixels}
+            width={pixels}
+            height={pixels}
+            patternUnits="userSpaceOnUse"
+          >
+            <path
+              d={`M0 ${pixels} V0 H${pixels}`}
+              fill="none"
+              stroke={color}
+              strokeWidth={step === 512 ? 2 : 1}
+            />
+          </pattern>
+        </defs>
+        <rect width="100%" height="100%" fill={`url(#${id})`} />
+      </g>
+    );
+  }
+  return (
+    <section className="world-map-shell mc-panel-sub">
+      {toolsHost && createPortal(
+        <div className="world-map-tools">
+          <label className="inline-flex cursor-pointer gap-2 items-center self-center font-bold"><span className="relative inline-flex">
+            <input role="switch" className="peer absolute inset-0 z-10 size-full cursor-pointer opacity-0" type="checkbox" checked={grid} onChange={e=>setGrid(e.target.checked)}/>
+            <span className="h-6 w-11 border-2 border-black bg-[#464c40] peer-checked:bg-[#548a3f] peer-focus-visible:outline-2 peer-focus-visible:outline-white"/>
+            <span className="pointer-events-none absolute left-1 top-1 size-4 bg-[#e3eadb] transition-transform peer-checked:translate-x-5"/>
+          </span>网格</label>
+          <button aria-label="出生点" className="mc-btn mc-btn-gray" onClick={() => setCamera(spawn)}>
+            <Crosshair size={15} />
+          </button>
+          <button
+            aria-label="缩小"
+            className="mc-btn mc-btn-gray"
+            disabled={camera.zoom === min}
+            onClick={() => zoomBy(-1)}
+          >
+            <Minus size={15} />
+          </button>
+          <button
+            aria-label="放大"
+            className="mc-btn mc-btn-gray"
+            disabled={camera.zoom === ceiling}
+            onClick={() => zoomBy(1)}
+          >
+            <Plus size={15} />
+          </button>
+        </div>,
+        toolsHost,
+      )}
+      <div
+        className="world-map"
+        ref={ref}
+        tabIndex={0}
+        role="region"
+        aria-label="维度地图"
+        title="拖动平移，滚轮缩放；方向键平移，Enter 选择中心区块"
+        onKeyDown={(e) => {
+          const step = 64 / g.scale,
+            moves: Record<string, [number, number]> = {
+              ArrowUp: [0, -step],
+              ArrowDown: [0, step],
+              ArrowLeft: [-step, 0],
+              ArrowRight: [step, 0],
+            };
+          if (e.key === 'Enter') onSelect(camera);
+          else if (e.key === '+' || e.key === '=') zoomBy(1);
+          else if (e.key === '-') zoomBy(-1);
+          else if (moves[e.key]) {
+            const [dx, dz] = moves[e.key];
+            setCamera((c) => ({ ...c, x: within(c.x + dx), z: within(c.z + dz) }));
+            setHover(null);
+          } else return;
+          e.preventDefault();
+        }}
+        onPointerDown={(e) => {
+          if (!e.isPrimary || e.button !== 0) return;
+          e.currentTarget.focus();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, camera, moved: false };
+        }}
+        onPointerMove={(e) => {
+          const d = drag.current;
+          if (d?.id === e.pointerId) {
+            const dx = e.clientX - d.x,
+              dy = e.clientY - d.y;
+            d.moved ||= Math.hypot(dx, dy) > 3;
+            if (d.moved) {
+              setCamera({
+                ...d.camera,
+                x: within(d.camera.x - dx / g.scale),
+                z: within(d.camera.z - dy / g.scale),
+              });
+              setHover(null);
+              return;
+            }
+          }
+          setHover(worldAt(e));
+        }}
+        onPointerUp={(e) => {
+          const d = drag.current;
+          if (d?.id !== e.pointerId) return;
+          drag.current = null;
+          if (!d.moved) onSelect(worldAt(e));
+        }}
+        onLostPointerCapture={() => {
+          drag.current = null;
+        }}
+        onPointerLeave={() => setHover(null)}
+      >
+        {meta && map && <TileLayer base={`${base}/${encodeURIComponent(map)}/tiles`} g={g} tileEpoch={tileEpoch} live={live} />}
+        <svg aria-hidden="true" width="100%" height="100%">
+          {grid && (
+            <>
+              {gridLayer(16, '#c9f4ed80')}
+              {gridLayer(512, '#f6ca74c0')}
+            </>
+          )}
+          {sel && (
+            <rect
+              x={g.pixel({ x: sel.cx * 16, z: sel.cz * 16 }).x}
+              y={g.pixel({ x: sel.cx * 16, z: sel.cz * 16 }).y}
+              width={Math.max(2, 16 * g.scale)}
+              height={Math.max(2, 16 * g.scale)}
+              fill="#55ff5540"
+              stroke="#8dff78"
+              strokeWidth="2"
+            />
+          )}
+          {settings && map && (
+            <MapOverlays
+              base={base}
+              map={map}
+              settings={settings}
+              scale={g.scale}
+              left={g.left}
+              top={g.top}
+              w={size.w}
+              h={size.h}
+              live={live}
+            />
+          )}
+        </svg>
+      </div>
+      <footer className="world-coords">
+        <span title={hover ? '指针坐标' : '中心坐标'}>坐标 {cur.x}, {cur.z}</span>
+        <span>Chunk: {cur.cx}, {cur.cz}</span>
+        <span>Region {cur.rx}, {cur.rz}</span>
+      </footer>
+    </section>
+  );
+}

@@ -1,6 +1,6 @@
 import { formatInstanceError } from '../../utils/instance-errors';
 import React, { useState, useRef, useEffect } from 'react';
-import { ChevronDown, PlusSquare } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { isRealModpack, loaderLabel, providerLabel, type InstanceSelectItem } from '../workspace/instanceTypes';
 
 export type { InstanceSelectItem };
@@ -85,7 +85,6 @@ interface InstanceSelectorProps {
   instances: InstanceSelectItem[];
   selectedId: string;
   onSelect: (id: string) => void;
-  onOpenNewInstance: () => void;
   globalActivity?: { running: number; blocked: number; cleanup_pending: number } | null;
 }
 
@@ -93,7 +92,6 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
   instances,
   selectedId,
   onSelect,
-  onOpenNewInstance,
   globalActivity,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -114,13 +112,22 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
   const selectedVisual = stateVisual(selected?.state);
 
   return (
-    <div className="relative flex items-center gap-2" ref={containerRef}>
+    <div className="instance-selector" ref={containerRef} onKeyDown={event => {
+      if (event.key === 'Escape' && isOpen) {
+        event.preventDefault();
+        setIsOpen(false);
+        containerRef.current?.querySelector<HTMLButtonElement>('[data-testid="instance-selector-toggle"]')?.focus();
+      }
+    }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setIsOpen(false); }}>
       {/* 触发下拉按钮 */}
       <button
         type="button"
         data-testid="instance-selector-toggle"
         onClick={() => setIsOpen(!isOpen)}
-        className="mc-panel-sub px-3 py-1.5 border-2 border-black flex items-center gap-2.5 hover:border-[#55ff55] transition-all cursor-pointer min-w-[300px] max-w-[460px] text-left"
+        aria-expanded={isOpen}
+        aria-controls="instance-selector-list"
+        aria-label={`切换实例：${selected?.name || '未选择实例'}`}
+        className="ui-btn instance-selector-trigger"
       >
         {selected ? (
           <div className="flex-1 min-w-0">
@@ -130,27 +137,12 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
                   selectedVisual.pulse ? 'animate-pulse' : ''
                 }`}
               />
-              {/* Primary label is always the instance name; the modpack project
-                  name only appears as secondary context for a real modpack. */}
-              <span className="text-xs font-mono-code text-[#f0f4ea] font-bold truncate" title={selected.name}>
+              {/* Keep the current instance identity separate from header pack metadata. */}
+              <span className="text-[13px] font-mono-code text-[#f0f4ea] font-bold truncate" title={selected.name}>
                 {selected.name}
               </span>
             </div>
-            {isRealModpack(selected.modpack_info) && selected.modpack_info?.project_name && (
-              <div
-                className="text-[9px] text-[#8fdf76] font-mono-code truncate mt-0.5"
-                title={selected.modpack_info.project_name}
-              >
-                {selected.modpack_info.project_name}
-              </div>
-            )}
-            <div className="flex items-center gap-1.5 text-[9px] text-[#8e9988] font-mono-code mt-0.5">
-              <span className="text-[#e5c158]">{loaderLabel(selected.loader)}</span>
-              <span>•</span>
-              <span>MC {selected.mc_version}</span>
-              <span>•</span>
-              <span className={selectedVisual.text}>{selected.state}</span>
-            </div>
+            <span className={`instance-selector-state ${selectedVisual.text}`}>{selectedVisual.label}</span>
           </div>
         ) : (
           <div className="flex-1 text-xs text-[#7d8777] font-mono-code italic">暂无已选实例，请选择</div>
@@ -158,27 +150,18 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
         <ChevronDown size={14} className={`text-[#a4ad9f] shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
-      {/* 新建实例常驻按钮 */}
-      <button
-        type="button"
-        onClick={onOpenNewInstance}
-        className="mc-btn mc-btn-green text-[10px] py-2 px-3 flex items-center gap-1 shadow-sm shrink-0"
-        title="新建空白整合包或导入成熟模组包"
-      >
-        <PlusSquare size={13} />
-        <span>新建实例</span>
-      </button>
 
       {/* 浮动下拉选单 */}
       {isOpen && (
-        <div className="absolute left-0 top-full mt-1.5 w-[26rem] max-w-[calc(100vw-2rem)] max-h-80 overflow-y-auto z-50 mc-panel bg-[#1f241d] border-3 border-black shadow-2xl p-1.5 mc-scrollbar space-y-1">
+        <div id="instance-selector-list" aria-label="选择实例" className="instance-selector-list mc-panel mc-scrollbar">
           <div className="text-[10px] text-[#717d6b] uppercase font-pixel px-2 py-1 flex items-center justify-between gap-2">
-            <span>AVAILABLE INSTANCES ({instances.length})</span>
+            <span>可用实例 ({instances.length})</span>
             {globalActivity && (globalActivity.running > 0 || globalActivity.blocked > 0 || globalActivity.cleanup_pending > 0) && (
               <span className="text-[9px] font-mono-code normal-case text-[#e5c158]">
                 {globalActivity.blocked > 0 ? `阻断 ${globalActivity.blocked}` : ''}
                 {globalActivity.blocked > 0 && globalActivity.running > 0 ? ' · ' : ''}
                 {globalActivity.running > 0 ? `进行中 ${globalActivity.running}` : ''}
+                {globalActivity.cleanup_pending > 0 ? ` · 待清理 ${globalActivity.cleanup_pending}` : ''}
               </span>
             )}
           </div>
@@ -191,18 +174,17 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
               const provider = providerLabel(inst.modpack_info?.provider);
 
               return (
-                <div
+                <button
+                  type="button"
+                  aria-pressed={isCurrent}
                   key={inst.id}
                   data-instance-id={inst.id}
                   onClick={() => {
                     onSelect(inst.id);
                     setIsOpen(false);
+                    containerRef.current?.querySelector<HTMLButtonElement>('[data-testid="instance-selector-toggle"]')?.focus();
                   }}
-                  className={`p-2 border-2 cursor-pointer transition-colors flex items-center justify-between ${
-                    isCurrent
-                      ? 'border-[#55ff55] bg-[#273521]'
-                      : 'border-transparent hover:border-[#384234] hover:bg-[#252b22]'
-                  }`}
+                  className={`ui-choice instance-selector-option ${isCurrent ? 'is-selected' : ''}`}
                 >
                   <div className="min-w-0 flex-1 pr-2">
                     <div className="flex items-center gap-1.5">
@@ -245,9 +227,9 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
 
                   {/* 状态徽章 */}
                   <span className={`text-[9px] font-pixel px-1.5 py-0.5 border shrink-0 ${visual.badge}`}>
-                    {inst.state}
+                    {visual.label}
                   </span>
-                </div>
+                </button>
               );
             })
           ) : (
@@ -256,20 +238,6 @@ export const InstanceSelector: React.FC<InstanceSelectorProps> = ({
             </div>
           )}
 
-          {/* 底部快速操作 */}
-          <div className="pt-1.5 border-t border-[#293026]">
-            <button
-              type="button"
-              onClick={() => {
-                setIsOpen(false);
-                onOpenNewInstance();
-              }}
-              className="w-full py-1.5 px-2 text-xs font-mono-code text-[#55ff55] hover:bg-[#253320] flex items-center justify-center gap-1.5 transition-colors"
-            >
-              <PlusSquare size={13} />
-              <span>新建空白整合包或导入</span>
-            </button>
-          </div>
         </div>
       )}
     </div>

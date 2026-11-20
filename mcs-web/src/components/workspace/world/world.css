@@ -1,0 +1,198 @@
+.world-workspace {
+  overflow: hidden;
+  color: #e8ece1;
+  font-size: 13px;
+  min-width: 0;
+}
+.world-content {
+  padding: 1rem;
+}
+.world-workspace p {
+  margin: 0.8rem 0;
+}
+.world-status,
+.world-map-tools,
+.world-dimension,
+.world-detail header,
+.world-detail-row,
+.world-coords {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.world-map-tools label:first-child,
+.world-detail-row button {
+  margin-left: auto;
+}
+.world-content .mc-btn {
+  padding: 0.34rem 0.56rem;
+}
+.world-workspace .mc-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.world-readonly {
+  font-size: 11px;
+  color: #97d995;
+  border: 1px solid #4a6444;
+  padding: 1px 6px;
+}
+.world-status,
+.world-detail-row,
+.world-dimension,
+.world-coords {
+  flex-wrap: wrap;
+}
+.world-status {
+  color: #a4ad9f;
+  font-size: 12px;
+  padding: 0.65rem 0;
+}
+.world-status span + span {
+  border-left: 1px solid #465041;
+  padding-left: 0.65rem;
+}
+.world-layout {
+  display: grid;
+  grid-template-columns: minmax(145px, 21%) minmax(0, 1fr);
+  gap: 0.65rem;
+}
+.world-main:only-child {
+  grid-column: 1/-1;
+}
+.world-tree {
+  min-width: 0;
+  align-self: stretch;
+  overflow: hidden;
+}
+.world-tree > ul {
+  overflow: auto;
+  max-height: 65vh;
+}
+.world-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.world-dimension select {
+  max-width: 100%;
+  padding: 0.25rem 0.5rem;
+  background: #20251f;
+  color: #e8ece1;
+  border: 1px solid #66705d;
+}
+.world-dimension code,
+.world-detail header span {
+  font-size: 11px;
+  color: #a4ad9f;
+}
+.world-map-tools {
+  padding: 0.35rem 0.5rem;
+}
+.world-map-tools label {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.world-map {
+  height: clamp(270px, 49vh, 650px);
+  background: #171e19;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.world-map:active {
+  cursor: grabbing;
+}
+.world-map:focus-visible {
+  outline: 2px solid #86cd77;
+  outline-offset: -2px;
+}
+.world-tiles img,
+.world-map > svg {
+  position: absolute;
+  pointer-events: none;
+  max-width: none;
+}
+.world-tiles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.world-tiles img {
+  image-rendering: pixelated;
+}
+.world-map > svg {
+  inset: 0;
+}
+.world-map-note {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  pointer-events: none;
+  background: #111a12dc;
+  font-size: 12px;
+  padding: 2px 6px;
+}
+.world-tile-note {
+  z-index: 1;
+  top: auto;
+  bottom: 0.5rem;
+}
+.world-markers {
+  pointer-events: visiblePainted;
+}
+.world-pin text {
+  font: 12px monospace;
+  fill: white;
+  stroke: #17231b;
+  stroke-width: 3px;
+  paint-order: stroke;
+}
+.world-coords,
+.world-detail-row {
+  font: 12px monospace;
+  gap: 0.5rem 1rem;
+  padding: 0.45rem;
+  color: #d2dbc9;
+}
+.world-detail {
+  padding: 0.5rem;
+}
+.world-detail h3 {
+  font-size: 13px;
+  margin: 0;
+}
+.world-detail-row {
+  padding: 0.45rem 0 0;
+}
+.world-workspace { container-type: inline-size; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.world-workspace > header, .world-coords { flex: none; }
+.world-content { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0; }
+.world-workspace .world-header { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: .65rem; }
+.world-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: .4rem; }
+.world-map-tools { flex-wrap: wrap; justify-content: flex-end; gap: .45rem; padding: 0; }
+.world-map-tools label { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; }
+.world-map-tools .mc-btn { padding: .35rem; }
+.world-map-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) clamp(8rem,23%,18rem); }
+.world-map-shell { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.world-map-shell .world-map { flex: 1; min-height: 0; height: auto; }
+.world-map-layout .world-detail { padding: clamp(.5rem, 1.4cqw, 1rem); overflow: auto; overflow-wrap: anywhere; }
+.world-detail-empty { color: #abb5a7; line-height: 1.6; }
+.world-detail header { justify-content: space-between; }
+.world-detail dl { margin: .8rem 0; }
+.world-detail dt { color: #abb5a7; font-size: .75rem; }
+.world-detail dd { margin: 0; }
+@container (max-width: 58rem) {
+  .world-workspace .world-header { grid-template-columns: 1fr auto; }
+  .world-actions { grid-column: 2; grid-row: 1; }
+  .world-dimension { grid-column: 1 / -1; grid-row: 2; justify-content: center; }
+}
+@container (max-width: 40rem) {
+  .world-workspace .world-header { display: flex; flex-wrap: wrap; }
+  .world-actions { margin-left: auto; }
+  .world-dimension { order: 1; width: 100%; }
+}

@@ -1,0 +1,153 @@
+use super::*;
+const WORLD: &str = "/api/instances/files-test/world";
+const MAP: &str = "minecraft_overworld";
+
+async fn get(f: &Fixture, path: &str) -> Response {
+    f.send(f.request("GET", &format!("{WORLD}/{path}"), Value::Null))
+        .await
+}
+async fn document(f: &Fixture, path: &str) -> Value {
+    f.check(
+        f.request("GET", &format!("{WORLD}/{path}"), Value::Null),
+        200,
+        true,
+    )
+    .await
+}
+#[tokio::test]
+async fn modern_disk_registry_tiles_and_revision_work_with_empty_nether() {
+    let f = Fixture::new().await;
+    let dim = f.dir.join("world/dimensions");
+    for path in [
+        "minecraft/overworld/region",
+        "minecraft/the_nether/data/minecraft",
+        "minecraft/the_end/data/minecraft",
+        "example/nested/caves/region",
+    ] {
+        fs::create_dir_all(dim.join(path)).unwrap();
+    }
+    fs::write(
+        dim.join("minecraft/overworld/region/r.-1.0.mca"),
+        [0u8; 8192],
+    )
+    .unwrap();
+    let tiles = f.dir.join("squaremap/web/tiles");
+    fs::create_dir_all(tiles.join(MAP).join("0")).unwrap();
+    fs::write(
+        tiles.join("settings.json"),
+        json!({"worlds":[{"name":MAP},{"name":"example_nested/caves"}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        tiles.join(MAP).join("settings.json"),
+        br#"{"zoom":{"max":2},"spawn":{"x":0,"z":0}}"#,
+    )
+    .unwrap();
+    fs::write(tiles.join(MAP).join("markers.json"), b"[]").unwrap();
+    fs::write(tiles.join("players.json"), br#"{"players":[]}"#).unwrap();
+    assert_eq!(document(&f, "status").await["data_ready"], false);
+    fs::write(
+        tiles.join(MAP).join("0/-1_0.png"),
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\0\0\0\0\0\0\0\0IEND\0\0\0\0",
+    )
+    .unwrap();
+    let status = document(&f, "status").await;
+    assert_eq!(status["runtime_evidence"], "stale");
+    assert_eq!(status["squaremap_running"], false);
+    assert_eq!(status["data_ready"], true);
+    assert_eq!(status["instance_state"], "stopped");
+    assert_eq!(status["incomplete"], false);
+    let dims = status["dimensions"].as_array().unwrap();
+    assert_eq!(dims.len(), 4);
+    assert!(dims.iter().any(|d| d["id"] == "minecraft:the_nether"
+        && d["disk_path"] == "world/dimensions/minecraft/the_nether"
+        && d["map_name"].is_null()));
+    assert!(dims
+        .iter()
+        .any(|d| d["id"] == "example:nested/caves" && d["map_name"] == "example_nested/caves"));
+    let r = get(&f, &format!("map/{MAP}/tiles/0/-1/0")).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    assert_eq!(document(&f, "map/players").await["players"], json!([]));
+    assert_eq!(document(&f, &format!("map/{MAP}/markers")).await, json!([]));
+    let query = "dimension=minecraft%3Aoverworld&rx=-1&rz=0";
+    let meta = document(&f, &format!("region?{query}")).await;
+    let view = f
+        .json(
+            "GET",
+            &format!(
+                "/nbt?path={}&expected_revision={}",
+                meta["path"].as_str().unwrap(),
+                meta["revision"].as_str().unwrap()
+            ),
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(view["kind"], "region");
+    let occ = document(&f, &format!("occupancy?{query}")).await;
+    assert_eq!(occ["present"].as_str().unwrap(), "00".repeat(128));
+}
+#[tokio::test]
+async fn world_http_does_not_proxy_arbitrary_paths_or_linked_artifacts() {
+    let f = Fixture::new().await;
+    let tiles = f.dir.join("squaremap/web/tiles");
+    fs::create_dir_all(tiles.join(MAP)).unwrap();
+    fs::write(
+        tiles.join("settings.json"),
+        json!({"worlds":[{"name":MAP}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(f.dir.join("private.json"), br#"{"secret":true}"#).unwrap();
+    symlink(
+        f.dir.join("private.json"),
+        tiles.join(MAP).join("settings.json"),
+    )
+    .unwrap();
+    for (suffix, status) in [
+        (format!("map/{MAP}/settings"), 403),
+        (format!("map/{MAP}/settings.json"), 404),
+        ("map/unlisted/markers".into(), 404),
+        ("map/%2e%2e%2fsecret/markers".into(), 400),
+        ("map/index.html".into(), 404),
+        ("region?dimension=minecraft%3A..%2F..&rx=0&rz=0".into(), 400),
+        (
+            "occupancy?dimension=minecraft%3Aoverworld&rx=-2147483648&rz=0".into(),
+            400,
+        ),
+    ] {
+        assert_eq!(get(&f, &suffix).await.status(), status, "{suffix}");
+    }
+    let mut req = f.request("GET", &format!("{WORLD}/status"), Value::Null);
+    req.headers_mut().remove("cookie");
+    assert_eq!(f.send(req).await.status(), 401);
+    let mut req = f.request("GET", &format!("{WORLD}/map/players"), Value::Null);
+    req.headers_mut()
+        .insert("cookie", "auth_session=reader".parse().unwrap());
+    assert_eq!(f.send(req).await.status(), 403);
+    assert_eq!(
+        f.send(f.request(
+            "GET",
+            "/api/instances/unregistered/world/map/settings",
+            Value::Null
+        ))
+        .await
+        .status(),
+        404
+    );
+    assert_eq!(
+        f.send(f.request("POST", &format!("{WORLD}/status"), Value::Null))
+            .await
+            .status(),
+        405
+    );
+    fs::write(tiles.join("players.json"), vec![0; 1024 * 1024 + 1]).unwrap();
+    assert_eq!(get(&f, "map/players").await.status(), 413);
+    fs::remove_file(tiles.join("settings.json")).unwrap();
+    fs::hard_link(f.dir.join("private.json"), tiles.join("settings.json")).unwrap();
+    assert_eq!(get(&f, "map/settings").await.status(), 403);
+    fs::rename(f.dir.join("squaremap"), f.dir.join("old")).unwrap();
+    symlink(f.dir.join("old"), f.dir.join("squaremap")).unwrap();
+    assert!(!get(&f, "map/settings").await.status().is_success());
+}

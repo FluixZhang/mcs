@@ -40,6 +40,7 @@ printf '[Server thread/INFO]: <FakePlayer> not a bridge event\n'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> fixture.commands
   if [ "$line" = stop ]; then exit 0; fi
+  if [ "$line" = fixture-crash ]; then exit 7; fi
 done
 exit 0
 "#;
@@ -171,7 +172,7 @@ impl Harness {
         let parts: Vec<_> = endpoint.lines().collect();
         let mut wire = BufReader::new(UnixStream::connect(parts[0]).await.unwrap());
         let mut capabilities = vec!["telemetry", "command", "complete"];
-        if events { capabilities.extend(["events", "event_chat", "event_player_join", "event_player_leave", "event_player_death", "event_player_advancement"]); }
+        if events { capabilities.extend(["events", "event_chat", "event_server_chat", "event_player_join", "event_player_leave", "event_player_death", "event_player_advancement"]); }
         capabilities.push("fixture_future_feature");
         send(&mut wire, json!({"type":"hello","protocol":1,"run_id":parts[1],
             "mc_version":"1.20.4","loader":"neoforge","loader_version":"20.4.237",
@@ -189,6 +190,8 @@ impl Harness {
             }
         }).await.unwrap();
         assert_eq!(status["supported"], events);
+        assert_eq!(status["event_capabilities"]["server_chat"], events);
+        assert_eq!(status["can_send"], events);
         let run = status["run_id"].as_str().expect("capture must use the process run-log id").to_owned();
         assert!(mcs_backend::instance::valid_run_log_id(&run));
         (wire, run, pid)
@@ -208,7 +211,7 @@ impl Harness {
                 let view = self.json(Method::GET, &format!("{API}?run_id={run}"), None, 200).await;
                 let disk_matches = messages::read_run(&self.directory, run, 0, 100)
                     .is_ok_and(|disk| serde_json::to_value(disk).unwrap() == view["batches"]);
-                if bridge_messages(&view).len() == bridge_count && disk_matches { break view; }
+                if game_messages(&view).len() == bridge_count && disk_matches { break view; }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("bridge events did not reach history API")
@@ -221,10 +224,10 @@ async fn send(wire: &mut BufReader<UnixStream>, frame: Value) {
 fn event(kind: &str, time: u64) -> Value {
     json!({"type":"event","event":kind,"timestamp":time,"player":{"uuid":UUID,"name":"Alex"}})
 }
-fn bridge_messages(view: &Value) -> Vec<Value> {
+fn game_messages(view: &Value) -> Vec<Value> {
     view["batches"].as_array().unwrap().iter()
         .flat_map(|batch| batch["messages"].as_array().unwrap())
-        .filter(|message| message["source"] == "bridge").cloned().collect()
+        .cloned().collect()
 }
 
 // Small receive-only WebSocket client, avoiding a new package dependency. Both
@@ -308,26 +311,57 @@ fn bridge_event_wire_persists_and_streams_and_say_reaches_the_owned_dummy_child(
             let history = reopened.json(Method::GET, &format!("{API}/runs"), None, 200).await;
             assert_eq!(history["runs"].as_array().unwrap().len(), 1);
             let old_run = history["runs"][0]["run_id"].as_str().unwrap().to_owned();
-            let previous = reopened.wait_archive(&old_run, 6).await;
+            let previous = reopened.wait_archive(&old_run, 7).await;
             assert_eq!(previous["status"]["connected"], false);
-            assert_eq!(bridge_messages(&previous)[0]["text"], "hello <b>世界</b> 🧱");
+            assert_eq!(game_messages(&previous)[0]["text"], "hello <b>世界</b> 🧱");
             assert_eq!(reopened.json(Method::GET, &format!("{API}/config"), None, 200).await["retention_runs"], 2);
 
             // A compatible old bridge still handles telemetry but cannot claim event support.
             let (mut old_peer, new_run, pid) = reopened.start(false).await;
             assert_ne!(new_run, old_run);
+            reopened.json(Method::POST, API, Some(json!({"message":"unsupported"})), 409).await;
+            reopened.app.send_console_command(ID, "list").await.unwrap();
             send(&mut old_peer, json!({"type":"telemetry","timestamp":9000,"players":[]})).await;
             tokio::time::timeout(Duration::from_secs(3), async {
                 while reopened.app.bridge_telemetry(ID).await.unwrap().is_none() { tokio::task::yield_now().await; }
             }).await.unwrap();
             let empty = reopened.json(Method::GET, API, None, 200).await;
             assert_eq!(empty["run_id"], new_run);
-            assert!(bridge_messages(&empty).is_empty(), "new run must not inherit the prior run's chat");
+            assert!(game_messages(&empty).is_empty(), "new run must not inherit the prior run's chat");
             assert_eq!(empty["status"]["supported"], false);
-            assert_eq!(reopened.wait_archive(&old_run, 6).await["batches"], previous["batches"]);
+            assert_eq!(reopened.wait_archive(&old_run, 7).await["batches"], previous["batches"]);
+            reopened.json(Method::DELETE, &format!("{API}/runs/{new_run}"), None, 409).await;
+            let deleted = reopened.request(Method::DELETE, &format!("{API}/runs/{old_run}")).send().await.unwrap();
+            assert_eq!(deleted.status(), 204);
+            assert!(deleted.bytes().await.unwrap().is_empty());
+            reopened.json(Method::GET, &format!("{API}?run_id={old_run}"), None, 404).await;
+            assert!(reopened.directory.join(format!(".mcs/runs/{old_run}.log")).is_file());
+            assert!(reopened.directory.join(format!(".mcs/messages/runs/{new_run}.jsonl")).is_file());
             reopened.stop(pid).await;
+            let commands = fs::read_to_string(reopened.directory.join("fixture.commands")).unwrap();
+            assert!(commands.lines().any(|line| line == "list"));
+            assert!(!commands.lines().any(|line| line == "say unsupported"));
             drop(old_peer);
-            assert_eq!(reopened.json(Method::GET, &format!("{API}/runs"), None, 200).await["runs"].as_array().unwrap().len(), 2);
+            let remaining = reopened.json(Method::GET, &format!("{API}/runs"), None, 200).await;
+            assert_eq!(remaining["runs"].as_array().unwrap().len(), 1);
+            assert_eq!(remaining["runs"][0]["run_id"], new_run);
+
+            // An unsolicited nonzero child exit uses the same visibility barrier,
+            // without a stop caller to flush messages on its behalf.
+            let (mut peer, crashed_run, _) = reopened.start(true).await;
+            send(&mut peer, event("player_leave", 12345)).await;
+            drop(peer);
+            reopened.app.send_console_command(ID, "fixture-crash").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while reopened.app.get(ID).await.unwrap().metadata.state != mcs_backend::instance::InstanceState::Crashed {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let crashed = reopened.json(Method::GET, API, None, 200).await;
+            assert_eq!(crashed["run_id"], crashed_run);
+            assert!(crashed["status"]["run_id"].is_null());
+            assert_eq!(game_messages(&crashed).len(), 1);
+            assert_eq!(game_messages(&crashed)[0]["timestamp_ms"], 12345);
         }).catch_unwind().await;
         reopened.close().await;
         if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
@@ -349,7 +383,7 @@ async fn exercise(h: &Harness) {
     let initial = live.next().await;
     assert_eq!(initial["type"], "snapshot");
     assert_eq!(initial["run_id"], run);
-    assert!(bridge_messages(&initial).is_empty(), "stdout text must not become chat");
+    assert!(game_messages(&initial).is_empty(), "stdout text must not become chat");
 
     // Verify actual bytes received by the owned child, not merely HTTP acceptance.
     for message in ["hello from HTTP", "/stop"] {
@@ -365,7 +399,7 @@ async fn exercise(h: &Harness) {
         }
     }).await.unwrap();
     assert_eq!(fs::read_to_string(h.directory.join("fixture.commands")).unwrap(), "say hello from HTTP\nsay /stop\n");
-    assert!(bridge_messages(&h.json(Method::GET, API, None, 200).await).is_empty(), "stdin acceptance is not a bridge-observed player event");
+    assert!(game_messages(&h.json(Method::GET, API, None, 200).await).is_empty(), "stdin acceptance is not a bridge-observed player event");
 
     let mut chat = event("chat", 1730000000000);
     chat["message"] = json!("hello <b>世界</b> 🧱");
@@ -384,25 +418,19 @@ async fn exercise(h: &Harness) {
         while messages.len() < 5 {
             let frame = live.next().await;
             assert_eq!(frame["run_id"], run);
-            messages.extend(bridge_messages(&frame));
+            messages.extend(game_messages(&frame));
         }
         messages
     }).await.unwrap();
     assert_eq!(streamed.len(), 5);
     let persisted = h.wait_archive(&run, 5).await;
-    assert_eq!(streamed, bridge_messages(&persisted));
+    assert_eq!(streamed, game_messages(&persisted));
     let batches = persisted["batches"].as_array().unwrap();
     for (index, batch) in batches.iter().enumerate() {
         assert_eq!(batch["run_id"], run);
         assert_eq!(batch["sequence"], (index + 1) as u64);
         assert!(batch["messages"].as_array().unwrap().len() <= messages::MAX_BATCH);
     }
-    let panel: Vec<_> = batches.iter().flat_map(|batch| batch["messages"].as_array().unwrap())
-        .filter(|message| message["source"] == "panel_accepted").collect();
-    assert_eq!(panel.len(), 2, "accepted panel sends are recorded once, rejected sends not at all");
-    assert_eq!(panel[0]["type"], "system");
-    assert_eq!(panel[0]["text"], "hello from HTTP");
-    assert_eq!(panel[1]["text"], "/stop");
     for (index, kind) in ["chat", "join", "leave", "death", "advancement"].iter().enumerate() {
         assert_eq!(streamed[index]["type"], *kind);
         assert_eq!(streamed[index]["timestamp_ms"], 1730000000000u64 + index as u64);
@@ -425,22 +453,21 @@ async fn exercise(h: &Harness) {
     // A fresh WebSocket with a cursor must not replay already received batches.
     let cursor = persisted["next_after"].as_u64().unwrap();
     let mut resumed = Live::connect(h, cursor, Some(&run)).await;
-    assert!(bridge_messages(&resumed.next().await).is_empty());
-    let mut last = event("chat", 1730000000005);
-    last["message"] = json!("after cursor");
-    send(&mut wire, last).await;
+    assert!(game_messages(&resumed.next().await).is_empty());
+    let last = json!({"type":"event","event":"chat","source":"server","timestamp":1730000000005u64,"message":"hello from HTTP"});
+    send(&mut wire, last.clone()).await;
     let new_messages = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let frame = resumed.next().await;
-            let messages = bridge_messages(&frame);
+            let messages = game_messages(&frame);
             if !messages.is_empty() { break messages; }
         }
     }).await.unwrap();
     assert_eq!(new_messages.len(), 1);
-    assert_eq!(new_messages[0]["text"], "after cursor");
+    assert_eq!(new_messages[0], json!({"type":"chat","timestamp_ms":1730000000005u64,"source":"server","text":"hello from HTTP","details":last}));
     let final_view = h.wait_archive(&run, 6).await;
     let page = h.json(Method::GET, &format!("{API}?run_id={run}&after={cursor}&limit=1"), None, 200).await;
-    assert_eq!(bridge_messages(&page), new_messages);
+    assert_eq!(game_messages(&page), new_messages);
     assert!(page["next_after"].as_u64().unwrap() > cursor);
     assert_eq!(final_view["status"]["storage_failed"], false);
     assert_eq!(final_view["status"]["dropped"], 0);
@@ -458,7 +485,18 @@ async fn exercise(h: &Harness) {
     assert_eq!(h.wait_archive(&run, 6).await["batches"], final_view["batches"]);
     drop(resumed);
     drop(live);
-    h.stop(pid).await;
+    // Do not poll the archive or await a realtime notification for the last frame.
+    // The successful stop itself must be the barrier for both read paths.
+    send(&mut wire, event("player_leave", 1730000000006)).await;
     drop(wire);
+    h.stop(pid).await;
+    for path in [API.to_string(), format!("{API}?run_id={run}")] {
+        let stopped = h.json(Method::GET, &path, None, 200).await;
+        assert_eq!(stopped["run_id"], run);
+        assert!(stopped["status"]["run_id"].is_null());
+        let messages = game_messages(&stopped);
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[6]["timestamp_ms"], 1730000000006u64);
+    }
     h.json(Method::POST, API, Some(json!({"message":"stopped again"})), 409).await;
 }

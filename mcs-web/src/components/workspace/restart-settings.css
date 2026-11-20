@@ -1,0 +1,42 @@
+.restart-settings-panel {
+  width: 100%;
+  min-width: 0;
+  flex: none;
+  container-type: inline-size;
+}
+.restart-settings-body { padding: 24px; }
+.restart-settings-form { width: 100%; }
+.restart-settings-form fieldset { min-width: 0; }
+.restart-settings-intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.restart-settings-intro h3 { color: #e8ece1; font-size: 14px; font-weight: 700; }
+.restart-settings-intro p { margin-top: 8px; color: #a4ad9f; font-size: 12px; line-height: 1.7; }
+.restart-settings-timezone { color: #cdd6c6; font-size: 12px; overflow-wrap: anywhere; }
+.restart-settings-schedule {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(0, 2fr);
+  gap: 24px;
+  padding: 20px;
+  border: 1px solid #454f3c;
+  background: #1b2018;
+}
+.restart-settings-feedback {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid #3e4837;
+  color: #a4ad9f;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 640px) {
+  .restart-settings-body { padding: 16px; }
+  .restart-settings-schedule { grid-template-columns: minmax(0, 1fr); padding: 16px; gap: 20px; }
+}

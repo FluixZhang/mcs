@@ -7,6 +7,8 @@
 //! * `GET /api/instances/:id/logs` — every retained run log, newest first,
 //!   with the current run marked and the retention ceiling.
 //! * `GET /api/instances/:id/logs/:log_id` — a bounded tail of one run log.
+//! * `GET /api/instances/:id/logs/:log_id/download` — the raw log as an attachment.
+//! * `DELETE /api/instances/:id/logs/:log_id` — remove one non-current log.
 //!
 //! Every log id is validated as a plain `<digits>` or `<digits>-<n>` token, so
 //! it can never be a path. Log files are opened through a pinned, `O_NOFOLLOW`
@@ -14,7 +16,7 @@
 //! link, directory or FIFO is rejected, never followed.
 use crate::application::{AppError, Application};
 use crate::auth::{self, Authenticator};
-use crate::instance::{InstanceState, RunLogInfo, RUN_LOG_RETENTION};
+use crate::instance::{RunLogInfo, RUN_LOG_RETENTION};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -122,6 +124,14 @@ fn open_dir_nofollow(path: &FsPath) -> std::io::Result<std::fs::File> {
 /// does not exist. The id must be a validated token; a symlink, hard link,
 /// directory or FIFO is an error, never silently followed.
 pub fn open_run_log(instance_dir: &FsPath, log_id: &str) -> std::io::Result<Option<std::fs::File>> {
+    Ok(open_run_log_entry(instance_dir, log_id, libc::O_RDONLY)?.map(|(_, file)| file))
+}
+
+fn open_run_log_entry(
+    instance_dir: &FsPath,
+    log_id: &str,
+    flags: i32,
+) -> std::io::Result<Option<(std::fs::File, std::fs::File)>> {
     if !crate::instance::valid_run_log_id(log_id) {
         return Err(std::io::Error::other("Invalid run log id"));
     }
@@ -141,7 +151,7 @@ pub fn open_run_log(instance_dir: &FsPath, log_id: &str) -> std::io::Result<Opti
         Err(error) => return Err(error),
     };
     let name = format!("{log_id}.log");
-    let file = match open_relative(&runs, OsStr::new(&name), libc::O_RDONLY) {
+    let file = match open_relative(&runs, OsStr::new(&name), flags) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -152,7 +162,20 @@ pub fn open_run_log(instance_dir: &FsPath, log_id: &str) -> std::io::Result<Opti
             "Run log is not a single-link regular file",
         ));
     }
-    Ok(Some(file))
+    Ok(Some((runs, file)))
+}
+
+/// Only unlink within the same directory FD used to validate the entry. A
+/// concurrent replacement cannot redirect unlinkat outside this directory.
+pub(crate) fn unlink_run_log(dir: &FsPath, log_id: &str) -> std::io::Result<()> {
+    let (runs, _file) = open_run_log_entry(dir, log_id, libc::O_PATH)?
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    let name = CString::new(format!("{log_id}.log"))?;
+    // SAFETY: pinned parent, validated single component, never follows links.
+    if unsafe { libc::unlinkat(runs.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Split log text into lines, dropping the trailing empty segment produced by a
@@ -212,12 +235,6 @@ pub fn latest_run_log_id(instance_dir: &FsPath) -> Option<String> {
         .map(|log| log.id)
 }
 
-/// Whether the instance currently owns a live run. The manager tracks the
-/// current run log id in memory; the API layer derives the same flag from the
-/// reconciled instance state, which the manager sets and clears with the run.
-fn state_has_current_run(state: InstanceState) -> bool {
-    matches!(state, InstanceState::Starting | InstanceState::Running)
-}
 
 struct ApiError(AppError);
 impl std::fmt::Debug for ApiError {
@@ -249,11 +266,7 @@ async fn list_logs(
     Path(id): Path<String>,
 ) -> Result<Json<LogsView>, ApiError> {
     let instance = state.app.get(&id).await?;
-    let current = if state_has_current_run(instance.metadata.state) {
-        latest_run_log_id(&instance.metadata.instance_dir)
-    } else {
-        None
-    };
+    let current = state.app.active_run_log_id(&id).await;
     let logs = crate::instance::scan_run_logs(&instance.metadata.instance_dir, current.as_deref());
     Ok(Json(LogsView {
         logs,
@@ -287,6 +300,47 @@ async fn get_log_content(
     }))
 }
 
+async fn delete_log(
+    State(state): State<Arc<LogsState>>,
+    Path((id, log_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    state.app.delete_run_log(&id, &log_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn download_log(
+    State(state): State<Arc<LogsState>>,
+    Path((id, log_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt;
+    if !crate::instance::valid_run_log_id(&log_id) {
+        return Err(ApiError(AppError::Invalid("Invalid run log id".into())));
+    }
+    let instance = state.app.get(&id).await?;
+    let file = open_run_log(&instance.metadata.instance_dir, &log_id)
+        .map_err(|_| AppError::Unavailable)?.ok_or(AppError::NotFound)?;
+    let size = file.metadata().map_err(|_| AppError::Unavailable)?.len();
+    // Snapshot the length: never chase a live writer or buffer an entire
+    // (possibly migrated, oversized) file. Stream raw bytes from the safe FD.
+    let stream = futures_util::stream::try_unfold(
+        (tokio::fs::File::from_std(file), size), |(mut file, left)| async move {
+            if left == 0 { return Ok::<_, std::io::Error>(None); }
+            let mut bytes = vec![0; left.min(64 * 1024) as usize];
+            let n = file.read(&mut bytes).await?;
+            if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+            bytes.truncate(n);
+            Ok(Some((bytes, (file, left - n as u64))))
+        },
+    );
+    Ok(Response::builder()
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("content-disposition", format!("attachment; filename=\"{log_id}.log\""))
+        .header("content-length", size)
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(axum::body::Body::from_stream(stream)).map_err(|_| AppError::Unavailable)?)
+}
+
 /// Protected run-log routes. The parent router mounts this.
 pub fn router(
     app: Arc<Application>,
@@ -296,7 +350,8 @@ pub fn router(
     let state = Arc::new(LogsState { app });
     let routes = Router::new()
         .route("/api/instances/:id/logs", get(list_logs))
-        .route("/api/instances/:id/logs/:log_id", get(get_log_content))
+        .route("/api/instances/:id/logs/:log_id", get(get_log_content).delete(delete_log))
+        .route("/api/instances/:id/logs/:log_id/download", get(download_log))
         .with_state(state);
     auth::protected_router(routes, authenticator, origin)
 }
@@ -308,7 +363,7 @@ mod tests {
         ApplicationConfig, ApplicationStore, ProcessInspector, SqliteStore, StoredInstance,
     };
     use crate::installer::types::LaunchSpec;
-    use crate::instance::{valid_run_log_id, InstanceMetadata};
+    use crate::instance::{valid_run_log_id, InstanceMetadata, InstanceState};
     use std::collections::HashMap;
 
     struct NoopInspector;
@@ -382,6 +437,33 @@ mod tests {
         Arc::new(LogsState { app })
     }
 
+    #[tokio::test]
+    async fn download_streams_the_entire_raw_log_and_delete_only_removes_that_log() {
+        let (app, temp) = application_with_instances().await;
+        let dir = temp.path().join("instances/srv");
+        seed_run_log(&dir, "1", "untouched");
+        let raw = vec![0xfe; RUN_LOG_LIMIT as usize + 1];
+        std::fs::write(dir.join(".mcs/runs/2-1.log"), &raw).unwrap();
+        let req = |id: &str, log_id: &str| {
+            (State(state(app.clone())), Path((id.to_owned(), log_id.to_owned())))
+        };
+        let (state, path) = req("srv", "2-1");
+        let response = download_log(state, path).await.unwrap();
+        assert_eq!(response.headers()["content-disposition"], "attachment; filename=\"2-1.log\"");
+        assert_eq!(response.headers()["content-length"], raw.len().to_string());
+        let (state, path) = req("srv", "2-1");
+        assert_eq!(delete_log(state, path).await.unwrap(), StatusCode::NO_CONTENT);
+        assert_eq!(&axum::body::to_bytes(response.into_body(), raw.len()).await.unwrap()[..], raw);
+        assert_eq!(std::fs::read(dir.join(".mcs/runs/1.log")).unwrap(), b"untouched");
+        for (id, log_id, status) in [("srv", "2-1", StatusCode::NOT_FOUND),
+            ("ghost", "1", StatusCode::NOT_FOUND), ("srv", "../1", StatusCode::BAD_REQUEST)] {
+            let (s, p) = req(id, log_id);
+            assert_eq!(download_log(s, p).await.unwrap_err().into_response().status(), status);
+            let (s, p) = req(id, log_id);
+            assert_eq!(delete_log(s, p).await.unwrap_err().into_response().status(), status);
+        }
+    }
+
     fn seed_run_log(instance_dir: &std::path::Path, log_id: &str, contents: &str) {
         let runs = instance_dir.join(".mcs/runs");
         std::fs::create_dir_all(&runs).unwrap();
@@ -412,18 +494,22 @@ mod tests {
         std::fs::write(outside.path().join("1.log"), b"outside").unwrap();
         symlink(outside.path(), dir.join(".mcs")).unwrap();
         assert!(open_run_log(dir, "1").is_err());
+        assert!(unlink_run_log(dir, "1").is_err());
         std::fs::remove_file(dir.join(".mcs")).unwrap();
         std::fs::create_dir(dir.join(".mcs")).unwrap();
         symlink(outside.path(), dir.join(".mcs/runs")).unwrap();
         assert!(open_run_log(dir, "1").is_err());
+        assert!(unlink_run_log(dir, "1").is_err());
         std::fs::remove_file(dir.join(".mcs/runs")).unwrap();
         std::fs::create_dir(dir.join(".mcs/runs")).unwrap();
         std::fs::hard_link(outside.path().join("1.log"), dir.join(".mcs/runs/1.log")).unwrap();
         assert!(open_run_log(dir, "1").is_err());
+        assert!(unlink_run_log(dir, "1").is_err());
         std::fs::remove_file(dir.join(".mcs/runs/1.log")).unwrap();
         let fifo = CString::new(dir.join(".mcs/runs/1.log").as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(open_run_log(dir, "1").is_err());
+        assert!(unlink_run_log(dir, "1").is_err());
         assert_eq!(std::fs::read(outside.path().join("1.log")).unwrap(), b"outside");
     }
 
@@ -449,6 +535,8 @@ mod tests {
         std::fs::write(&target, b"secret").unwrap();
         std::os::unix::fs::symlink(&target, runs.join("1700000000000.log")).unwrap();
         assert!(open_run_log(&dir, "1700000000000").is_err());
+        assert!(unlink_run_log(&dir, "1700000000000").is_err());
+        assert!(runs.join("1700000000000.log").is_symlink());
         assert!(open_run_log(&dir, "../secret").is_err());
         assert!(open_run_log(&dir, "1700000000000/../secret").is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"secret");

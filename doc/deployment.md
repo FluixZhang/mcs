@@ -1,5 +1,17 @@
 # 部署约束与验收
 
+## 整合包 Patch（2026-11-20）
+
+- 镜像：`mcs:modpack-patch-20261120`（`mcs:latest`）；回退镜像 `mcs:pre-modpack-patch-20261120`。本次不更改 SQLite schema（v6）、Compose、网关或端口。
+- 部署前备份：`/data/srv/mcs/data/backups/pre-modpack-patch-20261120/mcs.sqlite3`。工作区：`/data/srv/mcs/data/state/patch-workspaces/`，部署后为空。回退镜像不撤销已复制的实例文件。
+- 验收：后端完整测试及 Patch HTTP 测试、文件管理浏览器测试、前端生产构建通过。通过 Compose 重建后服务健康，匿名请求 Patch API 为 401，入口与 Patch 资源哈希匹配，数据库 quick_check 通过，6 个现有实例保持停服。写入、冲突处理和依赖报告测试使用隔离实例，不修改现有整合包。
+
+## 世界备份管理（2026-11-19）
+
+生产镜像 `mcs:world-backups-20261119`（同时标记 `mcs:latest`），运行入口仍为 `/data/srv/mcs/docker-compose.yml`。SQLite v5 → v6 增加备份计划，迁移后 quick_check、外键检查通过；原有 6 个实例仍停服，未开启自动备份。首页与备份页资源哈希和本次构建一致，未登录请求备份接口返回 401。
+
+- 升级前数据库（停服快照）：`/data/srv/mcs/data/backups/pre-world-backups-20261119/mcs-predeploy.sqlite3`。回退版本 `mcs:pre-world-backups-20261119` 使用 v5；回退前停服并另存最新数据库，再恢复快照及对应镜像。不要用 v5 程序直接打开 v6 数据库。
+- 功能与真实游戏回归命令：[世界备份](world-backups.md)。本次 Vanilla 1.20.6 和 NeoForge 20.6.144 真实回归日志：`/data/srv/mcs/data/verification/world-backups/live-final.log`。
 ## 待部署变更：托管进程日志目录
 
 新版本将托管 stdout/stderr 日志从 `logs/runs` 改为 `.mcs/runs`，不移动 Minecraft 自身的 `logs/latest.log` 或归档。**必须在首次启动新版本前停服迁移历史目录**；没有旧路径读取回退。迁移工具、拒绝条件、验证和回退步骤见 [运行日志离线迁移](run-log-migration.md)。此说明不表示生产迁移已执行。
@@ -29,6 +41,8 @@
 正式编排目标：使用 Docker Compose V2；每个服务声明 container_name、restart: unless-stopped、TZ=Asia/Shanghai。需要反代及内部通信的容器加入外部 nginx_net；后端无宿主机 ports 映射，包括 127.0.0.1 映射。非 root、无 privileged、不挂 Docker socket。
 
 当前构建采用 `rust-embed` 将 `mcs-web/dist` 嵌入后端；先 `npm ci && npm run build`，再 `cargo build --release --bin mcs-backend`，最后从仓库根执行 `docker build`。独立 Web 容器是可选后续方案，子项目边界不强制对应独立容器。目标对外同源，API 与 WS 统一反代（当前尚无完整 WS 路由）。
+
+维护部署时，如需在面板启动后拉起某个已停止的实例，可仅为该次进程启动设置 `MCS_START_INSTANCE=<实例 ID>`。它走常规预检和托管启动流程，审计标记为 `system:deployment`，失败不会阻止面板提供服务。默认不启动实例；不要把该变量长期写入 Compose，除非需要每次容器重启均尝试启动该实例。
 
 现有 Dockerfile 未设置非 root USER，也未安装 Java；不能把下述非 root/Java 生命周期约束视为镜像已满足。正式运行业务实例前须补齐用户权限、JVM、持久卷和认证验证；不得将未完成部署验收的 API 直接对公网开放。
 

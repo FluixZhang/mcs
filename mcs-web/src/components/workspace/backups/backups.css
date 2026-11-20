@@ -1,0 +1,10 @@
+.backup-panel .mc-btn:not(.ui-btn) {gap:.4rem}
+.backup-panel .mc-btn:not(.ui-btn) {display:inline-flex;align-items:center;justify-content:center;font-size:.75rem;padding:.45rem .7rem}
+.backup-panel button:disabled {opacity:.45;cursor:not-allowed}
+.backup-panel [role=alert] {color:#ffb0a0;margin:.5rem 0}
+.backup-field {display:block;width:8.5rem;margin-top:.3rem;background:#131810;border:1px solid #48543f;color:#e4eadf;padding:.38rem .5rem}
+.backup-list { width:100%; min-width:35rem; border-collapse:collapse; text-align:left; }
+.backup-list :is(th,td) { padding:.6rem; border-bottom:1px solid #3a4335; }
+.backup-list th { color:#a4b19e; background:#1b2018; font-size:.75rem; }
+.backup-list :is(th,td):not(:first-child) { width:1%; white-space:nowrap; }
+.backup-list th:last-child { text-align:right; }

@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Dialog footer fixture</title><body><main id="root"></main><script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { MessageConfigDialog } from '../../src/components/workspace/gameMessages/MessageConfigDialog.tsx';
+import { CatalogExternalLink } from '../../src/components/catalog/CatalogUi.tsx';
+import { ModAdditionsDialog } from '../../src/components/workspace/ModAdditionsDialog.tsx';
+import '../../src/index.css';
+const root = createRoot(document.querySelector('#root'));
+let key = 0;
+window.saveCalls = [];
+window.fixtureCloseCount = 0;
+const close = () => { window.fixtureCloseCount += 1; root.render(null); };
+window.openConfig = () => root.render(React.createElement(MessageConfigDialog, {
+  key: ++key, config: {retention_runs:10,max_total_bytes:104857600,batch_interval_ms:1000},
+  onClose: close, onSave: draft => { window.saveCalls.push(draft); return new Promise((resolve,reject) => { window.completeSave = error => error ? reject(new Error(error)) : resolve(); }); }
+}));
+window.openLink = () => root.render(React.createElement(CatalogExternalLink,{key:++key,url:'https://example.test/mod',onClose:close}));
+window.openBatch = () => root.render(React.createElement(ModAdditionsDialog,{
+  key:++key,instanceId:'fixture',mcVersion:'1.21.1',loader:'fabric',initialBatchId:'batch',onClose:close,onTaskStarted:()=>{}
+}));
+window.openConfig();
+</script></body></html>

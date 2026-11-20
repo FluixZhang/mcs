@@ -30,6 +30,7 @@ use tokio::{
 };
 mod history;
 mod transfer;
+mod world;
 static SEARCH: Semaphore = Semaphore::const_new(2);
 static READ: Semaphore = Semaphore::const_new(8);
 static NBT: Semaphore = Semaphore::const_new(2);
@@ -92,6 +93,7 @@ pub fn router(
     origin: String,
 ) -> Router {
     let r = Router::new()
+        .merge(world::routes())
         .route("/api/instances/:id/files", get(list))
         .route("/api/instances/:id/files/text", get(text).put(edit))
         .route("/api/instances/:id/files/download", get(download))

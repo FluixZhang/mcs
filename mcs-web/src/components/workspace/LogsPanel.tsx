@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
   Clock,
+  Download,
+  Trash2,
   FileClock,
   FileText,
   HardDrive,
@@ -10,6 +12,8 @@ import {
   RefreshCw,
   ScrollText,
 } from 'lucide-react';
+import { LogFullscreen } from './LogFullscreen';
+import { ConfirmHistoryDelete } from './ConfirmHistoryDelete';
 import { WorkspaceDialog } from './WorkspaceDialog';
 
 /** One run-log entry from `GET /api/instances/:id/logs`. */
@@ -28,9 +32,11 @@ interface LogsPanelProps {
   /** Log id requested by another panel (e.g. an event's `查看该次日志`). */
   focusedLogId: string | null;
   /** Called once a requested `focusedLogId` has been selected. */
-  onLogFocusHandled: () => void;
+  onLogFocusHandled?: () => void;
   /** Event selections use the right-hand pane rather than a modal. */
   embedded?: boolean;
+  manageRuns?: boolean;
+  refreshRevision?: number;
 }
 
 /** Formats a millisecond timestamp as `YYYY-MM-DD HH:mm:ss`; passes through if invalid. */
@@ -100,6 +106,8 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   focusedLogId,
   onLogFocusHandled,
   embedded = false,
+  manageRuns = false,
+  refreshRevision = 0,
 }) => {
   const [runs, setRuns] = useState<LogRun[] | null>(null);
   const [retention, setRetention] = useState<number | null>(null);
@@ -114,6 +122,10 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   const [viewError, setViewError] = useState<string | null>(null);
   const [viewNonce, setViewNonce] = useState(0);
 
+  const [deleteRun, setDeleteRun] = useState<LogRun | null>(null);
+  const viewer = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const base = `/api/instances/${encodeURIComponent(instanceId)}/logs`;
   const viewerEndRef = useRef<HTMLDivElement>(null);
 
   const refreshList = useCallback(() => setListNonce((n) => n + 1), []);
@@ -166,7 +178,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [instanceId, serverState, listNonce]);
+  }, [instanceId, serverState, listNonce, refreshRevision]);
 
   // Drop any previous instance's selection when switching instances.
   useEffect(() => {
@@ -176,14 +188,16 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
     setViewError(null);
   }, [instanceId]);
 
+  const acknowledgeFocus = useEffectEvent(() => onLogFocusHandled?.());
   // A `focusedLogId` from another panel (crash → log jump): select it and fetch.
   useEffect(() => {
     if (!focusedLogId) return;
+    following.current = true;
     setLines(null);
     setSelectedId(focusedLogId);
     setViewNonce((n) => n + 1);
-    onLogFocusHandled();
-  }, [focusedLogId, onLogFocusHandled]);
+    acknowledgeFocus();
+  }, [focusedLogId]);
 
   // Fetch the selected log's lines.
   useEffect(() => {
@@ -227,13 +241,13 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [instanceId, selectedId, viewNonce]);
+  }, [instanceId, selectedId, viewNonce, refreshRevision]);
 
-  // The viewer shows the tail, so scroll to the newest line after each load.
+  // Refresh the tail without pulling someone reading older lines to the bottom.
   useEffect(() => {
     const viewport = viewerEndRef.current?.parentElement;
-    if (viewport && !window.getSelection()?.toString()) viewport.scrollTop = viewport.scrollHeight;
-  }, [lines, viewNonce]);
+    if (following.current && viewport && !window.getSelection()?.toString()) viewport.scrollTop = viewport.scrollHeight;
+  }, [lines]);
 
   const viewerOpen = selectedId !== null;
 
@@ -290,15 +304,16 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
             {runs.map((run) => {
               const isSelected = run.id === selectedId;
               return (
-                <li key={run.id}>
+                <li key={run.id} className="flex flex-wrap items-center gap-1">
                   <button
                     type="button"
                     onClick={() => {
                       if (run.id === selectedId) return;
                       setLines(null);
+                      following.current = true;
                       setSelectedId(run.id);
                     }}
-                    className={`w-full text-left mc-panel-sub border-2 px-3 py-2 flex items-center justify-between gap-3 transition-colors ${
+                    className={`flex-1 min-w-0 text-left mc-panel-sub border-2 px-3 py-2 flex items-center justify-between gap-3 transition-colors ${
                       isSelected
                         ? 'border-[#55ff55] bg-[#273521]'
                         : 'border-black hover:border-[#384234] hover:bg-[#252b22]'
@@ -322,6 +337,10 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                       <ChevronRight size={12} className={isSelected ? 'text-[#55ff55]' : 'text-[#5a6355]'} />
                     </div>
                   </button>
+                  {manageRuns && <>
+                    <a href={`${base}/${encodeURIComponent(run.id)}/download`} download={`${run.id}.log`} aria-label={`下载运行日志 ${run.id}`} title="下载完整日志" className="mc-btn mc-btn-gray !p-2"><Download size={14} /></a>
+                    <button type="button" disabled={run.current || listLoading} aria-label={`删除运行日志 ${run.id}`} title={run.current ? '不能删除当前运行日志' : '删除运行日志'} className="mc-btn mc-btn-gray !p-2 disabled:opacity-40" onClick={() => setDeleteRun(run)}><Trash2 size={14} /></button>
+                  </>}
                 </li>
               );
             })}
@@ -334,10 +353,16 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
       </div>
       )}
 
+      {deleteRun && <ConfirmHistoryDelete title="删除运行日志" url={`${base}/${encodeURIComponent(deleteRun.id)}`} onClose={() => setDeleteRun(null)} onDone={() => {
+        if (selectedId === deleteRun.id) closeViewer();
+        setRuns(previous => previous?.filter(run => run.id !== deleteRun.id) ?? null);
+        setDeleteRun(null); refreshList();
+      }}>永久删除 {formatStartTime(deleteRun.started_at_ms)} 的运行日志（{deleteRun.id}）？此操作无法撤销。</ConfirmHistoryDelete>}
+
       {/* Modal log viewer */}
       {viewerOpen && (
         <RunLogFrame embedded={embedded} onClose={closeViewer}>
-          <div data-testid="log-viewer" className="flex h-[70dvh] min-h-0 flex-col border-2 border-black bg-[#242823]">
+          <div ref={viewer} data-testid="log-viewer" className="flex h-[70dvh] min-h-0 flex-col border-2 border-black bg-[#242823]">
             <div className="bg-[#1b1e19] px-3 py-2 border-b-2 border-black flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <FileClock size={14} className="text-[#55ff55] shrink-0" />
@@ -369,7 +394,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                 </div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                {embedded && <button type="button" className="mc-btn mc-btn-gray !text-[9px] !py-1 !px-2" onClick={closeViewer}>返回列表</button>}
+                {embedded && (!focusedLogId || !!onLogFocusHandled) && <button type="button" className="mc-btn mc-btn-gray !text-[9px] !py-1 !px-2" onClick={closeViewer}>返回列表</button>}
                 <button
                   type="button"
                   onClick={refreshView}
@@ -379,6 +404,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                   {viewLoading ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
                   刷新
                 </button>
+                <LogFullscreen target={viewer} />
               </div>
             </div>
 
@@ -397,7 +423,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                 <Loader2 size={14} className="animate-spin" /> 正在获取日志内容…
               </div>
             ) : lines && lines.length > 0 ? (
-              <div className="mc-log-output flex-1 min-h-0 overflow-y-auto overscroll-contain mc-scrollbar bg-[#0c0e0b] p-3 font-mono-code text-[12px] leading-relaxed flex flex-col gap-0.5 select-text">
+              <div onScroll={event => { const node = event.currentTarget; following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 32; }} className="mc-log-output flex-1 min-h-0 overflow-y-auto overscroll-contain mc-scrollbar bg-[#0c0e0b] p-3 font-mono-code text-[12px] leading-relaxed flex flex-col gap-0.5 select-text">
                 {lines.map((line, index) => {
                   const level = inferLevel(line);
                   return (

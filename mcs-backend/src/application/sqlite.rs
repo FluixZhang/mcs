@@ -9,9 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod operations;
+mod restart_scheduler;
+mod backup_scheduler;
 #[cfg(test)]
 mod operations_tests;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -176,6 +178,8 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     }
     if version < 4 { operations::migrate_owners(&tx)?; }
     if version < 3 { operations::migrate(&tx)?; }
+    if version < 5 { restart_scheduler::migrate(&tx)?; }
+    if version < 6 { backup_scheduler::migrate(&tx)?; }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(database_error)?;
     tx.commit().map_err(database_error)
@@ -276,13 +280,51 @@ fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceEvent> {
 
 #[async_trait]
 impl ApplicationStore for SqliteStore {
+    async fn backup_settings(&self, id: &str) -> Result<super::BackupSettings, StoreError> {
+        self.read_backup_settings(id.to_owned()).await
+    }
+    async fn set_backup_settings(&self, id: &str, settings: super::BackupSettings, now: i64) -> Result<(), StoreError> {
+        self.write_backup_settings(id.to_owned(), settings, now).await
+    }
+    async fn claim_backups(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        self.claim_due_backups(now).await
+    }
+    async fn retry_backup_claim(&self, id: &str, claim: i64) -> Result<(), StoreError> {
+        self.defer_claimed_backup(id.to_owned(), claim).await
+    }
+    async fn restart_settings(&self, id: &str) -> Result<super::RestartSettings, StoreError> {
+        self.read_restart_settings(id.to_owned()).await
+    }
+    async fn set_restart_settings(&self, id: &str, settings: super::RestartSettings, minute: i64) -> Result<(), StoreError> {
+        self.write_restart_settings(id.to_owned(), settings, minute).await
+    }
+    async fn claim_restarts(&self, minute: i64) -> Result<Vec<(String, u64)>, StoreError> {
+        self.claim_due_restarts(minute).await
+    }
     async fn save_operation(&self, operation: super::Operation) -> Result<(), StoreError> { self.operation_save(operation).await }
     async fn operation_detail(&self, instance: &str, id: &str) -> Result<super::OperationDetail, StoreError> { self.operation_get(instance.into(),id.into()).await }
     async fn list_operations(&self, query: super::OperationQuery) -> Result<super::OperationPage, StoreError> { self.operation_list(query).await }
     async fn activity_summary(&self) -> Result<super::ActivitySummary, StoreError> { self.operation_activity(super::operation::ActivityQuery { exclude_run:false, ..Default::default() }).await }
     async fn scoped_activity_summary(&self, query: super::operation::ActivityQuery) -> Result<super::ActivitySummary, StoreError> { self.operation_activity(query).await }
     async fn prepare_operation_delete(&self, instance: &str, id: &str) -> Result<super::Operation, StoreError> { self.operation_prepare_delete(instance.into(),id.into()).await }
-    async fn complete_operation_delete(&self, instance: &str, id: &str, success: bool) -> Result<(), StoreError> { self.operation_complete_delete(instance.into(),id.into(),success).await }
+    async fn complete_operation_delete(&self, instance: &str, id: &str, success: bool) -> Result<usize, StoreError> { self.operation_complete_delete(instance.into(),id.into(),success).await }
+    async fn clear_legacy_events(&self, instance: &str, through: i64, live_log: Option<String>) -> Result<usize, StoreError> {
+        let instance = instance.to_owned();
+        self.execute(move |db| {
+            // Old timelines did not always populate operation_events. Protect exact
+            // source/log IDs of surviving (including private or nonterminal) rows.
+            // An event is not ownership evidence: never unlink files via this query.
+            db.execute("DELETE FROM instance_events WHERE instance_id=?1 AND id<=?2
+                AND id NOT IN (SELECT e.event_id FROM operation_events e JOIN operations o ON o.id=e.operation_id WHERE o.instance_id=?1)
+                AND (log_id IS NULL OR ((?3 IS NULL OR log_id!=?3)
+                  AND log_id NOT IN (SELECT log_id FROM operation_logs WHERE instance_id=?1)
+                  AND log_id NOT IN (SELECT json_extract(document,'$.source_id') FROM operations WHERE instance_id=?1)))
+                AND COALESCE(json_extract(details,'$.unified_operation_id'),'') NOT IN (SELECT id FROM operations WHERE instance_id=?1)
+                AND COALESCE(json_extract(details,'$.run_id'),'') NOT IN (SELECT json_extract(document,'$.source_id') FROM operations WHERE instance_id=?1)
+                AND COALESCE(json_extract(details,'$.operation_id'),'') NOT IN (SELECT json_extract(document,'$.source_id') FROM operations WHERE instance_id=?1)",
+                params![instance,through,live_log]).map_err(database_error)
+        }).await
+    }
     async fn recover_operations(&self) -> Result<(), StoreError> { self.operation_recover().await }
     async fn list_instances(&self) -> Result<Vec<StoredInstance>, StoreError> {
         self.execute(|connection| {

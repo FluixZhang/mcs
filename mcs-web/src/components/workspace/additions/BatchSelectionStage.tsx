@@ -5,14 +5,12 @@ import type { BatchView, SelectionItem, IssueView, AcquisitionFile } from './bat
 interface BatchSelectionStageProps {
   batch: BatchView;
   onToggleOptional: (optionalIds: string[]) => void;
-  onConfirmAcquire: () => void;
   isSubmitting: boolean;
 }
 
 export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
   batch,
   onToggleOptional,
-  onConfirmAcquire,
   isSubmitting,
 }) => {
   const rootItem = useMemo(() => batch.items.find(i => i.role === 'root'), [batch.items]);
@@ -110,16 +108,6 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
     }
     onToggleOptional(Array.from(currentOptionalSelected));
   };
-
-  // Selection counts: distinguish new downloads from already-matched installed items
-  const selectedItems = useMemo(() => batch.items.filter(i => i.selected), [batch.items]);
-  const totalSelectedCount = selectedItems.length;
-  const alreadyMatchedCount = useMemo(
-    () => selectedItems.filter(i => i.installed_state === 'verified_cached_match' || i.needs_acquisition === false).length,
-    [selectedItems]
-  );
-  const needDownloadCount = Math.max(0, totalSelectedCount - alreadyMatchedCount);
-  const canAcquire = batch.capabilities.can_acquire && !isSubmitting;
 
   const rootInfo = rootItem ? resolveItemInfo(rootItem) : null;
 
@@ -348,9 +336,28 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
           </div>
         )}
       </div>
+    </div>
+  );
+};
 
-      {/* Bottom Action Bar: clearly distinguishes new downloads from already-matched items */}
-      <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-[#2b3b23]">
+/** Dialog-level acquisition action; keep optional-item controls in the selection body. */
+export function BatchSelectionFooter({ batch, onConfirmAcquire, isSubmitting }: {
+  batch: BatchView;
+  onConfirmAcquire: () => void;
+  isSubmitting: boolean;
+}) {
+  // Selection counts: distinguish new downloads from already-matched installed items
+  const selectedItems = useMemo(() => batch.items.filter(i => i.selected), [batch.items]);
+  const totalSelectedCount = selectedItems.length;
+  const alreadyMatchedCount = useMemo(
+    () => selectedItems.filter(i => i.installed_state === 'verified_cached_match' || i.needs_acquisition === false).length,
+    [selectedItems]
+  );
+  const needDownloadCount = Math.max(0, totalSelectedCount - alreadyMatchedCount);
+  const canAcquire = batch.capabilities.can_acquire && !isSubmitting;
+
+  return (
+      <div className="flex w-full flex-wrap items-center justify-between gap-3">
         <div className="text-[11px] text-[#8e9988]">
           已选拟安装：<span className="font-bold text-[#e5c158]">{totalSelectedCount}</span> 项
           {totalSelectedCount > 0 && (
@@ -364,7 +371,7 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
           type="button"
           disabled={!canAcquire}
           onClick={onConfirmAcquire}
-          className="mc-btn mc-btn-green gap-2 !px-4 !py-2 text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+          className="ui-btn mc-btn mc-btn-green"
         >
           {isSubmitting ? (
             <>
@@ -379,6 +386,5 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
           )}
         </button>
       </div>
-    </div>
   );
-};
+}

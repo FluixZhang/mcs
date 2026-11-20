@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { messageTextRuns, safeMessageColor } from '../src/components/workspace/gameMessages/richText.ts';
-import { messageDisplayText, messageDescription, MESSAGE_CAPABILITIES, messageSourceLabel, messageEndpoint, messageKindLabel, messageRequest, messageRows, messageSendError, mergeMessageRows, parseMessageConfig, parseMessageSnapshot } from '../src/components/workspace/gameMessages/messageApi.ts';
+import { messageDisplayText, messageLine, MESSAGE_CAPABILITIES, messageEndpoint, messageViewRun, messageRequest, messageRows, messageSendError, mergeMessageRows, parseMessageConfig, parseMessageSnapshot } from '../src/components/workspace/gameMessages/messageApi.ts';
 
 test('game messages render Minecraft styles with inherited and explicit false values', () => {
   assert.deepEqual(messageTextRuns({ text: '你好', color: 'gold', bold: true, extra: [{ text: '世界', bold: false, italic: true }] }), [
@@ -89,22 +89,16 @@ test('message config accepts backend boundaries and rejects invalid or fractiona
   for (const config of [null, {}, { retention_runs: 0, max_total_bytes: 1048576, batch_interval_ms: 50 }, { retention_runs: 1.5, max_total_bytes: 1048576, batch_interval_ms: 50 }, { retention_runs: 1, max_total_bytes: 1073741825, batch_interval_ms: 50 }, { retention_runs: 1, max_total_bytes: 1048575, batch_interval_ms: 50 }, { retention_runs: 1, max_total_bytes: 1048576, batch_interval_ms: 49 }, { retention_runs: 1, max_run_bytes: 1048576, batch_interval_ms: 50 }]) assert.throws(() => parseMessageConfig(config));
 });
 
-test('message labels never resolve inherited object properties and API paths encode identity', () => {
-  assert.equal(messageKindLabel('constructor'), '消息');
-  assert.equal(messageKindLabel('chat'), '聊天');
+test('legacy panel entries are hidden without changing replay keys or cursors', () => {
   assert.equal(messageEndpoint('a/b'), '/api/instances/a%2Fb/messages');
-});
-
-test('panel submissions are never presented as confirmed broadcasts and capabilities remain per-family', () => {
-  assert.equal(messageSourceLabel('panel_accepted'), '面板提交 · 广播未确认');
-  assert.equal(messageSourceLabel('bridge'), 'Bridge 捕获');
-  assert.equal(messageSourceLabel(null), '来源未标注');
   const value = snapshot();
   value.status.capabilities = ['events', 'event_player_join', 'event_player_leave'];
   value.batches[0].messages[0].source = 'panel_accepted';
+  value.batches[0].messages.push({ ...value.batches[0].messages[0], source: 'server' });
   const parsed = parseMessageSnapshot(value, 'server', null);
   assert.deepEqual(MESSAGE_CAPABILITIES.filter(([key]) => parsed.status.capabilities.includes(key)).map(([, label]) => label), ['加入', '离开']);
-  assert.equal(messageRows(parsed.batches)[0].source, 'panel_accepted');
+  const rows = messageRows(parsed.batches);
+  assert.deepEqual(rows.map(row => [row.source, row.key]), [['server', 'run-1:1:1']]);
   value.status.capabilities = [123];
   assert.throws(() => parseMessageSnapshot(value, 'server', null));
 });
@@ -119,13 +113,28 @@ test('Bridge legacy details are typed, bounded and source-gated with literal pla
   assert.equal(messageDisplayText({ ...base, details: { message_legacy: '' } }), 'plain');
   const advancement = { ...base, type: 'advancement', details: { title_legacy: '§a进度', description_legacy: '§l描述', description: '描述' } };
   assert.equal(messageDisplayText(advancement), '§a进度');
-  assert.equal(messageDescription(advancement), '§l描述');
-  assert.equal(messageDescription({ ...advancement, details: { description_legacy: {}, description: '纯文本' } }), '纯文本');
-  assert.equal(messageDescription({ ...advancement, source: 'panel_accepted' }), null);
   for (const source of ['bridge', 'panel_accepted']) {
     const text = '{"text":"不能伪造富文本","bold":true}';
     assert.deepEqual(messageTextRuns(messageDisplayText({ ...base, type: 'chat', source, details: null, text })), [{ text }]);
   }
+});
+
+test('system death fallback and chat prefixes use record source, not player name or details', () => {
+  const event = { type: 'chat', source: 'bridge', player_name: 'Server', text: 'hello', timestamp_ms: 1, details: { source: 'server' } };
+  assert.equal(messageLine(event).prefix, '[Server] ');
+  assert.equal(messageLine({ ...event, source: 'server', player_name: undefined }).prefix, '[Server]: ');
+  assert.deepEqual(messageLine({ ...event, type: 'death', player_name: 'Alex', text: ' ' }), {
+    prefix: '[系统]: ', body: 'Alex died', suffix: '',
+  });
+});
+
+test('advancement line prefers rich title and description; a missing title falls back to the ID', () => {
+  const event = { type: 'advancement', source: 'bridge', timestamp_ms: 1, player_name: 'Alex', text: '',
+    details: { title_legacy: '§6石器时代', title: '石器时代', description_legacy: '§a挖掘圆石', description: '挖掘圆石', advancement_id: 'minecraft:story/mine_stone' } };
+  assert.deepEqual(messageLine(event), { prefix: '[Alex]达成成就:[', body: '§6石器时代', suffix: ']', description: '§a挖掘圆石' });
+  assert.deepEqual(messageLine({ ...event, details: { advancement_id: event.details.advancement_id } }), {
+    prefix: '[Alex]达成成就:[', body: 'minecraft:story/mine_stone', suffix: ']', description: null,
+  });
 });
 
 test('message requests include credentials and mutation payload; errors are Chinese without server body leakage', async () => {
@@ -149,4 +158,13 @@ test('message requests include credentials and mutation payload; errors are Chin
     globalThis.fetch = async () => new Response('not JSON', { status: 200 });
     await assert.rejects(messageRequest('/test'), /无效数据/);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+
+test('automatic view follows lifecycle while an explicit archive remains pinned', () => {
+  const runs = [{run_id:'latest',size_bytes:0}, {run_id:'old',size_bytes:512}];
+  assert.equal(messageViewRun(true, null, runs), null);
+  assert.equal(messageViewRun(false, null, []), undefined);
+  assert.equal(messageViewRun(false, null, runs), 'latest');
+  for (const running of [true, false]) assert.equal(messageViewRun(running, 'old', runs), 'old');
 });

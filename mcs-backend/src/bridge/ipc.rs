@@ -225,16 +225,39 @@ impl fmt::Debug for BridgeRuntime {
             .finish_non_exhaustive()
     }
 }
+fn server_chat_capable(caps: &[String]) -> bool {
+    ["event_chat", "event_server_chat"].iter().all(|cap| caps.iter().any(|c| c == cap))
+}
+pub(crate) fn message_event_capabilities(caps: &[String]) -> std::collections::BTreeMap<&'static str, bool> {
+    let mut events = [
+        ("chat", "event_chat"),
+        ("player_join", "event_player_join"),
+        ("player_leave", "event_player_leave"),
+        ("player_death", "event_player_death"),
+        ("player_advancement", "event_player_advancement"),
+    ].into_iter().map(|(event, cap)| (event, caps.iter().any(|c| c == cap)))
+      .collect::<std::collections::BTreeMap<_, _>>();
+    events.insert("server_chat", server_chat_capable(caps));
+    events
+}
 impl BridgeRuntime {
     pub fn attach_messages(&self, writer: Arc<crate::messages::MessageCapture>) {
         self.state.lock().unwrap().messages = Some(writer);
     }
 
+    pub fn supports_server_chat(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.sender.is_some() && server_chat_capable(&state.capabilities)
+    }
+
     pub fn message_status(&self) -> serde_json::Value {
         let state = self.state.lock().unwrap();
         let connected = state.sender.is_some();
-        let supported = connected && state.capabilities.iter().any(|c| c.starts_with("event_"));
-        json!({"connected":connected,"supported":supported,"capabilities":if connected {state.capabilities.clone()} else {vec![]},
+        let caps = if connected { state.capabilities.as_slice() } else { &[] };
+        let events = message_event_capabilities(caps);
+        let count = events.values().filter(|&&supported| supported).count();
+        json!({"connected":connected,"supported":count>0,"partial":count>0 && count<events.len(),
+            "event_capabilities":events,"capabilities":caps,
             "run_id":state.messages.as_ref().map(|w| &w.run_id),
             "rejected_events":state.rejected_events,
             "dropped":state.messages.as_ref().map_or(0, |w| w.dropped.load(std::sync::atomic::Ordering::Relaxed)),
@@ -412,6 +435,8 @@ impl BridgeRuntime {
     }
     pub async fn close(&self) {
         self.shutdown.send_replace(true);
+        // The only receiver belongs to serve(); wait until no connection can ingest.
+        self.shutdown.closed().await;
         self.status.send_replace(Status::Closed);
         self.disconnect();
         self.unlink();
@@ -558,7 +583,17 @@ async fn serve(
             status: handle.status.clone(),
         };
         drop(handle);
-        tokio::select! { biased; _ = shutdown.changed() => {}, _ = connection(&context, stream) => {} }
+        let active = connection(&context, stream);
+        tokio::pin!(active);
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                // The child may exit with complete final frames still in the socket or
+                // BufReader. Drain this same connection to EOF, bounded for stuck peers.
+                let _ = timeout(Duration::from_millis(500), active).await;
+            },
+            _ = &mut active => {},
+        }
         if let Some(handle) = runtime.upgrade() {
             handle.disconnect();
         }
@@ -623,7 +658,11 @@ async fn connection(runtime: &ConnectionContext, stream: UnixStream) -> Result<(
                 }
                 else if kind == "event" {
                     let event=value.get("event").and_then(Value::as_str).unwrap_or("");
-                    let negotiated=state.capabilities.iter().any(|c|c==&format!("event_{event}"));
+                    let negotiated = if value["source"] == "server" {
+                        event == "chat" && server_chat_capable(&state.capabilities)
+                    } else {
+                        state.capabilities.iter().any(|c| c == &format!("event_{event}"))
+                    };
                     match negotiated.then(||crate::messages::from_event(value)).transpose() {
                         Ok(Some(message))=>{if let Some(capture)=state.messages.as_ref() {capture.ingest(message);}},
                         _=>state.rejected_events=state.rejected_events.saturating_add(1),
@@ -863,12 +902,12 @@ mod tests {
         assert_eq!(runtime.message_status()["supported"],true);
         let event=json!({"type":"event","event":"chat","timestamp":123,"player":{"uuid":"uuid","name":"Alex"},"message":"中".repeat(4096)});
         send(&mut peer.1,event,&runtime.config).await.unwrap();
-        for value in [json!({"type":"event","event":"player_death"}),json!({"type":"event","event":"chat"}),json!({"type":"future_additive","data":"ignored"})] {
+        for value in [json!({"type":"event","event":"chat","source":"server","message":"unnegotiated","timestamp":1}),json!({"type":"event","event":"player_death"}),json!({"type":"event","event":"chat"}),json!({"type":"future_additive","data":"ignored"})] {
             send(&mut peer.1,value,&runtime.config).await.unwrap();
         }
         send(&mut peer.1,json!({"type":"telemetry","timestamp":1,"players":2}),&runtime.config).await.unwrap();
         eventually(||runtime.latest_telemetry().is_some()).await;
-        assert_eq!(runtime.message_status()["rejected_events"],3);
+        assert_eq!(runtime.message_status()["rejected_events"],4);
         let command=tokio::spawn({let runtime=runtime.clone();async move{runtime.command("list").await}});
         let request=read(&mut peer).await;
         send(&mut peer.1,json!({"type":"command_result","id":request["id"],"success":true,"output":["ok"]}),&runtime.config).await.unwrap();
@@ -877,8 +916,17 @@ mod tests {
         let batches=capture.snapshot(0,100);
         assert_eq!(batches.len(),1);
         assert_eq!(batches[0].batch.messages[0].text.len(),12288);
-        runtime.close().await; capture.finish().await;
-        assert_eq!(crate::messages::read_run(dir.path(),"1000",0,100).unwrap().len(),1);
+        // No yield between putting the last frame on the wire, peer exit and
+        // shutdown: on this current-thread runtime it is still unread at close.
+        let last = json!({"type":"event","event":"chat","timestamp":124,"player":{"uuid":"uuid","name":"Alex"},"message":"final frame"});
+        let bytes = format!("{last}\n");
+        assert_eq!(peer.1.try_write(bytes.as_bytes()).unwrap(), bytes.len());
+        drop(peer);
+        runtime.close().await;
+        capture.finish().await;
+        let disk = crate::messages::read_run(dir.path(),"1000",0,100).unwrap();
+        assert_eq!(disk.len(), 2);
+        assert_eq!(disk[1].batch.messages[0].text, "final frame");
     }
     #[tokio::test]
     async fn hello_identity_and_malformed_frames() {

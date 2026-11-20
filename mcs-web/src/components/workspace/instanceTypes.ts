@@ -25,19 +25,12 @@ export interface ModpackOriginInfo {
   disabled?: boolean | null;
 }
 
-/** Minimal launch spec surface used by the workspace (never fabricated). */
-export interface LaunchSpec {
-  working_dir?: string;
-  java_path?: string;
-  jvm_args?: string[];
-  env?: Record<string, string>;
-}
-
 /**
  * Normalized instance row the workspace consumes. Derived from the backend
  * `StoredInstance.metadata`, but only the fields the UI actually renders.
  */
 export interface InstanceSelectItem {
+  icon_url?: string | null;
   id: string;
   name: string;
   /** Loader family slug, e.g. "neoforge" / "fabric" / "vanilla". */
@@ -51,7 +44,6 @@ export interface InstanceSelectItem {
   recovery_required?: boolean;
   pid?: number | null;
   modpack_info?: ModpackOriginInfo | null;
-  launch_spec?: LaunchSpec | null;
 }
 
 export type ProviderSlug = 'curseforge' | 'modrinth' | 'local';

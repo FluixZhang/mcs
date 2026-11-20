@@ -98,7 +98,7 @@ fn rejects_stale_missing_malformed_or_differently_bound_facts() {
 #[tokio::test]
 async fn pinned_snapshot_requires_published_report_and_reads_original_root_after_path_replacement() {
     let (temp, ctx, row, report, physical) = fixture();
-    let native = Native { app:Weak::new(), handles:Mutex::new(HashMap::new()), operation_parents:std::sync::Mutex::new(HashMap::new()), owned_logs:std::sync::Mutex::new(HashMap::new()), progress_write_gate:std::sync::Mutex::new(None) };
+    let native = Native { app:Weak::new(), handles:Mutex::new(HashMap::new()), operation_parents:std::sync::Mutex::new(HashMap::new()), external_operation_parents:std::sync::Mutex::new(HashMap::new()), owned_logs:std::sync::Mutex::new(HashMap::new()), progress_write_gate:std::sync::Mutex::new(None) };
     let root = crate::instance::manager::open_directory_nofollow(temp.path()).unwrap();
     assert!(native.installed_facts(&ctx, &root, vec![row.clone()], &physical).await.is_err());
     let metadata = Directory::instance_with_root(&root,"mod-metadata",true).unwrap().unwrap();

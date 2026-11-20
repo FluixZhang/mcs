@@ -1,4 +1,7 @@
-//! Administrator-only local release import/selection. No HTTP or instance mutation.
+//! Administrator-only local release import, selection and offline retirement. No HTTP or game launch.
+#[path = "bridge_artifact/retire.rs"]
+mod retire;
+
 use mcs_backend::{
     bridge::artifact::{BridgeArtifactConfig, BridgeArtifactManager, BridgeCompatibility},
     config::{ConfigStore, ConfigValue, InMemoryConfigStore},
@@ -8,6 +11,15 @@ use mcs_backend::{
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("retire-offline") {
+        return retire::run(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("upgrade-offline") {
+        return retire::upgrade(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("import-offline") {
+        return retire::import(&args[1..]);
+    }
     let config = InMemoryConfigStore::new();
     config.register_schema(BridgeArtifactConfig::NAMESPACE, BridgeArtifactConfig::schema()).await?;
     if args.first().map(String::as_str) == Some("--store") {
@@ -37,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if args[0] == "select-preferred" { manager.select_preferred(&target)? } else { manager.select(&target)? }
         },
-        _ => return Err("usage: bridge-artifact [--store ABSOLUTE_DIR] import MANIFEST JAR | {select-loader|select-preferred} LOADER MC_VERSION LOADER_VERSION JAVA_MAJOR".into()),
+        _ => return Err("usage: bridge-artifact [--store ABSOLUTE_DIR] import MANIFEST JAR | {select-loader|select-preferred} LOADER MC_VERSION LOADER_VERSION JAVA_MAJOR; or bridge-artifact retire-offline {check|apply} ABSOLUTE_DATA_ROOT ARTIFACT_ID EXPECTED_SHA256".into()),
     };
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())

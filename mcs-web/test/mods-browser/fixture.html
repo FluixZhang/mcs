@@ -1,0 +1,8 @@
+<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>模组面板测试</title><body><main id="root"></main><script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { ModsPanel } from '../../src/components/workspace/ModsPanel.tsx';
+import '../../src/index.css';
+const params = new URLSearchParams(location.search);
+createRoot(document.querySelector('#root')).render(React.createElement(ModsPanel, {instanceId:'fixture', serverState:params.get('state') || 'STOPPED', recoveryNeeded:params.has('recovery')}));
+</script></body></html>

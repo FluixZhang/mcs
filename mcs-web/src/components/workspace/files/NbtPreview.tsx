@@ -61,6 +61,8 @@ export interface NbtPreviewProps {
   base: string;
   path: string;
   revision: string;
+  /** Optional entry point from an already-read region index. */
+  chunk?: { snapshot: string; slot: number };
   onReload: () => void;
   onFailure?: (reason: string) => void;
 }
@@ -69,6 +71,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
   base,
   path,
   revision,
+  chunk,
   onReload,
   onFailure,
 }) => {
@@ -176,6 +179,10 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
     void runRequest(async (controller, currentGen) => {
       try {
         const params = new URLSearchParams({ path, expected_revision: revision });
+        if (chunk) {
+          params.set('snapshot', chunk.snapshot);
+          params.set('chunk', String(chunk.slot));
+        }
         const res = await fetch(`${base}/nbt?${params}`, {
           credentials: 'same-origin',
           cache: 'no-store',
