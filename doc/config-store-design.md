@@ -1,6 +1,6 @@
 # 组件配置中心设计 (Component ConfigStore & Fetcher Schema)
 
-状态：技术方案与部分实现并存。现有 `src/config/{store,validator,types}.rs` 提供 `InMemoryConfigStore`、Schema 注册、类型/范围/长度/枚举校验及显式 `export_all(true)` 脱敏。当前读取优先级是“内存写入值 > Schema 默认值”，不是本文目标中的全局环境覆盖；正则校验、SQLite 持久化、热更新通知和管理 HTTP/UI 尚未完整落地。SecretStore 的环境机密加载是独立机制，普通 `get/get_all` 不自动脱敏；Fetcher 仍兼容 ConfigStore 中的 CurseForge key。Fetcher 默认值已集中在 `src/fetcher/defaults.rs`，但 Schema 的 `request_timeout_secs` 默认 30 秒与实际统一 HTTP client 的 120 秒仍是两个不同现状，不能声称 Schema 超时已动态作用于 client；Bridge Schema 默认值从 `BridgeConfig::default()` 派生。下文保留统一治理所有核心组件的目标设计，不代表全部实现。
+运行现状：系统管理页通过 `GET/PUT /api/config` 操作共享配置中心。生产使用 `FileConfigStore`（`$MCS_DATA_PATH/config/overrides.json`），测试可用 `InMemoryConfigStore`；未覆盖的键取组件 Schema 默认值。大小字段兼容旧整数，另提供面向人的单位视图；示例及日志路径见[部署说明](deployment.md)。机密和部署路径有单独的只读策略，并非每个环境变量都是可写配置。以下为设计背景，不代表其中每个组件、通知机制或持久化方案均已实现。
 
 ---
 

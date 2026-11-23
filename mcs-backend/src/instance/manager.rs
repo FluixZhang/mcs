@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, RwLock};
 use crate::bridge::{BridgeConfig, BridgeRuntime, CommandResult, CompletionResult, TelemetrySnapshot};
 use tracing::info;
-use crate::bridge::artifact::{BridgeArtifactManager, BridgeCompatibility, BridgeInstallReceipt};
+use crate::bridge::artifact::{BridgeArtifactManager, BridgeCompatibility, BridgeInstallReceipt, BridgeWritePolicy};
 
 /// Exit details belong to a child launched by this manager, never a restored PID.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -259,6 +259,12 @@ impl ModpackInstanceManager {
     pub async fn install_bridge_selected(
         &self, id: &str, artifacts: Arc<BridgeArtifactManager>, artifact_id: &str,
     ) -> Result<BridgeInstallReceipt, InstanceError> {
+        self.bind_bridge_selected(id, artifacts, artifact_id, BridgeWritePolicy::Allow).await
+    }
+
+    pub(crate) async fn bind_bridge_selected(
+        &self, id: &str, artifacts: Arc<BridgeArtifactManager>, artifact_id: &str, policy: BridgeWritePolicy,
+    ) -> Result<BridgeInstallReceipt, InstanceError> {
         let lock = self.instances.write().await;
         let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.into()))?;
         if !matches!(inst.state, InstanceState::Stopped | InstanceState::Crashed) || inst.pid.is_some() {
@@ -298,7 +304,7 @@ impl ModpackInstanceManager {
         };
         let java_major = probe_bridge_java(&stopped_inst.launch_spec.java_path).await?;
         let receipt = artifacts
-            .install_selected(&stopped_inst, artifact_id, java_major)
+            .selected_with_policy(&stopped_inst, artifact_id, java_major, policy, None)
             .map_err(bridge_failure)?;
         let target = BridgeCompatibility {
             mc_version,
@@ -452,13 +458,13 @@ impl ModpackInstanceManager {
         Ok(())
     }
 
-    async fn prepare_bridge(&self, inst: &InstanceMetadata) -> Result<Option<Arc<BridgeRuntime>>, InstanceError> {
+    async fn prepare_bridge(&self, inst: &InstanceMetadata, policy: BridgeWritePolicy) -> Result<Option<Arc<BridgeRuntime>>, InstanceError> {
         let bridges = self.bridge_installations.read().await;
         let Some(bridge) = bridges.get(&inst.id).filter(|bridge| bridge.enabled) else { return Ok(None); };
         self.validate_bridge_target(inst, &bridge.target).await?;
         // Re-verify CAS, receipt ownership and installed bytes at every launch.
-        let receipt = if bridge.manual {
-            bridge.artifacts.install_selected(inst, &bridge.artifact_id, bridge.target.java_major).map_err(bridge_failure)?
+        let receipt = if bridge.manual || policy == BridgeWritePolicy::VerifyOnly {
+            bridge.artifacts.selected_with_policy(inst, &bridge.artifact_id, bridge.target.java_major, policy, (!bridge.manual).then_some(&bridge.target)).map_err(bridge_failure)?
         } else {
             bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?
         };
@@ -617,13 +623,13 @@ impl ModpackInstanceManager {
         id: &str,
         fetcher: &dyn crate::fetcher::traits::ArtifactFetcher,
     ) -> Result<Option<ModpackUpdateNotice>, InstanceError> {
-        let lock = self.instances.read().await;
-        let inst = lock.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
-
-        let origin = match &inst.modpack_info {
-            Some(o) => o,
-            None => return Ok(None),
+        // Snapshot provenance before network I/O; a slow provider must not block instance writes.
+        let origin = {
+            let instances = self.instances.read().await;
+            let instance = instances.get(id).ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+            instance.modpack_info.clone()
         };
+        let Some(origin) = origin else { return Ok(None) };
 
         // 查询该整合包在平台上的最新详情
         let detail = fetcher
@@ -755,10 +761,10 @@ impl ModpackInstanceManager {
     /// 统一启动实例 (适用于 Vanilla / Paper / NeoForge / Fabric 各类服务端)
     pub async fn start_instance(&self, id: &str) -> Result<u32, InstanceError> {
         let _lease = self.lifecycle_lease(id)?;
-        self.start_instance_owned(id).await
+        self.start_instance_owned(id, BridgeWritePolicy::Allow).await
     }
 
-    pub(crate) async fn start_instance_owned(&self, id: &str) -> Result<u32, InstanceError> {
+    pub(crate) async fn start_instance_owned(&self, id: &str, bridge_policy: BridgeWritePolicy) -> Result<u32, InstanceError> {
         let mut lock = self.instances.write().await;
         if *self.shutting_down.lock().unwrap() {
             return Err(InstanceError::LaunchFailed("Instance manager is shutting down".into()));
@@ -803,7 +809,7 @@ impl ModpackInstanceManager {
 
         let process_log = open_process_log(&inst.instance_dir)?;
         let run_log_id = process_log.log_id().to_string();
-        let runtime = self.prepare_bridge(inst).await?;
+        let runtime = self.prepare_bridge(inst, bridge_policy).await?;
         let mut cmd = tokio::process::Command::new(&inst.launch_spec.java_path);
         cmd.current_dir(&inst.launch_spec.working_dir);
         cmd.args(&inst.launch_spec.jvm_args);
@@ -1739,19 +1745,9 @@ fn loader_version_from_args(inst: &InstanceMetadata) -> Result<Option<String>, I
         let path = std::path::Path::new(path);
         if !path.file_name().is_some_and(|name| name == "unix_args.txt") { continue; }
         if path.is_absolute() { return Err(bridge_failure("absolute loader args")); }
-        let parts: Vec<_> = path.components().collect();
-        use std::path::Component;
-        let names: Option<Vec<&str>> = parts.iter().map(|component| match component {
-            Component::Normal(name) => name.to_str(), _ => None,
-        }).collect();
-        let names = names.ok_or_else(|| bridge_failure("invalid loader args path"))?;
-        if names.len() != 6 || names[..4] != ["libraries", "net", "neoforged", "neoforge"] {
-            return Err(bridge_failure("unrecognized loader args path"));
-        }
-        let version = names[4];
-        if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+_".contains(&byte)) {
-            return Err(bridge_failure("invalid loader version"));
-        }
+        let version = inst.loader.and_then(|loader| crate::installer::loader::maven_args_version(
+            path.to_str()?, loader, &inst.mc_version,
+        )).ok_or_else(|| bridge_failure("unrecognized loader args path"))?;
         let actual_path = inst.instance_dir.join(path);
         ensure_no_symlink_components(&actual_path)?;
         if !std::fs::metadata(&actual_path)?.is_file() { return Err(bridge_failure("missing loader args")); }

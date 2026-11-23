@@ -117,9 +117,10 @@ const KIND_LABELS: Record<string, string> = {
   bridge_uninstall: '卸载 Bridge',
   mod_sync: '同步模组信息',
   mod_diagnose: '分析模组依赖',
-  mod_batch: '模组安装批次',
-  mod_install_batch: '模组安装批次',
+  mod_batch: '添加模组',
+  mod_install_batch: '添加模组',
   mod_install: '安装模组',
+  mod_upgrade: '升级模组',
   mod_enable: '启用模组',
   mod_disable: '停用模组',
   mod_delete: '删除模组',
@@ -130,9 +131,9 @@ const KIND_LABELS: Record<string, string> = {
   mod_scan: '模组扫描',
   mod_refresh: '模组刷新',
   community_prepare: '社区模组检查',
-  community_batch: '社区模组批次',
+  community_batch: '添加社区模组',
   upload_inspect: '上传模组检验',
-  mod_local_install: '本地上传安装模组',
+  mod_local_install: '安装本地模组',
   recovery_accept: '确认恢复状态',
   // 文件管理操作
   file_edit: '编辑文件',
@@ -171,6 +172,8 @@ const PHASE_LABELS: Record<string, string> = {
   countdown: '倒计时中',
   queued: '排队中',
   running: '执行中',
+  preparing: '准备文件中',
+  review: '待确认升级',
   executing: '执行中',
   starting: '启动中',
   stopping: '停止中',
@@ -186,10 +189,10 @@ const PHASE_LABELS: Record<string, string> = {
   cancelled: '已取消',
   blocked: '等待处理',
   awaiting_files: '待补齐文件',
-  selection_ready: '待选择依赖',
+  selection_ready: '待选择前置模组',
   final_review: '待确认安装',
   plan_ready: '待确认安装',
-  acquiring: '下载暂存中',
+  acquiring: '下载文件中',
   inspecting: '校验中',
   resolving_metadata: '解析依赖中',
   hashing: '核对文件',
@@ -200,24 +203,37 @@ const PHASE_LABELS: Record<string, string> = {
   finalizing: '收尾中',
   submitted: '已提交安装',
   completed: '已完成安装',
-  expired: '批次已过期',
-  stale: '批次已失效',
-  unavailable: '批次不可用',
+  expired: '已过期',
+  stale: '已失效',
+  unavailable: '暂不可用',
   receiving_upload: '接收上传中',
-  releasing_staging: '释放暂存中',
+  releasing_staging: '清理临时文件中',
   waiting_mod_scan: '等待扫描完成',
   draining_mod_scan: '等待扫描结束',
   verifying_inventory: '核对本地清单中',
-  staging_candidates: '暂存候选文件中',
+  staging_candidates: '准备文件中',
+  staging: '准备文件中',
+  downloading: '下载中',
+  installing: '安装中',
+  resolving_dependencies: '检查依赖中',
+  validating_selection: '检查所选模组中',
+  plan_unavailable: '安装计划已失效',
+  publication_state_unknown: '安装状态待核实',
+  local_state_unavailable: '安装状态待核实',
+  cancelling: '正在取消',
   recovering: '恢复状态中',
   recovery_required: '需先恢复状态',
-  batch_state_unavailable: '批次状态暂不可用',
+  batch_state_unavailable: '安装状态待核实',
   started: '开始处理',
   preflight: '预检中',
   transferring: '传输中',
   validating: '校验中',
   outcome_unknown: '结果待核实',
 };
+
+export function operationProgressUnit(unit: string): string {
+  return unit === 'files' ? '个文件' : unit === 'steps' ? '步' : unit;
+}
 
 export function operationPhaseLabel(phase: string): string {
   const key = (phase || '').trim().toLowerCase();
@@ -248,8 +264,18 @@ const RESULT_CODE_LABELS: Record<string, string> = {
   unavailable: '不可用',
 };
 
-export function operationResultLabel(code: string): string {
+export function operationResultLabel(code: string, kind?: string): string {
   const key = (code || '').trim().toLowerCase();
+  if (kind === 'mod_upgrade') {
+    if (key === 'succeeded') return '升级完成';
+    if (key === 'failed') return '升级失败';
+    if (key === 'interrupted') return '升级中断';
+  }
+  if (kind === 'mod_install_batch' || kind === 'mod_local_install') {
+    if (key === 'succeeded') return '安装成功';
+    if (key === 'failed') return '安装失败';
+    if (key === 'interrupted') return '安装中断';
+  }
   return RESULT_CODE_LABELS[key] ?? (code || '未知结果');
 }
 
@@ -269,7 +295,7 @@ export function operationStatusMeta(status: OperationStatus): {
       };
     case 'blocked':
       return {
-        label: '阻断',
+        label: '待处理',
         badgeClass: 'border-[#7a5a1a] bg-[#2e2410] text-[#e5c158]',
         dotClass: 'bg-[#e5c158]',
         pulse: true,
@@ -431,14 +457,18 @@ export function prioritizeNonRunSummaries(items: Operation[], limit = 4): Operat
 
 const ISSUE_CODE_LABELS: Record<string, string> = {
   patch_confirmation_required: '等待确认 Patch 文件清单',
-  selection_required: '待选择可选依赖',
+  local_state_unavailable: '暂时无法读取安装状态',
+  plan_unavailable: '安装计划已失效',
+  selection_required: '待选择前置模组',
   missing_files: '需人工补齐文件',
-  confirmation_required: '待最终确认安装',
-  plan_blocked: '安装计划存在阻塞项',
-  publication_recovery_required: '需确认中断发布恢复',
-  publication_state_unknown: '发布状态待核实',
+  confirmation_required: '待确认安装',
+  plan_blocked: '安装前还有问题需要处理',
+  publication_recovery_required: '请核对中断后的安装状态',
+  upgrade_review: '请在模组管理中确认升级计划',
+  upgrade_recovery: '请在模组管理中核对升级结果',
+  publication_state_unknown: '安装状态待核实',
   verify_state: '请核实实例实际状态',
-  batch_state_unavailable: '批次状态暂不可读取',
+  batch_state_unavailable: '暂时无法读取安装状态',
   distribution_restricted: '供方限制自动分发',
   download_unavailable: '供方未提供直接下载地址',
   hash_mismatch: '文件摘要校验不符',
@@ -458,7 +488,7 @@ const ISSUE_CODE_LABELS: Record<string, string> = {
   cleanup_failed: '关联资源清理失败',
   cancelled: '操作已取消',
   interrupted: '操作已中断',
-  expired: '计划或批次已过期',
+  expired: '安装计划已过期',
   stale: '前置状态已失效',
   // 文件操作与短操作异常
   invalid_request: '请求格式或参数无效',
@@ -471,7 +501,7 @@ const ISSUE_CODE_LABELS: Record<string, string> = {
   revision_required: '缺少版本号 (revision)',
   capacity_exhausted: '存储空间或配额不足',
   durability_unknown: '写入持久化状态待核实',
-  verify_executor_state: '请核实执行器状态',
+  verify_executor_state: '请核实操作状态',
   request_rejected: '请求被拒绝',
   audit_pending: '审计记录待写入',
   event_write_failed: '事件记录写入失败',
@@ -529,6 +559,7 @@ const ITEM_STATUS_LABELS: Record<string, { label: string; tone: 'success' | 'war
   retained: { label: '已保留', tone: 'neutral' },
   not_attempted: { label: '未尝试', tone: 'neutral' },
   already_satisfied: { label: '已满足', tone: 'neutral' },
+  acquiring: { label: '下载中', tone: 'neutral' },
   awaiting_file: { label: '待补文件', tone: 'warning' },
   pending: { label: '待处理', tone: 'warning' },
   partial: { label: '部分完成', tone: 'warning' },
@@ -990,21 +1021,21 @@ export function resolveResumeButtonLabel(
   target: ResolveTarget | null,
 ): string | null {
   if (operation.status === 'finished' || !target || target.kind === 'unsupported') return null;
-  if (target.kind === 'recovery') return '处理发布恢复';
+  if (target.kind === 'recovery') return '检查安装状态';
   if (target.kind === 'task') {
     if (operation.status === 'blocked') {
-      if (operation.phase === 'final_review') return '查看并确认安装';
-      return '继续处理上传';
+      if (operation.phase === 'final_review') return '确认安装';
+      return '继续安装';
     }
-    return '查看上传进度';
+    return '查看进度';
   }
   if (operation.status === 'blocked') {
-    if (operation.phase === 'awaiting_files') return '前往补齐文件';
-    if (operation.phase === 'selection_ready') return '继续选择依赖';
-    if (operation.phase === 'final_review') return '查看并确认安装';
-    return '继续处理批次';
+    if (operation.phase === 'awaiting_files') return '补齐文件';
+    if (operation.phase === 'selection_ready') return '选择前置模组';
+    if (operation.phase === 'final_review') return '确认安装';
+    return '继续安装';
   }
-  return '查看批次向导';
+  return '查看进度';
 }
 
 export function requiresClientRequestId(bodySchema: unknown): boolean {

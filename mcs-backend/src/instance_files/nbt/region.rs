@@ -1,12 +1,13 @@
 use super::{check, read_stable_limit, Error, Result, Root, INPUT_LIMIT};
 use serde_json::{json, Value};
-use std::{fs::File, io::{Read, Seek, SeekFrom}, sync::atomic::AtomicBool, time::Instant};
+use std::{io::{Read, Seek, SeekFrom}, sync::atomic::AtomicBool, time::Instant};
+mod edit;
 
 struct Slot { slot: usize, offset: u64, sectors: u64, timestamp: u32, problem: Option<&'static str> }
 pub(super) struct Region { slots: Vec<Slot> }
 type Payload = (Vec<u8>, u8, Vec<(String,String)>, Value);
 impl Region {
-    pub fn read(f: &mut File, size: u64, cancel: &AtomicBool, started: Instant) -> Result<Self> {
+    pub fn read(f: &mut (impl Read + Seek), size: u64, cancel: &AtomicBool, started: Instant) -> Result<Self> {
         check(cancel,started)?;
         if size < 8192 { return Err(Error(415,"区域文件缺少完整 8 KiB 索引")); }
         let mut header=[0u8;8192];

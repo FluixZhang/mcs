@@ -4,7 +4,7 @@
 //! (`/proc/self/fd/<raw_fd>`), step-by-step traversal with `O_NOFOLLOW`, atomic file publishing,
 //! and fail-closed crash detection (`pending_commit`).
 
-use super::staging::validate_component_name;
+use crate::instance::paths::{open_additions, validate_component_name};
 use super::types::CommitJournal;
 #[cfg(test)]
 use super::types::InternalPlan;
@@ -24,34 +24,6 @@ const JOURNAL_FILE: &str = "commit-journal.json";
 
 static NEXT_PENDING: AtomicU64 = AtomicU64::new(0);
 
-fn open_or_create_child_dir(parent: &File, name: &str, create: bool) -> io::Result<Option<File>> {
-    validate_component_name(name)?;
-    let cname = CString::new(name).map_err(io::Error::other)?;
-    if create {
-        let ret = unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700) };
-        if ret != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err);
-            }
-        }
-    }
-    match open_relative(
-        parent,
-        name.as_ref(),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    ) {
-        Ok(f) => {
-            if create && unsafe { libc::fchmod(f.as_raw_fd(), 0o700) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Some(f))
-        }
-        Err(e) if !create && e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// Pinned directory handle for `<instance_dir>/.mcs/mod-additions`.
 pub struct StorageDir {
     file: File,
@@ -60,13 +32,7 @@ pub struct StorageDir {
 impl StorageDir {
     /// Opens or creates the pinned `.mcs/mod-additions` storage directory with a pinned root file descriptor.
     pub fn open_with_root(root: &File, create: bool) -> io::Result<Option<Self>> {
-        let Some(mcs) = open_or_create_child_dir(root, ".mcs", create)? else {
-            return Ok(None);
-        };
-        let Some(additions) = open_or_create_child_dir(&mcs, "mod-additions", create)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self { file: additions }))
+        Ok(open_additions(root, create)?.map(|file| Self { file }))
     }
 
     /// Opens or creates the pinned `.mcs/mod-additions` storage directory.

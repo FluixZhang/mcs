@@ -147,12 +147,13 @@ fn offline(data: &Path) -> R<((File, File), Connection)> {
     if busy {
         return Err("unclosed run, active operation or recovery required".into());
     }
+    let container = mcs_backend::application::ApplicationConfig::from_env()?;
     let mut q = c.prepare("SELECT id,canonical_dir FROM instances")?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (id, path) = row?;
         if !safe_artifact_id(&id)
             || !(Path::new(&path) == root.join(&id)
-                || Path::new(&path) == Path::new("/data/instances").join(&id))
+                || Path::new(&path) == container.instances_root.join(&id))
         {
             return Err("nonstandard registered instance path".into());
         }
@@ -340,21 +341,22 @@ mod tests {
 }
 
 /// Digest-pin release admission while the same supervisor/registry guards are held.
-pub(super) fn import(a: &[String]) -> R<()> {
+pub(super) async fn import(a: &[String]) -> R<()> {
     let [data, manifest, jar, id, sha] = a else {
         return Err("import-offline DATA MANIFEST JAR ID SHA256".into());
     };
     let data = Path::new(data);
     let (_locks, _c) = offline(data)?;
     let m: BridgeArtifactManifest = serde_json::from_slice(&bytes(Path::new(manifest), 65536)?)?;
-    m.validate(JAR_MAX)?;
+    let config = super::managed_config(data).await?;
+    m.validate(config.max_jar_bytes)?;
     if &m.artifact_id != id
         || &m.sha256 != sha
         || Path::new(jar).file_name() != Some(m.file.as_ref())
     {
         return Err("release pin mismatch".into());
     }
-    let b = bytes(Path::new(jar), JAR_MAX)?;
+    let b = bytes(Path::new(jar), config.max_jar_bytes)?;
     m.verify_release(&b)?;
     // Import from a private copy of the verified bytes, not mutable build output.
     let t = tempfile::tempdir()?;
@@ -362,7 +364,7 @@ pub(super) fn import(a: &[String]) -> R<()> {
     let jf = t.path().join(&m.file);
     fs::write(&mf, serde_json::to_vec(&m)?)?;
     fs::write(&jf, b)?;
-    let mgr = BridgeArtifactManager::new(BridgeArtifactConfig::new(data.join("bridge-artifacts")))?;
+    let mgr = BridgeArtifactManager::new(config)?;
     if mgr.import(mf, jf)? != m {
         return Err("unexpected import result".into());
     }
@@ -400,10 +402,12 @@ pub(super) async fn upgrade(a: &[String]) -> R<()> {
     inst.launch_spec.working_dir = inst.instance_dir.clone();
     // The persisted runtime path is in the container namespace. Only permit the
     // managed runtimes tree, never an instance-supplied executable or PATH fallback.
+    let container = mcs_backend::application::ApplicationConfig::from_env()?;
     let rel = inst
         .launch_spec
         .java_path
-        .strip_prefix("/data/runtimes/java")?;
+        .strip_prefix(data.join("runtimes/java"))
+        .or_else(|_| inst.launch_spec.java_path.strip_prefix(&container.java_roots[0]))?;
     if rel
         .components()
         .any(|c| !matches!(c, std::path::Component::Normal(_)))
@@ -426,15 +430,15 @@ pub(super) async fn upgrade(a: &[String]) -> R<()> {
     if &old.sha256 != old_sha || &new.sha256 != new_sha {
         return Err("store pin mismatch".into());
     }
+    let config = super::managed_config(data).await?;
     for m in [old, new] {
+        m.validate(config.max_jar_bytes)?;
         m.verify_release(&bytes(
             &store.join("objects").join(format!("{}.jar", m.sha256)),
-            JAR_MAX,
+            config.max_jar_bytes,
         )?)?;
     }
-    let artifacts = Arc::new(BridgeArtifactManager::new(BridgeArtifactConfig::new(
-        &store,
-    ))?);
+    let artifacts = Arc::new(BridgeArtifactManager::new(config)?);
     let receipt = artifacts
         .inspect_installed(&inst)?
         .ok_or("not an existing managed installation")?;

@@ -28,6 +28,7 @@ test('home edits instance identity, keeps lifecycle and JVM access, and retries 
     if (path===`${base}/icon`) return route.fulfill({body:png,contentType:'image/png'});
     return route.fulfill({json:{items:[],running:0,blocked:0,cleanup_pending:0}});
   });
+  await page.route('**/api/auth/me', route => route.fulfill({json:{sub:'fixture',username:'operator'}}));
   await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}`);
   const edit=page.getByRole('button',{name:'编辑实例基本信息'}), dialog=page.getByRole('dialog');
   await edit.waitFor();

@@ -40,49 +40,18 @@ impl JvmManager {
         self.store.list_all().await
     }
 
-    /// 扫描指定的候选路径并注册有效的 Java 二进制
-    pub async fn scan_system_candidates(&self, candidates: &[PathBuf]) -> Vec<JvmRuntime> {
+    /// Discover only managed installations. Do not follow links outside this tree.
+    pub async fn scan_managed(&self) -> Vec<JvmRuntime> {
         let mut discovered = Vec::new();
-        for path in candidates {
-            if path.exists() {
-                match self.probe.probe(path).await {
-                    Ok(mut jvm) => {
-                        jvm.source = JvmSource::System;
-                        if let Err(e) = self.store.save(&jvm).await {
-                            warn!("Failed to save probed JVM {}: {}", jvm.id, e);
-                        } else {
-                            info!("Discovered system Java: {} at {:?}", jvm.display_name, jvm.java_path);
-                            discovered.push(jvm);
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Skipped invalid candidate {:?}: {}", path, e);
-                    }
+        for path in super::managed_java_candidates(&self.runtimes_dir) {
+            match self.probe.probe(&path).await {
+                Ok(mut runtime) => {
+                    runtime.source = JvmSource::Managed;
+                    if let Err(error) = self.store.save(&runtime).await {
+                        warn!(%error, "Failed to record managed JVM");
+                    } else { discovered.push(runtime); }
                 }
-            }
-        }
-
-        // 同时扫描 runtimes_dir 内部已有的 Java 运行时 (如之前已下载好的 temurin-8 等)
-        if self.runtimes_dir.exists() {
-            let mut stack = vec![self.runtimes_dir.clone()];
-            while let Some(dir) = stack.pop() {
-                if let Ok(mut read) = tokio::fs::read_dir(&dir).await {
-                    while let Ok(Some(entry)) = read.next_entry().await {
-                        let path = entry.path();
-                        if path.is_file() {
-                            let name = entry.file_name().to_string_lossy().to_string();
-                            if name == "java" || name == "java.exe" {
-                                if let Ok(mut jvm) = self.probe.probe(&path).await {
-                                    jvm.source = JvmSource::Managed;
-                                    let _ = self.store.save(&jvm).await;
-                                    discovered.push(jvm);
-                                }
-                            }
-                        } else if path.is_dir() {
-                            stack.push(path);
-                        }
-                    }
-                }
+                Err(error) => warn!(%error, ?path, "Skipped invalid managed JVM"),
             }
         }
         discovered

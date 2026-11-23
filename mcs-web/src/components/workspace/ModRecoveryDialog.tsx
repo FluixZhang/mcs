@@ -61,10 +61,10 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
         if (controller.signal.aborted) return;
         if (err instanceof OperationApiError && (err.status === 404 || err.status === 403)) {
           setStatus(null);
-          setLoadError('当前发布恢复记录不存在或当前账号无权查看');
+          setLoadError('恢复记录不存在，或你无权查看');
           return;
         }
-        setLoadError(err instanceof Error ? err.message : '读取发布恢复状态失败');
+        setLoadError(err instanceof Error ? err.message : '读取安装状态失败');
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
@@ -115,7 +115,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
         setSubmitError('当前恢复记录不存在或当前账号无权操作');
         return;
       }
-      setSubmitError(err instanceof Error ? err.message : '提交发布恢复确认失败');
+      setSubmitError(err instanceof Error ? err.message : '恢复失败');
       if (err instanceof OperationApiError && (err.status === 409 || err.status === 410)) {
         refresh();
       }
@@ -126,7 +126,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
 
   return (
     <WorkspaceDialog
-      title="发布恢复核对与确认"
+      title="恢复中断的模组安装"
       wide
       onClose={onClose}
       footer={
@@ -135,14 +135,14 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
             {outcome
               ? '恢复操作已完成'
               : !status?.has_pending
-                ? '仅只读核对状态，不自动改写或删除记录'
+                ? '仅查看，不会更改文件'
                 : tokenExpired
-                  ? '确认凭据已过期，请重新读取恢复状态'
+                  ? '确认已过期，请刷新状态'
                   : !tokenPresent
-                    ? '当前状态下服务端未下发有效确认凭据，仅支持核对状态'
+                    ? '当前只能查看，暂时无法恢复'
                     : !risksSatisfied
-                      ? '请先勾选确认下方风险提示'
-                      : '请谨慎核对磁盘文件后选择保留或回滚'}
+                      ? '请先阅读并确认风险'
+                      : '核对文件后，选择保留或回滚'}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {!outcome && (
@@ -153,7 +153,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
                 className="mc-btn mc-btn-gray !px-3 !py-1.5 text-xs gap-1 disabled:opacity-50"
               >
                 <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
-                重新读取状态
+                刷新状态
               </button>
             )}
             {status?.has_pending && status.can_rollback && !outcome && (
@@ -169,7 +169,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
                 ) : (
                   <RotateCcw size={12} />
                 )}
-                回滚此次未完成改动
+                回滚未完成的改动
               </button>
             )}
             {status?.has_pending && status.can_accept && !outcome && (
@@ -185,7 +185,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
                 ) : (
                   <CheckCircle2 size={12} />
                 )}
-                确认保留当前状态
+                保留当前状态
               </button>
             )}
             <button
@@ -204,7 +204,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
         {loading && !status && (
           <div className="flex items-center gap-2 py-8 justify-center text-[#8e9988] font-mono-code">
             <Loader2 size={16} className="animate-spin text-[#87cf69]" />
-            <span>正在读取发布恢复记录与磁盘状态…</span>
+            <span>正在核对恢复记录与文件…</span>
           </div>
         )}
 
@@ -226,7 +226,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
           <div role="status" className="border-2 border-[#3f6b32] bg-[#182316] p-4 space-y-2 text-[#c8edb6]">
             <div className="flex items-center gap-2 font-bold text-sm text-[#9bd983]">
               <CheckCircle2 size={16} />
-              <span>已执行发布恢复：{outcome.action_taken === 'rollback' ? '回滚未完成改动' : '确认保留现状'}</span>
+              <span>恢复完成：{outcome.action_taken === 'rollback' ? '回滚未完成改动' : '确认保留现状'}</span>
             </div>
             {outcome.retained_files.length > 0 && (
               <div className="font-mono-code text-[11px]">保留文件：{outcome.retained_files.join('、')}</div>
@@ -235,7 +235,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
               <div className="font-mono-code text-[11px]">移除文件：{outcome.removed_files.join('、')}</div>
             )}
             <div className="text-[11px] text-[#9cae91]">
-              发布日志状态：{outcome.cleared_journal ? '已清理恢复记录' : '保留记录供核查'}
+              恢复记录：{outcome.cleared_journal ? '已清理恢复记录' : '保留记录供核查'}
             </div>
           </div>
         )}
@@ -244,13 +244,13 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
           <>
             {!status.has_pending && (
               <div className="border border-[#46543b] bg-[#141712] p-3 text-[#cad8c2]">
-                当前没有待确认的发布恢复日志（若原发布已不可用或已失效，请关闭后查看操作详情）。
+                没有待恢复的安装。如需核对结果，请返回操作记录。
               </div>
             )}
 
             {status.journal && (
               <div className="border-2 border-black bg-[#1a2017] p-3.5 space-y-2">
-                <div className="font-pixel text-[11px] text-[#e5c158]">中断发布日志</div>
+                <div className="font-pixel text-[11px] text-[#e5c158]">中断时的安装记录</div>
                 <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono-code text-[11px]">
                   {status.journal.planned_files && (
                     <div className="border border-[#2b3327] bg-[#131711] p-2">
@@ -347,7 +347,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
                     onChange={(e) => setAcknowledgedRisks(e.target.checked)}
                     className="accent-[#e5aa95]"
                   />
-                  <span>我已核对以上文件与风险说明，确认执行所选恢复操作</span>
+                  <span>我已核对文件并了解恢复风险</span>
                 </label>
               </div>
             )}

@@ -174,7 +174,8 @@ type BatchView = {
   files: AcquisitionFile[];
   environment_checks: CheckView[];
   issues: IssueView[];
-  progress: { completed: number; total: number; current_file: string | null };
+  progress: { completed: number; total: number; current_file: string | null;
+    current_file_received_bytes?: number | null; current_file_total_bytes?: number | null };
   capabilities: {
     can_select: boolean;
     can_acquire: boolean;
@@ -199,6 +200,8 @@ A stage task may finish successfully with the batch awaiting_files. Do not fabri
 
 `item_id` is stable for the lifetime of a batch, including version-only reference resolution and selection revisions. `user_selected` means explicit optional intent only; root is always false. An explicitly selected optional item retains user_selected=true when another selected item requires it and its current role/locked state becomes required/locked. Frontend must submit the complete user_selected item_id set, **not** filter by current role == optional. Backend keeps the optional-origin eligibility independently of the current role and computes the closure itself. Unselecting a requiring parent must not lose the child's independent intent.
 Revision increments on accepted control/state transitions, not each progress chunk. Selection updates invalidate the previous selection token. While resolving a new choice, acquisition is disabled. After acquisition starts, selection is frozen; changing selection requires cancellation and a new batch.
+
+`completed` counts files, not bytes. The optional byte counters describe only the current file transfer and may reset on retry or disappear between files. An unknown total is not zero: display downloaded MB without a percentage in that case. Finishing the transfer does not mean the file has passed verification or been installed.
 
 Expected reason/error codes include `revision_conflict`, `request_id_conflict`, `context_stale`, `selection_incomplete`, `metadata_unavailable`, `budget_exceeded`, `download_unavailable`, `distribution_restricted`, `identity_unverifiable`, `unsafe_origin`, `hash_mismatch`, `artifact_invalid`, `artifact_unmatched`, `method_not_allowed`, `busy`, `expired`, `batch_unavailable`, and `recovery_required`. These codes do not replace visible messages/real blockers.
 

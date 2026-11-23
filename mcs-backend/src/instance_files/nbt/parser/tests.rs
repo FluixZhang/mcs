@@ -1,4 +1,5 @@
 use super::*;
+mod structural;
 fn text(b: &[u8]) -> Vec<u8> { let mut v = (b.len() as u16).to_be_bytes().to_vec(); v.extend(b); v }
 fn tag(k: u8, name: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut v = vec![k]; v.extend(text(name)); v.extend(payload); v

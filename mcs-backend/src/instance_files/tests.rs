@@ -306,3 +306,34 @@ fn directory_enumeration_cancellation_deadline_and_backup_manifest_retention() {
     }
     assert!(root.backup_bytes().unwrap() < 20 * 1024 * 1024);
 }
+
+#[test]
+fn large_binary_editor_backups_rotate_under_shared_instance_budget() {
+    let (temp, root) = root();
+    let original = vec![0xff; 7 * 1024 * 1024];
+    for i in 0..4 {
+        root.backup("world/region/r.0.0.mca", &format!("rev-{i}"), &original).unwrap();
+        let total = Root::backup_bytes_at(File::open(temp.path()).unwrap()).unwrap();
+        assert!(total <= 20 * 1024 * 1024);
+        assert!(total > original.len() as u64);
+    }
+    let bundles: Vec<_> = std::fs::read_dir(temp.path().join(".mcs/file-editor")).unwrap()
+        .map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect();
+    assert_eq!(bundles.len(), 2);
+    for bundle in bundles { assert!(bundle.ends_with(&original)); }
+}
+
+#[test]
+fn replace_refuses_to_drop_existing_extended_attributes() {
+    let (temp, root) = root();
+    let path = "config/tagged.txt";
+    std::fs::write(temp.path().join(path), "before").unwrap();
+    let file = root.open(path).unwrap();
+    let name = cs("user.mcs-test").unwrap();
+    let rc = unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), b"1".as_ptr().cast(), 1, 0) };
+    if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) { return; }
+    assert_eq!(rc, 0);
+    let (_, rev) = root.text(path).unwrap();
+    assert_eq!(root.edit(path, &rev, "after").unwrap_err().0, 403);
+    assert_eq!(root.text(path).unwrap().0, "before");
+}

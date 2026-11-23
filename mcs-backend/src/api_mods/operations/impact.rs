@@ -1,4 +1,5 @@
 //! Plan-to-confirm mod impact analysis and audited cascading mutation.
+use crate::instance::paths::{MOD_DIAGNOSTICS, MOD_METADATA};
 use super::*;
 use super::mutations::{
     budget, change_file, conflict, digest,
@@ -159,7 +160,7 @@ async fn load_diagnostic_snapshot(ctx: &ModsContext) -> Result<Option<Value>, Ap
     let root = ctx.dir.clone();
     let owner_id = ctx.id.clone();
     let report_opt = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-        let Some(metadata) = Directory::instance(&root, "mod-metadata", false).map_err(|e| e.to_string())? else {
+        let Some(metadata) = Directory::instance(&root, MOD_METADATA, false).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         let Some(owner) = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())? else {
@@ -171,7 +172,7 @@ async fn load_diagnostic_snapshot(ctx: &ModsContext) -> Result<Option<Value>, Ap
         let Some(revision) = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let Some(diagnostics) = Directory::instance(&root, "mod-diagnostics", false).map_err(|e| e.to_string())? else {
+        let Some(diagnostics) = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         let Some(report) = diagnostics.read::<Value>("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())? else {
@@ -742,6 +743,7 @@ pub async fn commit(
 
     tokio::spawn(async move {
         let _permit = commit_permit;
+        let _admission = task_state.app.mod_edit_lease(&task_id).await?;
         let pinned = task_state.app.pin_mod_write_instance(&task_id).await?;
         let ops = task_state.app.mod_operations();
         let (result, mut audit) = task_state.app.mod_files_write(&task_id, &pinned, |instance| async {

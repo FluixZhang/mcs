@@ -1,77 +1,47 @@
-//! Online, application-scoped session authorization. No identity headers or local cache.
-//!
-//! Mount only protected routes with `protected_router`, then merge public routes.
-//! Configuration is required at startup: MCS_AUTH_VERIFY_URL, MCS_AUTH_CLIENT_ID,
-//! MCS_ALLOWED_ORIGIN. Call `AuthConfig::from_env()` and `SessionAuth::new()` before
-//! binding the listener, propagating errors. JSON handlers must use `axum::Json`.
-use std::{sync::Arc, time::Duration};
-
+//! Local account authentication. Only the digest of a random bearer token is persisted.
+use crate::application::SqliteStore;
 use async_trait::async_trait;
 use axum::{
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    Json, Router,
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use ring::{
+    pbkdf2,
+    rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    future::Future,
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::Semaphore;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_CONCURRENT: usize = 32;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const TTL: i64 = 12 * 60 * 60;
+const ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+const COOKIE: &str = "mcs_session";
 
-#[derive(Clone, Debug)]
 pub struct AuthConfig {
-    pub verify_url: String,
-    pub client_id: String,
     pub allowed_origin: String,
 }
-
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ConfigError(&'static str);
-
 impl AuthConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let required = |key| {
-            std::env::var(key).map_err(|_| ConfigError("missing required auth configuration"))
-        };
-        let config = Self {
-            verify_url: required("MCS_AUTH_VERIFY_URL")?,
-            client_id: required("MCS_AUTH_CLIENT_ID")?,
-            allowed_origin: required("MCS_ALLOWED_ORIGIN")?,
-        };
-        config.validate()?;
-        Ok(config)
-    }
-
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        let url = reqwest::Url::parse(&self.verify_url)
-            .map_err(|_| ConfigError("invalid auth verification URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(ConfigError(
-                "auth URL must be http(s), without credentials, query or fragment",
-            ));
-        }
-        // `auth` selects global roles in mini-auth, never permit that scope.
-        if self.client_id.trim().is_empty()
-            || self.client_id.trim() != self.client_id
-            || self.client_id == "auth"
-            || HeaderValue::from_str(&self.client_id).is_err()
-        {
-            return Err(ConfigError("invalid application-scoped auth client ID"));
-        }
-        validate_origin(&self.allowed_origin)
+        let allowed_origin = std::env::var("MCS_ALLOWED_ORIGIN")
+            .map_err(|_| ConfigError("MCS_ALLOWED_ORIGIN is required"))?;
+        validate_origin(&allowed_origin)?;
+        Ok(Self { allowed_origin })
     }
 }
-
 fn validate_origin(origin: &str) -> Result<(), ConfigError> {
     let url = reqwest::Url::parse(origin).map_err(|_| ConfigError("invalid allowed origin"))?;
     if !matches!(url.scheme(), "http" | "https")
@@ -110,118 +80,279 @@ impl IntoResponse for AuthError {
     }
 }
 
-/// Implementations must perform application-scoped admin authorization, not only login.
-/// `session` is the value of auth_session only; never log or persist it.
+/// Resolve an active local session to its trusted audit identity.
+/// `session` is the value of mcs_session only; never log or persist it.
 #[async_trait]
 pub trait Authenticator: Send + Sync {
     async fn authenticate(&self, session: &str) -> Result<Actor, AuthError>;
 }
 pub use Authenticator as AuthService;
 
+#[derive(Debug, thiserror::Error)]
+pub enum PasswordError {
+    #[error("password must be 12 to 1024 bytes")]
+    Length,
+    #[error("secure randomness unavailable")]
+    Random,
+}
+/// CPU intensive: call on a blocking thread. A fresh salt is generated even on reset.
+pub fn hash_password(password: &str) -> Result<String, PasswordError> {
+    if !(12..=1024).contains(&password.len()) {
+        return Err(PasswordError::Length);
+    }
+    let mut salt = [0; 16];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| PasswordError::Random)?;
+    let mut hash = [0; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        ROUNDS,
+        &salt,
+        password.as_bytes(),
+        &mut hash,
+    );
+    Ok(format!(
+        "pbkdf2-sha256$600000${}${}",
+        B64.encode(salt),
+        B64.encode(hash)
+    ))
+}
+fn verify_password(password: &str, encoded: Option<&str>) -> bool {
+    let parsed = encoded
+        .and_then(|s| s.strip_prefix("pbkdf2-sha256$600000$"))
+        .and_then(|s| s.split_once('$'))
+        .and_then(|(s, h)| Some((B64.decode(s).ok()?, B64.decode(h).ok()?)))
+        .filter(|(s, h)| s.len() == 16 && h.len() == 32);
+    // Unknown accounts and malformed records do the same amount of password work.
+    let (salt, hash) = parsed
+        .as_ref()
+        .map(|(s, h)| (s.as_slice(), h.as_slice()))
+        .unwrap_or((&[0; 16], &[0; 32]));
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        ROUNDS,
+        salt,
+        password.as_bytes(),
+        hash,
+    )
+    .is_ok()
+        && parsed.is_some()
+}
+
 pub struct SessionAuth {
-    client: reqwest::Client,
-    verify_url: String,
-    client_id: HeaderValue,
-    permits: Semaphore,
-    timeout: Duration,
+    store: Arc<SqliteStore>,
+    permits: Arc<Semaphore>,
+    // Global pre-hash budget: no trust in forwarded IPs and no attacker-controlled keys.
+    budget: Mutex<(Instant, f64)>,
 }
-
 impl SessionAuth {
-    pub fn new(config: AuthConfig) -> Result<Self, ConfigError> {
-        Self::with_limits(config, REQUEST_TIMEOUT, MAX_CONCURRENT)
+    pub fn new(store: Arc<SqliteStore>) -> Self {
+        Self {
+            store,
+            permits: Arc::new(Semaphore::new(2)),
+            budget: Mutex::new((Instant::now(), 10.0)),
+        }
     }
-
-    /// Explicit trusted startup limits, also useful for deterministic tests.
-    pub fn with_limits(
-        config: AuthConfig,
-        timeout: Duration,
-        concurrency: usize,
-    ) -> Result<Self, ConfigError> {
-        config.validate()?;
-        if timeout.is_zero() || concurrency == 0 {
-            return Err(ConfigError("auth timeout and concurrency must be positive"));
-        }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .build()
-            .map_err(|_| ConfigError("cannot build auth HTTP client"))?;
-        Ok(Self {
-            client,
-            verify_url: config.verify_url,
-            client_id: HeaderValue::from_str(&config.client_id)
-                .map_err(|_| ConfigError("invalid client ID"))?,
-            permits: Semaphore::new(concurrency),
-            timeout,
-        })
-    }
-
-    async fn verify(&self, session: &str) -> Result<Actor, AuthError> {
-        if !valid_cookie_value(session) {
-            return Err(AuthError::Unauthorized);
-        }
-        let _permit = self
-            .permits
-            .try_acquire()
-            .map_err(|_| AuthError::Unavailable)?;
-        let mut response = self
-            .client
-            .get(&self.verify_url)
-            .header(header::COOKIE, format!("auth_session={session}"))
-            .header("X-App-Client-ID", self.client_id.clone())
-            .send()
-            .await
-            .map_err(|_| AuthError::Unavailable)?;
-        match response.status() {
-            StatusCode::UNAUTHORIZED => return Err(AuthError::Unauthorized),
-            StatusCode::FORBIDDEN => return Err(AuthError::Forbidden),
-            StatusCode::OK => {}
-            _ => return Err(AuthError::Unavailable),
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| AuthError::Unavailable)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(AuthError::Unavailable);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let result: VerifyResponse =
-            serde_json::from_slice(&bytes).map_err(|_| AuthError::Unavailable)?;
-        if !result.valid || result.sub.trim().is_empty() {
-            return Err(AuthError::Unauthorized);
-        }
-        if !result
-            .roles
-            .unwrap_or_default()
-            .iter()
-            .any(|role| role == "admin")
-        {
-            return Err(AuthError::Forbidden);
-        }
-        Ok(Actor {
-            sub: result.sub,
-            username: result.username,
-        })
+    fn admit(&self) -> bool {
+        let Ok(mut slot) = self.budget.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let tokens = (slot.1 + now.duration_since(slot.0).as_secs_f64() / 5.).min(10.);
+        let allowed = tokens >= 1.;
+        *slot = (now, if allowed { tokens - 1. } else { tokens });
+        allowed
     }
 }
-
-#[derive(Deserialize)]
-struct VerifyResponse {
-    valid: bool,
-    sub: String,
-    username: String,
-    // Go serializes a nil []string as null. Both null and absent roles deny access.
-    roles: Option<Vec<String>>,
+fn digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
 }
-
+fn now() -> Result<i64, AuthError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .map_err(|_| AuthError::Unavailable)
+}
 #[async_trait]
 impl Authenticator for SessionAuth {
-    async fn authenticate(&self, session: &str) -> Result<Actor, AuthError> {
-        tokio::time::timeout(self.timeout, self.verify(session))
+    async fn authenticate(&self, token: &str) -> Result<Actor, AuthError> {
+        if token.len() != 43
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(AuthError::Unauthorized);
+        }
+        self.store
+            .auth_session_actor(&digest(token), now()?)
             .await
-            .unwrap_or(Err(AuthError::Unavailable))
+            .map_err(|_| AuthError::Unavailable)?
+            .map(|(sub, username)| Actor { sub, username })
+            .ok_or(AuthError::Unauthorized)
+    }
+}
+#[derive(Clone)]
+struct LoginState {
+    auth: Arc<SessionAuth>,
+    origin: String,
+}
+pub fn session_routes(auth: Arc<SessionAuth>, origin: String) -> Router {
+    let state = LoginState {
+        auth: auth.clone(),
+        origin: origin.clone(),
+    };
+    let identity = get(|Extension(actor): Extension<Actor>| async move { Json(actor) });
+    let private = Router::new()
+        .route("/api/auth/session", identity.clone())
+        .route("/api/auth/me", identity)
+        .route("/api/auth/logout", post(logout))
+        .with_state(state.clone());
+    protected_router(private, auth, origin.clone())
+        .merge(
+            Router::new()
+                .route("/api/auth/login", post(login))
+                .with_state(state)
+                .layer(DefaultBodyLimit::max(8 * 1024))
+                .layer(middleware::from_fn(move |req: Request, next: Next| {
+                    let origin = origin.clone();
+                    async move {
+                        if !write_headers(req.headers(), &origin) {
+                            AuthError::Forbidden.into_response()
+                        } else {
+                            next.run(req).await
+                        }
+                    }
+                })),
+        )
+        .layer(middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            },
+        ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+async fn login(
+    State(state): State<LoginState>,
+    Json(input): Json<Credentials>,
+) -> Result<Response, AuthError> {
+    if input.username.is_empty()
+        || input.username.len() > 256
+        || input.password.is_empty()
+        || input.password.len() > 1024
+    {
+        return Err(AuthError::Unauthorized);
+    }
+    if !state.auth.admit() {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "5")],
+            Json(serde_json::json!({"error":"login_rate_limited"})),
+        )
+            .into_response());
+    }
+    let permit = state
+        .auth
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AuthError::Unavailable)?;
+    let record = state
+        .auth
+        .store
+        .auth_credentials(&input.username)
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+    let hash = record.as_ref().map(|(_, h)| h.clone());
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password(&input.password, hash.as_deref())
+    })
+    .await
+    .map_err(|_| AuthError::Unavailable)?;
+    let (sub, hash) = record.filter(|_| verified).ok_or(AuthError::Unauthorized)?;
+    let mut bytes = [0; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| AuthError::Unavailable)?;
+    let token = B64.encode(bytes);
+    if !state
+        .auth
+        .store
+        .auth_create_session(&sub, &hash, &digest(&token), now()? + TTL)
+        .await
+        .map_err(|_| AuthError::Unavailable)?
+    {
+        return Err(AuthError::Unauthorized);
+    }
+    Ok((
+        [(header::SET_COOKIE, cookie(&state.origin, &token, TTL))],
+        Json(Actor {
+            sub,
+            username: input.username,
+        }),
+    )
+        .into_response())
+}
+fn cookie(origin: &str, token: &str, age: i64) -> String {
+    format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}",
+        if origin.starts_with("https://") {
+            "; Secure"
+        } else {
+            ""
+        }
+    )
+}
+async fn logout(
+    State(state): State<LoginState>,
+    headers: HeaderMap,
+) -> Result<Response, AuthError> {
+    let token = session_cookie(&headers)?;
+    state
+        .auth
+        .store
+        .auth_revoke_session(&digest(&token))
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, cookie(&state.origin, "", 0))],
+    )
+        .into_response())
+}
+fn exact(headers: &HeaderMap, name: &str, expected: &str) -> bool {
+    let mut values = headers.get_all(name).iter();
+    matches!((values.next(),values.next()),(Some(value),None) if value.as_bytes()==expected.as_bytes())
+}
+fn write_headers(headers: &HeaderMap, origin: &str) -> bool {
+    exact(headers, "origin", origin) && exact(headers, "x-mcs-request", "1")
+}
+/// End long-lived streams after logout, expiry, reset, or storage failure, not only on reconnect.
+#[derive(Clone)]
+pub struct SocketSession {
+    auth: Arc<dyn Authenticator>,
+    token: String,
+}
+impl SocketSession {
+    pub async fn guard(self, stream: impl Future<Output = ()>) {
+        let revoked = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                if self.auth.authenticate(&self.token).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {_=stream=>{},_=revoked=>{}}
     }
 }
 
@@ -238,7 +369,7 @@ fn session_cookie(headers: &HeaderMap) -> Result<String, AuthError> {
         let value = value.to_str().map_err(|_| AuthError::Unauthorized)?;
         for cookie in value.split(';') {
             if let Some((name, value)) = cookie.trim().split_once('=') {
-                if name == "auth_session" {
+                if name == COOKIE {
                     // Ambiguous duplicate session cookies fail closed.
                     if session.is_some() || !valid_cookie_value(value) {
                         return Err(AuthError::Unauthorized);
@@ -258,7 +389,7 @@ pub struct AuthState {
 }
 
 /// Protects every route in this router, including future nested instance routes.
-/// Merge public /api/health and static routes *after* this call. Panics on invalid
+/// Merge public login and static routes *after* this call. Panics on invalid
 /// origin (configuration must fail at startup, never silently disable CSRF).
 pub fn protected_router(
     router: Router,
@@ -292,15 +423,9 @@ pub async fn require_auth(
         .headers()
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let csrf_rejected = {
-        let exact_header = |name: &str, expected: &str| {
-            let mut values = request.headers().get_all(name).iter();
-            matches!((values.next(), values.next()), (Some(value), None) if value.as_bytes() == expected.as_bytes())
-        };
-        ((is_write || is_websocket) && !exact_header("origin", &state.allowed_origin))
-            || (is_write && !exact_header("x-mcs-request", "1"))
-    };
-    if csrf_rejected {
+    if (is_write && !write_headers(request.headers(), &state.allowed_origin))
+        || (is_websocket && !exact(request.headers(), "origin", &state.allowed_origin))
+    {
         return AuthError::Forbidden.into_response();
     }
     let actor = match state.auth.authenticate(&session).await {
@@ -316,6 +441,12 @@ pub async fn require_auth(
         .collect();
     for name in untrusted {
         request.headers_mut().remove(name);
+    }
+    if is_websocket {
+        request.extensions_mut().insert(SocketSession {
+            auth: state.auth,
+            token: session,
+        });
     }
     request.extensions_mut().insert(actor);
     next.run(request).await

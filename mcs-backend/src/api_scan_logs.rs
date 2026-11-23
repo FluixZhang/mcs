@@ -510,7 +510,7 @@ mod tests {
 
         let ok = client
             .get(format!("{base}/api/instances/srv/mod-scans/scan-1700000000000-0/log?tail=1"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -520,7 +520,7 @@ mod tests {
 
         let missing = client
             .get(format!("{base}/api/instances/ghost/mod-scans/scan-1700000000000-0/log"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();

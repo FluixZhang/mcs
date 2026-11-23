@@ -20,7 +20,7 @@ async fn diagnose(app: &Arc<Application>) {
 async fn call(base: &str, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
     let response = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap()
         .request(method, format!("{base}/api/instances/inst/mods{path}"))
-        .header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1")
+        .header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1")
         .json(&body).send().await.unwrap();
     let status = response.status();
     let text = response.text().await.unwrap();

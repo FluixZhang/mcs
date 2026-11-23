@@ -65,7 +65,34 @@ async fn idle(app: &Arc<Application>) {
 }
 
 async fn info(base: &str) -> Value {
-    reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/information")).header("Cookie", "auth_session=test").send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+    reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/information")).header("Cookie", "mcs_session=test").send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn mod_upgrade_interlock_denies_both_directions() {
+    let (base, app, _temp, _, _) = fixture().await;
+    let svc = app.mod_operations().additions.clone();
+    let upgrade = app.try_mod_upgrade("inst").unwrap();
+    assert!(app.try_mod_upgrade("inst").is_err());
+    let unrelated = app.try_mod_upgrade("other-instance").unwrap();
+    assert!(svc.reserve_upload_slot("inst").await.is_err());
+    let client = reqwest::Client::new();
+    for request in [client.post(format!("{base}/api/instances/inst/mods/example.jar.disabled/enable")).json(&json!({"force":true})),
+                    client.delete(format!("{base}/api/instances/inst/mods/metadata")),
+                    client.post(format!("{base}/api/instances/inst/mods/sync"))] {
+        let response = request.header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(response.text().await.unwrap().contains("升级"));
+    }
+    drop(upgrade);
+    let edit = app.mod_edit_lease("inst").await.unwrap();
+    assert!(app.try_mod_upgrade("inst").is_err());
+    drop(edit);
+    let (_, receiving) = svc.reserve_upload_slot("inst").await.unwrap();
+    assert!(app.try_mod_upgrade("inst").is_err(), "upload still owns instance after HTTP admission");
+    drop(receiving);
+    assert!(app.try_mod_upgrade("inst").is_ok());
+    drop(unrelated);
 }
 
 #[tokio::test]
@@ -277,7 +304,7 @@ fn add_jar(ctx: &ModsContext, name: &str, descriptor: &[u8], icon: Option<&[u8]>
     zip.finish().unwrap();
 }
 async fn post(base: &str, path: &str, value: Value) -> reqwest::Response {
-    reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap().post(format!("{base}/api/instances/inst/mods{path}")).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&value).send().await.unwrap()
+    reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap().post(format!("{base}/api/instances/inst/mods{path}")).header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&value).send().await.unwrap()
 }
 
 #[tokio::test]
@@ -342,7 +369,7 @@ async fn metadata_icons_are_instance_scoped_and_authenticated() {
     assert!(url.starts_with("/api/instances/inst/mod-assets/"));
     let client = reqwest::Client::new();
     assert_eq!(client.get(format!("{base}{url}")).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
-    let response = client.get(format!("{base}{url}")).header("Cookie", "auth_session=test").send().await.unwrap();
+    let response = client.get(format!("{base}{url}")).header("Cookie", "mcs_session=test").send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "image/png");
     assert!(response.headers()["cache-control"].to_str().unwrap().starts_with("private"));
@@ -418,7 +445,7 @@ async fn information_rejects_same_size_in_place_changes_with_restored_mtime() {
 }
 
 async fn preview_response(base: &str) -> reqwest::Response {
-    reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/disable-clients/preview")).header("Cookie", "auth_session=test").send().await.unwrap()
+    reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/disable-clients/preview")).header("Cookie", "mcs_session=test").send().await.unwrap()
 }
 async fn preview_body(base: &str) -> Value {
     let response = preview_response(base).await;
@@ -594,7 +621,7 @@ async fn single_mutation(base: &str, app: &Arc<Application>, file: &str, action:
             let mut segments = url.path_segments_mut().unwrap();
             segments.extend(["api", "instances", "inst", "mods", file, "enable"]);
         }
-        return client.post(url).json(&json!({"force":force})).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
+        return client.post(url).json(&json!({"force":force})).header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
     }
 
     // A 202 owns an already-created diagnosis: wait for it, check success, then
@@ -631,7 +658,7 @@ async fn single_mutation(base: &str, app: &Arc<Application>, file: &str, action:
         if action != "delete" { segments.push(action); }
     }
     let request = if action == "delete" { client.delete(url).json(&body) } else { client.post(url).json(&body) };
-    request.header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap()
+    request.header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap()
 }
 
 #[tokio::test]

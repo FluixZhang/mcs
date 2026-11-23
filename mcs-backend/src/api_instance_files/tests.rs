@@ -101,10 +101,13 @@ async fn request(
     endpoint: &str,
     payload: Option<Value>,
 ) -> (StatusCode, Value) {
+    scoped_request(f, method, &format!("/files{endpoint}"), payload).await
+}
+async fn scoped_request(f: &Fixture, method: &str, endpoint: &str, payload: Option<Value>) -> (StatusCode, Value) {
     let mut b = axum::http::Request::builder()
         .method(method)
-        .uri(format!("/api/instances/test/files{endpoint}"))
-        .header("Cookie", "auth_session=test")
+        .uri(format!("/api/instances/test{endpoint}"))
+        .header("Cookie", "mcs_session=test")
         .header("Origin", "http://localhost:3000")
         .header("X-MCS-Request", "1");
     let body = if let Some(p) = payload {
@@ -226,7 +229,7 @@ async fn real_router_complete_file_flow() {
             "/api/instances/test/files/upload?path=data/upload.html&expected_revision={}",
             d["revision"].as_str().unwrap()
         ))
-        .header("Cookie", "auth_session=test")
+        .header("Cookie", "mcs_session=test")
         .header("Origin", "http://localhost:3000")
         .header("X-MCS-Request", "1")
         .header("Content-Type", "multipart/form-data; boundary=bound")
@@ -238,7 +241,7 @@ async fn real_router_complete_file_flow() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let req = axum::http::Request::builder()
         .uri("/api/instances/test/files/download?path=data/upload.html")
-        .header("Cookie", "auth_session=test")
+        .header("Cookie", "mcs_session=test")
         .body(Body::empty())
         .unwrap();
     let r = f.routes.clone().oneshot(req).await.unwrap();
@@ -323,7 +326,7 @@ async fn auth_csrf_limits_and_root_replacement() {
             axum::http::Request::builder()
                 .method("POST")
                 .uri("/api/instances/test/files/create")
-                .header("Cookie", "auth_session=test")
+                .header("Cookie", "mcs_session=test")
                 .header("Content-Type", "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -439,6 +442,7 @@ async fn cancelled_upload_commit_retains_owned_permit_until_gate_write_and_audit
     });
     entered_rx.await.unwrap();
     let change = Change {
+        nbt: None,
         path: "data/drained.bin".into(), expected_revision: revision,
         content: String::new(), kind: String::new(), destination: String::new(),
         destination_revision: String::new(), confirmed: false,
@@ -480,8 +484,11 @@ async fn disconnected_staging_drains_before_releasing_capacity() {
     f.app.shutdown().await.unwrap();
 }
 
+// The capacity regression deliberately exhausts the process-wide NBT permits.
+static NBT_HTTP_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[tokio::test]
 async fn nbt_preview_auth_versions_limits_and_open_modes() {
+    let _isolate = NBT_HTTP_TEST.lock().await;
     let f = fixture().await;
     std::fs::write(f.dir.join("level.dat"), [10,0,0,3,0,1,b'x',0,0,0,42,0]).unwrap();
     std::fs::write(f.dir.join("wide.txt"), "a".repeat(16*1024+1)).unwrap();
@@ -493,7 +500,7 @@ async fn nbt_preview_auth_versions_limits_and_open_modes() {
     assert_eq!(unauth.headers()[header::CACHE_CONTROL], "no-store");
     let malformed = f.routes.clone().oneshot(axum::http::Request::builder()
         .uri("/api/instances/test/files/nbt?path=level.dat&limit=invalid")
-        .header("Cookie", "auth_session=test").body(Body::empty()).unwrap()).await.unwrap();
+        .header("Cookie", "mcs_session=test").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     assert_eq!(malformed.headers()[header::CACHE_CONTROL], "no-store");
     let entries = directory(&f, "").await;
@@ -527,3 +534,5 @@ async fn nbt_preview_auth_versions_limits_and_open_modes() {
 mod search_tests;
 #[path = "history_tests.rs"]
 mod history_tests;
+
+mod editor;

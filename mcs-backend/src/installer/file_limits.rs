@@ -11,11 +11,11 @@ pub struct FileLimits {
 }
 const MB: u64 = 1024 * 1024;
 const FIELDS: [(&str, &str, i64, i64); 5] = [
-    ("manual_mod_file_limit_mb", "模组上传/跨平台同步单文件上限 (MB)", 128, 1024),
-    ("manual_mod_task_limit_mb", "人工介入任务文件总量上限 (MB)", 2048, 16384),
-    ("import_archive_limit_mb", "整合包上传/远程下载上限 (MB)", 2048, 8192),
-    ("retained_import_limit_mb", "导入包与人工上传缓存总量上限 (MB)", 8192, 65536),
-    ("modrinth_metadata_limit_mb", "Modrinth 文件查询响应上限 (MB)", 1, 16),
+    ("manual_mod_file_limit_mb", "模组上传/跨平台同步单文件上限", 128, 1024),
+    ("manual_mod_task_limit_mb", "人工介入任务文件总量上限", 2048, 16384),
+    ("import_archive_limit_mb", "整合包上传/远程下载上限", 2048, 8192),
+    ("retained_import_limit_mb", "导入包与人工上传缓存总量上限", 8192, 65536),
+    ("modrinth_metadata_limit_mb", "Modrinth 文件查询响应上限", 1, 16),
 ];
 impl FileLimits {
     pub async fn from_store(store: &dyn ConfigStore) -> Self {
@@ -32,9 +32,9 @@ impl FileLimits {
 pub fn schema() -> Vec<ConfigFieldDef> {
     FIELDS.iter().map(|(key, label, default, max)| ConfigFieldDef {
         key: (*key).into(), label: (*label).into(),
-        description: "以 MB 配置（1 MB = 1024 × 1024 字节）；新请求即时生效，进行中的请求沿用开始时的限制。".into(),
+        description: "支持带单位输入（如 512 MB、1.5 GB），最小调节单位为 1 MB。新请求即时生效，进行中的请求沿用开始时的限制。".into(),
         field_type: ConfigFieldType::Integer { min: Some(1), max: Some(*max) },
-        default_value: ConfigValue::Integer(*default), requires_restart: false, group: "文件大小限制 (MB)".into(),
+        default_value: ConfigValue::Integer(*default), requires_restart: false, group: "文件大小限制".into(),
     }).collect()
 }
 

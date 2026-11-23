@@ -4,7 +4,7 @@ import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
 import { CatalogStatus, catalogButton, catalogInput, platformLabel, useCatalogResource } from './CatalogUi';
 import { CatalogFilterChips, CatalogFilterField, type FilterValues } from './CatalogFilters';
 import { CatalogPagination, CatalogResults } from './CatalogResults';
-import { CatalogDetail } from './CatalogDetail';
+import { CatalogDetail, type VersionChooserOptions } from './CatalogDetail';
 import { catalogFields, catalogFilterIssue, catalogQuery } from './catalog-fields';
 import { CatalogGroups, catalogGroupFields, catalogGroupsIssue, catalogGroupSummary, type CatalogGroupsValue } from './CatalogGroups';
 import { catalogRoot, type CatalogCapabilities, type CatalogDictionaries, type CatalogHit, type CatalogProvider, type CatalogSearch } from './catalog-api';
@@ -25,15 +25,17 @@ export function ModCatalogDialog({
   hidden = false,
   onMinimize,
   installContext,
+  mapping,
 }: {
   onClose: () => void;
   hidden?: boolean;
   onMinimize?: () => void;
   installContext?: CatalogInstallContext;
+  mapping?: { provider: CatalogProvider; file: string; chooser: VersionChooserOptions };
 }) {
   const contextKey = installContext ? `${installContext.instanceId}:${installContext.mcVersion}:${installContext.loader}:${installContext.initialProject?.provider || ''}:${installContext.initialProject?.project_id || ''}` : '';
 
-  const [provider, setProvider] = useState<CatalogProvider>(installContext?.initialProject?.provider || 'curseforge');
+  const [provider, setProvider] = useState<CatalogProvider>(installContext?.initialProject?.provider || mapping?.provider || 'curseforge');
   const [common, setCommon] = useState<FilterValues>((): FilterValues => (
     installContext
       ? { game_versions: [installContext.mcVersion], loaders: [normalizeLoader(installContext.loader)] }
@@ -70,7 +72,7 @@ export function ModCatalogDialog({
 
   useEffect(() => {
     if (installContext) {
-      setProvider(installContext.initialProject?.provider || 'curseforge');
+      setProvider(installContext.initialProject?.provider || mapping?.provider || 'curseforge');
       setCommon({ game_versions: [installContext.mcVersion], loaders: [normalizeLoader(installContext.loader)] });
       if (installContext.initialProject) {
         setProject({
@@ -110,8 +112,9 @@ export function ModCatalogDialog({
   const values = { ...platforms[provider], ...common };
   const rawFields = caps ? catalogFields(provider, caps, dictionaries.data, dictionaries.error, values) : [];
   const fields = installContext
-    ? rawFields.map(f => ['game_versions', 'loaders'].includes(f.id) ? { ...f, disabled: `已锁定当前实例环境 (${installContext.mcVersion} · ${installContext.loader})` } : f)
+    ? rawFields.filter(f => !['game_versions', 'loaders'].includes(f.id))
     : rawFields;
+  const editableValues = installContext ? Object.fromEntries(Object.entries(values).filter(([key]) => !['game_versions', 'loaders'].includes(key))) : values;
   const groups = platformGroups[provider];
   // Advanced groups cannot bypass or unlock locked MC and loader fields
   const groupFields = caps ? catalogGroupFields(caps, fields).filter(f => !installContext || !['game_versions', 'loaders'].includes(f.id)) : [];
@@ -151,14 +154,15 @@ export function ModCatalogDialog({
     setKeyword('');
     setDraft('');
     setOffset(0);
-    setNotice(installContext ? '当前筛选已重置（实例环境 MC 与加载器锁定）。' : '当前筛选已重置。');
+    setNotice('已重置筛选。');
   };
 
   const retryDictionaries = () => setDictionaryRevision(value => value + 1);
 
-  return <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={installContext ? "社区模组下载" : "浏览平台模组"} layout="detail" fullscreen onClose={onClose} footer={installContext ? <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>
-    {installContext.initialProject ? '关闭' : '返回新增方式'}
+  return <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={mapping ? "选择对应项目" : installContext ? "搜索模组" : "浏览平台模组"} layout="detail" fullscreen onClose={onClose} footer={installContext ? <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>
+    {mapping ? '返回' : installContext.initialProject ? '关闭' : '上一步'}
   </button> : undefined}>
+    {mapping && <div className="break-all border-b border-black px-4 py-3 text-xs text-[#bdc7b7]">为 {mapping.file} 选择对应的平台项目</div>}
     <section className="border-b-2 border-black bg-[#1d231b] px-4 py-3 sm:px-6">
       <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
       <div role="group" aria-label="模组平台" className="flex flex-wrap items-center gap-1 self-start border-2 border-black bg-[#151813] p-1">{(['curseforge', 'modrinth'] as const).map(source => <button type="button" key={source} className={`px-3 py-2 text-xs font-mono-code transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#87cf69] ${provider === source ? 'bg-[#31482a] text-[#b5f59d] font-bold' : 'text-[#9ea898] hover:text-white hover:bg-[#22271f]'}`} aria-pressed={provider === source} onClick={() => switchProvider(source)}>{platformLabel(source)}</button>)}</div>
@@ -168,10 +172,7 @@ export function ModCatalogDialog({
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="border border-[#46543c] bg-[#141b12] px-2.5 py-1 text-[#a2de87]">
-              当前实例环境：Minecraft {installContext.mcVersion} · {installContext.loader}
-            </span>
-            <span className="text-[#8e9988]">
-              点击模组卡片的「选择版本安装」挑选兼容版本
+              Minecraft {installContext.mcVersion} · {installContext.loader}
             </span>
           </div>
         </div>
@@ -182,9 +183,9 @@ export function ModCatalogDialog({
       {caps?.available && <>
         <div className="mt-3 grid items-start gap-3 border border-black bg-[#1a1e18] p-3 sm:grid-cols-2 xl:grid-cols-[repeat(4,minmax(0,1fr))_auto]">{fields.filter(field => ['game_versions', 'loaders', 'categories', 'sort'].includes(field.id)).map(field => <CatalogFilterField key={`${provider}:${resetEpoch}:${field.id}`} field={field} value={values[field.id] || []} onChange={next => change(field.id, next)} />)}<button type="button" className={catalogButton} aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}>{advanced ? '收起高级' : '高级筛选'}</button></div>
         {dictionaries.loading && <p role="status" className="mt-3 text-xs text-[#8e9988]">正在加载筛选项…</p>}
-        {(dictionaries.error || !!dictionaries.data?.dictionary_errors.length) && <div role="alert" className="mt-3 text-xs leading-6 text-[#d6b893]"><p>部分筛选项加载失败，仍可搜索。</p><p>{dictionaries.error || dictionaries.data?.dictionary_errors.map(error => `${error.field}: ${error.error}`).join('；')}</p><button className={`${catalogButton} mt-2`} onClick={retryDictionaries}>重试筛选字典</button></div>}
+        {(dictionaries.error || !!dictionaries.data?.dictionary_errors.length) && <div role="alert" className="mt-3 text-xs leading-6 text-[#d6b893]"><p>部分筛选项加载失败，仍可搜索。</p><p>{dictionaries.error || dictionaries.data?.dictionary_errors.map(error => `${error.field}: ${error.error}`).join('；')}</p><button className={`${catalogButton} mt-2`} onClick={retryDictionaries}>重新加载筛选项</button></div>}
         {advanced && <div className="mt-4 border-2 border-black bg-[#1a2017] p-4"><div className="grid items-start gap-4 sm:grid-cols-2 xl:grid-cols-4">{fields.filter(field => !['game_versions', 'loaders', 'categories', 'sort'].includes(field.id)).map(field => <CatalogFilterField key={`${provider}:${resetEpoch}:${field.id}`} field={field} value={values[field.id] || []} onChange={next => change(field.id, next)} />)}</div>{caps.supported_fields.includes('groups') && groupFields.length > 0 ? <CatalogGroups fields={groupFields} groups={groups} onChange={changeGroups} /> : <p className="mt-3 text-xs text-[#8e9988]">当前平台不支持高级 OR / AND 条件组。</p>}</div>}
-        <CatalogFilterChips fields={fields} values={values} keyword={keyword} remove={(field, value) => { if (installContext && ['game_versions', 'loaders'].includes(field)) return; change(field, (values[field] || []).filter(item => item !== value)); }} clearKeyword={() => { setKeyword(''); setDraft(''); setOffset(0); }} reset={reset} />
+        <CatalogFilterChips fields={fields} values={editableValues} hasGroups={groups.length > 0} keyword={keyword} remove={(field, value) => { if (installContext && ['game_versions', 'loaders'].includes(field)) return; change(field, (values[field] || []).filter(item => item !== value)); }} clearKeyword={() => { setKeyword(''); setDraft(''); setOffset(0); }} reset={reset} />
         {!!groups.length && <div className="mt-3 space-y-2 text-xs text-[#c8edb6]"><p>高级组合与普通筛选同时满足（AND）：</p>{catalogGroupSummary(groups, groupFields).map((summary, index) => <button type="button" key={index} className="block max-w-full break-words border border-[#46543b] bg-[#25321e] px-2 py-1 text-left" onClick={() => changeGroups(groups.filter((_, item) => item !== index))} aria-label={`移除第 ${index + 1} 个高级条件组`}>第 {index + 1} 组（{summary}） ×</button>)}</div>}
         {issue && <p role="alert" className="mt-3 text-xs leading-6 text-[#edb49a]">{issue} 当前搜索已暂停，条件未被忽略。</p>}
       </>}
@@ -202,7 +203,8 @@ export function ModCatalogDialog({
         initialGames={installContext ? [installContext.mcVersion] : common.game_versions || []}
         initialLoaders={installContext ? [normalizeLoader(installContext.loader)] : common.loaders || []}
         dictionaries={dictionaries.data}
-        caps={caps!}
+        caps={caps}
+        chooser={mapping ? { ...mapping.chooser, back: '返回项目列表' } : undefined}
         onClose={() => setProject(null)}
         installContext={installContext}
       />

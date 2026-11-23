@@ -65,6 +65,7 @@ export type NbtNode = {
   name: string;
   name_truncated?: boolean;
   tag: NbtTag;
+  element_tag?: NbtTag | null;
   value: string | null;
   value_truncated?: boolean;
   count: number;
@@ -102,6 +103,7 @@ export type NbtMetadata = {
 };
 export type NbtResponse = {
   kind: 'nbt';
+  editable: boolean;
   snapshot: string;
   revision: string;
   size: number;
@@ -111,6 +113,7 @@ export type NbtResponse = {
 };
 export type RegionResponse = {
   kind: 'region';
+  editable: boolean;
   snapshot: string;
   revision: string;
   size: number;
@@ -119,6 +122,24 @@ export type RegionResponse = {
   chunks: RegionChunk[];
 };
 export type NbtApiResponse = NbtResponse | RegionResponse;
+// Values remain strings: converting Long through Number would corrupt 64-bit values.
+export type NbtTarget = { node: number; index?: number; tag: NbtTag; value: string };
+export function nbtTarget(node: NbtNode, parent?: { node: number; index: number }): NbtTarget | null {
+  if (node.value === null || node.value_truncated || !['Byte','Short','Int','Long','Float','Double','String'].includes(node.tag)) return null;
+  const address = node.id === null ? parent : { node: node.id };
+  return address ? { ...address, tag: node.tag, value: node.value } : null;
+}
+
+export type NbtMutation = {
+  op?: 'set' | 'rename' | 'remove' | 'insert' | 'replace' | 'copy' | 'move';
+  node: number; index?: number; at?: number; name?: string; tag?: NbtTag; value?: string;
+  source_node?: number; source_index?: number;
+};
+export function saveNbtValue(base: string, path: string, revision: string, snapshot: string, target: NbtMutation) {
+  return filesRequest<MutationOutcome>(base, '/nbt', 'PUT', {
+    path, expected_revision: revision, snapshot, ...target,
+  });
+}
 export function mutationOutcome(status: number, value: unknown): MutationOutcome {
   const body = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {
@@ -173,7 +194,7 @@ export async function filesRequest<T>(base: string, route = '', method = 'GET', 
     }
     throw new FileFailure(response.status, customMessage);
   }
-  if (method !== 'GET' && ['/text', '/create', '/move', '/delete'].includes(route)) return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
+  if (method !== 'GET' && ['/nbt', '/text', '/create', '/move', '/delete'].includes(route)) return mutationOutcome(response.status, await response.json().catch(() => null)) as T;
   return response.json();
 }
 export async function loadFileDirectory(base: string, path: string, signal: AbortSignal): Promise<Directory> {

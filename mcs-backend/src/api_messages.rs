@@ -211,11 +211,12 @@ async fn upgrade(
     State(app): State<Arc<Application>>,
     Path(id): Path<String>,
     Query(query): Query<MessageQuery>,
+    axum::Extension(session): axum::Extension<auth::SocketSession>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     validate_query(&query)?;
     app.get(&id).await?;
-    Ok(ws.on_upgrade(move |socket| stream(socket, app, id, query)))
+    Ok(ws.on_upgrade(move |socket| session.guard(stream(socket, app, id, query))))
 }
 async fn stream(mut socket: WebSocket, app: Arc<Application>, id: String, mut query: MessageQuery) {
     let selected = query.run_id.clone();

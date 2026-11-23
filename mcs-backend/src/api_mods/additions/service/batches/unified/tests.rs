@@ -27,7 +27,7 @@ async fn delete_http(app:Arc<Application>,id:&str)->axum::http::StatusCode {
     impl Authenticator for Auth { async fn authenticate(&self,_:&str)->Result<Actor,AuthError> { Ok(Actor{sub:"owner".into(),username:"owner".into()}) } }
     crate::api::router(app,Arc::new(Auth),"http://operation-test".into()).oneshot(
         Request::builder().method("DELETE").uri(format!("/api/instances/instance/operations/{id}"))
-        .header("Cookie","auth_session=test").header("Origin","http://operation-test").header("X-MCS-Request","1")
+        .header("Cookie","mcs_session=test").header("Origin","http://operation-test").header("X-MCS-Request","1")
         .body(Body::empty()).unwrap()).await.unwrap().status()
 }
 

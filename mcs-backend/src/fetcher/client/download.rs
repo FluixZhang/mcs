@@ -166,8 +166,15 @@ impl UnifiedArtifactFetcher {
             else { format!("文件完整接收：{name}（平台未提供校验哈希），继续格式检查") });
         if let (Some((algo, hash)), Some(cache)) = (expected_hash, &self.cache_store) {
             let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
-            let path = cache.put(&key, &temp, name).await?;
-            DiskCasArtifactCache::deliver_file(&path, dest, strategy).await?;
+            let quota_gb = self.config_store.get("fetcher", "cache_max_size_gb").await.ok()
+                .and_then(|v| v.as_u64()).filter(|v| (1..=2000).contains(v))
+                .unwrap_or(defaults::CACHE_MAX_SIZE_GB as u64);
+            if let Some(path) = cache.put_if_fits(&key, &temp, name, quota_gb << 30).await? {
+                DiskCasArtifactCache::deliver_file(&path, dest, strategy).await?;
+            } else {
+                emit(&options, "未获得缓存配额，跳过缓存并直接交付".into());
+                tokio::fs::rename(&temp, dest).await?;
+            }
         } else { tokio::fs::rename(&temp, dest).await? }
         Ok(dest.to_path_buf())
     }
@@ -178,6 +185,14 @@ async fn transfer(
     progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>, options: &ArtifactDownloadOptions,
     policy: TransferPolicy, user_agent: &str,
 ) -> Result<(), FetcherError> {
+    // Wake stalled network/backoff waits without dropping in-flight filesystem work.
+    // One timer per cancellable transfer, not one timer per body chunk.
+    let interrupt = async {
+        if let Some(check) = &options.cancelled {
+            while !check() { tokio::time::sleep(Duration::from_millis(200)).await; }
+        } else { std::future::pending::<()>().await; }
+    };
+    tokio::pin!(interrupt);
     let mut file = tokio::fs::File::create(temp).await?;
     let mut offset = 0u64;
     let mut sha1 = sha1::Sha1::new();
@@ -189,7 +204,10 @@ async fn transfer(
         if cancelled(options) { return Err(error(url, "下载已取消")) }
         if attempt > 0 {
             emit(options, format!("下载中断：{last_error}；已保存 {:.2} MB，自动重试 {attempt}/{}", offset as f64 / 1048576.0, policy.retries));
-            tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+            tokio::select! {
+                _ = &mut interrupt => return Err(error(url, "下载已取消")),
+                _ = tokio::time::sleep(Duration::from_millis(200 * attempt as u64)) => (),
+            }
         }
         // No-hash responses may resume only with a server-provided validator.
         let resume = offset > 0 && (expected.is_some() || validator.is_some());
@@ -198,7 +216,10 @@ async fn transfer(
             request = request.header(RANGE, format!("bytes={offset}-"));
             if let Some(etag) = &validator { request = request.header(IF_RANGE, etag) }
         }
-        let response = match tokio::time::timeout(policy.idle, request.send()).await {
+        let response = match tokio::select! {
+            _ = &mut interrupt => return Err(error(url, "下载已取消")),
+            result = tokio::time::timeout(policy.idle, request.send()) => result,
+        } {
             Ok(Ok(r)) => r,
             Ok(Err(e)) if e.is_redirect() => return Err(error(url, format!("artifact redirect rejected: {e}"))),
             Ok(Err(e)) => { last_error = format!("连接中断：{e}"); continue }
@@ -232,7 +253,10 @@ async fn transfer(
         let mut failed = false;
         loop {
             if cancelled(options) { return Err(error(url, "下载已取消")) }
-            let chunk = match tokio::time::timeout(policy.idle, stream.next()).await {
+            let chunk = match tokio::select! {
+                _ = &mut interrupt => return Err(error(url, "下载已取消")),
+                result = tokio::time::timeout(policy.idle, stream.next()) => result,
+            } {
                 Ok(Some(Ok(chunk))) => chunk,
                 Ok(None) => break,
                 Ok(Some(Err(e))) => { last_error = format!("下载连接中断：{e}"); failed = true; break },
@@ -485,12 +509,46 @@ mod tests {
             let logs = Arc::new(Mutex::new(Vec::new()));
             let saved = logs.clone();
             let options = ArtifactDownloadOptions { max_bytes: 8, log: Some(Arc::new(move |m| saved.lock().unwrap().push(m))), ..Default::default() };
-            transfer(&reqwest::Client::new(), &format!("{base}/file"), &path, Some(("sha1", &expected)), None, &options, policy(), "test").await.unwrap();
+            let samples = Mutex::new(Vec::new());
+            let report = |offset, total| samples.lock().unwrap().push((offset, total));
+            transfer(&reqwest::Client::new(), &format!("{base}/file"), &path, Some(("sha1", &expected)), Some(&report), &options, policy(), "test").await.unwrap();
+            let samples = samples.into_inner().unwrap();
+            assert_eq!(samples.first(), Some(&(0, 0)), "chunked total must be unknown");
+            let prefix = samples.iter().position(|s| *s == (4, 0)).unwrap();
+            assert_eq!(samples[prefix+1], (if accepts_range { 4 } else { 0 }, 8));
+            assert_eq!(samples.last(), Some(&(8, 8)), "do not double count retransmitted bytes");
             assert_eq!(tokio::fs::read(path).await.unwrap(), b"abcdefgh");
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             assert!(logs.lock().unwrap().iter().any(|m| m.contains("自动重试 1/1")));
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_stalled_body_before_idle_timeout() {
+        let (base, server) = serve(Router::new().route("/idle", get(|| async {
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+        }))).await;
+        let temp = tempfile::tempdir().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let options = ArtifactDownloadOptions { cancelled: Some(Arc::new(move || flag.load(Ordering::SeqCst))), ..Default::default() };
+        let headers = tokio::sync::Notify::new();
+        let callback = |_: u64, _: u64| headers.notify_one();
+        let url = format!("{base}/idle");
+        let path = temp.path().join("stalled.tmp");
+        let client = reqwest::Client::new();
+        let download = transfer(&client, &url, &path, None, Some(&callback), &options,
+            TransferPolicy { idle: Duration::from_secs(60), retries: 2 }, "test");
+        let signal = async {
+            headers.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancelled.store(true, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(download, signal) }).await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("取消"));
+        server.abort();
     }
 
     #[tokio::test]
@@ -535,6 +593,32 @@ mod tests {
             ArtifactDownloadOptions { max_bytes: 6, ..Default::default() }).await.unwrap_err();
         assert!(err.to_string().contains("上限"));
         assert!(!dest.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn size_config_cache_quota_bypasses_admission_and_tracks_live_changes() {
+        use crate::config::{ConfigValue, InMemoryConfigStore};
+        let temp = tempfile::tempdir().unwrap();
+        let cas = temp.path().join("cas");
+        let artifacts = cas.join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::File::create(artifacts.join("old.bin")).unwrap().set_len(1 << 30).unwrap();
+        let cache = Arc::new(DiskCasArtifactCache::new(cas));
+        let store = Arc::new(InMemoryConfigStore::new());
+        crate::api_ops::register_default_schemas(store.as_ref()).await;
+        let fetcher = UnifiedArtifactFetcher::new(store.clone(), Some(cache.clone()));
+        let (base, server) = serve(Router::new().route("/file", get(|| async { "artifact" }))).await;
+        let expected = hash(b"artifact");
+        let key = format!("sha1:{expected}");
+        let dest = temp.path().join("result.zip");
+        for limit in [1, 2] {
+            store.set("fetcher", "cache_max_size_gb", ConfigValue::Integer(limit)).await.unwrap();
+            fetcher.fetch_artifact_with_options(&format!("{base}/file"), Some(("sha1", &expected)),
+                "result.zip", &dest, None, ArtifactDownloadOptions::default()).await.unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"artifact");
+            assert_eq!(cache.get(&key).await.unwrap().is_some(), limit == 2);
+        }
         server.abort();
     }
 

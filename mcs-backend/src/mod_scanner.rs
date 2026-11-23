@@ -30,8 +30,7 @@
 //!
 //! # Cache location
 //! The scanner owns a separate SQLite database under the configured state root
-//! (`<MCS_DATABASE_PATH dir>/mods-scanner.sqlite3`, overridable with
-//! `MCS_MODS_SCANNER_DB`). The instance intent file (`.mcs/mods-state.json`) is
+//! (`<MCS_DATA_PATH>/state/mods-scanner.sqlite3`). The instance intent file (`.mcs/mods-state.json`) is
 //! never touched: user state lives outside the derived cache.
 
 mod dependency_names;
@@ -583,10 +582,8 @@ impl ScannerConfig {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| state_root.clone());
-        let db_path = env_path("MCS_MODS_SCANNER_DB")
-            .unwrap_or_else(|| state_root.join("mods-scanner.sqlite3"));
-        let asset_root = env_path("MCS_MODS_ASSET_ROOT")
-            .unwrap_or_else(|| data_root.join("mod-assets"));
+        let db_path = state_root.join("mods-scanner.sqlite3");
+        let asset_root = data_root.join("mod-assets");
         Self {
             db_path,
             asset_root,
@@ -598,13 +595,6 @@ impl ScannerConfig {
             asset_max_bytes: env_u64("MCS_MODS_ASSET_MAX_KB", DEFAULT_ASSET_MAX_KB)
                 .saturating_mul(1024),
         }
-    }
-}
-
-fn env_path(name: &str) -> Option<PathBuf> {
-    match std::env::var_os(name) {
-        Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
-        _ => None,
     }
 }
 

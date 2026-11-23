@@ -1,4 +1,5 @@
 use super::*;
+mod edit;
 use std::{fs::{self, File}, io::{Seek, SeekFrom, Write}, os::unix::fs::symlink};
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 fn q(root: &Root,path: &str) -> Query {

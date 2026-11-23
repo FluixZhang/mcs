@@ -70,7 +70,7 @@ impl Outcome {
 
 impl ShortOperation {
     fn new(instance: &str, kind: &'static str) -> Self {
-        let source = crate::mod_operations::operation_id("short");
+        let source = crate::operation_id("short");
         let mut operation = Operation::new(instance, "short", &source, kind, &crate::application::now());
         operation.phase = "executing".into();
         Self(operation, Vec::new(), None)

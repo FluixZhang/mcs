@@ -170,8 +170,6 @@ pub fn validate_jar_file(
         .pop().ok_or("缺少校验结果")?;
     for installed in installed_inventory {
         if base_jar_name(&installed.file_name).is_some_and(|name| name.eq_ignore_ascii_case(file_name))
-            || installed.sha512.as_deref().is_some_and(|hash| !hash.is_empty() && hash == result.sha512)
-            || installed.enabled && installed.mod_id.as_ref().is_some_and(|id| result.provided.iter().any(|p| p.id.eq_ignore_ascii_case(id)))
         {
             result.blockers.push(format!("与已安装文件冲突: {}", installed.file_name));
         }

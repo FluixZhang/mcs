@@ -99,6 +99,7 @@ impl Receipt {
     }
 }
 pub(super) struct Batch {
+    pub transfer: super::transfer::LiveTransfer,
     pub record: Mutex<Record>,
     pub root: File,
     pub staging: Mutex<Option<StagingDir>>,
@@ -189,7 +190,11 @@ impl super::super::Service {
         let active = slot.and_then(|s| s.active_job.as_ref());
         if let Some(job) = active.filter(|j| Some(j.view().id) == record.current_task_id) {
             let task = job.public_view();
-            view.progress = Progress { total: task.total, completed: task.completed, current_file: task.current_file };
+            view.progress = Progress { total: task.total, completed: task.completed, current_file: task.current_file, ..Default::default() };
+            if task.status.active() && !task.cancel_requested && !record.cancel_requested && record.phase == BatchPhase::Acquiring
+                && !environment_changed && record.expires_at_ms > super::super::now_ms() {
+                if let Some(batch) = owned { batch.transfer.project(&mut view.progress); }
+            }
         }
         // Submitted/consumed authority takes precedence over expiry and cancellation.
         if let Some(task_id) = &record.execution_task_id {

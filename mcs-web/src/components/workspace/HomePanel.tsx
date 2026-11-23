@@ -14,9 +14,9 @@ import {
   Play,
   RefreshCw,
   Trash2,
-  Users,
   X,
 } from 'lucide-react';
+import { OnlinePlayers, type MetricsPlayer } from './OnlinePlayers';
 import { InstanceBasicInfoEdit } from './InstanceBasicInfoEdit';
 import {
   isRealModpack,
@@ -56,11 +56,6 @@ interface HomePanelProps {
   onOpenOperation?: (operationId: string) => void;
 }
 
-
-interface MetricsPlayer {
-  name?: string | null;
-  uuid?: string | null;
-}
 
 interface MetricsDimension {
   id?: string | null;
@@ -113,6 +108,7 @@ interface MetricsMemory {
 interface MetricsResponse {
   instance_id?: string;
   state?: string;
+  bridge?: { connected: boolean; stale: boolean } | null;
   telemetry?: MetricsTelemetry | null;
   memory?: MetricsMemory | null;
 }
@@ -733,16 +729,6 @@ export const HomePanel: React.FC<HomePanelProps> = ({
 
   const telemetry = metrics?.telemetry ?? null;
 
-  const onlineCount = typeof telemetry?.online_players === 'number' ? telemetry.online_players : 0;
-
-  const playerNames: { key: string; name: string }[] = [];
-  if (Array.isArray(telemetry?.players)) {
-    telemetry.players.forEach((player, index) => {
-      const name = typeof player?.name === 'string' ? player.name.trim() : '';
-      if (name) playerNames.push({ key: `${player?.uuid || name}-${index}`, name });
-    });
-  }
-
   const dimensions = Array.isArray(telemetry?.dimensions) ? telemetry.dimensions : [];
 
   // Split the reported dimensions into the recognised vanilla three (in
@@ -988,6 +974,9 @@ export const HomePanel: React.FC<HomePanelProps> = ({
             </div>
           ) : (
             <>
+              {metrics.bridge?.stale && (
+                <p className="mt-3 text-sm text-[#e5c158]">遥测数据已过期，以下指标和玩家名单为上次采样。</p>
+              )}
               {/* Row 1: TPS readout (left) + JVM heap progress bar (right). */}
               <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="mc-stat-card min-w-0">
@@ -1027,32 +1016,12 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 </div>
               </div>
 
-              {/* Row 2: online players together with the inline name list. */}
-              <div className="mc-stat-card mt-4">
-                <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold text-[#cdd6c6]">
-                  <Users size={12} className="text-[#8fdf76]" /> 在线玩家
-                  {telemetry?.players_truncated && (
-                    <span className="text-xs normal-case text-[#e5c158]">（列表已截断）</span>
-                  )}
-                </div>
-                {playerNames.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
-                    <span className="font-bold text-[#e5c158]">在线 {onlineCount} 人</span>
-                    {playerNames.map((player) => (
-                      <span key={player.key} className="max-w-full break-all text-[#e2e8dd]">
-                        {player.name}
-                      </span>
-                    ))}
-                  </div>
-                ) : onlineCount > 0 ? (
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="font-bold text-[#e5c158]">在线 {onlineCount} 人</span>
-                    <span className="text-[#a4ad9f]">（玩家名单暂不可用）</span>
-                  </div>
-                ) : (
-                  <div className="text-sm text-[#8e9988]">暂无在线玩家</div>
-                )}
-              </div>
+              <OnlinePlayers
+                instanceId={instance.id}
+                count={telemetry?.online_players}
+                players={telemetry?.players}
+                truncated={telemetry?.players_truncated}
+              />
 
               {/* Row 3: dimension cards, only when the bridge reported any. */}
               {dimensions.length > 0 && (

@@ -9,6 +9,8 @@ interface ModpackDetailModalProps {
   selectedVersion?: any;
   onClose: () => void;
   onSelectAndInstall?: (modpack: ModpackItem, version?: any) => void;
+  upgradeChoices?: any[];
+  onUpgrade?: (version: any) => void;
 }
 
 type Tab = 'desc' | 'versions' | 'dependencies';
@@ -105,7 +107,7 @@ const versionResources = (version: any): any[] => {
 };
 const proseClass = 'break-words leading-7 text-[#bdc7b7] [&_h1]:text-xl [&_h1]:text-white [&_h2]:text-lg [&_h2]:text-[#e5c158] [&_h3]:text-base [&_h3]:text-white [&_h1]:my-5 [&_h2]:my-4 [&_p]:my-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:text-[#87cf69] [&_a]:underline [&_img]:max-w-full [&_img]:h-auto [&_pre]:overflow-x-auto [&_pre]:mc-scrollbar [&_table]:block [&_table]:overflow-x-auto [&_table]:mc-scrollbar';
 
-export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack, isOpen, selectedVersion, onClose, onSelectAndInstall }) => {
+export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack, isOpen, selectedVersion, onClose, onSelectAndInstall, upgradeChoices, onUpgrade }) => {
   const [detailData, setDetailData] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
@@ -159,7 +161,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
 
   useEffect(() => {
     const controller = new AbortController();
-    setActiveTab('desc');
+    setActiveTab(upgradeChoices ? 'versions' : 'desc');
     setDetailData(null);
     setDetailError('');
     setExpandedChangelogId(null);
@@ -187,12 +189,12 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
         if (controller.signal.aborted) return;
         setDetailData(data);
         const match = data?.versions?.find((v: any) => preferred && versionId(v) === versionId(preferred));
-        setSelectedVer(match ? { ...preferred, ...match } : preferred || data?.versions?.[0] || null);
+        if (!upgradeChoices) setSelectedVer(match ? { ...preferred, ...match } : preferred || data?.versions?.[0] || null);
       })
       .catch((error) => { if (!controller.signal.aborted) setDetailError(error.message); })
       .finally(() => { if (!controller.signal.aborted) setIsLoading(false); });
     return () => controller.abort();
-  }, [isOpen, modpack, selectedVersion]);
+  }, [isOpen, modpack, selectedVersion, upgradeChoices]);
 
   useEffect(() => {
     const requests = changelogRequests.current;
@@ -264,7 +266,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
   };
 
   if (!isOpen || !modpack) return null;
-  const versions: any[] = detailData?.versions || [];
+  const versions: any[] = upgradeChoices ?? detailData?.versions ?? [];
   const selectableVersions = selectedVer && !versions.some((v) => versionId(v) === versionId(selectedVer)) ? [selectedVer, ...versions] : versions;
   const tabs: { id: Tab; label: string }[] = [{ id: 'desc', label: '介绍与玩法' }, { id: 'versions', label: '版本' }, { id: 'dependencies', label: '包含模组' }];
   const query = modSearch.trim().toLocaleLowerCase();
@@ -416,6 +418,7 @@ export const ModpackDetailModal: React.FC<ModpackDetailModalProps> = ({ modpack,
             {selectedVer && <span className="mr-auto min-w-0 break-words text-xs text-[#96a58c]">已选版本：{versionName(selectedVer)}</span>}
             <button type="button" onClick={onClose} className="ui-btn">{onSelectAndInstall ? '返回列表' : '关闭详情'}</button>
             {onSelectAndInstall && <button type="button" disabled={!selectedVer} onClick={() => { onSelectAndInstall(modpack, depsVersionId === versionId(selectedVer) ? { ...selectedVer, dependencies } : selectedVer); onClose(); }} className="ui-btn mc-btn mc-btn-green">使用此版本</button>}
+            {onUpgrade && <button type="button" disabled={!selectedVer} className="ui-btn mc-btn mc-btn-green" onClick={() => onUpgrade(selectedVer)}>升级整合包</button>}
           </div>
         </footer>
       </div>

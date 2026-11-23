@@ -6,7 +6,10 @@ import { WorkspaceDialog } from './WorkspaceDialog';
 import { ModDependenciesView, type DependencyRelations } from './ModDependenciesView';
 import { ModAdditionsDialog } from './ModAdditionsDialog';
 import { ModImpactDialog } from './ModImpactDialog';
-import type { CatalogProvider } from '../catalog/catalog-api';
+import { UpgradeVersionChooser, type UpgradeProject } from './upgrades/UpgradeVersionChooser';
+import { UpgradeWorkspace } from './upgrades/UpgradeWorkspace';
+import { useUpgrade } from './upgrades/useUpgrade';
+import { isLive, pin, upgradePhases } from './upgrades/upgradeApi';
 import { type AdditionTask, type CommunityFailure, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
 import type { InstancePendingRequests } from './additions/useAdditionBatch';
 import { OperationDetailView } from './OperationDetailView';
@@ -39,11 +42,14 @@ function createMergedSignal(signals: (AbortSignal | undefined)[]): { signal: Abo
 type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; log_id?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
 type Dependency = { mod_id: string; kind: string; status: string; status_label: string; version_range?: string; provider_file?: string; provider_version?: string | null };
-type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; platforms: { provider: string; project_id: string; url?: string }[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; archive_kind?: 'loader_library' | 'mod' | 'unknown'; dependency_relations?: DependencyRelations; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
-type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
+type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; upgrade_projects?: UpgradeProject[]; platforms: (UpgradeProject & { url?: string })[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; archive_kind?: 'loader_library' | 'mod' | 'unknown'; dependency_relations?: DependencyRelations; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
+type DuplicateGroup = { kind: 'sha512' | 'mod_id'; key: string; files: string[]; enabled_count: number };
+type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { duplicate_groups?: DuplicateGroup[]; operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
 type Tasks = { sync?: Task | null; diagnosis?: Task | null };
 type DisablePreview = { report_id: string; revision: unknown; candidate_count: number; cascade_count: number; total_count: number; files: { file: string; reason: 'client_candidate' | 'mandatory_dependency'; causes: { file: string; dependency: string }[] }[]; inventory_hash: string; confirmation_token: string };
-interface Props { onKeepMountedChange?: (keep: boolean) => void; instanceId: string; serverState?: string; recoveryNeeded?: boolean; externalPendingLocks?: InstancePendingRequests; onExternalPendingLocksChange?: (locks: InstancePendingRequests) => void }
+import type { TerrainTarget } from './world/TerrainAction';
+type TerrainTrip = { target?: TerrainTarget };
+interface Props { terrainTrip?: TerrainTrip; onBackToWorld?: () => void; onKeepMountedChange?: (keep: boolean) => void; instanceId: string; serverState?: string; recoveryNeeded?: boolean; externalPendingLocks?: InstancePendingRequests; onExternalPendingLocksChange?: (locks: InstancePendingRequests) => void }
 class ApiFailure extends Error { constructor(message: string, public code?: string, public status?: number) { super(message); } }
 const active = (task?: { status: string } | null) => !!task && ['queued', 'running'].includes(task.status);
 const phases: Record<string, string> = {
@@ -67,19 +73,19 @@ const phases: Record<string, string> = {
   plan_cancelled: '计划已取消',
   plan_unavailable: '计划已失效',
   staging: '校验文件中',
-  staging_candidates: '下载候选文件中',
+  staging_candidates: '下载文件中',
   finalizing: '更新配置中',
   recovering: '确认恢复状态',
   resolving_metadata: '解析依赖中',
-  selection_ready: '待选择依赖',
-  acquiring: '下载候选文件中',
+  selection_ready: '待选择前置模组',
+  acquiring: '下载文件中',
   awaiting_files: '待补齐文件',
   final_review: '待确认安装',
   submitted: '已提交安装',
   completed: '已完成安装',
-  expired: '批次已过期',
-  stale: '批次已失效',
-  unavailable: '批次不可用',
+  expired: '已过期',
+  stale: '已失效',
+  unavailable: '暂不可用',
   recovery_required: '需恢复状态',
 };
 const statuses: Record<string, string> = { succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
@@ -115,7 +121,7 @@ const taskPhaseSummary = (
     if (task.phase === 'plan_expired' || task.phase === 'expired') return '计划已过期';
     if (task.phase === 'plan_cancelled' || task.phase === 'cancelled') return '计划已取消';
     if (task.phase === 'plan_unavailable' || task.phase === 'unavailable' || task.phase === 'stale') return '计划已失效';
-    if (task.phase === 'selection_ready') return '待选择依赖';
+    if (task.phase === 'selection_ready') return '待选择前置模组';
     if (task.phase === 'awaiting_files') return '待补齐文件';
     if (task.phase === 'final_review') return '待确认安装';
     if (task.phase === 'completed') return '已完成安装';
@@ -139,6 +145,7 @@ const button = 'ui-btn';
 const environment = (value?: string) => ({ client: '客户端', client_only: '客户端', server: '服务端', server_only: '服务端', both: '通用', client_and_server: '通用', client_or_server: '通用', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
 const diagnosticLabel = (mod: Mod) => {
   if (!mod.diagnosis) return '未分析';
+  if (mod.diagnosis.dependencies?.some(dep => dep.status === 'ambiguous_provider')) return '依赖来源不唯一';
   const assessment = mod.diagnosis.metadata_assessment;
   if (assessment?.required_by?.length) return '依赖保留';
   if (assessment?.filter_deferred) return '待确认';
@@ -184,9 +191,13 @@ const ModHeading: React.FC<{ mod: Mod; provider?: string }> = ({ mod, provider }
   </div>
 </div>;
 
-export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNeeded = false, externalPendingLocks, onExternalPendingLocksChange, onKeepMountedChange }) => {
+export const ModsPanel: React.FC<Props> = ({ terrainTrip, onBackToWorld, instanceId, serverState, recoveryNeeded = false, externalPendingLocks, onExternalPendingLocksChange, onKeepMountedChange }) => {
   const base = `/api/instances/${encodeURIComponent(instanceId)}/mods`;
   const mutations = useModMutationOperations(instanceId);
+  const upgrade = useUpgrade(instanceId);
+  const [upgradeSource, setUpgradeSource] = useState<Mod | null>(null);
+  const [seenUpgrade, setSeenUpgrade] = useState<string | null>(null);
+  const [awaitingCreate, setAwaitingCreate] = useState(false);
   const [data, setData] = useState<Information | null>(null);
   const [tasks, setTasks] = useState<Tasks>({});
   const [additionsTasks, setAdditionsTasks] = useState<AdditionTask[]>([]);
@@ -213,10 +224,12 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   const additionsMinimizedRef = useRef(additionsMinimized);
   additionsMinimizedRef.current = additionsMinimized;
   useEffect(() => {
-    onKeepMountedChange?.(additionsOpen);
+    onKeepMountedChange?.(additionsOpen || upgrade.posting);
     return () => onKeepMountedChange?.(false);
-  }, [additionsOpen, onKeepMountedChange]);
-  const [additionsInitialProject, setAdditionsInitialProject] = useState<{ provider: CatalogProvider; project_id: string } | undefined>(undefined);
+  }, [additionsOpen, upgrade.posting, onKeepMountedChange]);
+  const [initialRelease, setInitialRelease] = useState<TerrainTarget>();
+  const handledTerrain = useRef<TerrainTrip | null>(null);
+  const [terrainNotice, setTerrainNotice] = useState('');
   const [additionsInitialTaskId, setAdditionsInitialTaskId] = useState<string | undefined>(undefined);
   const [additionsInitialMode, setAdditionsInitialMode] = useState<'menu' | 'catalog' | 'upload' | undefined>(undefined);
   const [additionsInitialBatchId, setAdditionsInitialBatchId] = useState<string | undefined>(undefined);
@@ -327,7 +340,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   }, [allTasks]);
 
   const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
-  const busy = !statusReady || Boolean(statusError) || activeTasks.length > 0 || !mutations.checked || Boolean(mutations.error) || mutations.operations.length > 0;
+  const busy = upgrade.locked || !statusReady || Boolean(statusError) || activeTasks.length > 0 || !mutations.checked || Boolean(mutations.error) || mutations.operations.length > 0;
   // Load the full inventory & diagnosis report on demand
   const loadInformation = useCallback(async (signal?: AbortSignal) => {
     const current = epoch.current;
@@ -347,6 +360,10 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   useEffect(() => {
     if (mutations.revision > 0) void loadInformation();
   }, [mutations.revision, loadInformation]);
+
+  useEffect(() => {
+    if (upgrade.inventoryRevision) void loadInformation();
+  }, [upgrade.inventoryRevision, loadInformation]);
 
   // Lightweight status polling for task progress & external watcher discovery
   const pollStatus = useCallback(async (signal?: AbortSignal) => {
@@ -546,7 +563,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     setMetadataOpen(false); setMetadataError(''); metadataSubmitting.current = false;
     setModAction(null); setModActionError(''); modSubmitting.current = false;
     setImpactAction(null);
-    setAdditionsOpen(false); setAdditionsInitialProject(undefined); setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined); setAdditionsInitialBatchId(undefined);
+    setAdditionsOpen(false); setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined); setAdditionsInitialBatchId(undefined);
     batchViewsRef.current = {}; batchCursorRef.current = 0; batchQueryInFlightRef.current = false; setBatchViews({});
     previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false); setPreviewError(''); batchSubmitting.current = false;
     setReadError(''); autoLog.current = true; autoLogTarget.current = null; setData(null); setTasks({}); setAdditionsTasks([]); setError(''); setSelected(null); setLog(null); setQuery(''); setFilter('all'); setPage(0); setWorking(false);
@@ -574,7 +591,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   }, [loadInformation, pollStatus]);
 
   const act = async (path: string, method = 'POST', body: unknown = {}, after?: (result: any) => void) => {
-    if (requestSubmitting.current || working || !statusReady || statusError) return;
+    if (requestSubmitting.current || working || !statusReady || statusError || upgrade.locked) return;
     requestSubmitting.current = true;
     const current = epoch.current;
     setWorking(true); setError('');
@@ -651,23 +668,23 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
   };
 
   const openAdditionsWithTask = (taskId: string) => {
+    if (upgrade.locked) return;
     setLogMinimized(true);
     mutations.minimize();
     if (additionsOpen) { setAdditionsMinimized(false); return; }
     setAdditionsMinimized(false);
     setAdditionsInitialBatchId(undefined);
-    setAdditionsInitialProject(undefined);
     setAdditionsInitialTaskId(taskId);
     setAdditionsInitialMode(undefined);
     setAdditionsOpen(true);
   };
 
   const openAdditionsWithBatch = (batchId: string) => {
+    if (upgrade.locked) return;
     setLogMinimized(true);
     mutations.minimize();
     if (additionsOpen) { setAdditionsMinimized(false); return; }
     setAdditionsMinimized(false);
-    setAdditionsInitialProject(undefined);
     setAdditionsInitialTaskId(undefined);
     setAdditionsInitialMode(undefined);
     setAdditionsInitialBatchId(batchId);
@@ -723,10 +740,17 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     }
   };
 
+  const duplicateByFile = useMemo(() => {
+    const index = new Map<string, DuplicateGroup[]>();
+    for (const group of data?.diagnostic?.duplicate_groups || []) for (const file of group.files) {
+      const groups = index.get(file); if (groups) groups.push(group); else index.set(file, [group]);
+    }
+    return index;
+  }, [data?.diagnostic]);
   const rows = useMemo(() => (data?.mods || []).filter(mod => {
     const text = `${mod.name || ''} ${mod.file} ${mod.mod_id || ''}`.toLowerCase();
-    return text.includes(query.toLowerCase()) && (filter === 'all' || filter === 'enabled' && mod.enabled || filter === 'disabled' && !mod.enabled || filter === 'problems' && mod.diagnosis && diagnosticLabel(mod) !== '已分析' && diagnosticLabel(mod) !== '依赖保留');
-  }).sort((a, b) => (a.name || a.file).localeCompare(b.name || b.file)), [data, query, filter]);
+    return text.includes(query.toLowerCase()) && (filter === 'all' || filter === 'enabled' && mod.enabled || filter === 'disabled' && !mod.enabled || filter === 'problems' && (duplicateByFile.get(mod.file)?.some(g => g.enabled_count > 1) || mod.diagnosis && diagnosticLabel(mod) !== '已分析' && diagnosticLabel(mod) !== '依赖保留'));
+  }).sort((a, b) => (a.name || a.file).localeCompare(b.name || b.file)), [data, query, filter, duplicateByFile]);
 
   useEffect(() => { setPage(0); }, [query, filter]);
   const pages = Math.max(1, Math.ceil(rows.length / 50));
@@ -795,18 +819,38 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     : `当前实例加载器「${loader}」不受模组管理支持（仅支持 Fabric、Forge、NeoForge）`;
 
   const addDisabled = working || busy || !writable || !isSupportedLoader;
-  const addTitle = !writable
+  const upgradeDisabled = addDisabled || !!additionTask || pendingAddition || additionsOpen;
+  const liveUpgrade = isLive(upgrade.view);
+  useEffect(() => { if (upgrade.view && (upgrade.open || liveUpgrade)) setSeenUpgrade(upgrade.view.id); }, [upgrade.view?.id, upgrade.open, liveUpgrade]);
+  const addTitle = liveUpgrade ? '请先结束模组升级' : !writable
     ? (recoveryNeeded ? '需先解决实例恢复状态' : '需先停止实例')
     : !isSupportedLoader
     ? unsupportedLoaderReason
     : undefined;
 
+  // The world tab hands a selection to this owner, never to a second wizard.
+  useEffect(() => {
+    if (!terrainTrip || handledTerrain.current === terrainTrip || !upgrade.checked) return;
+    if (liveUpgrade) { handledTerrain.current = terrainTrip; setTerrainNotice('请先结束模组升级'); return; }
+    if (!additionsOpen && !pendingAddition && (!statusReady || !mutations.checked || !data)) return;
+    handledTerrain.current = terrainTrip;
+    setTerrainNotice('');
+    if (additionsOpen) { setAdditionsMinimized(false); return; }
+    if (additionTask) { openLog(additionTask); return; }
+    if (!pendingAddition && (addDisabled || !terrainTrip.target)) {
+      setTerrainNotice(addTitle || '当前无法添加模组'); return;
+    }
+    setInitialRelease(pendingAddition ? undefined : terrainTrip.target);
+    setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined);
+    setAdditionsInitialBatchId(pendingAddition ? pendingAdditionBatch || undefined : undefined);
+    setAdditionsMinimized(false); setAdditionsOpen(true);
+  }, [terrainTrip, additionsOpen, pendingAddition, statusReady, mutations.checked, data, additionTask, addDisabled, addTitle, pendingAdditionBatch, liveUpgrade, upgrade.checked]);
   const openAdditionsWithUpload = () => {
+    if (upgrade.locked) return;
     if (additionsOpen) { setAdditionsMinimized(false); return; }
     if (addDisabled) return;
     setAdditionsMinimized(false);
     setAdditionsInitialBatchId(undefined);
-    setAdditionsInitialProject(undefined);
     setAdditionsInitialTaskId(undefined);
     setAdditionsInitialMode('upload');
     setAdditionsOpen(true);
@@ -818,18 +862,20 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
         <h2 className="ui-panel-title"><Package size={20} aria-hidden="true" />模组管理</h2>
       </div>
       <div className="flex flex-wrap items-center gap-2">
+        {terrainTrip && <>{terrainNotice && <small role="status">{terrainNotice}</small>}<button className="ui-btn" onClick={onBackToWorld}>返回地形地图</button></>}
+        {upgrade.creating && <button className={button} onClick={() => upgrade.setOpen(true)}><Loader2 size={16} className="animate-spin" />正在创建升级</button>}
+        {!upgrade.creating && upgrade.view && (liveUpgrade || seenUpgrade === upgrade.view.id || upgrade.open) && <button type="button" className={button} onClick={() => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(true); setLogMinimized(true); mutations.minimize(); }}><Download size={16} aria-hidden="true" />{liveUpgrade ? '继续升级' : '升级结果'} · {data?.mods.find(m => m.file === upgrade.view!.file)?.name || upgrade.view.file} · {upgradePhases[upgrade.view.phase]}</button>}
         {/* Single "新增模组" button */}
         <button
           type="button"
           className="mc-btn ui-btn mc-btn-green"
-          disabled={!additionsOpen && !additionTask && !pendingAddition && addDisabled}
-          title={additionsOpen || additionTask || pendingAddition ? '重新打开模组任务' : addTitle}
+          disabled={upgrade.locked || (!additionsOpen && !additionTask && !pendingAddition && addDisabled)}
+          title={upgrade.statusError || (liveUpgrade ? '请先结束模组升级' : undefined) || (additionsOpen || additionTask || pendingAddition ? '重新打开模组任务' : addTitle)}
           onClick={() => {
             if (additionsOpen) { setAdditionsMinimized(false); return; }
             if (additionTask) { openLog(additionTask); return; }
             if (pendingAddition) {
               setAdditionsMinimized(false);
-              setAdditionsInitialProject(undefined);
               setAdditionsInitialTaskId(undefined);
               setAdditionsInitialMode(undefined);
               setAdditionsInitialBatchId(pendingAdditionBatch || undefined);
@@ -839,14 +885,13 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
             if (addDisabled) return;
             setAdditionsMinimized(false);
             setAdditionsInitialBatchId(undefined);
-            setAdditionsInitialProject(undefined);
             setAdditionsInitialTaskId(undefined);
             setAdditionsInitialMode(undefined);
             setAdditionsOpen(true);
           }}
         >
           <Plus size={16} aria-hidden="true" />
-          添加模组{additionsOpen ? ' · 返回任务' : additionTask ? (active(additionTask) ? ' · 进行中' : ' · 待处理') : pendingAddition ? ' · 待核实' : ''}
+          添加模组{additionsOpen ? ' · 继续' : additionTask ? (active(additionTask) ? ' · 进行中' : ' · 待处理') : pendingAddition ? ' · 待核实' : ''}
         </button>
 
         <button type="button" className={button} disabled={!diagnosisTask && (working || busy)} title={diagnosisTask ? '重新打开检查日志' : '自动补齐必要信息并检查依赖，不改动模组文件'} onClick={() => diagnosisTask ? openLog(diagnosisTask) : void act('/diagnostics')}><FileSearch size={16} aria-hidden="true" />检查模组{diagnosisTask ? ' · 进行中' : ''}</button>
@@ -867,6 +912,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     {!writable && <div className="text-xs text-[#86947d]">{recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}</div>}
     {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
     {statusError && <p role="alert" className="text-xs text-[#edb49a]">{statusError}。已保留上次任务状态，状态核实前不会提交新任务。</p>}
+    {upgrade.statusError && <p role="alert" className="flex flex-wrap items-center gap-2 text-xs text-[#edb49a]">{upgrade.statusError}<button className="ui-btn ui-btn-sm" onClick={() => void upgrade.refresh()}>重新核对</button></p>}
     {mutations.error && <p role="alert" className="text-xs text-[#edb49a]">模组写操作状态读取失败：{mutations.error}。状态核实前不会提交新操作。</p>}
 
     {mutations.selectedId && <WorkspaceDialog
@@ -922,14 +968,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
           return (
           <div key={task.id} className="min-w-64 flex-1 mc-panel-sub p-3">
             <div className="flex items-center justify-between gap-3 text-xs">
-              <button
-                type="button"
-                className="flex min-w-0 items-center gap-2 text-[#b6caaa] text-left hover:text-white"
-                onClick={() => {
-                  autoLog.current = false;
-                  setLog(task.log_id || task.id);
-                }}
-              >
+              <div className="flex min-w-0 items-center gap-2 text-[#b6caaa]">
                 {isActiveTask ? (
                   <Loader2 size={14} className="animate-spin text-[#87cf69]" />
                 ) : task.status === 'succeeded' && !isStalePlan ? (
@@ -940,7 +979,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                 <span className="truncate font-medium">
                   {taskKindLabel(task.kind)} · {taskPhaseSummary(task, nowMs)}
                 </span>
-              </button>
+              </div>
               <div className="flex items-center gap-2 shrink-0">
                 {task.batch_id && (
                   (() => {
@@ -952,7 +991,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                           className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
                           onClick={() => openAdditionsWithBatch(task.batch_id!)}
                         >
-                          继续选择依赖
+                          选择前置模组
                         </button>
                       );
                     }
@@ -963,7 +1002,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                           className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
                           onClick={() => openAdditionsWithBatch(task.batch_id!)}
                         >
-                          前往补齐文件
+                          补齐文件
                         </button>
                       );
                     }
@@ -974,7 +1013,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                           className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
                           onClick={() => openAdditionsWithBatch(task.batch_id!)}
                         >
-                          查看并确认
+                          确认安装
                         </button>
                       );
                     }
@@ -987,7 +1026,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                         className="mc-btn mc-btn-gray !px-2 !py-0.5 !text-[10px] text-[#b6caaa]"
                         onClick={() => openAdditionsWithBatch(task.batch_id!)}
                       >
-                        查看批次
+                        查看进度
                       </button>
                     );
                   })()
@@ -998,7 +1037,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                     className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
                     onClick={() => openAdditionsWithTask(task.id)}
                   >
-                    查看并确认
+                    确认安装
                   </button>
                 )}
                 {isActiveTask && (
@@ -1072,7 +1111,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
                         onClick={openAdditionsWithUpload}
                         className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        我已下载去上传
+                        上传文件
                       </button>
                     </div>
                   </div>
@@ -1130,7 +1169,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
               </td>
               <td className="p-3"><span className={mod.enabled ? 'text-[#94c77c]' : 'text-[#87917e]'}>{mod.enabled ? '已启用' : '已停用'}</span></td>
               <td className="p-3 text-[#9cae91]">{environment(mod.environment)}</td>
-              <td className="p-3 text-[#b5bc96]">{diagnosticLabel(mod)}</td>
+              <td className="p-3 text-[#b5bc96]">{diagnosticLabel(mod)}{duplicateByFile.has(mod.file) && <span className="mt-1 block text-[11px] text-[#d9bd87]">{duplicateByFile.get(mod.file)!.some(g => g.enabled_count > 1) ? '多份已启用' : '多份共存'}</span>}</td>
               <td className="p-3"><div className="flex justify-end gap-2">
                 <button type="button" className="ui-btn ui-btn-sm" title="详细介绍与依赖分析" aria-label={`查看 ${mod.name || mod.file} 的详情`} onClick={() => setSelected(mod.file)}><BookOpen size={14} aria-hidden="true" />详情</button>
                 <button type="button" className="ui-btn ui-btn-sm" title={toggleMutation ? '查看正在执行的模组写操作' : lockedReason || (!mod.toggleable ? '此模组不支持切换启用状态' : `${toggleLabel} ${mod.name || mod.file}`)} disabled={!toggleMutation && (working || busy || !writable || !mod.toggleable)} onClick={() => toggleMutation ? openMutation(toggleMutation.id) : openModAction(mod, mod.enabled ? 'disable' : 'enable')}>{mod.enabled ? <PowerOff size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}{toggleMutation ? `${operationKindLabel(toggleMutation.kind)} · ${operationStatusMeta(toggleMutation.status).label}` : toggleLabel}</button>
@@ -1220,7 +1259,7 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
     )}
 
     {/* Server-verified Cascade Impact Dialog for Disable / Delete */}
-    {impactAction && (
+    {impactAction && !upgrade.locked && (
       <ModImpactDialog
         instanceId={instanceId}
         file={impactAction.file}
@@ -1250,16 +1289,17 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
         mcVersion={mcVersion}
         loader={loader}
         initialMode={additionsInitialMode}
-        initialProject={additionsInitialProject}
+        initialRelease={initialRelease}
         initialTaskId={additionsInitialTaskId}
         initialBatchId={additionsInitialBatchId}
         initialPendingLocks={instancePendingLocks}
         onPendingLocksChange={handlePendingLocksChange}
-        minimized={additionsMinimized}
+        minimized={additionsMinimized || upgrade.locked}
         onMinimize={() => { setAdditionsMinimized(true); setLogMinimized(true); mutations.minimize(); }}
         onClose={() => {
           setAdditionsOpen(false);
-          setAdditionsInitialProject(undefined);
+          setInitialRelease(undefined);
+          if (terrainTrip) onBackToWorld?.();
           setAdditionsInitialTaskId(undefined);
           setAdditionsInitialMode(undefined);
           setAdditionsInitialBatchId(undefined);
@@ -1310,29 +1350,35 @@ export const ModsPanel: React.FC<Props> = ({ instanceId, serverState, recoveryNe
       </WorkspaceDialog>
     )}
 
-    {detail && (
+    {detail && !awaitingCreate && (
       <ModDetails
         key={`${instanceId}:${detail.file}`}
         mod={detail}
         allMods={data?.mods || []}
         onSelectMod={setSelected}
-        onOpenPlatformVersions={(target) => {
-          setSelected(null);
-          if (additionsOpen) { setAdditionsMinimized(false); return; }
-          if (additionTask) { openLog(additionTask); return; }
-          if (addDisabled) return;
-          setAdditionsMinimized(false);
-          setAdditionsInitialBatchId(undefined);
-          setAdditionsInitialMode(undefined);
-          setAdditionsInitialTaskId(undefined);
-          setAdditionsInitialProject(target);
-          setAdditionsOpen(true);
-        }}
+        groups={duplicateByFile.get(detail.file) || []}
+        onUpgrade={() => { if (!upgradeDisabled) { upgrade.clearError(); setUpgradeSource(detail); } }}
+        upgradeBlocked={upgradeDisabled ? (addTitle || '请先结束当前任务') : detail.is_bridge ? '托管 Bridge 不能在此升级' : !detail.hashes.sha512 ? '请先更新模组信息' : undefined}
         base={base}
-        writable={writable}
         onClose={() => setSelected(null)}
       />
     )}
+    {upgradeSource && !awaitingCreate && <UpgradeVersionChooser key={upgradeSource.file} mod={upgradeSource} instanceId={instanceId} mcVersion={mcVersion} loader={loader} disabled={upgradeDisabled}
+      error={upgrade.error || upgrade.statusError || (liveUpgrade ? '已有升级任务' : '')} onClose={() => { if (!upgrade.posting) setUpgradeSource(null); }}
+      onSelect={async release => {
+        if (upgradeDisabled) return;
+        setAwaitingCreate(true);
+        try {
+          if (await upgrade.submit({ file: upgradeSource.file, sha512: upgradeSource.hashes.sha512, ...pin(release) })) { setUpgradeSource(null); setSelected(null); }
+          else upgrade.setOpen(false);
+        } finally { setAwaitingCreate(false); }
+      }} />}
+    {upgrade.creating && <WorkspaceDialog title="模组升级" compact hidden={!upgrade.open} onClose={() => upgrade.setOpen(false)} onMinimize={() => upgrade.setOpen(false)} footer={<button className="ui-btn" onClick={() => upgrade.setOpen(false)}>稍后查看</button>}><p role="status" className="flex items-center gap-2 text-sm"><Loader2 size={15} className="animate-spin" />正在创建升级</p><p className="mt-2 break-all text-xs">{upgradeSource?.file}</p></WorkspaceDialog>}
+    {!upgrade.creating && upgrade.view && (upgrade.open || seenUpgrade === upgrade.view.id) && <UpgradeWorkspace key={upgrade.view.id} view={upgrade.view} mods={data?.mods || []}
+      mcVersion={mcVersion} loader={loader} writable={writable} canRecover={['STOPPED', 'CRASHED'].includes(serverState || '')}
+      pending={upgrade.posting || !upgrade.checked || !!upgrade.statusError} hidden={!upgrade.open} error={upgrade.error || upgrade.statusError}
+      submit={upgrade.submit} onHide={() => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(false); }}
+      onLog={upgrade.view.unified_operation_id ? () => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(false); openMutation(upgrade.view!.unified_operation_id!); } : undefined} />}
   </section>;
 };
 
@@ -1342,9 +1388,10 @@ const ModDetails: React.FC<{
   onClose: () => void;
   allMods?: Mod[];
   onSelectMod?: (file: string) => void;
-  onOpenPlatformVersions?: (target: { provider: CatalogProvider; project_id: string }) => void;
-  writable?: boolean;
-}> = ({ mod, base, onClose, allMods = [], onSelectMod, onOpenPlatformVersions, writable = false }) => {
+  groups: DuplicateGroup[];
+  onUpgrade: () => void;
+  upgradeBlocked?: string;
+}> = ({ mod, base, onClose, allMods = [], onSelectMod, onUpgrade, upgradeBlocked, groups }) => {
   const [detailTab, setDetailTab] = useState<'description' | 'dependencies'>('description');
   const handleSelectMod = (file: string) => {
     setProvider('');
@@ -1410,29 +1457,16 @@ const ModDetails: React.FC<{
       </div>
       <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2">{[['文件', mod.file], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供'], ['大小', `${(mod.size / 1024 / 1024).toFixed(2)} MiB`]].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-1 break-all leading-6 text-[#c8d6bf]">{value}</dd></div>)}</dl>
     </section>
+    {groups.length > 0 && <section className="mt-4 space-y-3 border border-[#665638] bg-[#231f18] p-4 text-xs"><h4 className="font-bold text-[#e5c158]">重复模组</h4>
+      {groups.map(group => <details key={`${group.kind}:${group.key}`}><summary className="cursor-pointer break-all">{group.kind === 'sha512' ? '文件内容相同' : `相同模组标识 · ${group.key}`} · {group.files.length} 份{group.enabled_count > 1 ? `（${group.enabled_count} 份已启用）` : '（共存）'}</summary>
+        <ul className="mt-2 space-y-1">{group.files.map(file => { const member = allMods.find(m => m.file === file); return <li key={file}><button className="break-all text-left text-[#bdc7b7] underline disabled:no-underline" disabled={!member || file === mod.file} onClick={() => handleSelectMod(file)}>{file}{member && ` · ${member.version || '版本未知'} · ${member.enabled ? '已启用' : '已停用'}`}</button></li>; })}</ul>
+      </details>)}
+    </section>}
     <div className="mt-5 flex flex-wrap gap-2">
       <button className={button} disabled={!providers.length} title={!providers.length ? '尚未关联平台介绍，请先同步模组信息' : undefined} onClick={() => { setProvider(providers.includes('modrinth') ? 'modrinth' : providers[0]); setRetry(value => value + 1); }}>
         <BookOpen size={16} />模组详细介绍
       </button>
-      {providers.length > 0 && onOpenPlatformVersions && (
-        <button
-          className={button}
-          disabled={!writable}
-          title={!writable ? '实例运行中已锁定' : undefined}
-          onClick={() => {
-            const preferred = providers.includes('modrinth') ? 'modrinth' : providers[0];
-            const platformAssoc = mod.platforms.find(p => p.provider === preferred);
-            if (platformAssoc) {
-              onOpenPlatformVersions({
-                provider: preferred as CatalogProvider,
-                project_id: platformAssoc.project_id,
-              });
-            }
-          }}
-        >
-          <Download size={16} />查看平台兼容版本
-        </button>
-      )}
+      <button type="button" className={button} disabled={!!upgradeBlocked || (!providers.length && !mod.mod_id && !mod.upgrade_projects?.length)} title={upgradeBlocked || (!providers.length ? (mod.mod_id ? '手动选择对应项目' : '无法核实模组标识') : undefined)} onClick={onUpgrade}><Download size={16} />版本升级</button>
     </div>
     <section className="mt-5 border-2 border-black bg-[#1a2017] p-4">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">

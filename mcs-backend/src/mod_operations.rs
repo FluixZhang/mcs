@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) use crate::operation_id::operation_id;
+use crate::operation_id::now_ms;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,15 +368,6 @@ async fn run(job: Arc<Job>, backend: Arc<dyn Backend>, dependency: Option<Arc<Jo
     job.change(|view| *view = terminal);
 }
 
-pub(crate) fn operation_id(prefix: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let counter = ((std::process::id() as u64) << 32) | NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{:020}-{counter:020}", now_ms())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis() as u64).unwrap_or(0)
-}
 
 #[cfg(test)]
 mod tests;

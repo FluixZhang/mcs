@@ -340,7 +340,7 @@ mod tests {
         // Authenticated but unknown instance: every verb is a 404.
         let get = client
             .get(format!("{base}/api/instances/ghost/bridge"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -348,7 +348,7 @@ mod tests {
 
         let post = client
             .post(format!("{base}/api/instances/ghost/bridge"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .send()
@@ -358,7 +358,7 @@ mod tests {
 
         let delete = client
             .delete(format!("{base}/api/instances/ghost/bridge"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .send()
@@ -408,7 +408,7 @@ mod tests {
         // GET is read-only: no CSRF headers required.
         let list = client
             .get(format!("{base}/api/bridge/artifacts"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -424,7 +424,7 @@ mod tests {
         // An unsafe id is rejected with 400 before touching the store.
         let unsafe_id = client
             .delete(format!("{base}/api/bridge/artifacts/bad~id"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .send()
@@ -436,7 +436,7 @@ mod tests {
         for expected in [true, false] {
             let removed = client
                 .delete(format!("{base}/api/bridge/artifacts/bridge-1"))
-                .header("Cookie", "auth_session=test")
+                .header("Cookie", "mcs_session=test")
                 .header("Origin", "http://localhost:3000")
                 .header("X-MCS-Request", "1")
                 .send()

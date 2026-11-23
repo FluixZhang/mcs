@@ -7,7 +7,7 @@ import { createServer } from 'vite';
 
 async function fixture(t) {
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_PATH || 'playwright');
-  const vite = await createServer({root:fileURLToPath(new URL('../../', import.meta.url)),logLevel:'error',server:{host:'127.0.0.1',port:0}});
+  const vite = await createServer({configLoader:'runner',cacheDir:'/tmp/events-vite-cache',root:fileURLToPath(new URL('../../', import.meta.url)),logLevel:'error',server:{host:'127.0.0.1',port:0}});
   await vite.listen(); t.after(() => vite.close());
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE_PATH});
   t.after(() => browser.close());
@@ -94,4 +94,30 @@ test('lifecycle evidence is readable in the list, operation detail and historica
   await page.getByRole('textbox', {name:'搜索历史事件'}).fill('30 秒');
   await page.getByRole('button', {name:/记录时剩余 30 秒/}).click();
   assert.ok(await page.locator('.mc-panel-sub.select-text').getByText('Recorded milestone', {exact:true}).isVisible());
+});
+
+test('mod history uses installer labels while retaining diagnostic identifiers on request', async t => {
+  const {page,url} = await fixture(t);
+  const op = {
+    id:'install-example', sequence:1, instance_id:'fixture', kind:'mod_install_batch', source_id:'batch-example',
+    status:'blocked', phase:'awaiting_files', started_at:'1000', updated_at:'2000', finished_at:null,
+    context:{batch_id:'batch-example'}, progress:{completed:1,total:2,unit:'files'}, result:null,
+    blockers:[{code:'missing_files',payload:{file_ids:['example.jar']}}], logs:[], cleanup:'retained',
+    capabilities:{delete:false,cancel_url:null,resolve_url:'/api/instances/fixture/mods/additions/batches/batch-example'},
+  };
+  const event = {id:1,kind:'mod_add_acquire',message:'example.jar',created_at:'2000',log_id:null,details:{}};
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    return route.fulfill({json:path.endsWith('/install-example') ? {operation:op, events:[event], events_truncated:false}
+      : path.endsWith('/activity') ? {running:0,blocked:1,cleanup_pending:0} : {items:[op], next_before:null}});
+  });
+  await page.goto(url);
+  const detail = page.getByTestId('operation-detail-view');
+  await detail.getByRole('button',{name:'补齐文件'}).waitFor();
+  const text = await detail.innerText();
+  assert.match(text,/下载模组文件/);
+  assert.match(text,/1 \/ 2 个文件/);
+  assert.doesNotMatch(text,/mod_add_acquire|file_ids|batch-example|批次/);
+  await detail.getByText('记录信息',{exact:true}).click();
+  assert.match(await detail.innerText(),/安装编号：batch-example/);
 });

@@ -27,11 +27,20 @@ async fn curseforge_fixture(uri: axum::http::Uri, axum::extract::Query(query): a
 // Small, explicit upstream fixtures, not claimed as live official metadata.
 async fn loader_fixture(uri: axum::http::Uri) -> Response {
     match uri.path() {
-        "/forge.xml" => ([ ("content-type", "text/xml") ], "<?xml version=\"1.0\"?>\n<metadata>\n<versioning>\n<versions>\n  <version>1.12.2-14.23.5.2859</version>\n  <version>1.12.2-14.23.5.2860</version>\n  <version>1.20.1-47.3.0</version>\n</versions>\n</versioning>\n</metadata>").into_response(),
-        "/neoforge.xml" => ([ ("content-type", "text/xml") ], "<metadata>\n<versioning>\n<versions>\n  <version>20.4.100</version>\n  <version>20.4.101</version>\n  <version>20.6.1</version>\n</versions>\n</versioning>\n</metadata>").into_response(),
+        "/net/minecraftforge/forge/maven-metadata.xml" => ([ ("content-type", "text/xml") ], "<?xml version=\"1.0\"?>\n<metadata>\n<versioning>\n<versions>\n  <version>1.12.2-14.23.5.2859</version>\n  <version>1.12.2-14.23.5.2860</version>\n  <version>1.20.1-47.3.0</version>\n</versions>\n</versioning>\n</metadata>").into_response(),
+        "/net/neoforged/forge/maven-metadata.xml" => "<metadata>\n<versions>\n<version>1.20.1-47.1.106</version>\n</versions>\n</metadata>".into_response(),
+        "/net/neoforged/neoforge/maven-metadata.xml" => ([ ("content-type", "text/xml") ], "<metadata>\n<versioning>\n<versions>\n  <version>20.4.100</version>\n  <version>20.4.101</version>\n  <version>20.6.1</version>\n  <version>26.1.0.0-alpha.1+snapshot-1</version>\n  <version>26.1.0.0-alpha.15+pre-3</version>\n  <version>26.1.0.19-beta</version>\n  <version>26.1.1.15-beta</version>\n  <version>26.1.2.127</version>\n</versions>\n</versioning>\n</metadata>").into_response(),
         "/fabric/versions/loader/1.20.1" => Json(json!([{"loader":{"version":"0.15.11"}},{"loader":{"version":"0.15.10"}}])).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+pub(super) async fn configured_state(settings: &[(sources::Source, String)]) -> ModpackApiState {
+    use crate::config::{ConfigStore, ConfigValue, ConfigurableComponent};
+    let store = Arc::new(InMemoryConfigStore::new());
+    store.register_schema("fetcher", crate::fetcher::ArtifactFetcherConfigDef.config_schema()).await.unwrap();
+    for (source, value) in settings { store.set("fetcher", source.0, ConfigValue::String(value.clone())).await.unwrap(); }
+    ModpackApiState::new(store)
 }
 
 struct TestServer {
@@ -53,18 +62,19 @@ impl TestServer {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
         let (upstream_tx, upstream_rx) = oneshot::channel();
-        tokio::spawn(async move { axum::serve(upstream, Router::new().route("/forge.xml", get(loader_fixture)).route("/neoforge.xml", get(loader_fixture)).route("/fabric/versions/loader/:mc", get(loader_fixture)).fallback(get(curseforge_fixture))).with_graceful_shutdown(async { let _ = upstream_rx.await; }).await.unwrap(); });
+        tokio::spawn(async move { axum::serve(upstream, Router::new().route("/net/minecraftforge/forge/maven-metadata.xml", get(loader_fixture)).route("/net/neoforged/neoforge/maven-metadata.xml", get(loader_fixture)).route("/net/neoforged/forge/maven-metadata.xml", get(loader_fixture)).route("/fabric/versions/loader/:mc", get(loader_fixture)).route("/manifest", get(|| async { Json(json!({"versions":[{"id":"1.20.4","type":"release","url":"a"},{"id":"1.12.2","type":"release","url":"b"}]})) })).fallback(get(curseforge_fixture))).with_graceful_shutdown(async { let _ = upstream_rx.await; }).await.unwrap(); });
         let config = Arc::new(InMemoryConfigStore::new());
         config.register_schema("fetcher", crate::fetcher::ArtifactFetcherConfigDef.config_schema()).await.unwrap();
         config.set("fetcher", "curseforge_base_url", ConfigValue::String(upstream_url.clone())).await.unwrap();
         let secrets = Arc::new(crate::secret::EnvSecretStore::new());
         secrets.set_override("curseforge_api_key", "local-fixture-not-a-production-credential");
-        let mut state = ModpackApiState { fetcher: Arc::new(UnifiedArtifactFetcher::with_secret_store(config, None, secrets)), ..Default::default() };
+        config.set("fetcher", sources::MOJANG.0, ConfigValue::String(format!("{upstream_url}/manifest"))).await.unwrap();
         if !live {
-            state.forge_metadata_url = format!("{upstream_url}/forge.xml");
-            state.neoforge_metadata_url = format!("{upstream_url}/neoforge.xml");
-            state.fabric_meta_base_url = format!("{upstream_url}/fabric");
+            for (source, url) in [(sources::FORGE, upstream_url.clone()), (sources::NEO, upstream_url.clone()), (sources::FABRIC, format!("{upstream_url}/fabric"))] {
+                config.set("fetcher", source.0, ConfigValue::String(url)).await.unwrap();
+            }
         }
+        let state = ModpackApiState { fetcher: Arc::new(UnifiedArtifactFetcher::with_secret_store(config, None, secrets)), ..Default::default() };
         let app = router(state);
 
         let (tx, rx) = oneshot::channel();
@@ -131,7 +141,12 @@ async fn test_loaders_endpoint_all_types() {
     let client = reqwest::Client::new();
     for (path, expected) in [
         ("forge/1.12.2", json!(["14.23.5.2860", "14.23.5.2859"])),
+        ("neoforge/1.20.1", json!(["47.1.106"])),
         ("neoforge/1.20.4", json!(["20.4.101", "20.4.100"])),
+        ("neoforge/26.1", json!(["26.1.0.19-beta"])),
+        ("neoforge/26.1.1", json!(["26.1.1.15-beta"])),
+        ("neoforge/26.1.2", json!(["26.1.2.127"])),
+        ("neoforge/26.bad.1", json!([])),
         ("fabric/1.20.1", json!(["0.15.11", "0.15.10"])),
         ("forge/0.0.0", json!([])),
     ] {
@@ -206,13 +221,10 @@ async fn test_loader_body_failures_are_502_not_empty_success() {
                 // Headers succeed; the declared body never completes. This
                 // reproduces EOF/total-deadline failures after HTTP 200.
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<metadata>").await.unwrap();
-                if stall { tokio::time::sleep(std::time::Duration::from_secs(2)).await; }
+                if stall { tokio::time::sleep(std::time::Duration::from_secs(4)).await; }
             });
-            let state = ModpackApiState {
-                http_client: reqwest::Client::builder().timeout(std::time::Duration::from_millis(250)).build().unwrap(),
-                forge_metadata_url: url.clone(), neoforge_metadata_url: url.clone(), fabric_meta_base_url: url,
-                ..Default::default()
-            };
+            let state = configured_state(&[(sources::FORGE,url.clone()),(sources::NEO,url.clone()),(sources::FABRIC,url)]).await;
+            state.fetcher.store().set("fetcher", "request_timeout_secs", crate::config::ConfigValue::Integer(3)).await.unwrap();
             let response = get_loader_versions_handler(State(state), Path((loader.into(), "1.20.4".into()))).await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{loader}, stall={stall}");
             let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
@@ -413,4 +425,68 @@ async fn test_modpack_versions_and_changelog_endpoints() {
     let json_cf_cl: Value = resp_cf_cl.json().await.unwrap();
     assert_eq!(json_cf_cl["format"], "html");
     assert!(json_cf_cl.get("changelog").is_some());
+}
+
+#[tokio::test]
+async fn configured_service_origins_are_used_at_request_time() {
+    use crate::config::{ConfigStore, ConfigValue, ConfigurableComponent};
+    use crate::jvm::{AdoptiumReleaseProvider, JvmReleaseProvider};
+    let store = Arc::new(InMemoryConfigStore::new());
+    store.register_schema("fetcher", crate::fetcher::ArtifactFetcherConfigDef.config_schema()).await.unwrap();
+    let state = ModpackApiState::new(store.clone());
+    let java = AdoptiumReleaseProvider::configured(store.clone());
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let app = Router::new()
+            .route("/one/version/123", get(|| async { Json(json!({"changelog":"mirror one"})) }))
+            .route("/two/version/123", get(|| async { Json(json!({"changelog":"mirror two"})) }))
+            .route("/cf/mods/1/files/123/changelog", get(|h: reqwest::header::HeaderMap| async move {
+                assert!(!h.contains_key("x-api-key")); Json(json!({"data":"selected file"}))
+            }))
+            .route("/jdk/assets/feature_releases/21/ga", get(|| async { Json(json!([{"release_name":"fixture-21", "binaries":[{"package":{"link":"https://example.invalid/jdk"}}]}])) }));
+        axum::serve(upstream, app).await.unwrap();
+    });
+    store.set("fetcher", "curseforge_api_key", ConfigValue::String("test-only".into())).await.unwrap();
+    for (provider, source, prefix, expected) in [("modrinth", sources::MR, "one", "mirror one"), ("modrinth", sources::MR, "two", "mirror two"), ("curseforge", sources::CF, "cf", "selected file")] {
+        store.set("fetcher", source.0, ConfigValue::String(format!("{base}/{prefix}/"))).await.unwrap();
+        let response = get_modpack_changelog_handler(State(state.clone()), Path((provider.into(), "1".into(), "123".into()))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["changelog"], expected);
+    }
+    store.set("fetcher", sources::ADOPTIUM.0, ConfigValue::String(format!("{base}/jdk/"))).await.unwrap();
+    assert_eq!(java.query_release(21, "linux", "x86_64").await.unwrap().full_version, "fixture-21");
+    for invalid in ["file:///tmp/test", "https://user:key@example.org/path", "https://example.org/#fragment", "/path/relative", "http:///empty-authority", "https://@example.org", "https://example.org/foo bar"] {
+        assert!(store.set("fetcher", sources::ADOPTIUM.0, ConfigValue::String(invalid.into())).await.is_err());
+    }
+    assert!(store.set("fetcher", sources::FABRIC_INSTALLER.0, ConfigValue::String("../installer".into())).await.is_err());
+    task.abort();
+}
+
+#[tokio::test]
+async fn non_secret_manifest_follows_cross_origin_redirect() {
+    use axum::response::Redirect;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let manifest = format!("http://{}/start", origin.local_addr().unwrap());
+    let target = format!("http://{}", mirror.local_addr().unwrap());
+    let package = format!("{target}/package");
+    let task = tokio::spawn(async move {
+        let location = format!("{target}/manifest");
+        let app = Router::new().route("/start", get(move || async move { Redirect::temporary(&location) }));
+        axum::serve(origin, app).await.unwrap();
+    });
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().route("/manifest", get(move || async move {
+            Json(json!({"versions":[{"id":"fixture","url":package}]}))
+        })).route("/package", get(|| async {
+            Json(json!({"downloads":{"server":{"url":"https://example.invalid/server.jar","sha1":"fixture"}}}))
+        }));
+        axum::serve(mirror, app).await.unwrap();
+    });
+    let state = configured_state(&[(sources::MOJANG, manifest)]).await;
+    assert_eq!(state.fetcher.resolve_vanilla_server("fixture").await.unwrap().sha1, "fixture");
+    task.abort();
+    upstream.abort();
 }

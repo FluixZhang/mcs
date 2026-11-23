@@ -15,6 +15,7 @@ import {
   operationKindLabel,
   operationOutcomeTone,
   operationPhaseLabel,
+  operationProgressUnit,
   operationResultLabel,
   operationStatusMeta,
   prioritizeNonRunSummaries,
@@ -46,7 +47,7 @@ function fakeOp(overrides) {
 
 test('operationStatusMeta maps only running, blocked, finished', () => {
   assert.equal(operationStatusMeta('running').label, '进行中');
-  assert.equal(operationStatusMeta('blocked').label, '阻断');
+  assert.equal(operationStatusMeta('blocked').label, '待处理');
   assert.equal(operationStatusMeta('finished').label, '已结束');
 });
 
@@ -349,12 +350,12 @@ test('normalizeItemResult handles Round 2 batch item_results shape cleanly', () 
 });
 
 test('mod_local_install labels and outcome tones cover local upload projection states', () => {
-  assert.equal(operationKindLabel('mod_local_install'), '本地上传安装模组');
+  assert.equal(operationKindLabel('mod_local_install'), '安装本地模组');
   assert.equal(operationPhaseLabel('receiving_upload'), '接收上传中');
-  assert.equal(operationPhaseLabel('releasing_staging'), '释放暂存中');
+  assert.equal(operationPhaseLabel('releasing_staging'), '清理临时文件中');
   assert.equal(operationPhaseLabel('final_review'), '待确认安装');
   assert.equal(operationResultLabel('outcome_unknown'), '结果待核实');
-  assert.equal(issueCodeLabel('plan_blocked'), '安装计划存在阻塞项');
+  assert.equal(issueCodeLabel('plan_blocked'), '安装前还有问题需要处理');
   assert.equal(issueCodeLabel('verify_state'), '请核实实例实际状态');
   assert.equal(
     operationOutcomeTone({
@@ -410,7 +411,7 @@ test('classifyResolveTarget routes mod_local_install task GET without batch and 
   });
   assert.equal(
     resolveResumeButtonLabel({ status: 'blocked', phase: 'final_review' }, reviewTarget),
-    '查看并确认安装',
+    '确认安装',
   );
 
   const runningExecTarget = classifyResolveTarget(
@@ -441,7 +442,7 @@ test('classifyResolveTarget routes mod_local_install task GET without batch and 
   });
   assert.equal(
     resolveResumeButtonLabel({ status: 'running', phase: 'publishing' }, runningExecTarget),
-    '查看上传进度',
+    '查看进度',
   );
   assert.equal(
     resolveResumeButtonLabel({ status: 'finished', phase: 'finished' }, runningExecTarget),
@@ -559,7 +560,7 @@ test('file operation issue codes map to Chinese explanations', () => {
   assert.equal(issueCodeLabel('revision_required'), '缺少版本号 (revision)');
   assert.equal(issueCodeLabel('capacity_exhausted'), '存储空间或配额不足');
   assert.equal(issueCodeLabel('durability_unknown'), '写入持久化状态待核实');
-  assert.equal(issueCodeLabel('verify_executor_state'), '请核实执行器状态');
+  assert.equal(issueCodeLabel('verify_executor_state'), '请核实操作状态');
   assert.equal(issueCodeLabel('request_rejected'), '请求被拒绝');
   assert.equal(issueCodeLabel('audit_pending'), '审计记录待写入');
   assert.equal(issueCodeLabel('event_write_failed'), '事件记录写入失败');
@@ -784,4 +785,15 @@ test('extractOperationFiles extracts file arrays from changed_files and cascade_
   assert.ok(modSummary.files.includes('mods/a.jar.disabled'));
   assert.ok(modSummary.files.includes('mods/b.jar.disabled'));
   assert.ok(modSummary.files.includes('mods/c.jar.disabled'));
+});
+
+test('mod installation history labels match the steps users can take', () => {
+  assert.equal(operationKindLabel('mod_install_batch'), '添加模组');
+  assert.equal(operationPhaseLabel('installing'), '安装中');
+  assert.equal(operationPhaseLabel('publication_state_unknown'), '安装状态待核实');
+  assert.equal(operationProgressUnit('files'), '个文件');
+  assert.equal(normalizeItemResult({filename: 'example.jar', state: 'acquiring'}).statusLabel, '下载中');
+  const target = {kind:'batch',batchId:'b',url:'/api/instances/srv/mods/additions/batches/b'};
+  assert.equal(resolveResumeButtonLabel({status:'blocked',phase:'awaiting_files'},target), '补齐文件');
+  assert.equal(resolveResumeButtonLabel({status:'running',phase:'acquiring'},target), '查看进度');
 });

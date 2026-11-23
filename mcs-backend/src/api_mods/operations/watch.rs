@@ -11,6 +11,29 @@ use std::time::Duration;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_INSTANCES_PER_TICK: usize = 128;
 const MAX_ACTIVE_AUTO: usize = 2;
+pub(crate) const NAMESPACE: &str = "mod_watcher";
+const INTERVAL_KEY: &str = "poll_interval_secs";
+const DEFAULT_INTERVAL_SECS: u64 = 5;
+
+pub(crate) fn schema() -> Vec<crate::config::ConfigFieldDef> {
+    use crate::config::{ConfigFieldDef, ConfigFieldType, ConfigValue};
+    vec![ConfigFieldDef {
+        key: INTERVAL_KEY.into(), label: "模组目录检查间隔（秒）".into(),
+        description: "后台检查 mods 目录的周期；调大可减少磁盘访问，但会延迟发现外部改动。下次检查时采用新值。".into(),
+        field_type: ConfigFieldType::Integer { min: Some(1), max: Some(300) },
+        default_value: ConfigValue::Integer(DEFAULT_INTERVAL_SECS as i64),
+        requires_restart: false, group: "文件监测".into(),
+    }]
+}
+async fn refresh_interval(timer: &mut tokio::time::Interval, store: &dyn crate::config::ConfigStore) {
+    let Ok(value) = store.get(NAMESPACE, INTERVAL_KEY).await else { return };
+    let Some(secs) = value.as_u64().filter(|n| (1..=300).contains(n)) else { return };
+    let period = Duration::from_secs(secs);
+    if period != timer.period() {
+        *timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    }
+}
 const PROBE_CHANGED: &str = "directory changed during observation";
 fn probe_error(error: std::io::Error) -> String {
     if error.kind()==std::io::ErrorKind::NotFound { PROBE_CHANGED.into() } else { error.to_string() }
@@ -63,7 +86,7 @@ impl Observed {
 
 pub(crate) fn spawn(app: Weak<Application>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut timer=tokio::time::interval(Duration::from_secs(5));
+        let mut timer=tokio::time::interval(Duration::from_secs(DEFAULT_INTERVAL_SECS));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut observed:HashMap<String,Observed>=HashMap::new();
         let mut errors:HashMap<String,String>=HashMap::new();
@@ -72,6 +95,7 @@ pub(crate) fn spawn(app: Weak<Application>) -> tokio::task::JoinHandle<()> {
             timer.tick().await;
             let Some(app)=app.upgrade() else { break; };
             if app.is_closing() { break; }
+            refresh_interval(&mut timer, app.config_store().as_ref()).await;
             let instances=match app.list().await { Ok(v)=>v,Err(_)=>continue };
             let live:HashSet<_>=instances.iter().map(|i|i.metadata.id.clone()).collect();
             observed.retain(|id,_|live.contains(id)); errors.retain(|id,_|live.contains(id));
@@ -129,6 +153,20 @@ pub(crate) fn spawn(app: Weak<Application>) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn watcher_interval_tracks_valid_edits_and_reset() {
+        use crate::config::{ConfigStore, ConfigValue, InMemoryConfigStore};
+        let store = InMemoryConfigStore::new();
+        crate::api_ops::register_default_schemas(&store).await;
+        let mut timer = tokio::time::interval(Duration::from_secs(42));
+        assert!(store.set(NAMESPACE, INTERVAL_KEY, ConfigValue::Integer(0)).await.is_err());
+        store.set(NAMESPACE, INTERVAL_KEY, ConfigValue::Integer(12)).await.unwrap();
+        refresh_interval(&mut timer, &store).await;
+        assert_eq!(timer.period(), Duration::from_secs(12));
+        store.reset(NAMESPACE, INTERVAL_KEY).await.unwrap();
+        refresh_interval(&mut timer, &store).await;
+        assert_eq!(timer.period(), Duration::from_secs(DEFAULT_INTERVAL_SECS));
+    }
     #[test]
     fn changes_debounce_and_failed_work_is_not_automatically_retried() {
         let mut state=Observed {last:"first".into(),pending:false,stable:false};

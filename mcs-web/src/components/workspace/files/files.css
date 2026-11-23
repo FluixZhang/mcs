@@ -1593,6 +1593,14 @@
   white-space: nowrap;
 }
 
+.nbt-actions-toolbar { position: sticky; top: 0; z-index: 1; background: #1b2118; gap: .65rem; }
+.nbt-selection-label, .nbt-clipboard-note { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+.nbt-clipboard-note { color: #a3c289; }
+.nbt-node-row.is-selected { background: #293623; box-shadow: inset 2px 0 #93b879; }
+.nbt-node-row:focus-visible { outline: 1px solid #b1d495; outline-offset: -1px; }
+.nbt-draft-fields, .nbt-draft-fields label:not(.file-warning) { display: grid; gap: .5rem; }
+.nbt-draft-fields { gap: 1rem; }
+.file-context-menu:has(.nbt-menu-icon) { max-height: calc(100dvh - 16px); overflow-y: auto; }
 .nbt-node-row:hover {
   background: #1f271a;
 }

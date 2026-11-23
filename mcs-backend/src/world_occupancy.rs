@@ -43,12 +43,17 @@ pub fn region(root: &Root, region_dir: &str, rx: i32, rz: i32) -> Result<Value> 
     if rx.unsigned_abs() > 60_000 || rz.unsigned_abs() > 60_000 { return Err(Error(400,"区域坐标越界")); }
     let path = format!("{region_dir}/r.{rx}.{rz}.mca");
     let mut f = match root.open(&path) { Ok(f) => f, Err(Error(404,_)) => return Ok(data(&[0;128], &[0;128])), Err(e) => return Err(e) };
+    // Capture the revision before inspecting length: a concurrent truncation
+    // must not pass validation using an older length and a newer revision.
+    let rev = root.revision(&path,&mut f,false)?;
     let meta = f.metadata()?;
     if !meta.is_file() || meta.len() < 8192 { return Err(Error(415,"无效的区域文件头")); }
-    let rev = root.revision(&path,&mut f,false)?;
     let mut table = [0;4096];
     f.read_exact(&mut table).map_err(|_|Error(409,"读取期间区域文件发生变化"))?;
-    let _ = root.check(&path,&rev,false)?;
+    root.check(&path,&rev,false).map_err(|e| match e {
+        Error(404, _) => Error(409, "读取期间区域文件发生变化"),
+        other => other,
+    })?;
     let (present,invalid) = locations(&table,meta.len());
     Ok(data(&present,&invalid))
 }

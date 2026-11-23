@@ -20,14 +20,14 @@ function Branch({
         {error} <button onClick={retry}>重试</button>
       </li>
     );
-  if (!data) return <li className="file-tree-status">读取中…</li>;
+  if (!data) return <li className="file-tree-status" role="status">读取中…</li>;
   return (
     <>
       {data.entries
         .slice(0, limit)
         .filter((e) => validPath(e.path) && parentPath(e.path) === path)
         .map((e) => {
-          const folder = e.kind === 'directory',
+          const folder = e.kind === 'directory' && e.capabilities?.browse === true,
             open = opened.includes(e.path);
           const style = { paddingLeft: Math.min(depth, 16) * 10 };
           return (
@@ -98,7 +98,7 @@ export function WorldTree({
   onSelect,
 }: { base: string; root: string } & TreeSelection) {
   return (
-    <aside className="world-tree mc-panel-sub">
+    <aside className="world-tree mc-panel-sub" onContextMenu={event => event.preventDefault()}>
       <h3 className="file-tree-root-bar">
         <Folder size={14} />
         {root}/

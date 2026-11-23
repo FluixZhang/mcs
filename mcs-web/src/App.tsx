@@ -14,14 +14,13 @@ import {
   Earth,
   Folder,
   Settings,
-  ShieldCheck,
+  LogOut,
   Terminal,
   MessageSquare,
 } from 'lucide-react';
 
 import type { ModpackItem } from './types/installer';
 import { InstanceSelector, type InstanceSelectItem } from './components/layout/InstanceSelector';
-import { SystemAdminPage } from './components/admin/SystemAdminPage';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { fetchOperationActivity, type ActivitySummary } from './components/workspace/operationsTypes';
 import type { InstancePendingRequests } from './components/workspace/additions/useAdditionBatch';
@@ -29,7 +28,9 @@ import type { LeaveGuard } from './components/workspace/files/FileManager';
 import { DialogVisibility, WorkspaceDialog } from './components/workspace/WorkspaceDialog';
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
+import type { PackUpgrade } from './components/installer/PackUpgrade';
 
+const SystemAdminPage = lazy(() => import('./components/admin/SystemAdminPage').then(module => ({ default: module.SystemAdminPage })));
 const ModpackDetailModal = lazy(() => import('./components/installer/ModpackDetailModal').then(module => ({ default: module.ModpackDetailModal })));
 const ModpackInstallerModal = lazy(() => import('./components/installer/ModpackInstallerModal').then(module => ({ default: module.ModpackInstallerModal })));
 const ConsolePanel = lazy(() => import('./components/workspace/ConsolePanel').then(module => ({ default: module.ConsolePanel })));
@@ -68,13 +69,16 @@ type InstanceWithError = InstanceSelectItem & { last_error?: string | null };
 
 const SERVER_STATES: readonly ServerState[] = ['RUNNING', 'STOPPED', 'STARTING', 'STOPPING', 'CRASHED'];
 
+import type { TerrainTarget } from './components/workspace/world/TerrainAction';
 /** Normalizes the upper-case backend state string to the UI `ServerState`. */
 function toServerState(state: string | null | undefined): ServerState {
   const upper = (state ?? '').toUpperCase();
   return (SERVER_STATES as readonly string[]).includes(upper) ? (upper as ServerState) : 'STOPPED';
 }
 
-export default function App() {
+export default function App({ onSignedOut }: { onSignedOut: () => void }) {
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const fileLeaveGuard = useRef<LeaveGuard | null>(null);
   const missingInstancePrompted = useRef<string | null>(null);
   const registerFileGuard = useCallback((guard: LeaveGuard | null) => { fileLeaveGuard.current = guard; }, []);
@@ -97,15 +101,21 @@ export default function App() {
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
   // A minimized additions wizard can still own browser File objects and an upload queue.
   const [mountedModsInstance, setMountedModsInstance] = useState('');
+  const [terrainTrip, setTerrainTrip] = useState<{ instanceId: string; dimension: string; target?: TerrainTarget } | null>(null);
+  const worldDimension = useRef<{ instanceId: string; id: string } | null>(null);
+  useEffect(() => {
+    if (activeTab !== 'mods' || terrainTrip?.instanceId !== selectedInstanceId) setTerrainTrip(null);
+  }, [activeTab, selectedInstanceId, terrainTrip]);
   const keepModsMounted = useCallback((keep: boolean) => {
     setMountedModsInstance(id => keep ? selectedInstanceId : id === selectedInstanceId ? '' : id);
   }, [selectedInstanceId]);
   const [serverState, setServerState] = useState<ServerState>('STOPPED');
+  const [wizardGeneration, setWizardGeneration] = useState(0);
+  const [upgrade, setUpgrade] = useState<PackUpgrade | null>(null);
   const [installerVisibility, setInstallerVisibility] = useState<'unopened' | 'open' | 'hidden'>('unopened');
   const [installerSession, setInstallerSession] = useState<InstallerSession | null>(null);
   // Default collapsed: the drawer is opened on demand from the header 任务 button.
   const [isTaskDrawerOpen, setIsTaskDrawerOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'workspace' | 'admin'>('workspace');
   const [detailModpack, setDetailModpack] = useState<(ModpackItem & { raw_id: string }) | null>(null);
   // Log id to focus in the 日志 tab when jumping from an event (e.g. a crash).
   const [focusedLogId, setFocusedLogId] = useState<string | null>(null);
@@ -134,7 +144,7 @@ export default function App() {
   const activeTaskCount = tasks.filter(task => isActivePhase(normalizePhase(task.status))).length + (installerSession?.active ? 1 : 0);
 
   // 模态弹窗状态
-  const [dialogInfo, setDialogInfo] = useState<{ open: boolean; title: string; desc: string; onConfirm?: () => void } | null>(null);
+  const [dialogInfo, setDialogInfo] = useState<{ open: boolean; title: string; desc: string; confirmLabel?: string; onConfirm?: () => void } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [pendingLocksByInstance, setPendingLocksByInstance] = useState<Record<string, InstancePendingRequests>>({});
 
@@ -177,6 +187,7 @@ export default function App() {
       const selectionAtRequest = selectedInstanceIdRef.current;
       try {
         const res = await fetch('/api/instances', { credentials: 'include' });
+        if (res.status === 401 && seq === refreshSeqRef.current) { onSignedOut(); return; }
         if (!res.ok) return;
         const data = await res.json();
         const list: InstanceWithError[] = (Array.isArray(data) ? data : []).map((item: any) => {
@@ -214,7 +225,7 @@ export default function App() {
         console.warn('Failed to load instances from backend:', e);
       }
     },
-    [applyInstanceList],
+    [applyInstanceList, onSignedOut],
   );
 
   // Live refresh: poll /api/instances every ~3s while the workspace is visible,
@@ -255,6 +266,7 @@ export default function App() {
     window.addEventListener('focus', handleFocus);
 
     return () => {
+      ++refreshSeqRef.current; // Ignore late poll responses after logout.
       stopTimer();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);
@@ -401,12 +413,42 @@ export default function App() {
     [refreshInstances],
   );
 
+  const logout = async () => {
+    setLoggingOut(true);
+    try {
+      const response = await fetch('/api/auth/logout', {
+        method: 'POST', credentials: 'same-origin', headers: { 'X-MCS-Request': '1' },
+      });
+      if (!response.ok && response.status !== 401) throw new Error();
+      onSignedOut();
+    } catch {
+      showToastMsg('退出失败，请检查连接后重试。');
+      setLoggingOut(false);
+    }
+  };
+
+  const requestLogout = () => setDialogInfo({
+    open: true, title: '退出登录', desc: '确定退出当前账号并返回登录页吗？', confirmLabel: '确认退出',
+    onConfirm: () => leaveFiles(logout),
+  });
+  const openPackUpgrade = (request: PackUpgrade) => {
+    if (installerSession?.active) return false;
+    setWizardGeneration(n => n + 1);
+    setUpgrade(request);
+    setInstallerVisibility('open');
+    return true;
+  };
+
   return (
     <div className="workspace-shell h-screen overflow-hidden bg-[#121411] text-[#e8ece1] flex flex-col">
-      {activeView === 'admin' ? (
-        <SystemAdminPage onBack={() => setActiveView('workspace')} />
-      ) : (
-        <>
+      {showAdmin && (
+        <Suspense fallback={<p role="status" className="p-4">加载系统管理…</p>}>
+          <SystemAdminPage onBack={() => setShowAdmin(false)} />
+        </Suspense>
+      )}
+      {/* Keep workspace jobs and minimized transfers mounted while visiting system settings. */}
+      <DialogVisibility visible={!showAdmin}>
+      <div className={showAdmin ? 'hidden' : 'contents'}>
       {/* 顶部主导航栏 (Top Bar) */}
       <header className="workspace-header">
         <div className="workspace-header-context">
@@ -416,7 +458,7 @@ export default function App() {
             onSelect={handleSelectInstance}
             globalActivity={globalActivity}
           />
-          {currentInstance && <InstanceHeaderInfo key={currentInstance.id} instance={currentInstance} onOpenDetail={setDetailModpack} />}
+          {currentInstance && <InstanceHeaderInfo key={currentInstance.id} instance={currentInstance} onUpgrade={openPackUpgrade} onOpenDetail={setDetailModpack} />}
         </div>
         <div className="workspace-header-actions">
           <button
@@ -430,8 +472,11 @@ export default function App() {
             <ListChecks size={16} /><span className="workspace-action-label">任务</span>
             {activeTaskCount > 0 && <span className="workspace-task-count" aria-label={`${activeTaskCount} 个进行中的任务`}>{activeTaskCount}</span>}
           </button>
-          <button type="button" onClick={() => leaveFiles(() => setActiveView('admin'))} className="ui-btn" title="系统管理（系统配置 / Bridge 文件）">
-            <ShieldCheck size={16} /><span className="workspace-action-label">系统管理</span>
+          <button type="button" onClick={requestLogout} disabled={loggingOut} className="ui-btn" aria-label="退出登录" title="退出登录">
+            <LogOut size={16} /><span className="workspace-action-label">退出登录</span>
+          </button>
+          <button type="button" onClick={() => leaveFiles(() => setShowAdmin(true))} className="ui-btn" aria-label="系统管理" title="系统管理">
+            <Settings size={16} /><span className="workspace-action-label">系统管理</span>
           </button>
           <button type="button" onClick={() => setInstallerVisibility('open')} className="ui-btn mc-btn mc-btn-green">
             <PlusSquare size={16} />新建实例
@@ -501,6 +546,8 @@ export default function App() {
                       <DialogVisibility visible={activeTab === 'mods'}>
                         <Suspense fallback={<p role="status">加载模组管理…</p>}>
                           <ModsPanel key={currentInstance.id} instanceId={currentInstance.id}
+                            terrainTrip={activeTab === 'mods' && terrainTrip?.instanceId === currentInstance.id ? terrainTrip : undefined}
+                            onBackToWorld={() => { setTerrainTrip(null); setActiveTab('world'); }}
                             onKeepMountedChange={keepModsMounted} serverState={serverState}
                             recoveryNeeded={currentInstance.recovery_required === true}
                             externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
@@ -564,11 +611,19 @@ export default function App() {
                     )}
 
                     {activeTab === 'world' && (
-                      <WorldPanel key={`${currentInstance.id}:${currentInstance.state}`} instanceId={currentInstance.id} version={currentInstance.mc_version} instanceState={currentInstance.state} />
+                      <WorldPanel key={currentInstance.id} instanceId={currentInstance.id} version={currentInstance.mc_version} loader={currentInstance.loader}
+                        instanceState={currentInstance.state} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard}
+                        initialDimension={worldDimension.current?.instanceId === currentInstance.id ? worldDimension.current.id : undefined}
+                        resumeAddition={mountedModsInstance === currentInstance.id}
+                        onManageMods={() => leaveFiles(() => setActiveTab('mods'))}
+                        onTerrainOpen={(dimension, target) => leaveFiles(() => {
+                          worldDimension.current = { instanceId: currentInstance.id, id: dimension };
+                          setTerrainTrip({ instanceId: currentInstance.id, dimension, target }); setActiveTab('mods');
+                        })} />
                     )}
 
 
-                    {activeTab === 'backups' && <BackupPanel key={currentInstance.id} instanceId={currentInstance.id} state={currentInstance.state} recoveryRequired={!!currentInstance.recovery_required} />}
+                    {activeTab === 'backups' && <BackupPanel key={currentInstance.id} instanceId={currentInstance.id} origin={currentInstance.modpack_info} instances={instanceList} state={currentInstance.state} recoveryRequired={!!currentInstance.recovery_required} />}
                     {activeTab === 'restart-settings' && <RestartSettingsPanel key={currentInstance.id} instanceId={currentInstance.id} />}
                     {activeTab === 'files' && (
                       <FileManager key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard} />
@@ -624,8 +679,8 @@ export default function App() {
           onResumeInstaller={() => setInstallerVisibility('open')}
         />
       </div>
-        </>
-      )}
+      </div>
+      </DialogVisibility>
 
 
       {/* 确认执行对话框 */}
@@ -642,7 +697,7 @@ export default function App() {
             }}
             className="ui-btn mc-btn mc-btn-red"
           >
-            确认执行
+            {dialogInfo.confirmLabel ?? '确认执行'}
           </button>
         </>}>
           <p className="text-sm text-[#bdc7b7] leading-7">{dialogInfo.desc}</p>
@@ -672,8 +727,10 @@ export default function App() {
         {/* Mount on first open, then keep the installation session alive while minimized. */}
         {installerVisibility !== 'unopened' && (
           <ModpackInstallerModal
+            key={wizardGeneration}
+            upgrade={upgrade}
             isOpen={installerVisibility === 'open'}
-            onClose={() => setInstallerVisibility('hidden')}
+            onClose={() => { setUpgrade(null); setInstallerSession(null); setInstallerVisibility('unopened'); }}
             onMinimize={() => setInstallerVisibility('hidden')}
             onInstanceCreated={(newInstance) => {
               showToastMsg(`新实例 ${newInstance.name} 创建完毕！`);

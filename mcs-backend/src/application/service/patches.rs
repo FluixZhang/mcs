@@ -121,6 +121,8 @@ impl Application {
             return Err(Error::Engine(patch_fs::Error::LimitExceeded));
         }
         let lease = self.manager.lifecycle_lease(&id).map_err(AppError::from)?;
+        // ZIP contents are unknown at admission; a patch may publish mods/*.jar.
+        let mod_lease = self.mod_edit_lease(&id).await?;
         let gate = self.gate.lock().await;
         let instance = self.patch_admission(&id).await?;
         let pinned =
@@ -132,7 +134,7 @@ impl Application {
         if jobs.len() >= MAX_ACTIVE {
             return Err(Error::Full);
         }
-        let source = crate::mod_operations::operation_id("patch");
+        let source = crate::operation_id("patch");
         let mut op = Operation::new(&id, "patch", &source, "patch_apply", &now());
         op.owner_sub = Some(actor.clone());
         let operation_id = op.id.clone();
@@ -159,7 +161,7 @@ impl Application {
         let live = job.clone();
         let (accepted, receipt) = oneshot::channel();
         let worker = tokio::spawn(async move {
-            let _lease = lease;
+            let (_lease, _mod_lease) = (lease, mod_lease);
             // Persist before creating resources and before returning upload URL.
             if let Err(error) = app.patch_phase(&live, &mut op, "uploading").await {
                 live.view.lock().unwrap().phase = "failed".into();

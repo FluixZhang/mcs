@@ -2,9 +2,9 @@
 
 > **历史 Bridge MVP 验收快照（2026-07，非当前全仓库测试结果）**：当时交付是 Rust 后端 + Java 17 / Minecraft **1.20.4** / NeoForge **20.4.237** / bridge **0.1.1** / IPC **1**，没有接入该能力的前端实现（仓库现有 React 模拟交互原型不等于运行时集成）。**bridge IPC 无需认证**，不签发或验证 secret/token；保留私有 UDS 权限，hello/ack 的 protocol、run_id 与精确版本校验仅用于正确性，不改动外部 MiniAuth。最终 no-auth 版本已通过完整 Gradle 重建（hash 一致）、**72 项 Rust all-targets 测试**、真实 Rust manager test 15、Java 真实服集成及 probes、最终 CLI import/select。JAR **20,230 bytes**，SHA-256 **`0b5a40f5872d72d345a6de76366a0b26e7b8ba995400f3803b5cab99b84de3ca`**；artifact ID 为 `mc-bridge-neoforge-1.20.4-20.4.237-0.1.1`。`BridgeCredentials` 已改名 `BridgeSession`，通过 `session()` 获取；重复 cached timestamp 不刷新采样 freshness，已修复并测试。在线 bot/player 字段、profiler 与真实负载性能未测试。该轮没有新增 REST API、前端集成或持久 bridge registry，仅 core service methods 与 operator CLI；未部署或重启生产服务。完整验收和日志见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。保留的多 Loader、WebSocket/UI 与诊断背景不代表已实现。
 >
-> 代码工作区 `/data/srv/build/mcs`；运行数据根 `/data/srv/mcs`。路径、Java、资源与 bridge 限额由服务端配置治理，不允许用工作区作为实例根，亦不接受客户端任意指定制品仓库或 socket 路径。manager 使用绝对配置 `BridgeConfig.runtime_root`（默认 `/data/srv/mcs/data/bridge-runtime`）创建私有 per-run UDS 目录，不使用 `/tmp`。
+> 源码工作区 `/data/srv/build/mcs` 不用于持久化。应用以 `MCS_DATA_PATH` 派生实例、Java、Bridge 制品仓库与 IPC 根；客户端不能指定任意运行时根或 socket 路径。
 >
-> 容器部署尚未执行；现有 Compose 将 host `/data/srv/mcs/data` 映射到容器 `/data`。未来接入时须配置 `bridge_artifacts.store_dir=/data/bridge-artifacts` 与 **`bridge.runtime_root=/data/bridge-runtime`**（实际 IPC namespace 为 `bridge`，不是 `bridge_ipc`），或挂载同一绝对路径；不能落入容器临时可写层。当前 host-run 测试根路径不需因此更改。
+> 例如宿主 `/data/srv/mcs/data` 挂载到容器 `/data` 时，设置 `MCS_DATA_PATH=/data`。制品在 `/data/bridge-artifacts`，私有 per-run UDS 在 `/data/bridge-runtime`，而非 `/tmp` 或容器临时层。
 
 > **当前应用层补充**：本轮已有实例注册/list/detail/start/stop/preflight/runs/recover HTTP API、在线 auth/admin 与应用实例/run SQLite，见 [第一阶段 API](stage1-api.md)。普通 running=spawn 非游戏 ready；重启隔离未知所有权，不收养/kill 存储 PID，recover 须管理员 confirm_stopped。本轮隔离五组合真实服 API 验收已通过，结果与限制见 [第一阶段验收](stage1-api.md#7-固定验收矩阵与证据状态)；NeoForge 使用既有 runtime 非 fresh install、生产 SSO 未验收，以下 Bridge 历史验收不替代本轮矩阵；完整 WS、Bridge REST 与持久 Bridge registry 仍未交付。
 
@@ -111,7 +111,7 @@
   ```
 - **典型命令示例**：
   ```bash
-  /usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xms1024M -Xmx2048M -XX:+UseG1GC -jar server.jar nogui
+  /data/runtimes/java/java-21-openjdk-amd64/bin/java -Xms1024M -Xmx2048M -XX:+UseG1GC -jar server.jar nogui
   ```
 - **关键运行特征**：
   - **单体世界模型**：下界与末地分别位于 `world/DIM-1` 和 `world/DIM1`；
@@ -154,7 +154,7 @@
   ```
 - **典型命令示例**：
   ```bash
-  /path/to/java17/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.237/unix_args.txt nogui
+  /data/runtimes/java/temurin-17/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.237/unix_args.txt nogui
   ```
 - **关键运行特征与生命周期监管**：
   1. **参数权责分离**：
@@ -176,7 +176,7 @@
   - 1.17+：`@libraries/.../unix_args.txt`。
 - **启动命令行示例 (1.12.2)**：
   ```bash
-  /usr/lib/jvm/temurin-8-x86_64/jdk8u504-b01/bin/java -Xms2048M -Xmx4096M -jar forge-1.12.2-14.23.5.2859.jar nogui
+  /data/runtimes/java/temurin-8-x86_64/jdk8u504-b01/bin/java -Xms2048M -Xmx4096M -jar forge-1.12.2-14.23.5.2859.jar nogui
   ```
 - **运行特征**：
   - **旧版 Java 约束**：上述旧版 Forge 示例以 Java 8 为背景，实际按精确 MC/Forge/模组组合校验，不概括为所有 Forge 或 bridge 的强制要求；当前 NeoForge bridge MVP 明确使用 Java 17；

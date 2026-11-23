@@ -25,6 +25,7 @@ export const WorkspaceDialog: React.FC<{
   /** Hide the native modal without unmounting in-flight work or its state. */
   hidden?: boolean;
   onMinimize?: () => void;
+  minimizeOnly?: boolean;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }> = ({
@@ -39,6 +40,7 @@ export const WorkspaceDialog: React.FC<{
   onClose,
   hidden = false,
   onMinimize,
+  minimizeOnly = false,
   children,
   footer,
 }) => {
@@ -76,7 +78,8 @@ export const WorkspaceDialog: React.FC<{
       onCancel={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        if (minimizeOnly && onMinimize) onMinimize();
+        else onClose();
       }}
       style={fullscreen ? undefined : { maxWidth: width, height }}
       className={`mc-dialog-surface ${sizeClass} m-auto p-0 text-[#e8ece1] backdrop:bg-black/80 backdrop:backdrop-blur-xs`}
@@ -97,7 +100,7 @@ export const WorkspaceDialog: React.FC<{
           </h2>
           <div className="flex shrink-0 items-center gap-2">
             {onMinimize && <button type="button" className="ui-btn ui-btn-icon" title="最小化" aria-label={`最小化${title}`} onClick={onMinimize}><Minus size={16} /></button>}
-            <button type="button" className="ui-btn ui-btn-icon" title={`关闭${title}`} aria-label={`关闭${title}`} onClick={onClose}><X size={16} /></button>
+            {!(minimizeOnly && onMinimize) && <button type="button" className="ui-btn ui-btn-icon" title={`关闭${title}`} aria-label={`关闭${title}`} onClick={onClose}><X size={16} /></button>}
           </div>
         </header>
         <div

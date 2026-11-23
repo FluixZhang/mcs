@@ -1,11 +1,23 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
+import { ChevronDown } from 'lucide-react';
 import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
 import { catalogWebsiteBase, CatalogExternalLink, CatalogIcon, CatalogRichText, CatalogStatus, catalogButton, catalogInput, platformLabel, useCatalogResource } from './CatalogUi';
 import { CatalogPagination } from './CatalogResults';
 import { catalogDate, catalogEnvironment, catalogProjectPath, type CatalogCapabilities, type CatalogDictionaries, type CatalogHit, type CatalogProject, type CatalogProvider, type CatalogVersion, type CatalogVersions } from './catalog-api';
 import type { CatalogInstallContext } from './ModCatalogDialog';
 
+export type VersionChooserOptions = { label: string; title: string; back: string; header: React.ReactNode; disabled: boolean; installed?: string | null };
+
 const normalizeLoader = (str?: string | null) => (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+function unsupported(version: CatalogVersion, target?: CatalogInstallContext) {
+  if (!target) return '';
+  const loader = normalizeLoader(target.loader);
+  if (!['fabric', 'forge', 'neoforge'].includes(loader)) return `暂不支持 ${target.loader} 服务器。`;
+  if (!version.game_versions.includes(target.mcVersion)) return `未标明支持 Minecraft ${target.mcVersion}。`;
+  if (!version.loaders.some(l => normalizeLoader(l) === loader)) return `未标明支持 ${target.loader}。`;
+  return '';
+}
 
 export function CatalogDetail({
   provider,
@@ -18,10 +30,12 @@ export function CatalogDetail({
   hidden = false,
   onMinimize,
   installContext,
+  chooser,
 }: {
   provider: CatalogProvider;
   hit: CatalogHit;
-  caps: CatalogCapabilities;
+  caps?: Pick<CatalogCapabilities, 'loader_requires_game_version' | 'loaders'> | null;
+  chooser?: VersionChooserOptions;
   dictionaries: CatalogDictionaries | null;
   initialGames: string[];
   initialLoaders: string[];
@@ -33,7 +47,7 @@ export function CatalogDetail({
   const [tab, setTab] = useState<'description' | 'versions'>(installContext ? 'versions' : 'description');
   const [game, setGame] = useState(installContext ? installContext.mcVersion : (initialGames.length === 1 ? initialGames[0] : ''));
   const normalizedContextLoader = installContext ? normalizeLoader(installContext.loader) : '';
-  const [loader, setLoader] = useState(installContext ? normalizedContextLoader : (initialLoaders.length === 1 && (!caps.loader_requires_game_version || initialGames.length === 1) ? initialLoaders[0] : ''));
+  const [loader, setLoader] = useState(installContext ? normalizedContextLoader : (initialLoaders.length === 1 && (!caps?.loader_requires_game_version || initialGames.length === 1) ? initialLoaders[0] : ''));
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState(0);
   const [versionRevision, setVersionRevision] = useState(0);
@@ -56,24 +70,15 @@ export function CatalogDetail({
   const websiteBase = catalogWebsiteBase(provider, detail.data?.website_url, hit.project_id, hit.slug);
   const versionFilter = (field: 'game' | 'loader', value: string) => {
     if (installContext) return;
-    if (field === 'game') { setGame(value); if (!value && caps.loader_requires_game_version) setLoader(''); }
+    if (field === 'game') { setGame(value); if (!value && caps?.loader_requires_game_version) setLoader(''); }
     else setLoader(value);
     setOffset(0); setVersionId(null);
   };
   const gameOptions = [...new Set([...(dictionaries?.game_versions.map(option => option.id) || []), ...initialGames])];
-  const loaderOptions = dictionaries?.loaders || caps.loaders;
-  const versionsRef = useRef<HTMLDivElement>(null);
-  const focusVersions = () => {
-    setTab('versions');
-    requestAnimationFrame(() => {
-      versionsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      const firstBtn = versionsRef.current?.querySelector<HTMLButtonElement>('button[data-install-version="true"]:not(:disabled)');
-      if (firstBtn) firstBtn.focus({ preventScroll: true });
-      else versionsRef.current?.focus({ preventScroll: true });
-    });
-  };
+  const loaderOptions = dictionaries?.loaders || caps?.loaders || [];
   return (
-    <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title="模组详情" layout="detail" fullscreen onClose={onClose} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>返回模组列表</button>}>
+    <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={chooser?.title || "模组详情"} layout="detail" fullscreen onClose={onClose} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>{chooser?.back || '返回模组列表'}</button>}>
+      {chooser?.header}
       <section className="border-b-2 border-black bg-[#1d231b] px-4 py-5 sm:px-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex min-w-0 flex-1 items-start gap-4">
@@ -100,35 +105,11 @@ export function CatalogDetail({
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {installContext && tab !== 'versions' && (
-              <button
-                type="button"
-                className="mc-btn mc-btn-green gap-1.5 !px-3.5 !py-2 !text-xs font-bold"
-                onClick={focusVersions}
-              >
-                选择安装版本
-              </button>
-            )}
-          </div>
         </div>
       </section>
 
       <div className="grid items-start gap-6 p-4 sm:p-8 lg:grid-cols-[minmax(0,1fr)_300px] lg:gap-8">
         <aside className="order-last min-w-0 border-2 border-black bg-[#1a2017] p-4 lg:sticky lg:top-6">
-          {installContext && (
-            <button
-              type="button"
-              className={
-                tab === 'versions'
-                  ? `${catalogButton} mb-4 w-full font-bold !border-[#60884a] !text-[#c8edb6]`
-                  : 'mc-btn mc-btn-green mb-4 w-full gap-2 !py-2.5 !text-xs font-bold'
-              }
-              onClick={focusVersions}
-            >
-              {tab === 'versions' ? '定位到版本列表' : '选择安装版本'}
-            </button>
-          )}
           <h4 className="font-pixel text-xs text-[#e5c158]">项目信息</h4>
           <dl className="mt-4 grid grid-cols-2 gap-3 text-xs lg:grid-cols-1">
             {[['来源', platformLabel(provider)], ['下载', project.downloads == null ? '未提供' : project.downloads.toLocaleString('zh-CN')], ['更新', catalogDate(project.updated_at)]].map(([label, value]) => (
@@ -155,7 +136,7 @@ export function CatalogDetail({
         <main className="min-w-0">
           <div role="group" aria-label="项目详情视图" className="mb-5 flex border-b-2 border-black">
             {([
-              ['versions', installContext ? '选择安装版本' : '发布版本'],
+              ['versions', chooser ? '选择版本' : installContext ? '选择安装版本' : '发布版本'],
               ['description', '模组介绍'],
             ] as const).map(([value, label]) => (
               <button
@@ -187,17 +168,8 @@ export function CatalogDetail({
               )}
             </>
           ) : (
-            <div ref={versionsRef} tabIndex={-1} className="outline-none">
-              {installContext ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 border border-black bg-[#1a1e18] px-3 py-2.5 text-xs">
-                  <span className="text-[#a2de87]">
-                    当前环境：Minecraft {installContext.mcVersion} · {installContext.loader}
-                  </span>
-                  <span className="text-[#8e9988]">
-                    点击对应版本的「使用此版本」，检查完成后确认安装
-                  </span>
-                </div>
-              ) : (
+            <div>
+              {!installContext && (
                 <div className="flex flex-wrap items-center gap-3 border border-black bg-[#1a1e18] p-3">
                   <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-[#97a391]">
                     <span className="shrink-0">MC 版本</span>
@@ -208,12 +180,12 @@ export function CatalogDetail({
                   </label>
                   <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-[#97a391]">
                     <span className="shrink-0">加载器</span>
-                    <select value={loader} disabled={caps.loader_requires_game_version && !game} onChange={event => versionFilter('loader', event.target.value)} className={catalogInput}>
+                    <select value={loader} disabled={caps?.loader_requires_game_version && !game} onChange={event => versionFilter('loader', event.target.value)} className={catalogInput}>
                       <option value="">不限</option>
                       {loaderOptions.map(option => <option key={option.id} value={option.id}>{option.label || option.id}{option.browse_only ? '（仅浏览）' : ''}</option>)}
                     </select>
                   </label>
-                  {caps.loader_requires_game_version && !game && <p className="w-full text-[11px] text-[#d6b893]">筛选加载器前，请先选择 MC 版本。</p>}
+                  {caps?.loader_requires_game_version && !game && <p className="w-full text-[11px] text-[#d6b893]">筛选加载器前，请先选择 MC 版本。</p>}
                   {(initialGames.length > 1 || initialLoaders.length > 1) && <p className="w-full text-[11px] text-[#d6b893]">多选条件未自动带入，请选择要核对的版本。</p>}
                 </div>
               )}
@@ -224,7 +196,7 @@ export function CatalogDetail({
                 <>
                   <div className="my-4 flex items-center justify-between gap-3 text-xs text-[#8e9988]">
                     <span>版本 · {versions.data.pagination.returned}</span>
-                    <span>MC {installContext ? installContext.mcVersion : (game || '不限')} · {installContext ? installContext.loader : (loader || '全部加载器')}</span>
+                    {!installContext && <span>MC {game || '不限'} · {loader || '全部加载器'}</span>}
                   </div>
 
                   {versions.data.versions.length ? (
@@ -234,19 +206,8 @@ export function CatalogDetail({
                         const channel = item.release_type?.toLowerCase();
                         const channelStyle = channel === 'release' ? 'border-[#3f6b32] bg-[#1f3319] text-[#87cf69]' : channel === 'beta' ? 'border-[#31527a] bg-[#17263a] text-[#79b8ff]' : channel === 'alpha' ? 'border-[#7a5a24] bg-[#33260f] text-[#e5c158]' : 'border-[#46543b] bg-[#1a1e18] text-[#8e9988]';
 
-                        const itemSupportsMc = !installContext || item.game_versions.includes(installContext.mcVersion);
-                        const isSuppLoader = !installContext || ['fabric', 'forge', 'neoforge'].includes(normalizedContextLoader);
-                        const itemSupportsLoader = isSuppLoader && (!installContext || item.loaders.some(l => normalizeLoader(l) === normalizedContextLoader));
-                        const isItemCompatible = itemSupportsMc && itemSupportsLoader;
-                        const itemIncompReason = !isSuppLoader
-                          ? `当前模组管理仅支持 Fabric、Forge、NeoForge，不支持「${installContext?.loader}」加载器`
-                          : !itemSupportsMc && !itemSupportsLoader
-                          ? `此版本未声明支持当前实例的 Minecraft ${installContext?.mcVersion} 及 ${installContext?.loader} 加载器`
-                          : !itemSupportsMc
-                          ? `此版本未声明支持当前实例的 Minecraft ${installContext?.mcVersion}`
-                          : !itemSupportsLoader
-                          ? `此版本未声明支持当前实例的 ${installContext?.loader} 加载器`
-                          : '';
+                        const itemIncompReason = unsupported(item, installContext) || (selected && version.data?.version_id === item.version_id ? unsupported(version.data, installContext) : '');
+                        const isItemCompatible = !itemIncompReason;
 
                         return (
                           <article key={item.version_id} className={`min-w-0 border-2 ${selected ? 'border-[#60884a] bg-[#252f20]' : 'border-black bg-[#1b2118]'}`}>
@@ -265,6 +226,7 @@ export function CatalogDetail({
                                     {item.name || item.version_number || '未命名版本'}
                                   </span>
                                   <span className="mt-2 flex flex-wrap gap-1.5">
+                                    {chooser?.installed === item.version_id && <span className="border border-[#46543b] px-2 py-0.5 text-[11px] text-[#b6cbaa]">当前版本</span>}
                                     {item.game_versions.slice(0, 4).map(value => (
                                       <span key={value} className="border border-[#35402e] bg-[#151a12] px-2 py-0.5 text-[11px] text-[#b6cbaa]">
                                         MC {value}
@@ -295,6 +257,7 @@ export function CatalogDetail({
                                     {catalogDate(item.published_at)}{item.version_number && item.version_number !== item.name ? ` · ${item.version_number}` : ''}
                                   </span>
                                 </span>
+                                <ChevronDown aria-hidden="true" size={16} className={`ml-auto mt-2 shrink-0 text-[#a5b49e] ${selected ? 'rotate-180' : ''}`} />
                               </button>
 
                               <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
@@ -302,7 +265,7 @@ export function CatalogDetail({
                                   <button
                                     type="button"
                                     data-install-version="true"
-                                    disabled={!isItemCompatible}
+                                    disabled={!isItemCompatible || chooser?.disabled}
                                     title={!isItemCompatible ? itemIncompReason : `使用版本 ${item.name || item.version_number}`}
                                     onClick={() => installContext.onSelectVersion({
                                       provider,
@@ -313,17 +276,9 @@ export function CatalogDetail({
                                       ? 'mc-btn mc-btn-green gap-1.5 !px-3.5 !py-1.5 !text-xs font-bold'
                                       : 'mc-btn mc-btn-gray !px-3.5 !py-1.5 !text-xs opacity-50 cursor-not-allowed'}
                                   >
-                                    使用此版本
+                                    {chooser?.label || '使用此版本'}
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => setVersionId(previous => previous === item.version_id ? null : item.version_id)}
-                                  className="mc-btn mc-btn-gray !px-2.5 !py-1.5 !text-xs text-[#b5c4a9]"
-                                  aria-label={selected ? '收起版本详情' : '展开版本详情'}
-                                >
-                                  {selected ? '收起' : '详情'}
-                                </button>
                               </div>
                             </div>
 
@@ -336,8 +291,6 @@ export function CatalogDetail({
                                     version={version.data}
                                     onLink={setExternal}
                                     onRetry={retryVersion}
-                                    provider={provider}
-                                    projectId={hit.project_id}
                                     installContext={installContext}
                                   />
                                 )}
@@ -349,7 +302,7 @@ export function CatalogDetail({
                     </div>
                   ) : (
                     <p className="border-2 border-black bg-[#1a2017] p-8 text-sm text-[#8e9988]">
-                      {versions.data.truncated ? '读取范围已达上限，请缩小 MC / 加载器条件。' : '没有符合条件的发布版本。'}
+                      {versions.data.truncated ? '仅显示部分版本，暂未找到匹配项。' : installContext ? `未找到适用于 Minecraft ${installContext.mcVersion} · ${installContext.loader} 的版本。` : '没有符合条件的版本。'}
                     </p>
                   )}
 
@@ -382,43 +335,23 @@ function CatalogVersionDetail({
   baseUrl,
   onLink,
   onRetry,
-  provider,
-  projectId,
   installContext,
 }: {
   version: CatalogVersion;
   baseUrl: string;
   onLink: (url: string) => void;
   onRetry: () => void;
-  provider?: CatalogProvider;
-  projectId?: string;
   installContext?: CatalogInstallContext;
 }) {
   const environment = version.environment == null ? '未提供' : typeof version.environment === 'string' ? catalogEnvironment(version.environment) : '请参阅官方说明';
   const relation: Record<string, string> = { required: '必需', optional: '可选', incompatible: '不兼容', embedded: '内嵌', tool: '工具', include: '包含', unknown: '未知' };
   const incompleteDependencies = version.dependencies_truncated || version.dependencies?.some(dependency => ['unavailable', 'budget', 'version_mismatch'].includes(dependency.resolution || ''));
 
-  const targetLoader = installContext ? normalizeLoader(installContext.loader) : '';
-  const isSupportedLoader = !installContext || ['fabric', 'forge', 'neoforge'].includes(targetLoader);
-  const supportsMc = !installContext || version.game_versions.includes(installContext.mcVersion);
-  const supportsLoader = isSupportedLoader && (!installContext || version.loaders.some(l => {
-    const norm = normalizeLoader(l);
-    return norm === targetLoader;
-  }));
-  const isCompatible = supportsMc && supportsLoader;
-  const incompReason = !isSupportedLoader
-    ? `当前模组管理仅支持 Fabric、Forge、NeoForge，不支持「${installContext?.loader}」加载器`
-    : !supportsMc && !supportsLoader
-    ? `此版本未声明支持当前实例的 Minecraft ${installContext?.mcVersion} 及 ${installContext?.loader} 加载器`
-    : !supportsMc
-    ? `此版本未声明支持当前实例的 Minecraft ${installContext?.mcVersion}`
-    : !supportsLoader
-    ? `此版本未声明支持当前实例的 ${installContext?.loader} 加载器`
-    : '';
+  const incompReason = unsupported(version, installContext);
 
   return (
     <section>
-      {installContext && !isCompatible && (
+      {incompReason && (
         <p role="alert" className="mb-4 border border-[#684333] bg-[#2b211a] p-2.5 text-xs text-[#edb49a]">
           ⚠️ {incompReason}
         </p>
@@ -487,30 +420,6 @@ function CatalogVersionDetail({
       <h5 className="mb-3 mt-5 text-sm font-bold text-[#e5c158]">更新日志</h5>
       <CatalogRichText baseUrl={baseUrl} body={version.changelog || ''} format={version.changelog_format} onLink={onLink} />
 
-      {installContext && provider && projectId && (
-        <div className="mt-5 border-t border-[#35402e] pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-[#8e9988]">
-              {isCompatible
-                ? `版本 ${version.name || version.version_number} 与当前环境兼容，选择后将检查依赖并确认安装。`
-                : incompReason}
-            </p>
-            <button
-              type="button"
-              disabled={!isCompatible}
-              title={!isCompatible ? incompReason : undefined}
-              onClick={() => installContext.onSelectVersion({
-                provider,
-                project_id: projectId,
-                version_id: version.version_id,
-              })}
-              className={isCompatible ? 'mc-btn mc-btn-green gap-2 !px-4 !py-2 !text-xs font-bold' : 'mc-btn mc-btn-gray gap-2 !px-4 !py-2 !text-xs opacity-50 cursor-not-allowed'}
-            >
-              使用此版本
-            </button>
-          </div>
-        </div>
-      )}
     </section>
   );
 }

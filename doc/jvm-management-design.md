@@ -14,7 +14,7 @@ Minecraft 服务端及模组安装器对 Java 版本有严格的硬性要求：
 
 在自动化开服流水线中：
 1. **安装阶段**：NeoForge/Forge 的 `--installServer` 无头安装器本身就是 Java 程序，如果使用错误版本（如用 Java 8 跑 1.20.4 的安装器，或用 Java 17 跑 1.21.1 的安装器），会在第一步就报 `UnsupportedClassVersionError` 并退出。
-2. **运行阶段**：生成的 `LaunchSpec` 必须携带明确、绝对路径的 `java` 可执行文件（如 `/usr/lib/jvm/temurin-17/bin/java`），而不能依赖容器全局未知的 `java`。
+2. **运行阶段**：生成的 `LaunchSpec` 必须携带明确、绝对路径的 `java` 可执行文件（如 `/data/runtimes/java/temurin-17/bin/java`），而不能依赖容器全局未知的 `java`。
 3. **缺失自愈**：当扫描到的本地 Java 都不满足目标版本时，能够**自动从可信源（如 Adoptium / Temurin）异步下载并解压对应的 JDK 运行时**，然后再交给 Install 组件使用。
 
 ---
@@ -227,7 +227,7 @@ cargo run --bin verify-jvm -- --probe /usr/bin/java
 cargo run --bin verify-jvm -- --download 17
 
 # 4. 真实下载并持久保留在指定目录
-cargo run --bin verify-jvm -- --download 21 --keep --dir /data/srv/mcs/data/runtimes/java
+cargo run --bin verify-jvm -- --download 21 --keep --dir "$(mktemp -d)/runtimes/java"
 ```
 
 ### 生产构建与日常开发解耦

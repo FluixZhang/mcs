@@ -1,4 +1,4 @@
-//! Read-only Fabric squaremap default publication. Never honor a path supplied
+//! Read-only Fabric/NeoForge squaremap default publication. Never honor a path supplied
 //! by server YAML or proxy the mod's embedded web server.
 use super::{reply, value};
 use crate::{
@@ -15,6 +15,7 @@ use axum::{
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 use tokio::sync::Semaphore;
+mod installation;
 mod status;
 const TILES: &str = "squaremap/web/tiles";
 const INDEX: &str = "squaremap/web/tiles/settings.json";
@@ -60,7 +61,7 @@ async fn status_route(
         pid,
         recovery,
         run.as_deref(),
-        view["installed"].as_bool(),
+        view["enabled"].as_bool(),
     ) && app.active_run_log_id(&id).await == run
     {
         // Only cancel the async completion (BridgeRuntime's PendingGuard cleans
@@ -237,6 +238,7 @@ impl RegionQuery {
         for marker in ["region", "data", "entities", "poi"] {
             match root.open(&format!("{modern}/{marker}")) {
                 Ok(f) if f.metadata()?.is_dir() => return Ok(format!("{modern}/region")),
+                Ok(_) if marker == "region" => return Err(Error(415, "区域路径不是目录")),
                 Ok(_) | Err(Error(404, _)) => (),
                 Err(e) => return Err(e),
             }
@@ -248,7 +250,7 @@ impl RegionQuery {
             _ => return Err(Error(404, "维度不存在")),
         };
         if !root.open(old)?.metadata()?.is_dir() {
-            return Err(Error(404, "维度不存在"));
+            return Err(Error(415, "区域路径不是目录"));
         }
         Ok(old.into())
     }

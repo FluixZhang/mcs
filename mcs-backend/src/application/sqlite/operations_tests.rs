@@ -28,7 +28,7 @@ async fn http_fixture() -> (tempfile::TempDir, Arc<SqliteStore>, Arc<crate::appl
 
 fn make(method:&str,path:&str,auth:bool,csrf:bool) -> Request<Body> {
     let mut request=Request::builder().method(method).uri(path);
-    if auth { request=request.header("Cookie","auth_session=test"); }
+    if auth { request=request.header("Cookie","mcs_session=test"); }
     if csrf { request=request.header("Origin","http://test").header("X-MCS-Request","1"); }
     request.body(Body::empty()).unwrap()
 }
@@ -166,7 +166,7 @@ async fn operation_v2_migration_groups_only_exact_run_evidence() {
     db.append_event(event("one","start",Some("12345"),json!({}))).await.unwrap();
     db.append_event(event("one","stop",Some("12345"),json!({"run_id":"run-id"}))).await.unwrap();
     db.append_event(event("one","delete_failed",None,json!({}))).await.unwrap();
-    db.execute(|db| { db.execute_batch("DROP TABLE backup_settings; DROP TABLE daily_restart_settings; DROP TABLE operation_owners; DROP TABLE operation_events; DROP TABLE operation_logs; DROP TABLE operations; DROP TABLE operation_tombstones; PRAGMA user_version=2;").map_err(database_error) }).await.unwrap();
+    db.execute(|db| { db.execute_batch("DROP TABLE login_sessions; DROP TABLE users; DROP TABLE backup_settings; DROP TABLE daily_restart_settings; DROP TABLE operation_owners; DROP TABLE operation_events; DROP TABLE operation_logs; DROP TABLE operations; DROP TABLE operation_tombstones; PRAGMA user_version=2;").map_err(database_error) }).await.unwrap();
     drop(db);
     let db=SqliteStore::open(temp.path().join("state/db.sqlite")).await.unwrap();
     let all=db.list_operations(OperationQuery::default()).await.unwrap(); assert_eq!(all.items.len(),1);

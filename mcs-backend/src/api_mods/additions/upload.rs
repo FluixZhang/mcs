@@ -7,7 +7,7 @@
 //!    - Verifies zip structure and mod metadata (fabric.mod.json, mods.toml, neoforge.mods.toml).
 //!    - Enforces loader and MC version compatibility (clear mismatch is blocked).
 //!    - Checks client-only environment (requires explicit risk acknowledgment).
-//!    - Checks duplicate file names (including .disabled variants) and duplicate SHA-512 hashes.
+//!    - Rejects logical filename collisions (including disabled variants), not duplicate content or IDs.
 //!    - Inherent dependencies (minecraft, java, loader) resolved against actual environment.
 //! 4. Full plan & confirmation cycle: upload requires explicit plan confirmation before
 //!    publishing to `mods/`.
@@ -130,11 +130,13 @@ pub async fn run_upload_inspect(
     task_updater: Arc<dyn Fn(Box<dyn FnOnce(&mut Task) + Send>) + Send + Sync>,
     pinned_root: &std::fs::File,
 ) -> Result<(Plan, StagingDir), (String, StagingDir)> {
+    if let Err(error) = super::community::begin_task_audit(&app, &instance_id, pinned_root, &task_id, "mod_upload_inspect",
+        format!("已收到 {file_name}，正在检查兼容性和依赖"), json!({"sha512": sha512, "actor": actor_sub})).await {
+        return Err((error, staging_dir));
+    }
     let result: Result<Plan, String> = async {
         if *cancel_rx.borrow() { return Err("操作已取消".into()); }
         task_updater(Box::new(|t| { t.status = TaskStatus::Running; t.phase = "inspecting".into(); }));
-        super::community::begin_task_audit(&app, &instance_id, pinned_root, &task_id, "mod_upload_inspect",
-            format!("开始校验上传制品 {file_name}"), json!({"sha512": sha512, "actor": actor_sub})).await?;
         let (instance, records, physical_hashes) = super::community::preparation_snapshot(&app, &instance_id, pinned_root, &task_id, cancel_rx.clone(), &task_updater).await?;
         let artifact = InternalArtifact {
             file_name: file_name.clone(), download_url: None, size_bytes, sha1: Some(sha1.clone()), sha512: Some(sha512.clone()),
@@ -179,9 +181,15 @@ pub async fn run_upload_inspect(
             t.finished_ms = Some(now_ms()); t.total = 1; t.completed = 1; t.plan = Some(view);
         }));
         app.mod_metadata_write(&instance_id, pinned_root, |_| async {
-            app.finish_scan_log(&instance_id, &task_id, &[format!("上传校验完成：风险 {} 项，阻断 {} 项，尚未安装", public.risks.len(), public.blockers.len())]).await
+            app.finish_scan_log(&instance_id, &task_id, &[format!("已生成安装计划：{} 项风险，{} 项阻止安装；尚未写入文件", public.risks.len(), public.blockers.len())]).await
         }).await.map_err(|e| e.to_string())?;
         Ok(public)
     }.await;
+    if result.is_err() {
+        let line = if *cancel_rx.borrow() { "检查已取消，未安装文件" } else { "未能完成上传文件检查，请查看任务详情" };
+        let _ = app.mod_task_admission(&instance_id, pinned_root, |_| async {
+            app.finish_scan_log(&instance_id, &task_id, &[line.into()]).await
+        }).await;
+    }
     match result { Ok(plan) => Ok((plan, staging_dir)), Err(error) => Err((error, staging_dir)) }
 }

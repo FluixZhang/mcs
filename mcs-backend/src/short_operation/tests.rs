@@ -84,7 +84,7 @@ async fn fixture_with_bridge_target(bridge_target: bool) -> Fixture {
 }
 fn request(method: &str, url: &str, content_type: &str, body: Body) -> Request<Body> {
     Request::builder().method(method).uri(url)
-        .header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000")
+        .header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000")
         .header("X-MCS-Request", "1").header("Content-Type", content_type).body(body).unwrap()
 }
 async fn call(f: &Fixture, method: &str, url: &str, body: Value) -> (StatusCode, Value) {
@@ -265,7 +265,7 @@ async fn bridge_success_detail_and_cleanup_use_exact_ids_and_preserve_artifacts(
     let f = fixture_with_bridge_target(true).await;
     let (manifest, object, bytes) = seed_bridge(&f);
     let manifest_before = std::fs::read(&manifest).unwrap();
-    let foreign_id = crate::mod_operations::operation_id("bridge");
+    let foreign_id = crate::operation_id("bridge");
     f.app.begin_scan_log("test", &foreign_id, "unrelated bridge audit\n").await.unwrap();
     f.app.record_mod_event("test", "bridge_install", "unrelated", Some(foreign_id.clone()), json!({})).await.unwrap();
     let foreign = f.dir.join(".mcs/scan-logs").join(format!("{foreign_id}.log"));

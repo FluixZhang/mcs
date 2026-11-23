@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
     let routes = Router::new()
-        .route("/api/me", get(me))
         .route("/api/instances", get(list).post(register))
         .route("/api/instances/:id", get(detail).patch(rename_instance).delete(delete_instance))
         .route("/api/instances/:id/icon", get(pack_icon).put(replace_icon).layer(DefaultBodyLimit::max(crate::instance::pack_icon::LIMIT as usize)))
@@ -20,6 +19,7 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .route("/api/instances/:id/lifecycle-action", post(lifecycle_action))
         .route("/api/instances/:id/restart-settings", get(restart_settings).put(update_restart_settings))
         .route("/api/instances/:id/recover", post(recover))
+        .merge(crate::api_avatar::routes())
         .merge(crate::api_backups::routes())
         .merge(crate::api_operations::routes())
         .merge(crate::api_patches::routes())
@@ -43,9 +43,6 @@ impl IntoResponse for ApiError {
         if let AppError::Preflight(report) = self.0 { body["preflight"] = json!(report); }
         (status, Json(body)).into_response()
     }
-}
-async fn me(Extension(actor): Extension<Actor>) -> Json<serde_json::Value> {
-    Json(json!({"authenticated":true,"user_id":actor.sub,"username":actor.username,"role":"admin","app":"mcs"}))
 }
 #[derive(serde::Serialize)]
 struct InstanceView {

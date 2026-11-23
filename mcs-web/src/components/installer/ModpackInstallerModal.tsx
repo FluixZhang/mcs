@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { PackUpgrade } from './PackUpgrade';
 import { InstallTargetType, ModpackItem } from '../../types/installer';
 import { BaseLoaderPicker } from './BaseLoaderPicker';
 import { ModpackPicker } from './ModpackPicker';
 import { ModpackDetailModal } from './ModpackDetailModal';
 import { InstallConfirmation } from './InstallConfigForm';
+import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
 import {
   ImportJobPanel,
   ImportSnapshot,
@@ -23,6 +25,7 @@ import { ArrowLeft, ArrowRight, Box, Check, ChevronDown, FolderUp, Layers, Minus
 
 interface ModpackInstallerModalProps {
   /** Controls overlay visibility only; the wizard stays mounted while hidden. */
+  upgrade?: PackUpgrade | null;
   isOpen: boolean;
   /** Cancel + full reset (user pressed 取消). */
   onClose: () => void;
@@ -49,16 +52,17 @@ const versionName = (version: any) => version?.version_name || version?.versionN
 const mcVersions = (version: any) => version?.game_versions || version?.gameVersions || [];
 const loaderTypes = (version: any): string[] => (version?.loaders || []).map((loader: string) => (({ neoforge: 'NeoForge', forge: 'Forge', fabric: 'Fabric', quilt: 'Quilt' } as Record<string, string>)[loader.toLowerCase()] || loader));
 
-export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ isOpen, onClose, onMinimize, onInstanceCreated, onSessionChange }) => {
-  const [step, setStep] = useState<Step>('TYPE');
+export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ upgrade, isOpen, onClose, onMinimize, onInstanceCreated, onSessionChange }) => {
+  const [step, setStep] = useState<Step>(upgrade ? 'SELECT' : 'TYPE');
   const [mode, setMode] = useState<Mode>('remote');
   const [target, setTarget] = useState<InstallTargetType>('modpack');
-  const [pack, setPack] = useState<ModpackItem | null>(null);
+  const [pack, setPack] = useState<ModpackItem | null>(upgrade?.pack ?? null);
   const [version, setVersion] = useState<any>(null);
   const [versions, setVersions] = useState<any[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [versionsError, setVersionsError] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
+  const [upgradeSelection, setUpgradeSelection] = useState<any>(null);
   // Base-server artifact selection only. Runtime settings belong to the backend, not this wizard.
   const [baseArtifact, setBaseArtifact] = useState({ mcVersion: '', loaderVersion: '' });
 
@@ -166,22 +170,26 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
     setLoadingVersions(true);
     setVersionsError('');
     setVersions([]);
-    fetch(`/api/modpacks/${provider}/${id}/versions`, { signal: controller.signal })
+    fetch(`/api/modpacks/${provider}/${encodeURIComponent(id || '')}/versions`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error('版本列表暂时不可用，请重新选择或稍后重试。');
         const data = await response.json();
         if (!Array.isArray(data)) throw new Error('版本列表格式无效');
-        return data;
+        if (!upgrade) return data;
+        const current = data.findIndex(item => versionId(item) === upgrade.currentVersionId);
+        const choices = (current < 0 ? data : data.slice(0, current)).filter(item => versionId(item));
+        if (!choices.length) throw new Error('暂无可升级的版本，请重新检查更新。');
+        return choices;
       })
       .then((data) => {
         if (controller.signal.aborted) return;
         setVersions(data);
-        setVersion((current: any) => data.find((item: any) => versionId(item) === versionId(current)) || data[0] || null);
+        setVersion((current: any) => data.find((item: any) => versionId(item) === versionId(current)) || data.find((item: any) => versionId(item) === upgrade?.latestVersionId) || data[0] || null);
       })
       .catch((error) => { if (!controller.signal.aborted) setVersionsError(error.message); })
       .finally(() => { if (!controller.signal.aborted) setLoadingVersions(false); });
     return () => controller.abort();
-  }, [pack?.id, pack?.provider]);
+  }, [pack?.id, pack?.provider, upgrade]);
 
   // Poll the backend analysis snapshot until terminal. Aborted on reset/close.
   useEffect(() => {
@@ -265,8 +273,8 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
   };
 
   // Remote pack/version: backend preview + analysis, then info confirmation.
-  const startRemoteAnalysis = async () => {
-    if (!pack || !version) return;
+  const startRemoteAnalysis = async (selected = version) => {
+    if (!pack || !selected) return;
     clearImportJob();
     analysisAbortRef.current?.abort();
     const controller = new AbortController();
@@ -276,7 +284,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
     setStep('ANALYZE');
     try {
       const projectId = (pack as any).raw_id || pack.id.split(':').pop() || '';
-      const id = await startRemoteImport({ provider: pack.provider.toLowerCase().replace('_', ''), project_id: projectId, version_id: versionId(version), name: pack.name }, controller.signal);
+      const id = await startRemoteImport({ provider: pack.provider.toLowerCase().replace('_', ''), project_id: projectId, version_id: versionId(selected), name: pack.name }, controller.signal);
       if (controller.signal.aborted || sessionRef.current !== session) { void cancelImport(id); return; }
       importIdRef.current = id;
       setImportId(id);
@@ -400,8 +408,21 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
   const packIcon = (size: string) => pack?.iconUrl
     ? <img src={pack.iconUrl} alt="" className={`${size} object-cover border-2 border-black shrink-0`} />
     : <div className={`${size} bg-[#26351f] border-2 border-black grid place-items-center shrink-0`}><Package className="text-[#80bf62]" size={28} /></div>;
+  const versionSelector = (
+    <div className="min-w-0 flex-1 sm:flex-none sm:w-64">
+    <label htmlFor="selected-pack-version" className="block text-[10px] text-[#8e9988] mb-1">整合包版本</label>
+    {loadingVersions ? <span className="text-xs flex items-center gap-1 text-[#a4dd87]"><RefreshCw size={12} className="animate-spin" />正在获取版本…</span> : <div className="relative"><select id="selected-pack-version" aria-label="已选整合包版本" value={versionId(version)} onChange={e => setVersion(versions.find(item => versionId(item) === e.target.value) || null)} className="appearance-none w-full bg-[#222c1c] border border-[#485c3a] text-[#dce8d2] text-xs py-2 pl-3 pr-8 truncate focus:outline-none focus:border-[#a4dd87]">{!version && <option value="">请选择版本</option>}{versions.map(item => <option key={versionId(item)} value={versionId(item)}>{versionName(item)}</option>)}</select><ChevronDown size={12} className="absolute right-2.5 top-3 pointer-events-none text-[#a4dd87]" /></div>}
+    </div>
+  );
   const installPhase = normalizeJobPhase(installSnapshot?.status);
 
+  if (upgrade && step === 'SELECT' && ready) return <>
+    <ModpackDetailModal modpack={pack} isOpen selectedVersion={version} upgradeChoices={versions} onUpgrade={setUpgradeSelection} onClose={handleClose}/>
+    {upgradeSelection && <WorkspaceDialog compact title="确认升级整合包？" onClose={() => setUpgradeSelection(null)} footer={<>
+      <button className="ui-btn" onClick={() => setUpgradeSelection(null)}>取消</button>
+      <button className="ui-btn mc-btn-green" onClick={() => { setVersion(upgradeSelection); void startRemoteAnalysis(upgradeSelection); setUpgradeSelection(null); }}>继续</button>
+    </>}><p>将尝试为 {upgrade.pack.name}（{versionName(upgradeSelection)}）建立新实例，原实例和存档保持不变。</p></WorkspaceDialog>}
+  </>;
   return (
     <div role="dialog" aria-modal="true" aria-label="新建服务端" className="fixed inset-0 z-50 bg-[#1b2019] text-[#e8ece1] flex flex-col w-full h-[100dvh] overflow-hidden" data-testid="installer-wizard">
       <header className="mc-dialog-header">
@@ -421,6 +442,12 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
           </ol>
         </nav>
         <div className={`w-full max-w-[1600px] mx-auto px-4 sm:px-8 py-5 sm:py-7 ${step === 'SELECT' && isPack ? 'flex-1 min-h-0 flex flex-col' : ''}`}>
+          {upgrade && <section className="mc-card p-5 max-w-5xl w-full mx-auto mb-5 space-y-4" aria-label="整合包升级">
+            <h3 className="text-xl font-bold">升级 {upgrade.pack.name}</h3>
+            {step === 'SELECT' && <>{versionSelector}
+              {version && <p className="text-sm text-[#a4dd87]">{[chosenMc && `Minecraft ${chosenMc}`, chosenLoader].filter(Boolean).join(' · ')}</p>}
+            </>}
+          </section>}
           {step === 'TYPE' && <section className="max-w-5xl mx-auto py-4 sm:py-10 space-y-6">
             <div><h3 className="text-xl font-bold">从哪里开始？</h3><p className="text-sm text-[#8e9988] mt-2">浏览社区整合包、导入本地文件，或选择原版与模组服务端。</p></div>
             <button type="button" onClick={() => { setMode('remote'); setStep('SELECT'); }} className="w-full text-left bg-[#242f1f] border-2 border-[#455c36] hover:border-[#80bf62] p-6 sm:p-8 flex items-center gap-5 group">
@@ -433,7 +460,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
             <input ref={fileInputRef} type="file" accept=".zip,.mrpack" className="hidden" aria-hidden="true" tabIndex={-1} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void handleFileSelected(file); }} />
           </section>}
 
-          {step === 'SELECT' && (isPack ? <ModpackPicker selectedModpack={pack || undefined} selectedVersion={version} onSelect={selectPack} /> : <BaseLoaderPicker targetType={target} mcVersion={baseArtifact.mcVersion} loaderVersion={baseArtifact.loaderVersion} onChange={({ mcVersion, loaderVersion }) => setBaseArtifact({ mcVersion, loaderVersion: loaderVersion || '' })} />)}
+          {step === 'SELECT' && !upgrade && (isPack ? <ModpackPicker selectedModpack={pack || undefined} selectedVersion={version} onSelect={selectPack} /> : <BaseLoaderPicker targetType={target} mcVersion={baseArtifact.mcVersion} loaderVersion={baseArtifact.loaderVersion} onChange={({ mcVersion, loaderVersion }) => setBaseArtifact({ mcVersion, loaderVersion: loaderVersion || '' })} />)}
 
           {step === 'ANALYZE' && <ImportJobPanel
             title="整合包分析"
@@ -450,6 +477,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
           {step === 'CONFIRM' && <InstallConfirmation
             key={importId ?? 'base'}
             importId={importId}
+            sourceInstanceId={upgrade?.sourceId}
             result={mode === 'base' ? null : importSnapshot?.result ?? null}
             pack={isPack ? pack : null}
             onOpenDetail={() => setDetailOpen(true)}
@@ -481,26 +509,23 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ is
 
       <footer className="mc-dialog-footer">
         <div className="w-full max-w-[1600px] mx-auto flex flex-wrap items-center gap-3 sm:gap-5">
-          {(step === 'SELECT' || step === 'CONFIRM') && <button type="button" onClick={goBack} disabled={submitting} className="ui-btn"><ArrowLeft size={15} /><span>上一步</span></button>}
-          {isPack && pack && step === 'SELECT' ? <div className="flex items-center gap-3 flex-1 min-w-0 basis-full sm:basis-auto order-first sm:order-none">
+          {((step === 'SELECT' && !upgrade) || step === 'CONFIRM') && <button type="button" onClick={goBack} disabled={submitting} className="ui-btn"><ArrowLeft size={15} /><span>上一步</span></button>}
+          {!upgrade && isPack && pack && step === 'SELECT' ? <div className="flex items-center gap-3 flex-1 min-w-0 basis-full sm:basis-auto order-first sm:order-none">
             <button type="button" title="查看已选整合包详情" aria-label={`查看 ${pack.name} 详情`} onClick={() => setDetailOpen(true)} className="flex items-center gap-3 text-left min-w-0 group">
               {packIcon('w-11 h-11')}<span className="min-w-0"><span className="block text-[10px] text-[#8e9988]">已选整合包 · {sourceLabel(pack.provider)}</span><strong className="block text-xs sm:text-sm text-[#dce8d2] group-hover:text-[#a4dd87] truncate max-w-[180px] lg:max-w-[320px]">{pack.name}</strong></span>
             </button>
-            <div className="min-w-0 flex-1 sm:flex-none sm:w-64">
-              <label htmlFor="selected-pack-version" className="block text-[10px] text-[#8e9988] mb-1">整合包版本</label>
-              {loadingVersions ? <span className="text-xs flex items-center gap-1 text-[#a4dd87]"><RefreshCw size={12} className="animate-spin" />正在获取版本…</span> : <div className="relative"><select id="selected-pack-version" aria-label="已选整合包版本" value={versionId(version)} onChange={e => setVersion(versions.find(item => versionId(item) === e.target.value) || null)} className="appearance-none w-full bg-[#222c1c] border border-[#485c3a] text-[#dce8d2] text-xs py-2 pl-3 pr-8 truncate focus:outline-none focus:border-[#a4dd87]">{!version && <option value="">请选择版本</option>}{versions.map(item => <option key={versionId(item)} value={versionId(item)}>{versionName(item)}</option>)}</select><ChevronDown size={12} className="absolute right-2.5 top-3 pointer-events-none text-[#a4dd87]" /></div>}
-            </div>
+            {versionSelector}
           </div> : <div className="flex-1 text-xs text-[#8e9988]">{step === 'SELECT' && !isPack ? '请选择服务端版本' : step === 'ANALYZE' ? '正在分析…' : step === 'INSTALL' ? '正在安装…' : ''}</div>}
           {versionsError && isPack && step === 'SELECT' && <span role="alert" className="text-xs text-[#ff9e88]">{versionsError}</span>}
           <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-3">
             <button type="button" onClick={handleMinimize} className="ui-btn"><Minus size={14} /><span>最小化</span></button>
             <button type="button" onClick={handleClose} disabled={submitting} className={`ui-btn ${!installId && step !== 'TYPE' ? 'ui-btn-danger' : ''}`}>{installId && !completedInstance ? '后台运行' : '取消'}</button>
-            {step === 'SELECT' && isPack && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="ui-btn mc-btn mc-btn-green"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
+            {step === 'SELECT' && isPack && !upgrade && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="ui-btn mc-btn mc-btn-green"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
             {step === 'SELECT' && mode === 'base' && <button type="button" disabled={!ready} onClick={() => setStep('CONFIRM')} className="ui-btn mc-btn mc-btn-green"><span>下一步：信息确认</span><ArrowRight size={14} /></button>}
           </div>
         </div>
       </footer>
-      <ModpackDetailModal modpack={pack} selectedVersion={version} isOpen={detailOpen} onClose={() => setDetailOpen(false)} onSelectAndInstall={(nextPack, nextVersion) => { selectPack(nextPack, nextVersion); setDetailOpen(false); }} />
+      <ModpackDetailModal modpack={pack} selectedVersion={version} isOpen={detailOpen} onClose={() => setDetailOpen(false)} onSelectAndInstall={upgrade ? undefined : (nextPack, nextVersion) => { selectPack(nextPack, nextVersion); setDetailOpen(false); }} />
     </div>
   );
 };

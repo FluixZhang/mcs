@@ -72,6 +72,11 @@ mod tests {
             .resolve_requirement("1.21.1", Some(ModLoaderType::NeoForge))
             .expect("resolve 1.21.1");
         assert_eq!(req_1_21.recommended_major, 21);
+
+        for version in ["26.1", "26.1.1", "26.1.2"] {
+            let req = engine.resolve_requirement(version, Some(ModLoaderType::NeoForge)).unwrap();
+            assert_eq!((req.min_major, req.recommended_major), (25, 25));
+        }
     }
 
     #[test]
@@ -366,4 +371,48 @@ OpenJDK 64-Bit Server VM Temurin-17.0.10+7 (build 17.0.10+7, mixed mode)
         // 确保没有注册入库
         assert!(store.list_all().await.unwrap().is_empty());
     }
+}
+
+/// Enumerate managed JVMs only; never probe a system Java or a symlink escape.
+pub fn managed_java_candidates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if root.canonicalize().ok().as_deref() != Some(root) { return Vec::new(); }
+    let binary = if cfg!(windows) { "bin/java.exe" } else { "bin/java" };
+    let mut paths = vec![root.join(binary)];
+    // Archives may retain their top-level JDK directory (vendor/jdk/bin/java).
+    let mut directories = vec![root.to_owned()];
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for directory in directories {
+            if let Ok(entries) = std::fs::read_dir(directory) {
+                for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|ty| ty.is_dir())) {
+                    paths.push(entry.path().join(binary));
+                    next.push(entry.path());
+                }
+            }
+        }
+        directories = next;
+    }
+    let mut paths: Vec<_> = paths.into_iter().filter_map(|p| p.canonicalize().ok())
+        .filter(|p| p.starts_with(root) && p.is_file() && p.ends_with(binary))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn managed_java_candidates_exclude_escaped_executables() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("runtimes/java");
+    let bin = root.join("vendor/jdk/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("java"), "local").unwrap();
+    let external = temp.path().join("external");
+    std::fs::create_dir_all(external.join("bin")).unwrap();
+    std::fs::write(external.join("bin/java"), "external").unwrap();
+    std::fs::create_dir_all(root.join("other/bin")).unwrap();
+    std::os::unix::fs::symlink(external.join("bin/java"), root.join("other/bin/java")).unwrap();
+    std::os::unix::fs::symlink(external, root.join("linked")).unwrap();
+    assert_eq!(managed_java_candidates(&root), vec![bin.join("java")]);
 }

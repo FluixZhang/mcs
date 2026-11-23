@@ -4,7 +4,6 @@ use crate::modmeta::{self, ModDependencyRef, ModEnvironment, RangeMatch};
 #[derive(Clone)]
 struct Provider {
     file: String,
-    planned: Option<usize>,
     declaration: ProvidedId,
 }
 
@@ -58,15 +57,18 @@ pub(super) fn declarations(meta: &ModMetadata, loader: Option<ModLoaderType>) ->
     deps
 }
 
-fn compatible(meta: &ModMetadata, env: ValidationEnvironment<'_>) -> bool {
+fn provider_metadata_ok(meta: &ModMetadata, env: ValidationEnvironment<'_>) -> bool {
     meta.environment != Some(ModEnvironment::Client) && meta.parse_error.is_none()
         && (modmeta::descriptor_matches_loader(meta, env.loader) || inspection::declared_library(meta, env.loader))
         && meta.server_facts_complete && meta.server_provided.is_some() && meta.server_dependencies.is_some()
-        && declarations(meta, env.loader).iter().all(|dep| match builtin(&dep.mod_id, env) {
-            None => true,
-            Some(Err(_)) => false,
-            Some(Ok(version)) => version.is_some() && verdict(dep, version) == RangeMatch::Match,
-        })
+}
+
+fn compatible(meta: &ModMetadata, env: ValidationEnvironment<'_>) -> bool {
+    provider_metadata_ok(meta, env) && declarations(meta, env.loader).iter().all(|dep| match builtin(&dep.mod_id, env) {
+        None => true,
+        Some(Err(_)) => false,
+        Some(Ok(version)) => version.is_some() && verdict(dep, version) == RangeMatch::Match,
+    })
 }
 
 fn check_required(result: &mut ArtifactValidation, dep: &ModDependencyRef, matched: RangeMatch, absent: bool) {
@@ -144,7 +146,8 @@ fn check_installed_languages(result: &mut ArtifactValidation, env: ValidationEnv
         if files.is_empty() { continue; }
         let grouped: Vec<_> = groups.iter().filter(|((_, _, verdict), _)| *verdict == kind as u8).collect();
         let examples: Vec<_> = grouped.iter().take(4).map(|((language, range, _), (count, names))| {
-            format!("{} {}（{} 个文件，例如 {}）", brief(language), brief(range), count, names.iter().map(|name| brief(name)).collect::<Vec<_>>().join("、"))
+            let current = language_version(language, env).map(|v| format!("，当前 {}", brief(v))).unwrap_or_default();
+            format!("{} {}{}（{} 个文件，例如 {}）", brief(language), brief(range), current, count, names.iter().map(|name| brief(name)).collect::<Vec<_>>().join("、"))
         }).collect();
         let state = if kind == 0 { "实际版本未知或约束不可判定" } else { "版本不兼容" };
         let message = format!("已安装语言 Loader {state}：{} 项不同约束，影响 {} 个文件。示例：{}。完整约束见详细分析记录。", grouped.len(), files.len(), examples.join("；"));
@@ -157,7 +160,9 @@ pub(super) fn resolve(results: &mut [ArtifactValidation], mut env: ValidationEnv
         || installed.iter().any(|r| r.enabled && r.missing_ms.is_none() && r.metadata.server_has_language_providers);
     // Evaluate built-ins first: a wrong-MC/wrong-loader planned file cannot be
     // used as an authoritative provider by another artifact in this batch.
+    let mut providers = Vec::new();
     for result in results.iter_mut() {
+        let mut builtins_known = true;
         if result.metadata.environment == Some(ModEnvironment::Client) {
             result.risk("client_only_environment", "模组声明仅客户端运行；服务端发布必须先明确确认风险");
         }
@@ -170,40 +175,47 @@ pub(super) fn resolve(results: &mut [ArtifactValidation], mut env: ValidationEnv
             if let Some(actual) = builtin(&dep.mod_id, env) {
                 match actual {
                     Err(error) => result.blockers.push(error),
-                    Ok(version) => {
-                        // Java presence/version is not invented, even for '*'.
-                        if version.is_none() {
-                            result.risk(if dep.mod_id.eq_ignore_ascii_case("java") { "java_version_unknown" } else { "environment_version_unknown" },
-                                format!("实际 {} 版本未知，无法验证依赖", dep.mod_id));
-                        } else { check_required(result, dep, verdict(dep, version), false); }
+                    Ok(None) => {
+                        builtins_known = false;
+                        result.risk(if dep.mod_id.eq_ignore_ascii_case("java") { "java_version_unknown" } else { "environment_version_unknown" },
+                            format!("实际 {} 版本未知，无法验证依赖", dep.mod_id));
                     }
+                    Ok(Some(current)) => match verdict(dep, Some(current)) {
+                        RangeMatch::Match => {},
+                        RangeMatch::Unknown => {
+                            builtins_known = false;
+                            check_required(result, dep, RangeMatch::Unknown, false);
+                        }
+                        RangeMatch::NoMatch => {
+                            let range = dep.version_range.as_deref().unwrap_or("*");
+                            let message = format!("依赖 {} 版本不兼容，当前 {current}，需要 {range}", dep.mod_id);
+                            if dep.mod_id.eq_ignore_ascii_case("neoforge") {
+                                result.risk("neoforge_version_mismatch", message);
+                            } else {
+                                result.blockers.push(message);
+                            }
+                        }
+                    },
                 }
             }
         }
+        // A known NeoForge mismatch requires consent, not a missing-dependency
+        // warning on every other artifact that depends on this provider.
+        if builtins_known && result.blockers.is_empty() && provider_metadata_ok(&result.metadata, env) {
+            for declaration in &result.provided {
+                providers.push(Provider { file: result.file_name.clone(), declaration: declaration.clone() });
+            }
+        }
     }
-    let mut providers = Vec::new();
     for row in installed.iter().filter(|r| r.enabled && r.missing_ms.is_none() && r.hashes.is_valid()) {
         if compatible(&row.metadata, env) {
             // server_provided contains the declaring nested mod's own version.
             // Do not substitute root metadata.version or unversioned record IDs.
             for declaration in row.metadata.server_provided.as_deref().unwrap_or_default() {
-                providers.push(Provider { file: row.file.clone(), planned: None, declaration: declaration.clone() });
+                providers.push(Provider { file: row.file.clone(), declaration: declaration.clone() });
             }
         }
     }
-    for (index, result) in results.iter().enumerate() {
-        if result.blockers.is_empty() && compatible(&result.metadata, env) && result.declared_dependencies.iter().all(|dep| match builtin(&dep.mod_id, env) {
-            None => true, Some(Err(_)) => false, Some(Ok(version)) => version.is_some() && verdict(dep, version) == RangeMatch::Match,
-        }) {
-            for declaration in &result.provided {
-                providers.push(Provider { file: result.file_name.clone(), planned: Some(index), declaration: declaration.clone() });
-            }
-        }
-    }
-    // A cache cannot report nested breaks today; make that gap explicit, rather
-    // than claiming that a fully traversed dependency list proves no conflicts.
-    let nested_cache_gap = installed.iter().any(|r| r.enabled && r.missing_ms.is_none()
-        && compatible(&r.metadata, env) && !r.metadata.nested_jars.is_empty());
     let incomplete_cache = installed.iter().any(|r| r.enabled && r.missing_ms.is_none()
         && (!r.hashes.is_valid() || !r.metadata.server_facts_complete));
     let language_cache_gap = installed.iter().any(|r| r.enabled && r.missing_ms.is_none()
@@ -212,14 +224,18 @@ pub(super) fn resolve(results: &mut [ArtifactValidation], mut env: ValidationEnv
         if language_cache_gap { result.risk("installed_language_requirements_unknown", "已安装缓存未保留 modLoader/loaderVersion 语言约束，无法据缓存完整验证语言 Loader 兼容性"); }
         check_installed_languages(result, env, installed);
     }
-    let snapshot = results.to_vec();
+    let filenames: Vec<_> = results.iter().map(|r| r.file_name.clone()).collect();
     for (index, result) in results.iter_mut().enumerate() {
-        if nested_cache_gap { result.risk("installed_nested_breaks_unknown", "已安装缓存没有嵌套 breaks 字段，无法完整排除其反向冲突"); }
         if incomplete_cache { result.risk("installed_facts_incomplete", "部分已启用缓存缺少完整核验事实，未用作依赖满足证据"); }
         let mut deps = declarations(&result.metadata, env.loader);
         for dep in &result.declared_dependencies { if !deps.contains(dep) { deps.push(dep.clone()); } }
         for dep in deps {
             if builtin(&dep.mod_id, env).is_some() { continue; }
+            let mut files = providers.iter().filter(|p| p.declaration.id.eq_ignore_ascii_case(&dep.mod_id)).map(|p| &p.file);
+            if files.next().is_some_and(|first| files.any(|file| file != first)) {
+                result.risk("ambiguous_dependency_provider", format!("多个启用文件提供 {}，无法确认实际加载版本", dep.mod_id));
+                continue;
+            }
             let (matched, absent) = matches_providers(&dep, &providers);
             check_required(result, &dep, matched, absent);
         }
@@ -233,51 +249,15 @@ pub(super) fn resolve(results: &mut [ArtifactValidation], mut env: ValidationEnv
             };
             check_break(result, &dep, matched, "待安装模组");
         }
-        // Installed root breaks can prohibit the newly planned provider too.
-        for row in installed.iter().filter(|r| r.enabled && r.missing_ms.is_none() && r.hashes.is_valid() && compatible(&r.metadata, env)) {
-            for dep in &row.metadata.breaks {
-                for declaration in &snapshot[index].provided {
-                    if declaration.id.eq_ignore_ascii_case(&dep.mod_id) {
-                        check_break(result, dep, verdict(dep, declaration.provider_version.as_deref()), &row.file);
-                    }
-                }
-            }
-        }
         for row in installed.iter().filter(|r| r.missing_ms.is_none()) {
             if base_jar_name(&row.file).is_some_and(|name| name.eq_ignore_ascii_case(&result.file_name)) {
                 result.blockers.push(format!("同名文件或停用变体已存在: {}", row.file));
             }
-            if !result.sha512.is_empty() && row.hashes.is_valid() && row.hashes.sha512 == result.sha512 {
-                result.blockers.push(format!("相同 SHA-512 文件已存在: {}", row.file));
-            }
         }
-        for (other_index, other) in snapshot.iter().enumerate() {
+        for (other_index, other) in filenames.iter().enumerate() {
             if index == other_index { continue; }
-            if result.file_name.eq_ignore_ascii_case(&other.file_name) {
-                result.blockers.push(format!("计划中重复文件名: {}", other.file_name));
-            }
-            if !result.sha512.is_empty() && result.sha512 == other.sha512 {
-                result.blockers.push(format!("计划中重复 SHA-512: {}", other.file_name));
-            }
-        }
-        // Include client root IDs for collision detection, never for satisfaction.
-        let mut ids: Vec<_> = result.provided.iter().map(|p| p.id.clone()).collect();
-        if let Some(id) = &result.metadata.mod_id { if !ids.contains(id) { ids.push(id.clone()); } }
-        for id in ids {
-            for row in installed.iter().filter(|r| r.enabled && r.missing_ms.is_none() && r.hashes.is_valid()
-                && (modmeta::descriptor_matches_loader(&r.metadata, env.loader) || inspection::declared_library(&r.metadata, env.loader))) {
-                if row.metadata.mod_id.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&id))
-                    || row.metadata.server_provided.as_deref().unwrap_or_default().iter().any(|p| p.id.eq_ignore_ascii_case(&id)) {
-                    result.blockers.push(format!("模组 ID {id} 与 {} 冲突", row.file));
-                }
-            }
-            for provider in providers.iter().filter(|p| p.planned != Some(index) && p.declaration.id.eq_ignore_ascii_case(&id)) {
-                result.blockers.push(format!("模组 ID {id} 与 {} 冲突", provider.file));
-            }
-            for (other_index, other) in snapshot.iter().enumerate() {
-                if other_index != index && (other.metadata.mod_id.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&id)) || other.provided.iter().any(|p| p.id.eq_ignore_ascii_case(&id))) {
-                    result.blockers.push(format!("模组 ID {id} 与 {} 冲突", other.file_name));
-                }
+            if result.file_name.eq_ignore_ascii_case(other) {
+                result.blockers.push(format!("计划中重复文件名: {other}"));
             }
         }
         result.blockers.sort(); result.blockers.dedup();

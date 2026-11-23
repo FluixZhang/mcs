@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import App from './App.tsx';
+import { LocalLoginGate } from './LocalLoginGate';
 import './index.css';
 import { installButtonTooltips } from './buttonTooltips';
 
@@ -9,6 +9,6 @@ if (import.meta.hot) import.meta.hot.dispose(removeButtonTooltips);
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <LocalLoginGate />
   </React.StrictMode>,
 );

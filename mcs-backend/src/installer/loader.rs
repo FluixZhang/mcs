@@ -6,11 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::info;
 
-// Official distribution roots; keep URL construction separate from install orchestration.
-const FABRIC_META_BASE_URL: &str = "https://meta.fabricmc.net/v2";
-const FABRIC_INSTALLER_VERSION: &str = "1.0.1";
-const NEOFORGE_MAVEN_BASE_URL: &str = "https://maven.neoforged.net/releases";
-const FORGE_MAVEN_BASE_URL: &str = "https://maven.minecraftforge.net";
+use crate::fetcher::sources;
 const LOADER_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 const MAX_INSTALLER_ERROR_CHARS: usize = 200;
 
@@ -93,9 +89,11 @@ impl LoaderInstaller {
             // 尝试下载并无头执行 Loader Installer
             if l_type == ModLoaderType::Fabric {
                 // Fabric 官方支持直接通过 Meta 获得自包含 server launcher jar (无需再跑卡住的外挂下载)
+                let base = sources::FABRIC.base(config_store).await;
+                let installer = sources::FABRIC_INSTALLER.read(config_store).await;
                 let fabric_loader_ver = l_ver;
                 let fabric_launcher_url = format!(
-                    "{FABRIC_META_BASE_URL}/versions/loader/{}/{}/{FABRIC_INSTALLER_VERSION}/server/jar",
+                    "{base}/versions/loader/{}/{}/{installer}/server/jar",
                     mc_version, fabric_loader_ver
                 );
                 let launcher_name = "fabric-server-launch.jar";
@@ -136,9 +134,14 @@ impl LoaderInstaller {
                     }
                 }
             } else {
+                let source = if l_type == ModLoaderType::NeoForge { sources::NEO } else { sources::FORGE };
+                let base = source.base(config_store).await;
                 let installer_url_opt = match l_type {
+                    ModLoaderType::NeoForge if mc_version == "1.20.1" => Some(format!(
+                        "{base}/net/neoforged/forge/1.20.1-{l_ver}/forge-1.20.1-{l_ver}-installer.jar"
+                    )),
                     ModLoaderType::NeoForge => Some(format!(
-                        "{NEOFORGE_MAVEN_BASE_URL}/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                        "{base}/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
                         l_ver, l_ver
                     )),
                     ModLoaderType::Forge => {
@@ -148,7 +151,7 @@ impl LoaderInstaller {
                             format!("{}-{}", mc_version, l_ver)
                         };
                         Some(format!(
-                            "{FORGE_MAVEN_BASE_URL}/net/minecraftforge/forge/{}/forge-{}-installer.jar",
+                            "{base}/net/minecraftforge/forge/{}/forge-{}-installer.jar",
                             forge_full_ver, forge_full_ver
                         ))
                     }
@@ -251,6 +254,21 @@ impl LoaderInstaller {
                 "Loader installation did not produce a matching loader launch entrypoint (vanilla fallback rejected)".into(),
             ));
         }
+        // A bundled NeoForge foundation can be the right family but the wrong
+        // patch/channel. Do not persist a receipt for a loader we won't launch.
+        if let (Some(ModLoaderType::NeoForge), Some(expected), Some(entry)) =
+            (loader_type, loader_version.as_deref(), jvm_args_suffix.first())
+        {
+            if let Some(path) = entry.strip_prefix('@') {
+                let actual = maven_args_version(path, ModLoaderType::NeoForge, mc_version)
+                    .ok_or_else(|| InstallerError::ExecutionFailed("Unrecognized NeoForge launch entrypoint".into()))?;
+                if actual != expected {
+                    return Err(InstallerError::ExecutionFailed(format!(
+                        "NeoForge launch entrypoint is for {actual}, not the declared {expected}"
+                    )));
+                }
+            }
+        }
         // Legacy Forge 1.7.10 builds (FML < 7.99.x) crash under Java 8u20+ before the
         // server starts (MinecraftForge/FML PR #501). Patch the launcher in place so a
         // freshly installed legacy instance can actually boot.
@@ -272,6 +290,23 @@ impl LoaderInstaller {
             loader_version,
         })
     }
+}
+
+/// Version in an official Linux launch args coordinate. Original Forge (and
+/// the 1.20.1 NeoForge fork) prepend the game version to the loader build.
+/// Never infer a build from another loader's namespace or a different game.
+/// Accept exactly one path segment for the version, not an arbitrary suffix.
+pub(crate) fn maven_args_version<'a>(path: &'a str, loader: ModLoaderType, mc: &str) -> Option<&'a str> {
+    let dir = path.strip_suffix("/unix_args.txt")?;
+    let version = match loader {
+        ModLoaderType::Forge => dir.strip_prefix("libraries/net/minecraftforge/forge/")?
+            .strip_prefix(mc)?.strip_prefix('-')?,
+        ModLoaderType::NeoForge if mc == "1.20.1" => dir.strip_prefix("libraries/net/neoforged/forge/1.20.1-")?,
+        ModLoaderType::NeoForge => dir.strip_prefix("libraries/net/neoforged/neoforge/")?,
+        _ => return None,
+    };
+    (!version.is_empty() && version != "." && version != ".." &&
+        version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))).then_some(version)
 }
 
 /// 解析 Loader 字符串 (如 "neoforge-20.4.80" -> (Some(NeoForge), Some("20.4.80")))
@@ -710,6 +745,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bundled_neoforge_args_must_match_declared_build_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let relative = "libraries/net/neoforged/neoforge/26.1.0.19-beta/unix_args.txt";
+        let args = dir.path().join(relative);
+        std::fs::create_dir_all(args.parent().unwrap()).unwrap();
+        std::fs::write(args, "fixture").unwrap();
+        let fetcher = crate::fetcher::MockModpackFetcher::new();
+        for version in ["26.1.0.19-beta", "26.1.0.19-alpha", "26.1.0.19", "26.1.1.15-beta"] {
+            let result = LoaderInstaller::ensure_loader_dependencies(
+                dir.path(), "26.1", &format!("neoforge-{version}"), Path::new("unused"),
+                &fetcher, Arc::new(|_, _, _| {}), None,
+            ).await;
+            if version == "26.1.0.19-beta" {
+                let launch = result.unwrap();
+                assert_eq!(launch.loader_version.as_deref(), Some(version));
+                assert_eq!(launch.jvm_args_suffix[0], format!("@{relative}"));
+            } else {
+                assert!(matches!(result, Err(InstallerError::ExecutionFailed(ref detail))
+                    if detail.contains("not the declared")), "{version}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn failed_installer_rejects_partial_args_and_vanilla_fallback() {
         use std::os::unix::fs::PermissionsExt;
         for partial_args in [false, true] {
@@ -738,15 +797,17 @@ mod tests {
     #[tokio::test]
     async fn forge_and_neoforge_forward_installer_output_to_the_job_logger() {
         use std::os::unix::fs::PermissionsExt;
-        for (loader, library) in [
-            ("neoforge-21.1.248", "net/neoforged/neoforge/21.1.248"),
-            ("forge-1.20.1-47.2.0", "net/minecraftforge/forge/1.20.1-47.2.0"),
+        for (mc, loader, library, artifact) in [
+            ("1.21.1", "neoforge-21.1.248", "net/neoforged/neoforge/21.1.248", "neoforge-21.1.248"),
+            ("26.1", "neoforge-26.1.0.19-beta", "net/neoforged/neoforge/26.1.0.19-beta", "neoforge-26.1.0.19-beta"),
+            ("1.20.1", "neoforge-47.1.106", "net/neoforged/forge/1.20.1-47.1.106", "forge-1.20.1-47.1.106"),
+            ("1.20.1", "forge-1.20.1-47.2.0", "net/minecraftforge/forge/1.20.1-47.2.0", "forge-1.20.1-47.2.0"),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("staging");
             std::fs::create_dir(&root).unwrap();
             let java = temp.path().join("fixture-java");
-            std::fs::write(&java, format!("#!/bin/sh\necho 'fixture installer stdout'\necho 'fixture installer stderr' >&2\nmkdir -p libraries/{library}\nprintf 'fixture' > libraries/{library}/unix_args.txt\n")).unwrap();
+            std::fs::write(&java, format!("#!/bin/sh\ngrep -qx verified-coordinate \"$2\" || exit 1\necho 'fixture installer stdout'\necho 'fixture installer stderr' >&2\nmkdir -p libraries/{library}\nprintf 'fixture' > libraries/{library}/unix_args.txt\n")).unwrap();
             std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
             let rows = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let captured = rows.clone();
@@ -755,7 +816,14 @@ mod tests {
                 captured.lock().unwrap().push(message.to_string());
             });
             let fetcher = crate::fetcher::MockModpackFetcher::new();
-            LoaderInstaller::ensure_loader_dependencies_with_config(&root, "1.20.1", loader, &java, &fetcher, log, None, None).await.unwrap();
+            use crate::config::{ConfigurableComponent, ConfigValue, InMemoryConfigStore};
+            let store = InMemoryConfigStore::new();
+            store.register_schema("fetcher", crate::fetcher::ArtifactFetcherConfigDef.config_schema()).await.unwrap();
+            let source = if loader.starts_with("neoforge-") { sources::NEO } else { sources::FORGE };
+            let base = "https://mirror.example/loader";
+            store.set("fetcher", source.0, ConfigValue::String(format!("{base}/"))).await.unwrap();
+            fetcher.register_artifact(&format!("{base}/{library}/{artifact}-installer.jar"), b"verified-coordinate".to_vec()).await;
+            LoaderInstaller::ensure_loader_dependencies_with_config(&root, mc, loader, &java, &fetcher, log, None, Some(&store)).await.unwrap();
             let messages = rows.lock().unwrap().join("\n");
             assert!(messages.contains("[installer stdout]\nfixture installer stdout"), "{messages}");
             assert!(messages.contains("[installer stderr]\nfixture installer stderr"), "{messages}");

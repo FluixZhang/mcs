@@ -13,6 +13,12 @@ use mcs_backend::jvm::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+fn verified_java() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let config = mcs_backend::application::ApplicationConfig::from_env()?;
+    mcs_backend::jvm::managed_java_candidates(&config.java_roots[0]).into_iter().next()
+        .ok_or_else(|| "No managed Java in runtimes/java".into())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -98,11 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runtimes_root,
             ));
 
-            let candidate_paths = vec![
-                PathBuf::from("/usr/bin/java"),
-                PathBuf::from("/usr/lib/jvm/default-java/bin/java"),
-            ];
-            let _ = jvm_mgr.scan_system_candidates(&candidate_paths).await;
+            let _ = jvm_mgr.scan_managed().await;
 
             // 3. 初始化 InstallService
             let install_store = Arc::new(InMemoryInstallStore::new());
@@ -332,14 +334,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runtimes_root,
             ));
 
-            let candidate_paths = vec![
-                PathBuf::from("/usr/bin/java"),
-                PathBuf::from("/usr/lib/jvm/default-java/bin/java"),
-                PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"),
-                PathBuf::from("/usr/lib/jvm/java-17-openjdk-amd64/bin/java"),
-                PathBuf::from("/usr/lib/jvm/java-8-openjdk-amd64/bin/java"),
-            ];
-            let _ = jvm_mgr.scan_system_candidates(&candidate_paths).await;
+            let _ = jvm_mgr.scan_managed().await;
 
             // 3. 初始化 InstallService
             let install_store = Arc::new(InMemoryInstallStore::new());
@@ -592,14 +587,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runtimes_root,
             ));
 
-            let candidate_paths = vec![
-                PathBuf::from("/usr/bin/java"),
-                PathBuf::from("/usr/lib/jvm/default-java/bin/java"),
-                PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"),
-                PathBuf::from("/usr/lib/jvm/java-17-openjdk-amd64/bin/java"),
-                PathBuf::from("/usr/lib/jvm/java-8-openjdk-amd64/bin/java"),
-            ];
-            let _ = jvm_mgr.scan_system_candidates(&candidate_paths).await;
+            let _ = jvm_mgr.scan_managed().await;
 
             // 3. 初始化 InstallService
             let install_store = Arc::new(InMemoryInstallStore::new());
@@ -900,14 +888,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
 
-            let java_path = std::env::var("JAVA_HOME")
-                .map(|p| PathBuf::from(p).join("bin/java"))
-                .unwrap_or_else(|_| PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"));
-            let valid_java = if java_path.exists() {
-                java_path
-            } else {
-                PathBuf::from("/usr/bin/java")
-            };
+            let valid_java = verified_java()?;
 
             let mgr = ModpackInstanceManager::new();
             let install_res = InstallResult {
@@ -1033,14 +1014,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
 
-            let java_path = std::env::var("JAVA_HOME")
-                .map(|p| PathBuf::from(p).join("bin/java"))
-                .unwrap_or_else(|_| PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin/java"));
-            let valid_java = if java_path.exists() {
-                java_path
-            } else {
-                PathBuf::from("/usr/bin/java")
-            };
+            let valid_java = verified_java()?;
 
             let mgr = ModpackInstanceManager::new();
             let install_res = InstallResult {
@@ -1140,7 +1114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
 
-            let java_path = PathBuf::from("/usr/bin/java");
+            let java_path = verified_java()?;
             let mgr = ModpackInstanceManager::new();
             let install_res = InstallResult {
                 instance_id: "test_mods_inst".into(),
@@ -1305,7 +1279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
 
-            let java_path = PathBuf::from("/usr/bin/java");
+            let java_path = verified_java()?;
             let mgr = ModpackInstanceManager::new();
             let install_res = InstallResult {
                 instance_id: "test_worlds_inst".into(),

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>World coverage</title>
+<div id="root"></div>
+<script type="module">
+  import React from 'react';
+  import { createRoot } from 'react-dom/client';
+  import WorldPanel from '../../src/components/workspace/world/WorldPanel.tsx';
+  import '../../src/index.css';
+  if (location.search === '?wide') document.documentElement.classList.add('wide-map');
+  createRoot(document.querySelector('#root')).render(React.createElement(WorldPanel,
+    { instanceId: 'fixture', version: '1.21', instanceState: 'STOPPED' }));
+</script>
+<style>.world-workspace { height: 600px; } .world-map-shell .world-map { flex: none; width: 256px; height: 256px; } .wide-map .world-map-shell .world-map { width: 1024px; height: 640px; } .wide-map .world-workspace { height: 780px; }</style>
+</html>

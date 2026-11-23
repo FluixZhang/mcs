@@ -2,9 +2,47 @@
 //! entry point implicitly. Download completion never invokes publication.
 use super::{coordinator::Work, runtime::*, types::*};
 use crate::{api_mods::additions as additions, application::{Application, StoredInstance, AppError}, catalog::Catalog,
-    mod_scanner::CachedFile, fetcher::{client::UnifiedArtifactFetcher, traits::ArtifactFetcher, types::{ArtifactDownloadOptions, OfficialArtifactOrigin}}};
+    mod_scanner::CachedFile, fetcher::{client::UnifiedArtifactFetcher, traits::ArtifactFetcher, types::{ArtifactDownloadOptions, FetcherError, OfficialArtifactOrigin}}};
 use additions::{community, staging::StagingDir, storage::StorageDir, types::{InternalArtifact, InternalPlan, Plan, TargetModView, DependencyView, Task, secure_random_token}};
 use std::{collections::HashMap, sync::Arc};
+
+// This text is persisted and returned to the browser. Do not include raw URLs,
+// response bodies, filesystem paths, or the fetcher's free-form error strings.
+const INTEGRITY_REASON: &str = "文件内容与平台提供的校验值不一致";
+const CONTENT_MISMATCH: &str = "文件大小或内容与平台记录不符";
+const METADATA_TIMEOUT: &str = "检查模组和依赖已超过 30 秒，请稍后重试";
+const SELECTION_CHANGED: &str = "实例设置或已安装的模组有变化，请重新选择要添加的模组";
+
+fn acquisition_error(error: FetcherError) -> String {
+    let reason = match error {
+        FetcherError::HttpStatusError { status, .. } => format!("下载服务返回 HTTP {status}"),
+        FetcherError::ChecksumMismatch { .. } => INTEGRITY_REASON.into(),
+        FetcherError::HttpError { .. } | FetcherError::NetworkError(_) => "无法从该地址安全地下载文件".into(),
+        FetcherError::Io(_) => "无法读写本地暂存文件".into(),
+        FetcherError::CacheError(_) => "文件大小检查失败，或无法使用下载缓存".into(),
+        _ => "未能下载这个文件".into(),
+    };
+    format!("下载失败：{reason}。可以重试，也可以上传对应版本的文件。")
+}
+
+/// False means the worker must drain without recording a file failure or success.
+fn apply_file_result(target: &mut super::candidate::Candidate, acquired: Result<(String, String, Option<PlatformIdentity>), String>,
+    mr: bool, cancelled: bool) -> bool {
+    if cancelled { return false; }
+    match acquired {
+        Ok((sha1, sha512, alternative)) => {
+            target.file.state = FileState::Verified; target.file.observed_hashes = Some(Hashes { sha1: Some(sha1), sha512: Some(sha512) });
+            target.file.acquired_via = Some(if mr { AcquiredVia::ModrinthExact } else { AcquiredVia::OfficialDownload });
+            target.file.acquired_identity = alternative; target.file.reason_code = None; target.file.message = None;
+        }
+        Err(message) => {
+            target.file.state = FileState::AwaitingFile;
+            target.file.reason_code = Some(if target.restricted { "distribution_restricted" } else { "download_unavailable" }.into());
+            target.file.message = Some(message);
+        }
+    }
+    true
+}
 
 type Updater = Arc<dyn Fn(Box<dyn FnOnce(&mut Task) + Send>) + Send + Sync>;
 fn updater(work: &Work) -> Updater {
@@ -16,10 +54,12 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
     let mut cancel = work.admission.job.cancel_rx();
     let catalog = catalog.with_acquisition_budget(&work.batch.budget);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut audit_started = false;
     let operation = async {
         let id = &instance.metadata.id;
         community::begin_task_audit(&app, id, &work.admission.root, &work.receipt.view.task_id,
-            "mod_add_metadata", "解析社区安装选择（仅元数据）".into(), serde_json::json!({"batch_id": work.receipt.view.batch_id})).await?;
+            "mod_add_metadata", "正在检查所选模组和依赖，此步骤不会下载文件".into(), serde_json::json!({"batch_id": work.receipt.view.batch_id})).await?;
+        audit_started = true;
         let work_ref = &work;
         let app_ref = &app;
         let (records, known) = app.mod_task_admission(id, &work.admission.root, |current| async move {
@@ -47,7 +87,7 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
     };
     let result: Result<Vec<CachedFile>, String> = tokio::select! {
         _ = cancel.wait_for(|v| *v) => Err("操作已取消".into()),
-        result = tokio::time::timeout_at(deadline, operation) => result.unwrap_or_else(|_| Err("元数据解析超过 30 秒期限".into())),
+        result = tokio::time::timeout_at(deadline, operation) => result.unwrap_or_else(|_| Err(METADATA_TIMEOUT.into())),
     };
     if let Ok(records) = &result {
         let names_deadline = deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
@@ -56,6 +96,19 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
             _ = tokio::time::timeout_at(names_deadline, graph.supplement_names(&catalog, records)) => (),
         }
     }
+    if audit_started {
+        let summary = if *cancel.borrow() { "检查已取消，未下载文件".into() } else { match &result {
+            Ok(_) => {
+                let selected = graph.nodes.iter().filter(|node| node.item.selected).count();
+                let needed = graph.files().len();
+                format!("已检查 {selected} 个所选模组，预计需要获取 {needed} 个文件；尚未下载")
+            }
+            Err(error) if error.contains("context_stale") => SELECTION_CHANGED.into(),
+            Err(error) if error == METADATA_TIMEOUT => METADATA_TIMEOUT.into(),
+            Err(_) => "未能完成模组和依赖检查，未下载文件；请查看选择列表中的提示".into(),
+        }};
+        work.write_log(&app, &[summary], true).await;
+    }
     {
         let mut record = work.batch.record.lock().unwrap();
         if result.is_ok() { record.selection_token = Some(secure_random_token()); }
@@ -63,7 +116,7 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
     }
     match result {
         Ok(_) => work.finish(BatchPhase::SelectionReady, None),
-        Err(error) if error.contains("context_stale") => work.finish(BatchPhase::Stale, Some(("context_stale", "预览绑定已变化，请重新创建选择批次".into()))),
+        Err(error) if error.contains("context_stale") => work.finish(BatchPhase::Stale, Some(("context_stale", SELECTION_CHANGED.into()))),
         Err(error) => work.finish(BatchPhase::SelectionReady, Some(("metadata_unavailable", error))),
     }
 }
@@ -83,7 +136,7 @@ pub(super) async fn snapshot(work: &Work, app: &Arc<Application>, first: bool) -
     graph.check_installed(&records, true)?;
     graph.check_conflicts(&records, true)?;
     if graph.nodes.iter().map(|n| (n.item.item_id.clone(), n.item.needs_acquisition)).collect::<Vec<_>>() != before {
-        return Err("readiness 核对改变了已确认的获取集合，未下载任何新候选；请重新预览确认".into());
+        return Err("重新检查后，需要获取的文件与之前的选择不同。请重新选择并确认。".into());
     }
     let fingerprint = {
         let instance = instance.clone();
@@ -94,49 +147,56 @@ pub(super) async fn snapshot(work: &Work, app: &Arc<Application>, first: bool) -
     };
     let mut record = work.batch.record.lock().unwrap();
     if !record.matches(&instance, &work.admission.root, &record.actor_sub) || record.batch_id != id
-        || spec(&instance)? != record.environment_spec { return Err("实例或环境绑定已变化".into()); }
+        || spec(&instance)? != record.environment_spec { return Err("实例或启动设置已更改，请重新选择模组".into()); }
     let actual = physical_key(&physical);
     if record.preview_physical.as_ref().is_some_and(|old| old != &actual)
         || record.acquisition_physical.as_ref().is_some_and(|old| old != &actual)
-        || record.acquisition_environment.as_ref().is_some_and(|old| old != &fingerprint) { return Err("物理文件或运行环境绑定已变化".into()); }
+        || record.acquisition_environment.as_ref().is_some_and(|old| old != &fingerprint) { return Err("模组文件或运行环境已更改，请重新选择模组".into()); }
     if first {
         record.acquisition_physical = Some(actual); record.acquisition_environment = Some(fingerprint);
         record.save(&work.admission.root)?;
-    } else if record.acquisition_physical.is_none() || record.acquisition_environment.is_none() { return Err("获取授权未建立实际检查快照".into()); }
+    } else if record.acquisition_physical.is_none() || record.acquisition_environment.is_none() { return Err("缺少上次的文件检查记录，请重新选择模组".into()); }
     Ok((instance, records, physical))
 }
 
 pub(super) async fn acquire(mut work: Work, app: Arc<Application>, first: bool, file_ids: Vec<String>, mr: bool, catalog: Catalog) {
+    let mut audit_started = false;
     let result = async {
         let instance_id = work.admission.job.view().instance_id;
         community::begin_task_audit(&app, &instance_id, &work.admission.root, &work.receipt.view.task_id,
-            "mod_add_acquire", "获取已确认的精确文件集合（尚未发布）".into(), serde_json::json!({"batch_id":work.receipt.view.batch_id,"modrinth_exact":mr})).await?;
+            "mod_add_acquire", "正在获取你确认的文件，这一步不会安装模组".into(), serde_json::json!({"batch_id":work.receipt.view.batch_id,"modrinth_exact":mr})).await?;
+        audit_started = true;
         snapshot(&work, &app, first).await?;
         let files = work.batch.record.lock().unwrap().graph.files();
         if files.is_empty() { return finalize(&mut work, &app).await; }
         if work.admission.staging.is_none() {
-            if !first { return Err("暂存租约已失效".into()); }
+            if !first { return Err("之前暂存的文件已不可用，请重新选择模组".into()); }
             let size = files.iter().map(|f| f.expected_size.unwrap_or(0)).sum();
             work.admission.staging = Some(StagingDir::create_with_root(&work.admission.root, &work.receipt.view.task_id, size)?);
         }
         let catalog = catalog.with_acquisition_budget(&work.batch.budget);
+        work.admission.job.update(|t| {
+            t.phase = "acquiring".into(); t.current_file = None; t.total = files.len();
+            t.completed = files.iter().filter(|f| f.state == FileState::Verified).count();
+        });
         for (index, file) in files.iter().enumerate() {
             if *work.admission.job.cancel_rx().borrow() { return Err("操作已取消".into()); }
             if file.state == FileState::Verified || (!first && !file_ids.contains(&file.file_id)) { continue; }
             let method = if mr { AcquisitionMethod::ModrinthExact } else { AcquisitionMethod::OfficialDownload };
             if !file.allowed_methods.contains(&method) { continue; }
-            work.admission.job.update(|t| { t.current_file = Some(file.filename.clone()); t.total = files.len(); t.completed = index; });
+            work.admission.job.update(|t| { t.current_file = Some(file.filename.clone()); });
+            work.write_log(&app, &[format!("开始获取：{}", file.filename)], false).await;
             let candidate = work.batch.record.lock().unwrap().graph.nodes.iter().filter_map(|n| n.candidate.as_ref())
-                .find(|c| c.file.file_id == file.file_id).cloned().ok_or("候选文件不存在")?;
+                .find(|c| c.file.file_id == file.file_id).cloned().ok_or("找不到所选版本的文件")?;
             let acquired = async {
                 let (url, origin, alternative) = if mr {
-                    let hash = file.expected_hashes.sha1.as_deref().ok_or("缺少可信 SHA-1")?;
+                    let hash = file.expected_hashes.sha1.as_deref().ok_or("平台没有提供匹配文件所需的校验值")?;
                     let expected_size = file.expected_size.ok_or("缺少文件大小")?;
                     let mut cancel = work.admission.job.cancel_rx();
                     let exact = tokio::select! {
                         _ = cancel.wait_for(|v| *v) => return Err("操作已取消".into()),
                         result = tokio::time::timeout(std::time::Duration::from_secs(30), catalog.raw_modrinth_exact_file(hash, expected_size)) =>
-                            result.map_err(|_| "精确同步元数据超时")?.map_err(|e| e.message.to_owned())?,
+                            result.map_err(|_| "查找相同的 Modrinth 文件超时，请重试")?.map_err(|e| e.message.to_owned())?,
                     };
                     (exact.2, OfficialArtifactOrigin::Modrinth, Some(PlatformIdentity { provider: Platform::Modrinth, project_id: exact.0, version_id: exact.1 }))
                 } else {
@@ -145,35 +205,52 @@ pub(super) async fn acquire(mut work: Work, app: Arc<Application>, first: bool, 
                 };
                 let temporary = StagingDir::create_with_root(&work.admission.root, &format!("{}-{index}", work.receipt.view.task_id), file.expected_size.ok_or("缺少文件大小")?)?;
                 let expected = file.expected_hashes.sha1.as_deref().map(|h| ("sha1", h))
-                    .or_else(|| file.expected_hashes.sha512.as_deref().map(|h| ("sha512", h))).ok_or("缺少可信哈希")?;
+                    .or_else(|| file.expected_hashes.sha512.as_deref().map(|h| ("sha512", h))).ok_or("平台没有提供文件校验值")?;
                 let fetcher = UnifiedArtifactFetcher::new(app.config_store(), None);
-                fetcher.fetch_artifact_with_options(&url, Some(expected), &file.filename, &temporary.file_path(&file.filename), None,
-                    ArtifactDownloadOptions { max_bytes: file.expected_size.unwrap(), reject_redirects: false, official_origin: Some(origin),
-                        cancelled: Some(Arc::new({ let rx = work.admission.job.cancel_rx(); move || *rx.borrow() })), log: None }).await
-                    .map_err(|_| "获取失败；网络、上游响应或文件校验未通过，可明确重试或手动补齐")?;
+                {
+                    let bytes = work.batch.transfer.begin(&file.filename);
+                    let callback = bytes.clone();
+                    let destination = temporary.file_path(&file.filename);
+                    let cancel = work.admission.job.cancel_rx();
+                    // Numeric callbacks only: the fetcher's free-form logs may contain URLs.
+                    let fetch = fetcher.fetch_artifact_with_options(&url, Some(expected), &file.filename, &destination,
+                        Some(Box::new(move |offset, total| callback.update(offset, total))),
+                        ArtifactDownloadOptions { max_bytes: file.expected_size.unwrap(), reject_redirects: false, official_origin: Some(origin),
+                            cancelled: Some(Arc::new({ let rx = cancel.clone(); move || *rx.borrow() })), log: None });
+                    let job_work = &work;
+                    let app = &app;
+                    super::transfer::monitor(fetch, &bytes, cancel, |sample| async move {
+                        job_work.write_log(app, &[sample.message(&file.filename)], false).await;
+                    }).await?.map_err(acquisition_error)?;
+                }
                 temporary.ensure_single_link_regular(&file.filename)?;
                 let opened = temporary.open_read(&file.filename).map_err(|e| e.to_string())?;
                 let (size, sha1, sha512) = tokio::task::spawn_blocking(move || community::staged_hashes(opened)).await.map_err(|e| e.to_string())??;
-                if !candidate.matches(size, &sha1, &sha512) { return Err("文件大小或校验哈希不匹配".into()); }
+                if !candidate.matches(size, &sha1, &sha512) { return Err(CONTENT_MISMATCH.into()); }
                 if *work.admission.job.cancel_rx().borrow() { return Err("操作已取消".into()); }
-                move_file(&temporary, &file.filename, work.admission.staging.as_ref().ok_or("暂存租约缺失")?, &file.filename)?;
+                move_file(&temporary, &file.filename, work.admission.staging.as_ref().ok_or("找不到暂存文件，请重新选择模组")?, &file.filename)?;
                 Ok::<_, String>((sha1, sha512, alternative))
             }.await;
-            let mut record = work.batch.record.lock().unwrap();
-            let target = record.graph.nodes.iter_mut().filter_map(|n| n.candidate.as_mut()).find(|c| c.file.file_id == file.file_id).unwrap();
-            match acquired {
-                Ok((sha1, sha512, alternative)) => {
-                    target.file.state = FileState::Verified; target.file.observed_hashes = Some(Hashes { sha1: Some(sha1), sha512: Some(sha512) });
-                    target.file.acquired_via = Some(if mr { AcquiredVia::ModrinthExact } else { AcquiredVia::OfficialDownload });
-                    target.file.acquired_identity = alternative; target.file.reason_code = None; target.file.message = None;
-                }
-                Err(message) => {
-                    target.file.state = FileState::AwaitingFile;
-                    target.file.reason_code = Some(if target.restricted { "distribution_restricted" } else { "download_unavailable" }.into());
-                    target.file.message = Some(message);
-                }
+            let verified = acquired.is_ok();
+            // Never interpolate acquisition errors here: some pre-transfer failures
+            // include platform details, private staging paths or metadata.
+            let outcome = match acquired.as_ref().err().map(String::as_str) {
+                None => "已校验并暂存",
+                Some(CONTENT_MISMATCH) => "文件大小或内容与平台记录不符，未安装",
+                Some(message) if message.contains(INTEGRITY_REASON) => "文件内容与平台记录不符，未安装",
+                Some(_) => "获取或校验失败，未安装；请查看文件状态",
+            };
+            {
+                let mut record = work.batch.record.lock().unwrap();
+                // A cancelled transfer is not an upstream failure requiring a manual
+                // file. Leave the file alone; Work::drop records cancellation and drains staging.
+                let cancelled = record.cancel_requested || *work.admission.job.cancel_rx().borrow();
+                let target = record.graph.nodes.iter_mut().filter_map(|n| n.candidate.as_mut()).find(|c| c.file.file_id == file.file_id).unwrap();
+                if !apply_file_result(target, acquired, mr, cancelled) { return Ok(BatchPhase::Cancelled); }
+                record.save(&work.admission.root)?;
             }
-            record.save(&work.admission.root)?;
+            work.admission.job.update(|t| { t.current_file = None; if verified { t.completed += 1; } });
+            work.write_log(&app, &[format!("{outcome}：{}", file.filename)], false).await;
         }
         {
             let mut record = work.batch.record.lock().unwrap();
@@ -183,7 +260,19 @@ pub(super) async fn acquire(mut work: Work, app: Arc<Application>, first: bool, 
         }
         finalize(&mut work, &app).await
     }.await;
+    if audit_started {
+        let cancelled = *work.admission.job.cancel_rx().borrow();
+        let summary = if cancelled { "获取已取消，未安装文件" } else { match &result {
+            Ok(BatchPhase::AwaitingFiles) => "部分文件仍需补齐，未安装文件",
+            Ok(BatchPhase::FinalReview) => "文件检查完成，请查看安装计划；尚未安装",
+            Ok(BatchPhase::Completed) => "所需文件均已存在，无需安装",
+            Ok(BatchPhase::Cancelled) => "获取已取消，未安装文件",
+            _ => "文件获取或检查未完成，未安装文件；请查看任务详情",
+        }};
+        work.write_log(&app, &[summary.into()], true).await;
+    }
     match result {
+        Ok(BatchPhase::Cancelled) => (), // Work::drop finalizes cancellation, not success.
         Ok(phase) => work.finish(phase, None),
         Err(error) => work.finish(BatchPhase::Stale, Some(("context_stale", error))),
     }
@@ -195,16 +284,16 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
     if files.iter().any(|f| f.state != FileState::Verified) { return Ok(BatchPhase::AwaitingFiles); }
     if files.is_empty() {
         work.batch.record.lock().unwrap().issues.push(IssueView { code: "already_satisfied".into(),
-            message: "已确认所需文件均已存在；本批次无需新增文件，未执行安装".into(), severity: Severity::Info,
+            message: "所需文件均已存在，无需安装".into(), severity: Severity::Info,
             scope: Scope::Commit, item_ids: vec![], requires_acknowledgement: false });
         return Ok(BatchPhase::Completed);
     }
     work.admission.job.update(|t| t.phase = "inspecting".into());
     work.batch.record.lock().unwrap().phase = BatchPhase::Inspecting;
     let (instance, records, physical) = snapshot(work, app, false).await?;
-    let staging = work.admission.staging.as_ref().ok_or("暂存租约缺失")?;
+    let staging = work.admission.staging.as_ref().ok_or("找不到暂存文件，请重新选择模组")?;
     let artifacts: Vec<InternalArtifact> = record.graph.nodes.iter().filter(|n| n.item.selected && n.item.needs_acquisition == Some(true)).map(|n| {
-        let candidate = n.candidate.as_ref().ok_or("候选缺失")?;
+        let candidate = n.candidate.as_ref().ok_or("找不到所选模组的文件信息")?;
         let mut artifact = candidate.artifact(n.item.role != Role::Root)?;
         let hashes = candidate.file.observed_hashes.as_ref().ok_or("实际文件尚未验证")?;
         artifact.sha1 = hashes.sha1.clone(); artifact.sha512 = hashes.sha512.clone();
@@ -212,10 +301,10 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
         artifact.staged_path = Some(staging.file_path(&artifact.file_name));
         Ok(artifact)
     }).collect::<Result<_, String>>()?;
-    let environment = record.acquisition_environment.clone().ok_or("缺少实际环境证明")?;
+    let environment = record.acquisition_environment.clone().ok_or("缺少服务器运行环境的检查结果，请重新选择模组")?;
     let results = community::validate_staged(work.admission.root.try_clone().map_err(|e| e.to_string())?, staging.descriptor().map_err(|e| e.to_string())?,
         artifacts.clone(), instance.clone(), records, environment.clone(), ()).await?;
-    let root = record.graph.nodes[0].candidate.as_ref().ok_or("主候选不存在")?;
+    let root = record.graph.nodes[0].candidate.as_ref().ok_or("找不到所选模组的版本信息")?;
     let plan_id = format!("plan-{}", secure_random_token());
     let dependencies = record.graph.nodes.iter().skip(1).filter(|n| n.item.selected || n.optional_offered || n.item.user_selected).map(|n| DependencyView {
         id: n.item.project_id.clone().unwrap_or_else(|| n.item.item_id.clone()), name: n.item.name.clone(),
@@ -242,7 +331,7 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
     }
     for result in &results {
         if !result.missing_server_dependencies.is_empty() {
-            plan.preparation_blockers.push(format!("{} 的实际 JAR 仍有未满足的必需依赖：{}；未自动获取额外文件，需要重新审查", result.file_name,
+            plan.preparation_blockers.push(format!("{} 仍缺少必需依赖：{}。未自动下载这些依赖，请重新检查选择。", result.file_name,
                 result.missing_server_dependencies.iter().take(16).cloned().collect::<Vec<_>>().join("、")));
         }
     }
@@ -259,12 +348,15 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
     work.admission.job.update(|task| task.plan_id = Some(plan_id.clone()));
     StorageDir::open_with_root(&work.admission.root, true).map_err(|e| e.to_string())?.ok_or("计划目录不存在")?
         .write_json(&format!("plan-{plan_id}.json"), &plan, RECORD_CAP).map_err(|e| e.to_string())?;
-    let staging = work.admission.staging.take().ok_or("暂存租约缺失")?;
+    let staging = work.admission.staging.take().ok_or("找不到暂存文件，请重新选择模组")?;
     work.admission.svc.retain_plan(&work.admission.job, &plan.plan, staging)?;
     let mut state = work.batch.record.lock().unwrap();
     state.plan_id = Some(plan_id); state.expires_at_ms = plan.plan.expires_at_ms;
     Ok(BatchPhase::FinalReview)
 }
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn move_file(from: &StagingDir, source: &str, to: &StagingDir, destination: &str) -> Result<(), String> {
     use std::{ffi::CString, os::fd::AsRawFd};

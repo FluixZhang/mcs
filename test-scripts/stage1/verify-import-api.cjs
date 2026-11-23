@@ -1,22 +1,15 @@
 // Integration test client only. All archive materialization/Java installer work runs inside MCS Docker.
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const base = process.env.MCS_URL || 'https://mc.kczhang.x';
+const {login, testOrigin} = require('./local-login.cjs');
+const base = testOrigin();
 const evidenceDir = process.env.EVIDENCE_DIR || '/data/srv/build/mcs/test-data/integration-import';
 const sample = process.env.CF_SAMPLE || `${evidenceDir}/create-astral-2.1.5b.zip`;
 const pause = ms => new Promise(r=>setTimeout(r,ms));
-async function sessionFromBrowser() {
-  if(process.env.MCS_TEST_SESSION) return process.env.MCS_TEST_SESSION;
-  const pages=await(await fetch('http://127.0.0.1:9222/json')).json();
-  const ws=new WebSocket(pages.find(p=>p.type==='page').webSocketDebuggerUrl);
-  await new Promise(r=>ws.addEventListener('open',r,{once:true}));
-  const result=await new Promise((resolve,reject)=>{ws.addEventListener('message',e=>{const m=JSON.parse(e.data);if(m.id===1) m.error?reject(m.error):resolve(m.result);});ws.send(JSON.stringify({id:1,method:'Network.getCookies',params:{urls:[base]}}));});
-  ws.close();return result.cookies.find(c=>c.name==='auth_session')?.value;
-}
 (async()=>{
-  const session=await sessionFromBrowser();assert(session,'Provide an authenticated test session');
+  const session=await login(base);
   const request=async(path,{method='GET',body,headers={}}={})=>{
-    const response=await fetch(base+path,{method,body,headers:{Cookie:`auth_session=${session}`,Origin:base,'X-MCS-Request':'1',...headers},redirect:'manual'});
+    const response=await fetch(base+path,{method,body,headers:{Cookie:`${session.name}=${session.value}`,Origin:base,'X-MCS-Request':'1',...headers},redirect:'manual'});
     const text=await response.text();let data;try{data=JSON.parse(text);}catch{data={error:text.slice(0,300)};}
     return {status:response.status,data};
   };
@@ -29,7 +22,7 @@ async function sessionFromBrowser() {
       await pause(600);
     }throw new Error(`Timeout ${kind}/${id}: ${JSON.stringify(snapshot)}`);
   };
-  assert.equal((await request('/api/me')).status,200);
+  assert.equal((await request('/api/auth/me')).status,200);
   const bytes=fs.readFileSync(sample);
   const uploaded=await request('/api/imports',{method:'POST',headers:{'Content-Type':'application/zip','X-MCS-Filename':encodeURIComponent('Create Astral v2.1.5b.zip')},body:bytes});
   assert.equal(uploaded.status,202,JSON.stringify(uploaded));

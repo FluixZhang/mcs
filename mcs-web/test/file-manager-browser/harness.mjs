@@ -77,6 +77,8 @@ export async function startHarness() {
   const { chromium } = loadPlaywright();
 
   const viteServer = await createServer({
+    configLoader: 'runner',
+    cacheDir: `/tmp/mcs-browser-vite-${process.pid}`,
     configFile: path.join(MCS_WEB_DIR, 'vite.config.ts'),
     root: MCS_WEB_DIR,
     logLevel: 'silent',

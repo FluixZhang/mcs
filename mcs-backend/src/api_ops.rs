@@ -16,7 +16,7 @@
 //! reported via the real variable names the process reads.
 
 use crate::application::{AppError, Application, ApplicationConfig};
-use crate::auth::{self, AuthConfig, Authenticator};
+use crate::auth::{self, Authenticator};
 use crate::bridge::artifact::BridgeArtifactConfig;
 use crate::config::{
     validate_field_value, ConfigFieldDef, ConfigFieldType, ConfigStore, ConfigValue,
@@ -41,6 +41,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod config_size;
+mod modpack_installations;
 /// JSON bodies for this router are tiny; keep the default small.
 const JSON_BODY_LIMIT: usize = 64 * 1024;
 /// CurseForge credential key as understood by [`EnvSecretStore`].
@@ -74,6 +76,8 @@ struct ConfigEntry {
     env_var: Option<String>,
     requires_restart: bool,
     sensitive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<config_size::SizeView>,
     bounds: Option<ConfigBounds>,
     options: Option<Vec<String>>,
 }
@@ -92,13 +96,9 @@ struct ConfigView {
     groups: Vec<ConfigGroup>,
 }
 
-/// Auth endpoints captured for the configuration view. `verify_url`/`client_id`
-/// are identifiers, not credentials; they are surfaced as-is (or omitted when
-/// unset). The origin is always the value the router was mounted with.
+/// Validated origin used by local session authentication.
 #[derive(Debug, Clone)]
 struct AuthView {
-    verify_url: Option<String>,
-    client_id: Option<String>,
     allowed_origin: String,
 }
 
@@ -118,20 +118,7 @@ struct OpsState {
 
 impl OpsState {
     fn from_env(app: Arc<Application>, origin: String, config_store: Arc<dyn ConfigStore>) -> Self {
-        let auth = match AuthConfig::from_env() {
-            Ok(config) => AuthView {
-                verify_url: Some(config.verify_url),
-                client_id: Some(config.client_id),
-                allowed_origin: config.allowed_origin,
-            },
-            // Auth configuration is validated at startup; a partially configured
-            // process still gets a well-formed, non-secret view.
-            Err(_) => AuthView {
-                verify_url: None,
-                client_id: None,
-                allowed_origin: origin,
-            },
-        };
+        let auth = AuthView { allowed_origin:origin };
         // Presence only: the secret value is never read into the view.
         let mut env_secrets = HashMap::new();
         env_secrets.insert(
@@ -153,6 +140,8 @@ impl OpsState {
 /// artifacts) into a [`ConfigStore`]. [`Application`] already does this at
 /// startup; the helper remains for callers that wire their own store.
 pub async fn register_default_schemas(store: &dyn ConfigStore) {
+    use crate::api_mods::operations::watch;
+    let _ = store.register_schema(watch::NAMESPACE, watch::schema()).await;
     let _ = store
         .register_schema(
             ArtifactFetcherConfigDef.namespace(),
@@ -176,15 +165,7 @@ pub async fn register_default_schemas(store: &dyn ConfigStore) {
 /// A real CAS-backed fetcher, matching the construction used by the imports API.
 /// It reads the very same shared store as the config view.
 fn build_fetcher(app: &Application, config_store: Arc<dyn ConfigStore>) -> Arc<dyn ArtifactFetcher> {
-    let database_parent = app
-        .config()
-        .database_path
-        .parent()
-        .expect("database path needs a parent directory");
-    let data_root = database_parent
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| database_parent.to_path_buf());
+    let data_root = app.config().data_root();
     let cache = Arc::new(DiskCasArtifactCache::new(data_root.join("cache/cas")));
     Arc::new(ReqwestModpackFetcher::new(
         config_store,
@@ -225,20 +206,18 @@ fn config_policy(namespace: &str, key: &str, field_type: Option<&ConfigFieldType
         ("application", "database_path") => Some((
             false,
             "修改后应用将无法访问现有数据库",
-            Some("MCS_DATABASE_PATH"),
+            Some("MCS_DATA_PATH"),
         )),
         ("application", "instances_root") => Some((
             false,
             "修改后需迁移数据并重启",
-            Some("MCS_INSTANCES_ROOT"),
+            Some("MCS_DATA_PATH"),
         )),
         ("application", "java_roots") => Some((
             false,
             "修改后需迁移数据并重启",
-            Some("MCS_JAVA_ROOTS"),
+            Some("MCS_DATA_PATH"),
         )),
-        ("auth", "verify_url") => Some((false, "仅可通过环境变量设置", Some("MCS_AUTH_VERIFY_URL"))),
-        ("auth", "client_id") => Some((false, "仅可通过环境变量设置", Some("MCS_AUTH_CLIENT_ID"))),
         ("auth", "allowed_origin") => Some((
             false,
             "仅可通过环境变量设置",
@@ -247,7 +226,7 @@ fn config_policy(namespace: &str, key: &str, field_type: Option<&ConfigFieldType
         ("bridge_artifacts", "store_dir") => Some((
             false,
             "路径属于运行布局，修改后需迁移数据并重启",
-            Some("MCS_BRIDGE_ARTIFACT_STORE"),
+            Some("MCS_DATA_PATH"),
         )),
         _ => None,
     };
@@ -294,6 +273,7 @@ fn group_label(namespace: &str) -> String {
         "installer" => "服务端安装引擎".into(),
         "bridge" => "Bridge IPC".into(),
         "bridge_artifacts" => "Bridge 制品库".into(),
+        crate::api_mods::operations::watch::NAMESPACE => "模组目录监测".into(),
         other => other.to_string(),
     }
 }
@@ -382,6 +362,7 @@ fn build_entry(
             env_var: policy.env_var.map(str::to_string),
             requires_restart: field.requires_restart,
             sensitive: true,
+            size: None,
             bounds: bounds_of(&field.field_type),
             options: options_of(&field.field_type),
         };
@@ -405,6 +386,7 @@ fn build_entry(
         env_var: policy.env_var.map(str::to_string),
         requires_restart: field.requires_restart,
         sensitive: false,
+        size: config_size::view(namespace, field, effective),
         bounds: bounds_of(&field.field_type),
         options: options_of(&field.field_type),
     }
@@ -435,6 +417,7 @@ fn readonly_synthetic(
         env_var: policy.env_var.map(str::to_string),
         requires_restart: true,
         sensitive: false,
+        size: None,
         bounds: None,
         options: None,
     }
@@ -475,7 +458,7 @@ async fn build_config_view(
                 "application",
                 "java_roots",
                 "Java 运行时根目录",
-                "用于发现系统/托管 Java 的绝对目录列表",
+                "用于发现托管 Java 的绝对目录列表",
                 "path",
                 Some(json!(config
                     .java_roots
@@ -490,22 +473,6 @@ async fn build_config_view(
         id: "auth".into(),
         label: group_label("auth"),
         entries: vec![
-            readonly_synthetic(
-                "auth",
-                "verify_url",
-                "认证校验地址",
-                "在线会话校验端点",
-                "string",
-                auth.verify_url.clone().map(Value::String),
-            ),
-            readonly_synthetic(
-                "auth",
-                "client_id",
-                "认证客户端 ID",
-                "应用级认证客户端标识",
-                "string",
-                auth.client_id.clone().map(Value::String),
-            ),
             readonly_synthetic(
                 "auth",
                 "allowed_origin",
@@ -534,6 +501,12 @@ async fn build_config_view(
             let values = exported.get(namespace);
             let mut entries = Vec::with_capacity(fields.len());
             for field in &fields {
+                // Legacy store_dir overrides are inert, including in the effective-settings view.
+                if namespace == "bridge_artifacts" && field.key == "store_dir" {
+                    entries.push(readonly_synthetic(namespace, &field.key, &field.label, &field.description,
+                        "path", Some(json!(path_value(&config.data_root().join("bridge-artifacts"))))));
+                    continue;
+                }
                 let effective = values
                     .and_then(|map| map.get(&field.key))
                     .cloned()
@@ -637,6 +610,14 @@ async fn prepare_update(
             update.namespace, update.key
         )))
     })?;
+    let value = match (config_size::base_unit(&update.namespace, &update.key), &value) {
+        (Some(unit), ConfigValue::String(text)) => ConfigValue::Integer(
+            config_size::parse(text, unit).map_err(|reason| ApiError(AppError::Invalid(
+                format!("配置项 '{}.{}'：{reason}", update.namespace, update.key)
+            )))?,
+        ),
+        _ => value,
+    };
     validate_field_value(field, &value)
         .map_err(|error| ApiError(AppError::Invalid(error.to_string())))?;
     Ok(value)
@@ -741,6 +722,7 @@ fn routes(state: Arc<OpsState>, authenticator: Arc<dyn Authenticator>, origin: S
     let routes = Router::new()
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/instances/:id/update", get(get_instance_update))
+        .route("/api/instances/:id/modpack/installations", get(modpack_installations::handler))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .with_state(state);
     auth::protected_router(routes, authenticator, origin)
@@ -923,8 +905,6 @@ mod tests {
             app,
             fetcher,
             auth: AuthView {
-                verify_url: Some("https://auth.internal/verify".into()),
-                client_id: Some("mcs".into()),
                 allowed_origin: "https://mcs.example".into(),
             },
             env_secrets: HashMap::from([(CURSEFORGE_SECRET_KEY.to_string(), true)]),
@@ -935,14 +915,12 @@ mod tests {
         ApplicationConfig {
             database_path: PathBuf::from("/data/state/mcs.sqlite3"),
             instances_root: PathBuf::from("/data/instances"),
-            java_roots: vec![PathBuf::from("/usr/lib/jvm"), PathBuf::from("/opt/java")],
+            java_roots: vec![PathBuf::from("/data/runtimes/java")],
         }
     }
 
     fn fixed_auth() -> AuthView {
         AuthView {
-            verify_url: Some("https://auth.example/verify".into()),
-            client_id: Some("mcs".into()),
             allowed_origin: "https://mcs.example".into(),
         }
     }
@@ -1066,6 +1044,7 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "adoptium_base_url",
                 "cache_enabled",
                 "cache_max_size_gb",
                 "catalog_dictionary_cache_ttl_secs",
@@ -1079,6 +1058,9 @@ mod tests {
                 "download_concurrency",
                 "download_idle_timeout_secs",
                 "download_retry_count",
+                "fabric_installer_version",
+                "fabric_meta_base_url",
+                "forge_maven_base_url",
                 "modrinth_base_url",
                 "mods_curseforge_enabled",
                 "mods_http_concurrency",
@@ -1087,6 +1069,7 @@ mod tests {
                 "mods_request_timeout_secs",
                 "mods_sync_file_concurrency",
                 "mojang_manifest_url",
+                "neoforge_maven_base_url",
                 "papermc_api_base_url",
                 "request_timeout_secs",
                 "user_agent",
@@ -1140,7 +1123,7 @@ mod tests {
             database.readonly_reason.as_deref(),
             Some("修改后应用将无法访问现有数据库")
         );
-        assert_eq!(database.env_var.as_deref(), Some("MCS_DATABASE_PATH"));
+        assert_eq!(database.env_var.as_deref(), Some("MCS_DATA_PATH"));
         assert_eq!(database.value, Some(json!("/data/state/mcs.sqlite3")));
 
         let origin = entry(&view, "auth", "allowed_origin");
@@ -1165,7 +1148,7 @@ mod tests {
         assert_eq!(store_dir.field_type, "path");
         assert_eq!(
             store_dir.env_var.as_deref(),
-            Some("MCS_BRIDGE_ARTIFACT_STORE")
+            Some("MCS_DATA_PATH")
         );
         // max_jar_bytes is an ordinary bounded integer and stays editable.
         let max_jar = entry(&view, "bridge_artifacts", "max_jar_bytes");
@@ -1388,7 +1371,7 @@ mod tests {
 
         let config = client
             .get(format!("{base}/api/config"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1402,13 +1385,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer"]
+            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer", "mod_watcher"]
         );
 
         // A write without the CSRF pair is forbidden.
         let forbidden = client
             .put(format!("{base}/api/config"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .json(&json!({"updates": []}))
             .send()
             .await
@@ -1419,7 +1402,7 @@ mod tests {
         // returns the refreshed view.
         let updated = client
             .put(format!("{base}/api/config"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&json!({
@@ -1449,7 +1432,7 @@ mod tests {
 
         let base_update = client
             .get(format!("{base}/api/instances/base/update"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();

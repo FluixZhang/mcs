@@ -71,7 +71,7 @@
     },
     "forge-lib:de/oceanlabs/mcp/mcp_config/1.12.2-20200226.224830/mcp_config-1.12.2-20200226.224830.zip": {
       "url": "https://maven.minecraftforge.net/de/oceanlabs/mcp/mcp_config/1.12.2-20200226.224830/mcp_config-1.12.2-20200226.224830.zip",
-      "path": "servers/forge-1.12.2/libraries/de/oceanlabs/mcp/mcp_config/1.12.2-20200226.224830/mcp_config-1.12.2-20200226.224830.zip",
+      "path": "instances/forge-1.12.2/libraries/de/oceanlabs/mcp/mcp_config/1.12.2-20200226.224830/mcp_config-1.12.2-20200226.224830.zip",
       "upstream_hash": "72e1b936f56e0dd394c64caf9c86af01f64dc979",
       "upstream_algorithm": "sha1",
       "declared_by": "install_profile.json",
@@ -80,7 +80,7 @@
     },
     "forge-lib:org/ow2/asm/asm-debug-all/5.2/asm-debug-all-5.2.jar": {
       "url": "https://maven.minecraftforge.net/org/ow2/asm/asm-debug-all/5.2/asm-debug-all-5.2.jar",
-      "path": "servers/forge-1.12.2/libraries/org/ow2/asm/asm-debug-all/5.2/asm-debug-all-5.2.jar",
+      "path": "instances/forge-1.12.2/libraries/org/ow2/asm/asm-debug-all/5.2/asm-debug-all-5.2.jar",
       "upstream_hash": "3354e11e2b34215f06dab629ab88e06aca477c19",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -89,7 +89,7 @@
     },
     "forge-lib:net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar": {
       "url": "https://libraries.minecraft.net/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar",
-      "path": "servers/forge-1.12.2/libraries/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar",
+      "path": "instances/forge-1.12.2/libraries/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar",
       "upstream_hash": "111e7bea9c968cdb3d06ef4632bf7ff0824d0f36",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -98,7 +98,7 @@
     },
     "forge-lib:org/jline/jline/3.5.1/jline-3.5.1.jar": {
       "url": "https://maven.minecraftforge.net/org/jline/jline/3.5.1/jline-3.5.1.jar",
-      "path": "servers/forge-1.12.2/libraries/org/jline/jline/3.5.1/jline-3.5.1.jar",
+      "path": "instances/forge-1.12.2/libraries/org/jline/jline/3.5.1/jline-3.5.1.jar",
       "upstream_hash": "51800e9d7a13608894a5a28eed0f5c7fa2f300fb",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -107,7 +107,7 @@
     },
     "forge-lib:com/typesafe/akka/akka-actor_2.11/2.3.3/akka-actor_2.11-2.3.3.jar": {
       "url": "https://maven.minecraftforge.net/com/typesafe/akka/akka-actor_2.11/2.3.3/akka-actor_2.11-2.3.3.jar",
-      "path": "servers/forge-1.12.2/libraries/com/typesafe/akka/akka-actor_2.11/2.3.3/akka-actor_2.11-2.3.3.jar",
+      "path": "instances/forge-1.12.2/libraries/com/typesafe/akka/akka-actor_2.11/2.3.3/akka-actor_2.11-2.3.3.jar",
       "upstream_hash": "ed62e9fc709ca0f2ff1a3220daa8b70a2870078e",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -116,7 +116,7 @@
     },
     "forge-lib:com/typesafe/config/1.2.1/config-1.2.1.jar": {
       "url": "https://maven.minecraftforge.net/com/typesafe/config/1.2.1/config-1.2.1.jar",
-      "path": "servers/forge-1.12.2/libraries/com/typesafe/config/1.2.1/config-1.2.1.jar",
+      "path": "instances/forge-1.12.2/libraries/com/typesafe/config/1.2.1/config-1.2.1.jar",
       "upstream_hash": "f771f71fdae3df231bcd54d5ca2d57f0bf93f467",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -125,7 +125,7 @@
     },
     "forge-lib:org/scala-lang/scala-actors-migration_2.11/1.1.0/scala-actors-migration_2.11-1.1.0.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-actors-migration_2.11/1.1.0/scala-actors-migration_2.11-1.1.0.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-actors-migration_2.11/1.1.0/scala-actors-migration_2.11-1.1.0.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-actors-migration_2.11/1.1.0/scala-actors-migration_2.11-1.1.0.jar",
       "upstream_hash": "dfa8bc42b181d5b9f1a5dd147f8ae308b893eb6f",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -134,7 +134,7 @@
     },
     "forge-lib:org/scala-lang/scala-compiler/2.11.1/scala-compiler-2.11.1.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-compiler/2.11.1/scala-compiler-2.11.1.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-compiler/2.11.1/scala-compiler-2.11.1.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-compiler/2.11.1/scala-compiler-2.11.1.jar",
       "upstream_hash": "56ea2e6c025e0821f28d73ca271218b8dd04926a",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -143,7 +143,7 @@
     },
     "forge-lib:org/scala-lang/plugins/scala-continuations-library_2.11/1.0.2_mc/scala-continuations-library_2.11-1.0.2_mc.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/plugins/scala-continuations-library_2.11/1.0.2_mc/scala-continuations-library_2.11-1.0.2_mc.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/plugins/scala-continuations-library_2.11/1.0.2_mc/scala-continuations-library_2.11-1.0.2_mc.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/plugins/scala-continuations-library_2.11/1.0.2_mc/scala-continuations-library_2.11-1.0.2_mc.jar",
       "upstream_hash": "0e517c53a7e9acd6b1668c5a35eccbaa3bab9aac",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -152,7 +152,7 @@
     },
     "forge-lib:org/scala-lang/plugins/scala-continuations-plugin_2.11.1/1.0.2_mc/scala-continuations-plugin_2.11.1-1.0.2_mc.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/plugins/scala-continuations-plugin_2.11.1/1.0.2_mc/scala-continuations-plugin_2.11.1-1.0.2_mc.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/plugins/scala-continuations-plugin_2.11.1/1.0.2_mc/scala-continuations-plugin_2.11.1-1.0.2_mc.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/plugins/scala-continuations-plugin_2.11.1/1.0.2_mc/scala-continuations-plugin_2.11.1-1.0.2_mc.jar",
       "upstream_hash": "f361a3283452c57fa30c1ee69448995de23c60f7",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -161,7 +161,7 @@
     },
     "forge-lib:org/scala-lang/scala-library/2.11.1/scala-library-2.11.1.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-library/2.11.1/scala-library-2.11.1.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-library/2.11.1/scala-library-2.11.1.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-library/2.11.1/scala-library-2.11.1.jar",
       "upstream_hash": "0e11da23da3eabab9f4777b9220e60d44c1aab6a",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -170,7 +170,7 @@
     },
     "forge-lib:org/scala-lang/scala-parser-combinators_2.11/1.0.1/scala-parser-combinators_2.11-1.0.1.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-parser-combinators_2.11/1.0.1/scala-parser-combinators_2.11-1.0.1.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-parser-combinators_2.11/1.0.1/scala-parser-combinators_2.11-1.0.1.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-parser-combinators_2.11/1.0.1/scala-parser-combinators_2.11-1.0.1.jar",
       "upstream_hash": "f05d7345bf5a58924f2837c6c1f4d73a938e1ff0",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -179,7 +179,7 @@
     },
     "forge-lib:org/scala-lang/scala-reflect/2.11.1/scala-reflect-2.11.1.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-reflect/2.11.1/scala-reflect-2.11.1.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-reflect/2.11.1/scala-reflect-2.11.1.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-reflect/2.11.1/scala-reflect-2.11.1.jar",
       "upstream_hash": "6580347e61cc7f8e802941e7fde40fa83b8badeb",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -188,7 +188,7 @@
     },
     "forge-lib:org/scala-lang/scala-swing_2.11/1.0.1/scala-swing_2.11-1.0.1.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-swing_2.11/1.0.1/scala-swing_2.11-1.0.1.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-swing_2.11/1.0.1/scala-swing_2.11-1.0.1.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-swing_2.11/1.0.1/scala-swing_2.11-1.0.1.jar",
       "upstream_hash": "b1cdd92bd47b1e1837139c1c53020e86bb9112ae",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -197,7 +197,7 @@
     },
     "forge-lib:org/scala-lang/scala-xml_2.11/1.0.2/scala-xml_2.11-1.0.2.jar": {
       "url": "https://maven.minecraftforge.net/org/scala-lang/scala-xml_2.11/1.0.2/scala-xml_2.11-1.0.2.jar",
-      "path": "servers/forge-1.12.2/libraries/org/scala-lang/scala-xml_2.11/1.0.2/scala-xml_2.11-1.0.2.jar",
+      "path": "instances/forge-1.12.2/libraries/org/scala-lang/scala-xml_2.11/1.0.2/scala-xml_2.11-1.0.2.jar",
       "upstream_hash": "7a80ec00aec122fba7cd4e0d4cdd87ff7e4cb6d0",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -206,7 +206,7 @@
     },
     "forge-lib:lzma/lzma/0.0.1/lzma-0.0.1.jar": {
       "url": "https://libraries.minecraft.net/lzma/lzma/0.0.1/lzma-0.0.1.jar",
-      "path": "servers/forge-1.12.2/libraries/lzma/lzma/0.0.1/lzma-0.0.1.jar",
+      "path": "instances/forge-1.12.2/libraries/lzma/lzma/0.0.1/lzma-0.0.1.jar",
       "upstream_hash": "521616dc7487b42bef0e803bd2fa3faf668101d7",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -215,7 +215,7 @@
     },
     "forge-lib:java3d/vecmath/1.5.2/vecmath-1.5.2.jar": {
       "url": "https://libraries.minecraft.net/java3d/vecmath/1.5.2/vecmath-1.5.2.jar",
-      "path": "servers/forge-1.12.2/libraries/java3d/vecmath/1.5.2/vecmath-1.5.2.jar",
+      "path": "instances/forge-1.12.2/libraries/java3d/vecmath/1.5.2/vecmath-1.5.2.jar",
       "upstream_hash": "79846ba34cbd89e2422d74d53752f993dcc2ccaf",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -224,7 +224,7 @@
     },
     "forge-lib:net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar": {
       "url": "https://libraries.minecraft.net/net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar",
-      "path": "servers/forge-1.12.2/libraries/net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar",
+      "path": "instances/forge-1.12.2/libraries/net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar",
       "upstream_hash": "42ccaf4761f0dfdfa805c9e340d99a755907e2dd",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -233,7 +233,7 @@
     },
     "forge-lib:org/apache/maven/maven-artifact/3.5.3/maven-artifact-3.5.3.jar": {
       "url": "https://maven.minecraftforge.net/org/apache/maven/maven-artifact/3.5.3/maven-artifact-3.5.3.jar",
-      "path": "servers/forge-1.12.2/libraries/org/apache/maven/maven-artifact/3.5.3/maven-artifact-3.5.3.jar",
+      "path": "instances/forge-1.12.2/libraries/org/apache/maven/maven-artifact/3.5.3/maven-artifact-3.5.3.jar",
       "upstream_hash": "7dc72b6d6d8a6dced3d294ed54c2cc3515ade9f4",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -242,7 +242,7 @@
     },
     "forge-lib:net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar": {
       "url": "https://libraries.minecraft.net/net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar",
-      "path": "servers/forge-1.12.2/libraries/net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar",
+      "path": "instances/forge-1.12.2/libraries/net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar",
       "upstream_hash": "cdd846cfc4e0f7eefafc02c0f5dce32b9303aa2a",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -251,7 +251,7 @@
     },
     "forge-lib:org/apache/logging/log4j/log4j-api/2.15.0/log4j-api-2.15.0.jar": {
       "url": "https://maven.minecraftforge.net/org/apache/logging/log4j/log4j-api/2.15.0/log4j-api-2.15.0.jar",
-      "path": "servers/forge-1.12.2/libraries/org/apache/logging/log4j/log4j-api/2.15.0/log4j-api-2.15.0.jar",
+      "path": "instances/forge-1.12.2/libraries/org/apache/logging/log4j/log4j-api/2.15.0/log4j-api-2.15.0.jar",
       "upstream_hash": "4a5aa7e55a29391c6f66e0b259d5189aa11e45d0",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",
@@ -260,7 +260,7 @@
     },
     "forge-lib:org/apache/logging/log4j/log4j-core/2.15.0/log4j-core-2.15.0.jar": {
       "url": "https://maven.minecraftforge.net/org/apache/logging/log4j/log4j-core/2.15.0/log4j-core-2.15.0.jar",
-      "path": "servers/forge-1.12.2/libraries/org/apache/logging/log4j/log4j-core/2.15.0/log4j-core-2.15.0.jar",
+      "path": "instances/forge-1.12.2/libraries/org/apache/logging/log4j/log4j-core/2.15.0/log4j-core-2.15.0.jar",
       "upstream_hash": "ba55c13d7ac2fd44df9cc8074455719a33f375b9",
       "upstream_algorithm": "sha1",
       "declared_by": "version.json",

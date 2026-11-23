@@ -1,24 +1,16 @@
 import { useState } from 'react';
-import { ArrowLeft, ExternalLink, HardDrive, Settings, ShieldCheck, Wrench } from 'lucide-react';
+import { ArrowLeft, Grid3X3, HardDrive, Settings, Wrench } from 'lucide-react';
 
 import { BridgeFilesSection } from '../workspace/BridgeFilesPanel';
 import { ConfigSection } from '../workspace/ConfigPanel';
+import { CompatibilitySection } from './CompatibilitySection';
 import { DataAdminSection } from './DataAdminSection';
 
-/**
- * Full-page 系统管理 view.
- *
- * This replaces the old top-right admin identity card plus its two modal
- * dialogs: the global/system configuration and the bridge artifact file
- * manager are now in-page sections selected from the left submenu. The page
- * owns its own header (with the admin identity and a 返回 button) so it can
- * replace the workspace header entirely while it is open.
- */
 interface SystemAdminPageProps {
   onBack: () => void;
 }
 
-type AdminSectionId = 'config' | 'bridge' | 'data';
+type AdminSectionId = 'config' | 'bridge' | 'data' | 'compatibility';
 
 interface AdminSectionDef {
   id: AdminSectionId;
@@ -46,6 +38,12 @@ const ADMIN_SECTIONS: AdminSectionDef[] = [
     description: '浏览并安全清理后端全局数据区域',
     icon: HardDrive,
   },
+  {
+    id: 'compatibility',
+    label: '功能兼容矩阵',
+    description: '按 MC 版本比较各加载器的实例功能',
+    icon: Grid3X3,
+  },
 ];
 
 export function SystemAdminPage({ onBack }: SystemAdminPageProps) {
@@ -53,7 +51,6 @@ export function SystemAdminPage({ onBack }: SystemAdminPageProps) {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#121411] text-[#e8ece1] overflow-hidden">
-      {/* 页面头：替换工作区头部，左为标题，右为管理员身份 + 返回 */}
       <header className="mc-page-header border-b-4 border-[#10120f] shadow-md">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 bg-[#447a32] border-2 border-black flex items-center justify-center shadow-inner text-white">
@@ -67,35 +64,9 @@ export function SystemAdminPage({ onBack }: SystemAdminPageProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          {/* Mini-Auth 管理员身份（自旧右上角身份卡迁移至此） */}
-          <div className="flex items-center gap-2 bg-[#1b1f19] px-2.5 py-1 border border-[#3b4238]">
-            <ShieldCheck size={16} className="text-[#e5c158]" />
-            <div className="text-left">
-              <div className="text-[11px] font-pixel text-[#e8ece1]">admin</div>
-              <div className="text-[9px] text-[#6eb553] font-mono-code">MCS Administrator</div>
-            </div>
-            <a
-              href="https://auth.kczhang.x"
-              target="_blank"
-              rel="noreferrer"
-              className="text-[#9aa495] hover:text-white ml-1"
-              title="Mini-Auth 认证中心"
-            >
-              <ExternalLink size={12} />
-            </a>
-          </div>
-
-          {/* 返回工作区 */}
-          <button
-            type="button"
-            onClick={onBack}
-            className="mc-panel-sub px-3 py-1.5 border-2 border-black flex items-center gap-1.5 text-[10px] font-pixel text-[#e8ece1] hover:text-white hover:border-[#55ff55] transition-colors"
-            title="返回工作区"
-          >
-            <ArrowLeft size={13} /> 返回
-          </button>
-        </div>
+        <button type="button" onClick={onBack} className="ui-btn ml-auto shrink-0" title="返回工作区">
+          <ArrowLeft size={14} /> 返回
+        </button>
       </header>
 
       {/* 页面主体：窄左侧子菜单 + 右侧内容区（内容区独立滚动） */}
@@ -135,6 +106,7 @@ export function SystemAdminPage({ onBack }: SystemAdminPageProps) {
           {activeSection === 'config' && <ConfigSection />}
           {activeSection === 'bridge' && <BridgeFilesSection />}
           {activeSection === 'data' && <DataAdminSection />}
+          {activeSection === 'compatibility' && <CompatibilitySection />}
         </div>
       </div>
     </div>

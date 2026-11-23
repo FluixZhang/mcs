@@ -153,7 +153,7 @@ mod tests {
             .await
             .unwrap();
         db.execute(|conn| {
-            conn.execute_batch("DROP TABLE backup_settings; PRAGMA user_version=5;")
+            conn.execute_batch("DROP TABLE login_sessions; DROP TABLE users; DROP TABLE backup_settings; PRAGMA user_version=5;")
                 .map_err(database_error)
         })
         .await

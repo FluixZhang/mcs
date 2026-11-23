@@ -65,7 +65,7 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
             ConfigFieldDef {
                 key: "curseforge_base_url".into(),
                 label: "CurseForge API 基础地址".into(),
-                description: "CurseForge 官方 API 端点，支持配置加速反代".into(),
+                description: "CurseForge API 基础地址；服务端密钥仅发送到官方 HTTPS 域名，自建反代需自行认证".into(),
                 field_type: ConfigFieldType::String {
                     min_len: Some(10),
                     max_len: Some(255),
@@ -133,8 +133,8 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
             },
             ConfigFieldDef {
                 key: "cache_max_size_gb".into(),
-                label: "缓存配额上限 (GB)".into(),
-                description: "磁盘 CAS 缓存的最大允许大小，超过 90% 将自动触发 LRU 淘汰清理".into(),
+                label: "缓存配额上限".into(),
+                description: "磁盘 CAS 缓存的写入配额（最小调节单位 1 GB）。剩余空间不足时跳过缓存并直接交付文件；调低配额不会删除现有缓存。".into(),
                 field_type: ConfigFieldType::Integer {
                     min: Some(1),
                     max: Some(2000),
@@ -157,6 +157,7 @@ impl ConfigurableComponent for ArtifactFetcherConfigDef {
         ];
         fields.extend(crate::mod_enrichment::settings::schema());
         fields.extend(crate::catalog::schema());
+        fields.extend(super::sources::schema());
         fields
     }
 }

@@ -118,7 +118,7 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
         <div role="alert" className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] space-y-1.5">
           <div className="flex items-center gap-2 font-bold text-[#f7adad]">
             <AlertCircle size={15} className="shrink-0" />
-            <span>无法继续选择：存在环境或配置阻塞项</span>
+            <span>暂时无法下载</span>
           </div>
           <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
             {globalBlockers.map((b, idx) => (
@@ -133,7 +133,7 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
         <div role="alert" className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] space-y-1">
           <div className="flex items-center gap-1.5 font-bold text-sm text-[#f7adad]">
             <AlertCircle size={15} className="shrink-0" />
-            <span>环境不兼容（阻断安装）：</span>
+            <span>服务器环境不兼容</span>
           </div>
           {batch.environment_checks
             .filter(c => c.state === 'incompatible')
@@ -150,19 +150,12 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
         <div className="border-2 border-black bg-[#1d231b] p-3.5 space-y-2">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <input
-                type="checkbox"
-                checked={true}
-                disabled={true}
-                aria-label="主模组已锁定勾选"
-                className="accent-[#87cf69] cursor-not-allowed"
-              />
               <span className="font-pixel text-sm text-[#e5c158] break-words">
                 {rootInfo.displayName}
               </span>
             </div>
             <span className="border border-[#446b33] bg-[#1e2e17] px-2 py-0.5 text-[10px] text-[#9bd983] shrink-0 font-medium">
-              主模组 · 锁定安装
+              主模组
             </span>
           </div>
           {rootInfo.subInfo && (
@@ -187,17 +180,14 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
       )}
 
       {/* Required Dependencies */}
-      <div className="border-2 border-black bg-[#1a2017] p-3.5 space-y-2.5">
+      {requiredItems.length > 0 && <div className="space-y-2.5">
         <div className="flex items-center justify-between text-xs font-bold text-[#cad8c2] border-b border-[#2b3b23] pb-1.5">
-          <span>必需依赖 ({requiredItems.length} 项)</span>
+          <span>必需前置 ({requiredItems.length} 项)</span>
           <span className="text-[10px] text-[#8e9988] font-normal">
-            这些依赖必须一并选中
+            随主模组一起安装
           </span>
         </div>
-        {requiredItems.length === 0 ? (
-          <p className="text-[11px] text-[#8e9988] py-1">无必需前置依赖。</p>
-        ) : (
-          <div className="space-y-1.5">
+        <div className="space-y-1.5">
             {requiredItems.map(item => {
               const issues = issuesByItem.get(item.item_id) || [];
               const depInfo = resolveItemInfo(item);
@@ -208,13 +198,6 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={true}
-                        disabled={true}
-                        aria-label="必需依赖已锁定勾选"
-                        className="accent-[#87cf69] cursor-not-allowed"
-                      />
                       <span className="font-medium text-[#cad8c2] truncate">
                         {depInfo.displayName}
                       </span>
@@ -241,7 +224,7 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
                       .filter(Boolean);
                     return (
                       <div className="text-[10px] text-[#718465] pl-6">
-                        由 {parentNames.join('、')} 必需引用
+                        {parentNames.join('、')} 需要此模组
                       </div>
                     );
                   })()}
@@ -261,21 +244,17 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
               );
             })}
           </div>
-        )}
-      </div>
+      </div>}
 
       {/* Optional Dependencies */}
-      <div className="border-2 border-black bg-[#1a2017] p-3.5 space-y-2.5">
+      {optionalItems.length > 0 && <div className="space-y-2.5">
         <div className="flex items-center justify-between text-xs font-bold text-[#cad8c2] border-b border-[#2b3b23] pb-1.5">
-          <span>可选推荐依赖 ({optionalItems.length} 项)</span>
+          <span>可选模组 ({optionalItems.length} 项)</span>
           <span className="text-[10px] text-[#8e9988] font-normal">
-            默认不勾选，可按需选装；勾选后其子必需依赖会自动闭包锁定
+            按需勾选，所需前置会一起选中
           </span>
         </div>
-        {optionalItems.length === 0 ? (
-          <p className="text-[11px] text-[#8e9988] py-1">无可选推荐依赖。</p>
-        ) : (
-          <div className="space-y-1.5">
+        <div className="space-y-1.5">
             {optionalItems.map(item => {
               const issues = issuesByItem.get(item.item_id) || [];
               const isLockedByParent = item.locked && !item.user_selected;
@@ -305,11 +284,11 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
                     <div className="flex items-center gap-2 shrink-0">
                       {isLockedByParent && (
                         <span className="border border-[#446b33] bg-[#1e2e17] px-1.5 py-0.2 text-[10px] text-[#9bd983]">
-                          前置闭包锁定
+                          其他模组需要
                         </span>
                       )}
                       <span className="border border-[#33566b] bg-[#162732] px-1.5 py-0.2 text-[10px] text-[#86c5e8]">
-                        可选推荐
+                        可选
                       </span>
                     </div>
                   </label>
@@ -334,8 +313,7 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
               );
             })}
           </div>
-        )}
-      </div>
+      </div>}
     </div>
   );
 };
@@ -348,25 +326,14 @@ export function BatchSelectionFooter({ batch, onConfirmAcquire, isSubmitting }: 
 }) {
   // Selection counts: distinguish new downloads from already-matched installed items
   const selectedItems = useMemo(() => batch.items.filter(i => i.selected), [batch.items]);
-  const totalSelectedCount = selectedItems.length;
   const alreadyMatchedCount = useMemo(
     () => selectedItems.filter(i => i.installed_state === 'verified_cached_match' || i.needs_acquisition === false).length,
     [selectedItems]
   );
-  const needDownloadCount = Math.max(0, totalSelectedCount - alreadyMatchedCount);
+  const needDownloadCount = Math.max(0, selectedItems.length - alreadyMatchedCount);
   const canAcquire = batch.capabilities.can_acquire && !isSubmitting;
 
   return (
-      <div className="flex w-full flex-wrap items-center justify-between gap-3">
-        <div className="text-[11px] text-[#8e9988]">
-          已选拟安装：<span className="font-bold text-[#e5c158]">{totalSelectedCount}</span> 项
-          {totalSelectedCount > 0 && (
-            <span className="ml-2 font-mono-code text-[10px]">
-              （需新增下载 <span className="text-[#87cf69]">{needDownloadCount}</span> 项
-              {alreadyMatchedCount > 0 && ` · 本地已匹配 ${alreadyMatchedCount} 项无需下载`}）
-            </span>
-          )}
-        </div>
         <button
           type="button"
           disabled={!canAcquire}
@@ -381,10 +348,9 @@ export function BatchSelectionFooter({ batch, onConfirmAcquire, isSubmitting }: 
           ) : (
             <>
               <CheckCircle2 size={14} />
-              {needDownloadCount > 0 ? `确认选择并开始下载 (${needDownloadCount} 项)` : '确认选择并继续'}
+              {needDownloadCount > 0 ? `开始下载 (${needDownloadCount} 项)` : '检查文件'}
             </>
           )}
         </button>
-      </div>
   );
 }

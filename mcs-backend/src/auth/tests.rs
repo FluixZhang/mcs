@@ -1,267 +1,182 @@
 use super::*;
-use axum::{extract::Extension, routing::get};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use axum::{
+    body::{to_bytes, Body},
+    http::Request as HttpRequest,
+};
+use tower::ServiceExt;
 
-async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (format!("http://{address}"), task)
-}
-fn config(url: String) -> AuthConfig {
-    AuthConfig {
-        verify_url: url,
-        client_id: "mcs".into(),
-        allowed_origin: "https://mcs.example.com".into(),
+const ORIGIN: &str = "https://mcs.example";
+const PASSWORD: &str = "not-a-real-password";
+fn request(
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    marker: bool,
+    body: &str,
+) -> HttpRequest<Body> {
+    let mut builder = HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie)
     }
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin)
+    }
+    if marker {
+        builder = builder.header("x-mcs-request", "1")
+    }
+    builder.body(Body::from(body.to_owned())).unwrap()
 }
-fn success() -> serde_json::Value {
-    serde_json::json!({"valid":true,"sub":"42","username":"alice","roles":["admin"]})
+async fn send(router: &Router, req: HttpRequest<Body>) -> Response {
+    router.clone().oneshot(req).await.unwrap()
 }
-
+fn credentials(username: &str, password: &str) -> String {
+    serde_json::json!({"username":username,"password":password}).to_string()
+}
 #[tokio::test]
-async fn cookie_isolation_and_identity_spoofing() {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let observed = hits.clone();
-    let (upstream, upstream_task) = serve(Router::new().route(
-        "/verify",
-        get(move |headers: HeaderMap| {
-            let observed = observed.clone();
-            async move {
-                observed.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(headers[header::COOKIE], "auth_session=secret");
-                assert_eq!(headers["x-app-client-id"], "mcs");
-                assert!(!headers.contains_key("x-auth-username"));
-                assert!(!headers.contains_key("x-forwarded-host"));
-                Json(success())
-            }
-        }),
-    ))
-    .await;
-    let auth = Arc::new(SessionAuth::new(config(format!("{upstream}/verify"))).unwrap());
-    let router = protected_router(
-        Router::new().route(
-            "/api/me",
-            get(
-                |Extension(actor): Extension<Actor>, headers: HeaderMap| async move {
-                    assert!(!headers.contains_key("x-auth-username"));
-                    Json(actor)
-                },
-            ),
-        ),
-        auth,
-        "https://mcs.example.com".into(),
-    );
-    let (base, task) = serve(router).await;
-    let client = reqwest::Client::new();
-    let missing = client
-        .get(format!("{base}/api/me"))
-        .header("x-auth-username", "admin")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    let response = client
-        .get(format!("{base}/api/me"))
-        .header(
-            header::COOKIE,
-            "tracking=private; auth_session=secret; other=private",
+async fn local_login_cookie_identity_logout_and_reset() {
+    let store = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+    store.init_admin("admin", PASSWORD).await.unwrap();
+    let auth = Arc::new(SessionAuth::new(store.clone()));
+    let router = session_routes(auth.clone(), ORIGIN.into());
+    let login = |name, pwd| {
+        request(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(ORIGIN),
+            true,
+            &credentials(name, pwd),
         )
-        .header("x-auth-username", "forged")
-        .header("x-app-client-id", "auth")
-        .header("x-forwarded-host", "evil.example.com")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.json::<serde_json::Value>().await.unwrap()["sub"],
-        "42"
-    );
-    let duplicate = client
-        .get(format!("{base}/api/me"))
-        .header(header::COOKIE, "auth_session=one; auth_session=two")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    task.abort();
-    upstream_task.abort();
-}
-
-#[tokio::test]
-async fn upstream_denials_malformed_responses_and_redirects_fail_closed() {
-    let cases = [
-        (401, "{}".to_owned(), AuthError::Unauthorized),
-        (403, "{}".to_owned(), AuthError::Forbidden),
-        (500, "{}".to_owned(), AuthError::Unavailable),
-        (302, "{}".to_owned(), AuthError::Unavailable),
-        (200, "not json".to_owned(), AuthError::Unavailable),
-        (
-            200,
-            r#"{"valid":true,"sub":42,"username":"x","roles":["admin"]}"#.into(),
-            AuthError::Unavailable,
-        ),
-        (
-            200,
-            r#"{"valid":false,"sub":"42","username":"x","roles":["admin"]}"#.into(),
-            AuthError::Unauthorized,
-        ),
-        (
-            200,
-            r#"{"valid":true,"sub":" ","username":"x","roles":["admin"]}"#.into(),
-            AuthError::Unauthorized,
-        ),
-        (
-            200,
-            r#"{"valid":true,"sub":"42","username":"x","roles":null,"isAdmin":true}"#.into(),
-            AuthError::Forbidden,
-        ),
-        (
-            200,
-            r#"{"valid":true,"sub":"42","username":"x","roles":["viewer"],"isAdmin":true}"#.into(),
-            AuthError::Forbidden,
-        ),
-    ];
-    for (status, body, expected) in cases {
-        let (url, task) = serve(Router::new().route(
-            "/",
-            get(move || {
-                let body = body.clone();
-                async move {
-                    (
-                        StatusCode::from_u16(status).unwrap(),
-                        [(header::LOCATION, "/")],
-                        body,
-                    )
-                }
-            }),
-        ))
-        .await;
-        let auth = SessionAuth::new(config(url)).unwrap();
-        assert_eq!(auth.authenticate("secret").await, Err(expected));
-        task.abort();
+    };
+    let me = |cookie: Option<&str>| request("GET", "/api/auth/me", cookie, None, false, "");
+    for bad in [None, Some("auth_session=admin"), Some("mcs_session=fake")] {
+        assert_eq!(send(&router, me(bad)).await.status(), 401)
     }
-}
-
-#[tokio::test]
-async fn timeout_and_concurrency_limit() {
-    let (url, task) = serve(Router::new().route(
-        "/",
-        get(|| async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            Json(success())
-        }),
-    ))
+    let mut responses = vec![];
+    for (user, pwd) in [("admin", "wrong"), ("unknown", "wrong")] {
+        let response = send(&router, login(user, pwd)).await;
+        assert_eq!(response.status(), 401);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        responses.push(to_bytes(response.into_body(), 1024).await.unwrap());
+    }
+    assert_eq!(responses[0], responses[1]);
+    let mut cookies = vec![];
+    for _ in 0..2 {
+        let response = send(&router, login("admin", PASSWORD)).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("mcs_session="));
+        for attr in [
+            "Path=/",
+            "Max-Age=43200",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Secure",
+        ] {
+            assert!(cookie.split("; ").any(|p| p == attr))
+        }
+        assert!(!cookie.contains("Domain="));
+        cookies.push(cookie.split(';').next().unwrap().to_owned());
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let actor: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(actor["username"], "admin");
+        assert!(!actor["sub"].as_str().unwrap().is_empty());
+        assert_eq!(actor.as_object().unwrap().len(), 2);
+        let mut req = me(cookies.last().map(String::as_str));
+        req.headers_mut()
+            .insert("x-auth-sub", "forged".parse().unwrap());
+        assert_eq!(
+            to_bytes(send(&router, req).await.into_body(), 1024)
+                .await
+                .unwrap(),
+            body
+        );
+    }
+    assert_ne!(cookies[0], cookies[1]);
+    let duplicate = format!("{}; {}", cookies[0], cookies[1]);
+    assert_eq!(send(&router, me(Some(&duplicate))).await.status(), 401);
+    for (origin, marker) in [
+        (None, true),
+        (Some("https://elsewhere.example"), true),
+        (Some(ORIGIN), false),
+    ] {
+        for path in ["/api/auth/login", "/api/auth/logout"] {
+            assert_eq!(
+                send(
+                    &router,
+                    request("POST", path, Some(&cookies[0]), origin, marker, "{}")
+                )
+                .await
+                .status(),
+                403
+            );
+        }
+    }
+    let logout = send(
+        &router,
+        request(
+            "POST",
+            "/api/auth/logout",
+            Some(&cookies[0]),
+            Some(ORIGIN),
+            true,
+            "",
+        ),
+    )
     .await;
-    let auth = SessionAuth::with_limits(config(url), Duration::from_millis(40), 1).unwrap();
-    // Occupying all slots must reject immediately, not queue without a bound.
-    let permit = auth.permits.acquire().await.unwrap();
-    assert_eq!(
-        auth.authenticate("secret").await,
-        Err(AuthError::Unavailable)
-    );
-    drop(permit);
-    assert_eq!(
-        auth.authenticate("secret").await,
-        Err(AuthError::Unavailable)
-    );
-    task.abort();
-}
-
-#[tokio::test]
-async fn writes_require_exact_origin_and_marker_and_json_extractor() {
-    let (upstream, upstream_task) =
-        serve(Router::new().route("/", get(|| async { Json(success()) }))).await;
-    let auth = Arc::new(SessionAuth::new(config(upstream)).unwrap());
-    let router = protected_router(
-        Router::new().route(
-            "/api/instances",
-            get(|| async { "ok" }).post(|Json(_): Json<serde_json::Value>| async { "ok" }),
-        ),
-        auth,
-        "https://mcs.example.com".into(),
-    );
-    let (url, task) = serve(router).await;
-    let client = reqwest::Client::new();
-    for (origin, marker, expected) in [
-        (None, None, StatusCode::FORBIDDEN),
-        (
-            Some("https://evil.example.com"),
-            Some("1"),
-            StatusCode::FORBIDDEN,
-        ),
-        (
-            Some("https://mcs.example.com/"),
-            Some("1"),
-            StatusCode::FORBIDDEN,
-        ),
-        (Some("https://mcs.example.com"), None, StatusCode::FORBIDDEN),
-        (
-            Some("https://mcs.example.com"),
-            Some("true"),
-            StatusCode::FORBIDDEN,
-        ),
-        (Some("https://mcs.example.com"), Some("1"), StatusCode::OK),
-    ] {
-        let mut request = client
-            .post(format!("{url}/api/instances"))
-            .header(header::COOKIE, "auth_session=secret")
-            .json(&serde_json::json!({}));
-        if let Some(origin) = origin {
-            request = request.header(header::ORIGIN, origin);
-        }
-        if let Some(marker) = marker {
-            request = request.header("x-mcs-request", marker);
-        }
-        assert_eq!(request.send().await.unwrap().status(), expected);
-    }
-    let response = client
-        .post(format!("{url}/api/instances"))
-        .header(header::COOKIE, "auth_session=secret")
-        .header(header::ORIGIN, "https://mcs.example.com")
-        .header("x-mcs-request", "1")
-        .body("{}")
-        .send()
+    assert_eq!(logout.status(), 204);
+    assert!(logout.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .contains("Max-Age=0"));
+    assert_eq!(send(&router, me(Some(&cookies[0]))).await.status(), 401);
+    assert_eq!(send(&router, me(Some(&cookies[1]))).await.status(), 200);
+    store
+        .reset_admin("admin", "different-password")
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let response = client
-        .get(format!("{url}/api/instances"))
-        .header(header::COOKIE, "auth_session=secret")
-        .header(header::UPGRADE, "websocket")
-        .header(header::ORIGIN, "https://evil.example.com")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    task.abort();
-    upstream_task.abort();
+    assert_eq!(send(&router, me(Some(&cookies[1]))).await.status(), 401);
 }
-
 #[test]
-fn trusted_configuration_is_validated() {
-    for url in [
-        "http://auth/verify?client_id=auth",
-        "http://user:pass@auth/verify",
-        "file:///verify",
-    ] {
-        assert!(config(url.into()).validate().is_err());
-    }
-    let mut c = config("http://auth/verify".into());
-    c.client_id = "auth".into();
-    assert!(c.validate().is_err());
-    c.client_id = "mcs".into();
+fn validates_origin_and_salted_password_record() {
     for origin in [
         "",
         "null",
         "*",
-        "https://mcs.example.com/",
-        "https://mcs.example.com/path",
+        "https://mcs.example/",
+        "https://mcs.example/a",
     ] {
-        c.allowed_origin = origin.into();
-        assert!(c.validate().is_err());
+        assert!(validate_origin(origin).is_err())
     }
+    assert!(validate_origin(ORIGIN).is_ok());
+    assert!(!cookie("http://localhost:8080", "abc", TTL).contains("Secure"));
+    assert!(hash_password("short").is_err());
+    let a = hash_password(PASSWORD).unwrap();
+    let b = hash_password(PASSWORD).unwrap();
+    assert_ne!(a, b);
+    assert!(!a.contains(PASSWORD));
+    assert!(verify_password(PASSWORD, Some(&a)));
+    assert!(!verify_password(PASSWORD, Some("invalid")));
+}
+#[tokio::test(start_paused = true)]
+async fn socket_session_drops_stream_when_revoked() {
+    struct Revoked;
+    #[async_trait]
+    impl Authenticator for Revoked {
+        async fn authenticate(&self, _: &str) -> Result<Actor, AuthError> {
+            Err(AuthError::Unauthorized)
+        }
+    }
+    let state = SocketSession {
+        auth: Arc::new(Revoked),
+        token: "fixture".into(),
+    };
+    tokio::time::timeout(Duration::from_secs(16), state.guard(std::future::pending()))
+        .await
+        .unwrap();
 }

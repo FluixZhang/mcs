@@ -265,7 +265,7 @@ export function useAdditionBatch({
         if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
           // Stop polling immediately on owner-private / missing 404/403 and drop any cached snapshot
           applyBatchUpdate(null, currentEpoch, true);
-          setActionError('该批次不存在或当前账号无权查看');
+          setActionError('找不到这次添加记录，或当前账号无权查看');
           return;
         }
         pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), 4000);
@@ -412,7 +412,7 @@ export function useAdditionBatch({
                 success: false,
                 request: terminal,
                 batch: null,
-                error: '批次快照已被拒绝（会话标识不符或已过期），已保持锁定以防冲突。',
+                error: '本次添加的状态已变化，请先核实状态。',
               };
             }
             // Fresh GET failed: do NOT clear lock! Keep resolved: false so the recovery lock is retained!
@@ -421,7 +421,7 @@ export function useAdditionBatch({
               success: false,
               request: terminal,
               batch: null,
-              error: '回执已确认，批次状态读取失败，为防冲突已暂停操作，请点击“核实状态”重新读取。',
+              error: '服务器已收到请求，但未能读取最新状态。请点击“核实状态”。',
             };
           }
           return { resolved: true, success: false, request: terminal, batch: resp.batch, error: terminal.message || '操作未通过' };
@@ -452,7 +452,7 @@ export function useAdditionBatch({
               success: false,
               request: req,
               batch: null,
-              error: '批次快照已被拒绝（会话标识不符或已过期），已保持锁定以防冲突。',
+              error: '本次添加的状态已变化，请先核实状态。',
             };
           }
           // Fresh GET failed: do NOT clear lock! Keep resolved: false so the recovery lock is retained!
@@ -461,7 +461,7 @@ export function useAdditionBatch({
             success: false,
             request: req,
             batch: null,
-            error: '回执已确认，批次状态读取失败，为防冲突已暂停操作，请点击“核实状态”重新读取。',
+            error: '服务器已收到请求，但未能读取最新状态。请点击“核实状态”。',
           };
         }
 
@@ -495,7 +495,7 @@ export function useAdditionBatch({
       }
 
       if (cancelInFlightRef.current || unknownCancelLockRef.current) {
-        const msg = '当前正在处理取消批次，已暂停其他写操作。';
+        const msg = '正在取消添加，请稍候。';
         setActionError(msg);
         return { success: false, request: null, batch: null, error: msg };
       }
@@ -667,7 +667,7 @@ export function useAdditionBatch({
             if (!mountedRef.current || epoch.current !== currentEpoch || activeMutationAbortRef.current !== controller) {
               return { success: false, request: terminalRequest, batch: null, error: '环境已变化' };
             }
-            const errMsg = '回执已确认，批次状态读取失败，为防冲突已暂停操作，请点击“核实状态”重新读取。';
+            const errMsg = '服务器已收到请求，但未能读取最新状态。请点击“核实状态”。';
             setActionError(errMsg);
             unknownPostLockRef.current = clientRequestId;
             setUnknownPostLocked(true);
@@ -688,7 +688,7 @@ export function useAdditionBatch({
         if (finalBatch) {
           const applied = applyBatchUpdate(finalBatch, currentEpoch);
           if (!applied) {
-            const errMsg = '批次快照已被拒绝（会话标识不符或已过期），为防冲突已保持锁定，请点击“核实状态”。';
+            const errMsg = '本次添加的状态已变化，请点击“核实状态”。';
             setActionError(errMsg);
             unknownPostLockRef.current = clientRequestId;
             setUnknownPostLocked(true);
@@ -898,7 +898,7 @@ export function useAdditionBatch({
   // Single file upload with 120s controlled timeout (Fix F)
   const uploadSingleFile = useCallback(
     async (file: File): Promise<{ success: boolean; request: RequestView | null; error?: string }> => {
-      if (!batchRef.current) return { success: false, request: null, error: '批次未就绪' };
+      if (!batchRef.current) return { success: false, request: null, error: '请等模组信息加载完成' };
       const b = batchRef.current;
       const clientRequestId = generateClientRequestId('cupfile');
 
@@ -1074,7 +1074,7 @@ export function useAdditionBatch({
         setUnknownCancelLocked(true);
         setUnknownCancelRequestId(clientRequestId);
         updatePendingSlot('cancel', clientRequestId, b.batch_id);
-        const errMsg = '已收到取消请求回执，但批次状态尚未核实，请点击“核实状态”。';
+        const errMsg = '已收到取消请求，请核实最新状态。';
         setActionError(errMsg);
         return;
       }
@@ -1111,16 +1111,16 @@ export function useAdditionBatch({
         if (applied) {
           scheduleBatchPoll(batchId, currentEpoch, 0);
         } else {
-          setActionError('批次快照已被拒绝（会话标识不符或已过期）');
+          setActionError('本次添加已失效，请核实状态');
         }
       } catch (err) {
         if (!mountedRef.current || epoch.current !== currentEpoch) return;
         if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
           applyBatchUpdate(null, currentEpoch, true);
-          setActionError('该批次不存在或当前账号无权查看');
+          setActionError('找不到这次添加记录，或当前账号无权查看');
           return;
         }
-        setActionError(err instanceof Error ? err.message : '读取批次失败');
+        setActionError(err instanceof Error ? err.message : '无法读取添加记录');
       } finally {
         if (mountedRef.current && epoch.current === currentEpoch) {
           setLoading(false);

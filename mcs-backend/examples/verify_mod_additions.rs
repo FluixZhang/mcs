@@ -1,6 +1,6 @@
 //! Isolated backend API verification harness (not browser/game/full acceptance).
 //!
-//! Confined entirely to an isolated WORK_ROOT under /data/srv/mcs/data/verification/mod-management/.
+//! Confined entirely to an isolated WORK_ROOT under /data/srv/build/mcs/.test-data/verification/mod-management/.
 //! Never starts Minecraft; tests in-process via axum Router oneshot without external HTTP listening ports.
 //! Run only with explicit authorization: TMPDIR=WORK_ROOT/tmp must be set before
 //! process startup; WORK_ROOT itself must not exist. Java is confined to the managed
@@ -49,7 +49,7 @@ use tower::ServiceExt;
 use zip::write::SimpleFileOptions;
 
 const DEFAULT_ORIGIN: &str = "http://verification.invalid";
-const DEFAULT_COOKIE: &str = "auth_session=verification";
+const DEFAULT_COOKIE: &str = "mcs_session=verification";
 const DEFAULT_CSRF: &str = "1";
 
 // ---------------------------------------------------------------------------
@@ -444,7 +444,7 @@ fn reviewed_risks(plan: &Value) -> Result<Vec<String>, Box<dyn std::error::Error
         assert!(!message.is_empty());
         assert!(matches!(code, "loader_language_version_unknown" | "java_version_unknown"
             | "environment_version_unknown" | "dependency_version_unknown" | "breaks_version_unknown"
-            | "installed_language_requirements_unknown" | "installed_nested_breaks_unknown"),
+            | "installed_language_requirements_unknown"),
             "unreviewed risk {code}: {message}");
         eprintln!("verification: API-only risk acknowledged: {code}: {message}");
         codes.push(code.to_owned());
@@ -617,7 +617,7 @@ async fn assert_upload_rejected(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fail closed on inherited overrides; never print their potentially sensitive values.
-    for name in ["MCS_BRIDGE_ARTIFACT_STORE", "MCS_MODS_ENRICH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+    for name in ["MCS_MODS_ENRICH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
         if std::env::var_os(name).is_some() {
             return Err(format!("unset {name} before isolated verification").into());
         }
@@ -642,16 +642,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let requested = work_root_arg.ok_or("missing WORK_ROOT; usage: verify_mod_additions <WORK_ROOT> <JAVA> [--community]")?;
     let java_path = java_arg.ok_or("missing JAVA; usage: verify_mod_additions <WORK_ROOT> <JAVA> [--community]")?;
 
-    // 1. Strict containment verification: WORK_ROOT must be brand new under /data/srv/mcs/data/verification/mod-management/
+    // 1. Strict containment verification: WORK_ROOT must be brand new under /data/srv/build/mcs/.test-data/verification/mod-management/
     if !requested.is_absolute()
         || requested.components().any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir))
     {
         return Err("WORK_ROOT must be an absolute, non-traversing path".into());
     }
 
-    let base_dir = Path::new("/data/srv/mcs/data/verification/mod-management");
+    let base_dir = Path::new("/data/srv/build/mcs/.test-data/verification/mod-management");
     if requested.parent() != Some(base_dir) {
-        return Err("WORK_ROOT must be a brand new directory strictly under /data/srv/mcs/data/verification/mod-management/".into());
+        return Err("WORK_ROOT must be a brand new directory strictly under /data/srv/build/mcs/.test-data/verification/mod-management/".into());
     }
     if requested.exists() {
         return Err(format!("WORK_ROOT already exists: refusing to reuse {:?}", requested).into());
@@ -678,7 +678,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !java.is_file() {
         return Err(format!("JAVA executable not found at {:?}", java).into());
     }
-    let trusted_java_root = PathBuf::from("/data/srv/mcs/data/runtimes/java");
+    let trusted_java_root = ApplicationConfig::from_env()?.java_roots.remove(0);
     if trusted_java_root.canonicalize()? != trusted_java_root {
         return Err("trusted Java root must not contain symlink aliases".into());
     }

@@ -1,4 +1,6 @@
+mod admin_cli;
 mod listen_config;
+mod service_log;
 mod web;
 
 use listen_config::ListenConfig;
@@ -8,19 +10,18 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,mcs_backend=debug".into()),
-        )
-        .init();
+    if admin_cli::handle(std::env::args_os().skip(1).collect()).await? {
+        return Ok(());
+    }
+
+    let config = ApplicationConfig::from_env()?;
+    service_log::init(config.data_root())?;
 
     let addr = ListenConfig::from_env()?.addr();
     let auth_config = AuthConfig::from_env()?;
     let origin = auth_config.allowed_origin.clone();
-    let authenticator = Arc::new(SessionAuth::new(auth_config)?);
-    let config = ApplicationConfig::from_env()?;
     let repository = Arc::new(SqliteStore::open(&config.database_path).await?);
+    let authenticator = Arc::new(SessionAuth::new(repository.clone()));
     let application = Application::initialize(config, repository).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Optional operator-requested start during deployment. Use the normal managed

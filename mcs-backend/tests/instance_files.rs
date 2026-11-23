@@ -60,7 +60,7 @@ async fn submit_patch_zip(f: &Fixture, entries: &[(&str, &[u8])]) -> String {
     let created = patch_request(f, "POST", PATCHES, json!({"filename":"localization.zip","size":archive.len()})).await;
     let id = created["operation_id"].as_str().unwrap();
     let req = Request::builder().method("PUT").uri(format!("{PATCHES}/{id}/upload"))
-        .header("cookie", "auth_session=admin").header("origin", ORIGIN).header("x-mcs-request", "1")
+        .header("cookie", "mcs_session=admin").header("origin", ORIGIN).header("x-mcs-request", "1")
         .header("content-type", "application/zip").body(Body::from(archive)).unwrap();
     let response = f.send(req).await;
     assert!(response.status().is_success(), "upload: {}", response.status());
@@ -141,7 +141,7 @@ async fn patch_http_upload_reports_bytes_from_another_request() {
         rx.recv().await.map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
     }));
     let req = Request::builder().method("PUT").uri(format!("{PATCHES}/{id}/upload"))
-        .header("cookie", "auth_session=admin").header("origin", ORIGIN).header("x-mcs-request", "1")
+        .header("cookie", "mcs_session=admin").header("origin", ORIGIN).header("x-mcs-request", "1")
         .header("content-type", "application/zip").body(body).unwrap();
     let pending = tokio::spawn(f.router.clone().oneshot(req));
     tx.send(archive[..split].to_vec()).await.unwrap();
@@ -271,7 +271,7 @@ impl Fixture {
         Request::builder()
             .method(method)
             .uri(uri)
-            .header("cookie", "auth_session=admin")
+            .header("cookie", "mcs_session=admin")
             .header("origin", ORIGIN)
             .header("x-mcs-request", "1")
             .header("x-auth-sub", "spoofed")
@@ -450,7 +450,7 @@ async fn mcs_readonly_browsing_keeps_auth_and_mutation_guards() {
         let mut req = f.request("GET", &uri, Value::Null);
         req.headers_mut().remove("cookie"); f.check(req, 401, false).await;
         let mut req = f.request("GET", &uri, Value::Null);
-        req.headers_mut().insert("cookie", "auth_session=reader".parse().unwrap()); f.check(req, 403, false).await;
+        req.headers_mut().insert("cookie", "mcs_session=reader".parse().unwrap()); f.check(req, 403, false).await;
     }
     f.json("GET", "/text?path=.mcs/binary.zip", Value::Null, 415).await;
     assert_eq!(entry["capabilities"]["download"], true);
@@ -516,7 +516,7 @@ async fn raster_previews_and_writable_mixin_directory_keep_authentication() {
         assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("sandbox"));
         assert_eq!(&to_bytes(response.into_body(), 1024).await.unwrap()[..], gif);
         let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().remove("cookie"); f.check(req, 401, false).await;
-        let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().insert("cookie", "auth_session=reader".parse().unwrap()); f.check(req, 403, false).await;
+        let mut req = f.request("GET", &uri, Value::Null); req.headers_mut().insert("cookie", "mcs_session=reader".parse().unwrap()); f.check(req, 403, false).await;
         assert_eq!(f.download(path).await, gif);
     }
     f.json("POST", "/create", json!({"path":".mixin.out/class/new.txt","kind":"file","expected_revision":directory["revision"]}), 200).await;
@@ -711,7 +711,7 @@ async fn authentication_csrf_and_unsafe_paths_fail_closed() {
     }
     let mut req = f.request("GET", BASE, Value::Null);
     req.headers_mut()
-        .insert("cookie", "auth_session=reader".parse().unwrap());
+        .insert("cookie", "mcs_session=reader".parse().unwrap());
     f.check(req, 403, false).await;
     for suffix in ["/create", "/search", "/upload?path=config/x"] {
         for missing in ["origin", "x-mcs-request"] {

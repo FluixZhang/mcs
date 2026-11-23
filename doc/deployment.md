@@ -1,5 +1,20 @@
 # 部署约束与验收
 
+## 数据目录与验证产物（2026-11-23）
+
+正式 Compose 仅挂载 `/data/srv/mcs/data:/data`，路径配置只有 `MCS_DATA_PATH=/data`。SQLite、实例、Java 和 Bridge 运行目录分别为根目录下的 `state/mcs.sqlite3`、`instances/`、`runtimes/java/`、`bridge-runtime/`，无需搬迁现有实例。Java 不扫描系统 JVM。
+
+### 系统配置与后端日志（新版）
+
+- 在「系统管理 → 系统配置」修改设置；仅非默认覆盖值写入 `$MCS_DATA_PATH/config/overrides.json`。归档单文件、解压总量、Bridge JAR、缓存配额等容量项可以直接输入 `512 MiB`、`1.5 GiB`。`MB` / `GB` 也按 1024 进位。保存时必须能精确表示成原字段单位且在允许范围内；不会四舍五入。旧整数 API 和已有覆盖文件无需迁移。
+- 「官方数据源」增加 Fabric Meta、Forge Maven、NeoForge Maven、Adoptium API 前缀以及 Fabric 安装器版本。镜像前缀应包含服务所需的版本路径（如 Fabric 的 `/v2`、Adoptium 的 `/v3`），不要填成具体 JAR 下载链接。只配置可信源；切换镜像不会把镜像域名加入用户提交下载链接的允许名单。CurseForge 镜像需自行处理认证，后端不会向非官方源转发部署密钥。
+- Bridge JAR 上限在服务重启后对运行中的制品管理器生效；CAS 配额调整则影响后续缓存写入，调低上限不会删除已有文件。
+- 「模组目录监测」的检查间隔默认 5 秒，可调为 1–300 秒，下次检查时生效。调大可减少扫描磁盘的频率，也会推迟发现外部变更；这不是关闭变更校验。
+- **面板服务日志**：新版启动后会创建 `$MCS_DATA_PATH/logs/mcs-backend.log`，同时保留标准输出。按正式挂载，宿主查看 `tail -F /data/srv/mcs/data/logs/mcs-backend.log`；也可用 `docker compose -f /data/srv/mcs/docker-compose.yml logs -f`。两路都受 `RUST_LOG` 控制，例如 `RUST_LOG=info`（环境变量变更需重建容器）。重启追加而非覆盖，约 10 MiB 一卷，保留最近 4 个归档。不回填旧容器日志。
+- **不要混淆日志来源**：服务日志是后端自身的启动、调度和错误信息，不是 HTTP 访问日志，也不是游戏控制台。Minecraft 自身日志在实例的 `logs/`，面板托管的游戏进程输出在实例的 `.mcs/runs/`。
+
+生产数据不作为测试输出目录。历史文档中的 `/data/srv/mcs/data/verification/` 已退役；保留的报告及 Bridge 编译所需的 NeoForge 运行库位于构建工作区 `.test-data/verification/`，一次性测试实例、临时运行及部分烟测输出已清理。
+
 ## 整合包 Patch（2026-11-20）
 
 - 镜像：`mcs:modpack-patch-20261120`（`mcs:latest`）；回退镜像 `mcs:pre-modpack-patch-20261120`。本次不更改 SQLite schema（v6）、Compose、网关或端口。
@@ -46,7 +61,7 @@
 
 现有 Dockerfile 未设置非 root USER，也未安装 Java；不能把下述非 root/Java 生命周期约束视为镜像已满足。正式运行业务实例前须补齐用户权限、JVM、持久卷和认证验证；不得将未完成部署验收的 API 直接对公网开放。
 
-本轮 main 启动需 auth 三项配置 `MCS_AUTH_VERIFY_URL`、`MCS_AUTH_CLIENT_ID`、`MCS_ALLOWED_ORIGIN`，还须按挂载明确核对 `MCS_DATABASE_PATH`、`MCS_INSTANCES_ROOT`、`MCS_JAVA_ROOTS`。完整变量/默认值见 [第一阶段 API](stage1-api.md)；容器内路径不可照抄宿主路径。SQLite 只保存应用实例与运行记录，数据库须在实例树外。supervisor 同时锁定 canonical 数据库旁的 `.supervisor.lock` 与 canonical 实例根下的 `.mcs-supervisor.lock`，禁止路径别名或不同数据库绕过同根互斥。新 API 不信任网关身份头，每次由后端验证 session/admin；写请求需精确 Origin 与 X-MCS-Request。
+配置面板对外的精确 `MCS_ALLOWED_ORIGIN`，并挂载持久数据目录。`MCS_DATA_PATH` 指定容器内的绝对数据根目录。SQLite、实例与 Java 运行时分别位于其下的 `state/mcs.sqlite3`、`instances/` 和 `runtimes/java/`；例如数据根为 `/data` 时，实例使用 `/data/runtimes/java/temurin-17/bin/java`。更换挂载或运行时布局前先停服并备份；核对数据库内已注册的实例目录和 Java 绝对路径，避免误用空数据库或失效的启动路径。supervisor 同时锁定数据库旁的 `.supervisor.lock` 与实例根下的 `.mcs-supervisor.lock`。业务 API 由后端验证本地会话；写请求需精确 Origin 与 `X-MCS-Request: 1`。
 
 进程检查默认使用 `LinuxProcessInspector`，对同 UID 无权读取的 `/proc/<pid>/cwd` fail closed。部署必须使用独立 PID namespace（Compose 默认，不使用 `pid: host`）和专用 UID，不与共享宿主/CI 的无关同 UID 进程混用。测试的 ProcessInspector 是代码依赖注入，不是可以通过环境关闭生产检查的后门。恢复只有管理员确认与可见进程证据，不保证识别换 cwd 的未知孤儿或控制全部后代；独占管理实例树，不宣传完整进程树隔离。
 
@@ -54,9 +69,11 @@
 
 Nginx 使用 Docker resolver、zone + resolve 上游跟踪 IP，不直接依赖启动时解析一次的容器名。站点使用 listen 443 ssl 与 http2 on，不使用已弃用写法。
 
-## 3. auth 前提
+## 3. 从共享登录切换到本地登录
 
-按 [auth 接入契约](auth-integration.md) 注册 mcs 应用、绑定正式面板子域、授权应用内 admin。面板需能接收现有共享 session cookie，不能随意选不同 cookie 域的站点。auth 的真实服务名、端口、超时与登录地址在部署时核实；不提交真实 session。
+1. 备份 SQLite 数据库（含尚未 checkpoint 的 WAL，或使用 SQLite 在线备份）。更新镜像后按[账号与登录](auth-integration.md)初始化管理员；旧共享 Cookie 不能用于新版本。Compose 中移除 `MCS_AUTH_VERIFY_URL`、`MCS_AUTH_CLIENT_ID`，保留 `MCS_ALLOWED_ORIGIN`。
+2. 先在容器网络验证新后端：匿名读取业务 API 得到 401，本地账号登录后才能操作。再修改 `/data/srv/nginx/conf/conf.d/mc.kczhang.x.conf`：移除 `/_sso_auth_check`、401/403 SSO 重定向、`auth_request`、`auth_request_set` 和 `X-Auth-*` 注入；保留 HTTPS、安全规则及 `proxy_pass http://mcs_http`。不要修改其他站点的登录策略。
+3. 执行 `nginx -t` 并平滑 reload（命令见下方），确认未登录浏览器显示本站登录页，退出后 API 恢复 401。回退时恢复与旧镜像配套的数据库备份和网关配置。
 
 ## 4. 游戏连接入口是独立待授权项
 
@@ -67,7 +84,7 @@ Minecraft Java 游戏协议是 TCP，不是 HTTP；UDP Query、语音等也需�
 ## 5. 运维与验收
 
 - 确认源码和持久文件位置、Compose 配置、容器名称、时区和网络。
-- auth admin、非 admin、失效 session、auth 故障与 WS 撤销验收。
+- 验证匿名拒绝、错误密码、登录/退出、密码重置后旧凭据失效，以及跨源写请求被拒绝。
 - Java 优雅停止、后端/容器重启无重复进程；本阶段不自动崩溃重试、不收养或 kill 存储 PID，恢复需管理员确认停止。崩溃退避/熔断仍是后续目标。
 - 日志轮转、文件操作限额、磁盘满处理；备份必须真实恢复并验证世界可加载。
 - 配置和 NBT 浏览以实际版本和 Mod 存档验收，不以 mock 页面代替。

@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, AlertCircle, ArrowLeft, RefreshCw } from 'lucide-react';
-import { FileFailure, type NbtApiResponse, type NbtMetadata, type NbtNode, type NbtResponse, type RegionChunk, type RegionResponse } from './api';
+import { ChevronDown, ChevronRight, AlertCircle, ArrowLeft, Ellipsis, RefreshCw } from 'lucide-react';
+import type { LeaveGuard } from './FileManager';
+import { WorkspaceDialog } from '../WorkspaceDialog';
+import { filesRequest, failureMessage, outcomeWarning, saveNbtValue, FileFailure, type MutationOutcome, type NbtApiResponse, type NbtMetadata, type NbtNode, type NbtResponse, type RegionChunk } from './api';
 import { formatMtime } from './FileVisuals';
+
+import { DraftFields, NbtMenu, type MenuPoint } from './NbtActions';
+import { NbtConfirmDialog } from './NbtConfirmDialog';
+import { allowed, container, draftChanged, labels, rowKey, rowName, startDraft, validDraft, type Action, type Clipboard, type Draft, type Selection } from './nbtStructure';
 
 const MAX_BRANCHES = 64;
 const MAX_TOTAL_NODES = 5000;
@@ -63,17 +69,30 @@ export interface NbtPreviewProps {
   revision: string;
   /** Optional entry point from an already-read region index. */
   chunk?: { snapshot: string; slot: number };
-  onReload: () => void;
+  /** Opt-in; requires affirmative permission from the NBT read endpoint as well. */
+  editBase?: string;
+  onGuard?: (guard: LeaveGuard | null) => void;
+  onSaved?: (outcome: MutationOutcome) => void;
+  /** A location hint, never a snapshot or node id. Used only after a fresh region index read. */
+  initialSlot?: number;
+  onReload: (regionSlot?: number) => void;
   onFailure?: (reason: string) => void;
 }
 
-export const NbtPreview: React.FC<NbtPreviewProps> = ({
-  base,
-  path,
-  revision,
-  chunk,
-  onReload,
-  onFailure,
+export const NbtPreview: React.FC<NbtPreviewProps> = props => (
+  <NbtFile key={JSON.stringify([props.base, props.path, props.revision, props.chunk?.slot, props.chunk?.snapshot])} {...props} />
+);
+
+const NbtFile: React.FC<NbtPreviewProps> = props => {
+  // Don't destroy a draft when stopping/starting changes the read endpoint. It
+  // remains bound to its original scoped snapshot, and loses write permission.
+  const [draftBase, setDraftBase] = useState<string | null>(null);
+  const base = draftBase ?? props.editBase ?? props.base;
+  return <NbtSession key={base} {...props} base={base} onDraftBase={setDraftBase} />;
+};
+
+const NbtSession: React.FC<NbtPreviewProps & { onDraftBase: (base: string | null) => void }> = ({
+  base, path, revision, chunk, initialSlot, editBase, onGuard, onDraftBase, onSaved, onReload, onFailure,
 }) => {
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
@@ -85,6 +104,33 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
   const [initialLoading, setInitialLoading] = useState(true);
   const [staleError, setStaleError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const [permitted, setPermitted] = useState(false);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [review, setReview] = useState<Draft | null>(null);
+  const [saveError, setSaveError] = useState('');
+  const [needsReload, setNeedsReload] = useState(false);
+  const [discard, setDiscard] = useState<(() => void) | null>(null);
+  const dirty = !!draft && draftChanged(draft);
+  const dismiss = () => { setReview(null); setDraft(null); onDraftBase(null); };
+  const guard: LeaveGuard = next => {
+    if (busyRef.current) return false;
+    if (dirty) setDiscard(() => next);
+    else next();
+    return true;
+  };
+  const guardRef = useRef(guard);
+  guardRef.current = guard;
+  const draftOpen = !!draft;
+  useEffect(() => {
+    if (!draftOpen) return;
+    onGuard?.(next => guardRef.current(next));
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (dirty || busyRef.current) { event.preventDefault(); event.returnValue = ''; }
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => { onGuard?.(null); window.removeEventListener('beforeunload', beforeUnload); };
+  }, [draftOpen, dirty, onGuard]);
 
   // Common response data
   const [kind, setKind] = useState<'nbt' | 'region' | null>(null);
@@ -102,6 +148,23 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
   const [rootNode, setRootNode] = useState<NbtNode | null>(null);
   const [branchMap, setBranchMap] = useState<Map<number, Branch>>(new Map());
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
+
+  const [selected, setSelected] = useState<Selection | null>(null);
+  const [menu, setMenu] = useState<MenuPoint | null>(null);
+  const [clip, setClip] = useState<Clipboard | null>(null);
+  const current = selected ?? (rootNode ? { node: rootNode, ancestors: [] } : null);
+  function resetSelection() { setSelected(null); setMenu(null); }
+  function openMenu(s: Selection, anchor: HTMLElement, x?: number, y?: number) {
+    if (busyRef.current || draft) return;
+    const rect = anchor.getBoundingClientRect();
+    anchor.focus({ preventScroll: true });
+    setSelected(s);
+    setMenu({ x: x ?? rect.left + 12, y: y ?? rect.bottom, anchor });
+  }
+  function closeMenu(restore?: boolean) {
+    setMenu(null);
+    if (restore && menu?.anchor.isConnected) menu.anchor.focus({ preventScroll: true });
+  }
 
   const runRequest = async (
     action: (controller: AbortController, gen: number) => Promise<void>,
@@ -183,50 +246,32 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
           params.set('snapshot', chunk.snapshot);
           params.set('chunk', String(chunk.slot));
         }
-        const res = await fetch(`${base}/nbt?${params}`, {
-          credentials: 'same-origin',
-          cache: 'no-store',
-          signal: controller.signal,
-          headers: { 'X-MCS-Request': '1' },
-        });
-        if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
-        if (!res.ok) {
-          let msg: string | undefined;
-          try {
-            const body = await res.json();
-            if (body && typeof body.message === 'string') msg = body.message;
-          } catch {
-            // ignore
-          }
-          throw new FileFailure(res.status, msg);
-        }
-        const data = (await res.json()) as NbtApiResponse;
+        const data = await filesRequest<NbtApiResponse>(base, `/nbt?${params}`, 'GET', undefined, controller.signal);
         if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
 
+        setPermitted(data.editable === true);
         setKind(data.kind);
         setSnapshot(data.snapshot);
         setFileSize(data.size);
         setMetadata(data.metadata);
 
         if (data.kind === 'region') {
-          const regionRes = data as RegionResponse;
-          setRegionSnapshot(regionRes.snapshot);
-          setRegionMetadata(regionRes.metadata);
-          setChunks(regionRes.chunks || []);
+          setRegionSnapshot(data.snapshot);
+          setRegionMetadata(data.metadata);
+          setChunks(data.chunks || []);
           setActiveChunkSlot(null);
         } else {
-          const nbtRes = data as NbtResponse;
-          setRootNode(nbtRes.page.node);
+          setRootNode(data.page.node);
           const initialMap = new Map<number, Branch>();
-          if (nbtRes.page.node.id !== null) {
-            initialMap.set(nbtRes.page.node.id, {
-              children: nbtRes.page.children,
-              offset: nbtRes.page.offset,
-              total: nbtRes.page.total,
+          if (data.page.node.id !== null) {
+            initialMap.set(data.page.node.id, {
+              children: data.page.children,
+              offset: data.page.offset,
+              total: data.page.total,
             });
           }
           setBranchMap(initialMap);
-          setExpanded(new Set(nbtRes.page.node.id !== null ? [nbtRes.page.node.id] : []));
+          setExpanded(new Set(data.page.node.id !== null ? [data.page.node.id] : []));
         }
       } finally {
         if (mountedRef.current && generationRef.current === currentGen) {
@@ -261,6 +306,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
       nextBranches.delete(id);
       nextExpanded.delete(id);
     }
+    if (selected?.ancestors.includes(nodeId)) resetSelection();
     setBranchMap(nextBranches);
     setExpanded(nextExpanded);
   };
@@ -295,26 +341,10 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
         offset: '0',
         limit: '100',
       });
-      const res = await fetch(`${base}/nbt?${params}`, {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: controller.signal,
-        headers: { 'X-MCS-Request': '1' },
-      });
-      if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
-      if (!res.ok) {
-        let msg: string | undefined;
-        try {
-          const body = await res.json();
-          if (body && typeof body.message === 'string') msg = body.message;
-        } catch {
-          // ignore
-        }
-        throw new FileFailure(res.status, msg);
-      }
-      const data = (await res.json()) as NbtResponse;
+      const data = await filesRequest<NbtResponse>(base, `/nbt?${params}`, 'GET', undefined, controller.signal);
       if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
 
+      setPermitted(data.editable === true);
       const newChildren = data.page.children;
       if (countTotalNodes(branchMap) + newChildren.length > MAX_TOTAL_NODES) {
         setError('已达前端节点缓存上限（5000 节点），请折叠其他节点后重试');
@@ -356,26 +386,10 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
           offset: String(targetOffset),
           limit: '100',
         });
-        const res = await fetch(`${base}/nbt?${params}`, {
-          credentials: 'same-origin',
-          cache: 'no-store',
-          signal: controller.signal,
-          headers: { 'X-MCS-Request': '1' },
-        });
-        if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
-        if (!res.ok) {
-          let msg: string | undefined;
-          try {
-            const body = await res.json();
-            if (body && typeof body.message === 'string') msg = body.message;
-          } catch {
-            // ignore
-          }
-          throw new FileFailure(res.status, msg);
-        }
-        const data = (await res.json()) as NbtResponse;
+        const data = await filesRequest<NbtResponse>(base, `/nbt?${params}`, 'GET', undefined, controller.signal);
         if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
 
+        setPermitted(data.editable === true);
         const newChildren = data.page.children;
 
         // 1. Prune all loaded descendants of nodeId from old page
@@ -400,6 +414,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
           return;
         }
 
+        if (selected?.ancestors.includes(nodeId)) resetSelection();
         // 3. Update branch window to new page (bounded 100 items)
         nextMap.set(nodeId, {
           children: newChildren,
@@ -439,26 +454,10 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
         snapshot: regionSnapshot,
         chunk: String(slot),
       });
-      const res = await fetch(`${base}/nbt?${params}`, {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: controller.signal,
-        headers: { 'X-MCS-Request': '1' },
-      });
-      if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
-      if (!res.ok) {
-        let msg: string | undefined;
-        try {
-          const body = await res.json();
-          if (body && typeof body.message === 'string') msg = body.message;
-        } catch {
-          // ignore
-        }
-        throw new FileFailure(res.status, msg);
-      }
-      const data = (await res.json()) as NbtResponse;
+      const data = await filesRequest<NbtResponse>(base, `/nbt?${params}`, 'GET', undefined, controller.signal);
       if (!mountedRef.current || controller.signal.aborted || generationRef.current !== currentGen || staleRef.current) return;
 
+      setPermitted(data.editable === true);
       setSnapshot(data.snapshot);
       setMetadata(data.metadata);
       setRootNode(data.page.node);
@@ -477,8 +476,19 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
     });
   };
 
+  const pendingSlot = useRef(initialSlot);
+  useEffect(() => {
+    const slot = pendingSlot.current;
+    if (slot === undefined || kind !== 'region' || busy) return;
+    pendingSlot.current = undefined;
+    if (chunks.some(c => c.slot === slot && c.valid)) loadChunk(slot);
+    else setError(`原区块 #${slot} 已不存在或无效，请重新选择区块。`);
+  }, [kind, chunks, busy]);
+  const reload = () => onReload(activeChunkSlot ?? undefined);
+
   const backToRegion = () => {
     if (busyRef.current) return;
+    resetSelection(); setClip(null);
     setKind('region');
     setActiveChunkSlot(null);
     setRootNode(null);
@@ -488,9 +498,51 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
     setSnapshot(regionSnapshot);
   };
 
+  const mayEdit = editBase === base && permitted && !metadata?.chunk?.external && !needsReload && !!snapshot;
+  const handleAction = (action: Action) => {
+    if (!current || !mayEdit || busyRef.current || !allowed(action, current, clip, snapshot)) return;
+    if (action === 'copy' || action === 'cut') {
+      setClip({ snapshot, source: current, mode: action === 'copy' ? 'copy' : 'move' });
+      return;
+    }
+    const next = startDraft(action, current, clip, snapshot);
+    if (next) { onDraftBase(base); setDraft(next); setSaveError(''); }
+  };
+  // Paginated previews cannot validate sibling-name uniqueness. The backend
+  // checks the complete compound, including the legal empty-string name.
+  const canSubmit = !!draft && mayEdit && draft.snapshot === snapshot && validDraft(draft);
+  useEffect(() => { if (!canSubmit) setReview(null); }, [canSubmit]);
+  const saveValue = async () => {
+    if (!canSubmit || !editBase || !draft || review !== draft || busyRef.current) return;
+    setReview(null);
+    busyRef.current = true;
+    setBusy(true);
+    setSaveError('');
+    try {
+      const outcome = await saveNbtValue(editBase, path, revision, snapshot, draft.payload);
+      if (!mountedRef.current) return;
+      setNeedsReload(true); setClip(null);
+      if (outcome.requires_review) {
+        setSaveError(outcomeWarning(outcome));
+      } else {
+        onSaved?.(outcome);
+        if (outcome.audit_pending) setSaveError('修改已保存，但操作日志待核对。请重新读取。');
+        else { onGuard?.(null); dismiss(); reload(); }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      // Only a definite validation rejection permits retrying this snapshot.
+      if (!(err instanceof FileFailure && [400, 413, 415, 422].includes(err.status))) setNeedsReload(true);
+      setSaveError(failureMessage(err));
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
   if (staleError) {
     return (
-      <div className="nbt-preview-container">
+      <div className="nbt-preview-container" onContextMenu={e => e.preventDefault()}>
         <div className="nbt-stale-notice">
           <AlertCircle className="nbt-stale-icon" size={24} />
           <h4 className="font-pixel">快照已失效</h4>
@@ -499,7 +551,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
             <button
               type="button"
               className="file-button mc-btn mc-btn-green"
-              onClick={onReload}
+              onClick={reload}
             >
               <RefreshCw size={13} />
               重新读取最新元信息
@@ -512,7 +564,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
 
   if (initialLoading) {
     return (
-      <div className="nbt-preview-container">
+      <div className="nbt-preview-container" onContextMenu={e => e.preventDefault()}>
         <p className="file-empty font-mono-code">正在解析 NBT 结构…</p>
       </div>
     );
@@ -522,7 +574,30 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
   const invalidChunksCount = chunks.length - validChunksCount;
 
   return (
-    <div className="nbt-preview-container">
+    <div className="nbt-preview-container" onContextMenu={e => e.preventDefault()}>
+      {needsReload && !draft && <p role="status">快照需重新核对。<button className="file-button mc-btn mc-btn-gray" onClick={reload}>重新读取</button></p>}
+      {draft && (
+        <WorkspaceDialog title={`${draft.action === 'set' ? '编辑' : labels[draft.action]} NBT · ${draft.label}`} compact danger={draft.action === 'remove' || draft.destructive}
+          onClose={() => guard(dismiss)}
+          footer={<>
+            <button className="ui-btn mc-btn mc-btn-gray" disabled={busy} onClick={() => guard(dismiss)}>关闭</button>
+            {needsReload
+              ? <button className="ui-btn mc-btn mc-btn-green" disabled={busy} onClick={() => guard(() => { onGuard?.(null); dismiss(); reload(); })}>重新读取</button>
+              : <button className={`ui-btn mc-btn ${draft.action === 'remove' || draft.destructive ? 'mc-btn-red' : 'mc-btn-green'}`} disabled={!canSubmit || busy} onClick={() => setReview(draft)}>
+                {busy ? '保存中…' : draft.action === 'remove' ? '确认删除' : draft.action === 'replace' ? '确认替换' : '保存'}</button>}
+          </>}>
+          <DraftFields draft={draft} disabled={!mayEdit || busy} update={next => { setDraft(next); setSaveError(''); }} />
+          {!mayEdit && !needsReload && <p className="file-hint">当前只读，无法保存。</p>}
+          {saveError && <p className="file-warning" role="alert">{saveError}</p>}
+          {review === draft && <NbtConfirmDialog draft={draft} path={path} slot={metadata?.chunk?.slot ?? chunk?.slot}
+            source={clip ? rowName(clip.source) : undefined} world={path.startsWith('world/') || base.endsWith('/world')}
+            canConfirm={canSubmit && !busy} onBack={() => setReview(null)} onConfirm={() => void saveValue()} />}
+          {discard && <WorkspaceDialog compact danger title="放弃 NBT 草稿？" onClose={() => setDiscard(null)} footer={<>
+            <button className="ui-btn mc-btn mc-btn-gray" onClick={() => setDiscard(null)}>继续编辑</button>
+            <button className="ui-btn mc-btn mc-btn-red" onClick={() => { const next = discard; setDiscard(null); dismiss(); next(); }}>放弃修改</button>
+          </>}><p>关闭后不会保留当前输入的值。</p></WorkspaceDialog>}
+        </WorkspaceDialog>
+      )}
       {error && (
         <div className="nbt-error-bar">
           <span className="font-mono-code">{error}</span>
@@ -545,7 +620,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
             <button
               type="button"
               className="file-button mc-btn mc-btn-green"
-              onClick={onReload}
+              onClick={reload}
             >
               <RefreshCw size={13} />
               重新读取
@@ -624,13 +699,25 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
             </div>
           )}
 
-          <div className="nbt-tree-root">
+          {current && <div className="nbt-tree-toolbar nbt-actions-toolbar">
+            <button type="button" className="file-button mc-btn mc-btn-gray" disabled={busy} aria-haspopup="menu" aria-expanded={!!menu}
+              onClick={e => openMenu(current, e.currentTarget)}><Ellipsis size={14} />节点操作</button>
+            <span className="nbt-selection-label" title={rowName(current)}>{rowName(current)} · {current.node.tag}</span>
+            {clip?.snapshot === snapshot && <span role="status" className="nbt-clipboard-note">已{clip.mode === 'copy' ? '复制' : '剪切'}：{rowName(clip.source)}</span>}
+          </div>}
+          {menu && current && <NbtMenu point={menu} selected={current} clip={clip} snapshot={snapshot} editable={mayEdit && !busy}
+            onClose={closeMenu} onAction={handleAction} />}
+          <div className="nbt-tree-root" role="tree" aria-label="NBT 节点">
             <NbtNodeItem
               node={rootNode}
               depth={0}
               branchMap={branchMap}
               expanded={expanded}
               busy={busy}
+              ancestors={[]}
+              selectedKey={current ? rowKey(current) : ''}
+              onSelect={setSelected}
+              onMenu={openMenu}
               onToggle={toggleNode}
               onGoToOffset={goToOffset}
             />
@@ -641,6 +728,7 @@ export const NbtPreview: React.FC<NbtPreviewProps> = ({
       {/* Unified Bottom Metadata Bar - only displayed when valid metadata exists */}
       {metadata && (
         <div className="nbt-footer-bar font-mono-code" role="status">
+          {kind === 'nbt' && <span className="nbt-footer-item">{mayEdit ? '可编辑' : '只读'}</span>}
           <span className="nbt-footer-item">
             <strong>格式:</strong> {metadata.format}
           </span>
@@ -684,6 +772,12 @@ interface NbtNodeItemProps {
   branchMap: Map<number, Branch>;
   expanded: Set<number>;
   busy: boolean;
+  parent?: NbtNode;
+  ordinal?: number;
+  ancestors: number[];
+  selectedKey: string;
+  onSelect: (s: Selection) => void;
+  onMenu: (s: Selection, anchor: HTMLElement, x?: number, y?: number) => void;
   onToggle: (node: NbtNode) => void;
   onGoToOffset: (nodeId: number, targetOffset: number) => void;
 }
@@ -691,18 +785,22 @@ interface NbtNodeItemProps {
 const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
   node,
   depth,
+  parent,
+  ordinal, ancestors, selectedKey, onSelect, onMenu,
   branchMap,
   expanded,
   busy,
   onToggle,
   onGoToOffset,
 }) => {
+  const item = { node, parent, ordinal, ancestors };
+  const active = rowKey(item) === selectedKey;
   const isVirtual = node.id === null;
   const isExpandable = !isVirtual && node.count > 0;
   const isExpanded = !isVirtual && node.id !== null && expanded.has(node.id);
   const branch = node.id !== null ? branchMap.get(node.id) : undefined;
 
-  const isContainer = !isVirtual && ['Compound', 'List', 'ByteArray', 'IntArray', 'LongArray'].includes(node.tag);
+  const isContainer = !isVirtual && container(node.tag);
   let valueDisplay = '';
   if (node.value !== null) {
     valueDisplay = node.value;
@@ -713,13 +811,31 @@ const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
   return (
     <div className="nbt-node-container">
       <div
-        className={`nbt-node-row ${isExpanded ? 'is-expanded' : ''}`}
+        className={`nbt-node-row ${isExpanded ? 'is-expanded' : ''} ${active ? 'is-selected' : ''}`}
+        role="treeitem" aria-label={`${rowName(item)} (${node.tag})`} aria-selected={active} aria-level={depth + 1}
+        aria-expanded={isExpandable ? isExpanded : undefined} aria-haspopup="menu" tabIndex={active ? 0 : -1}
+        onFocus={() => onSelect(item)} onClick={e => { onSelect(item); e.currentTarget.focus(); }}
+        onContextMenu={e => { e.preventDefault(); onMenu(item, e.currentTarget, e.clientX, e.clientY); }}
+        onKeyDown={e => {
+          if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+            e.preventDefault(); onMenu(item, e.currentTarget); return;
+          }
+          if (e.key === 'ArrowRight' && isExpandable && !isExpanded || e.key === 'ArrowLeft' && isExpanded) {
+            e.preventDefault(); onToggle(node); return;
+          }
+          if (['ArrowUp','ArrowDown','Home','End'].includes(e.key)) {
+            const rows = Array.from(e.currentTarget.closest('[role="tree"]')?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []);
+            const i = rows.indexOf(e.currentTarget);
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : i + (e.key === 'ArrowUp' ? -1 : 1);
+            e.preventDefault(); rows[next]?.focus();
+          }
+        }}
         style={{ paddingLeft: `${depth * 18 + 6}px` }}
       >
         {isExpandable ? (
           <button
             type="button"
-            className="nbt-chevron-btn"
+            className="nbt-chevron-btn" tabIndex={-1}
             disabled={busy}
             onClick={() => onToggle(node)}
             aria-expanded={isExpanded}
@@ -736,7 +852,7 @@ const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
         </span>
 
         <span className="nbt-node-name font-mono-code">
-          {node.name || (depth === 0 ? '(根 Compound)' : '')}
+          {rowName(item)}{!parent && !node.name && ' (空名称)'}
         </span>
         {node.name_truncated && (
           <span className="nbt-truncated font-mono-code" title="名称过长，已截断">
@@ -761,6 +877,8 @@ const NbtNodeItem: React.FC<NbtNodeItemProps> = ({
           {branch.children.map((child, idx) => (
             <NbtNodeItem
               key={child.id !== null ? `nbt-${child.id}` : `arr-${node.id}-${idx}-${child.name}`}
+              parent={node} ordinal={branch.offset + idx} ancestors={node.id === null ? ancestors : [...ancestors, node.id]}
+              selectedKey={selectedKey} onSelect={onSelect} onMenu={onMenu}
               node={child}
               depth={depth + 1}
               branchMap={branchMap}

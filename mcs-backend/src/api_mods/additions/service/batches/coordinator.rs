@@ -13,6 +13,15 @@ pub(super) struct Work {
     pub fallback_phase: BatchPhase,
 }
 impl Work {
+    /// Log only safe, human-readable outcomes after this stage created its log.
+    pub(super) async fn write_log(&self, app: &crate::application::Application, lines: &[String], finished: bool) {
+        let id = self.admission.job.view().instance_id;
+        let task = &self.receipt.view.task_id;
+        let _ = app.mod_task_admission(&id, &self.admission.root, |_| async {
+            if finished { app.finish_scan_log(&id, task, lines).await }
+            else { app.append_scan_log(&id, task, lines).await }
+        }).await;
+    }
     pub fn finish(&mut self, phase: BatchPhase, error: Option<(&str, String)>) {
         let error = error.map(|(code, message)| (code, message.chars().take(2048).collect::<String>()));
         let mut record = self.batch.record.lock().unwrap();
@@ -208,6 +217,7 @@ impl Service {
         let read_root = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(outcome_unknown)?;
         let digest = payload("create", None, &request)?;
         if let Some(existing) = self.replay(&instance, &read_root, &request.client_request_id, actor, &digest)? { return Ok(existing); }
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         let root = app.pin_mod_write_instance(instance_id).await.map_err(|e| e.to_string())?;
         if crate::api_mods::additions::storage::pending_commit_with_root(&root)? { return Err("recovery_required".into()); }
         let metadata = root.metadata().map_err(|e| e.to_string())?;
@@ -220,7 +230,7 @@ impl Service {
             selection_token: None, acquisition_started: false, environment_spec: spec(&instance)?, preview_physical: None,
             acquisition_physical: None, acquisition_environment: None, graph: Graph::new(&request)?, issues: vec![], staging_task_ids:vec![] };
         let batch = Arc::new(Batch { record: Mutex::new(record), root: root.try_clone().map_err(|e| e.to_string())?,
-            staging: Mutex::new(None), budget: Default::default() });
+            transfer: Default::default(), staging: Mutex::new(None), budget: Default::default() });
         {
             let mut limits = self.batches.live_limits.lock().unwrap();
             if limits.len() >= super::retention::MAX_LIVE
@@ -255,6 +265,7 @@ impl Service {
         let read_root = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(outcome_unknown)?;
         let digest = payload("select", Some(batch_id), &request)?;
         if let Some(existing) = self.replay(&instance, &read_root, &request.client_request_id, actor, &digest)? { return Ok(existing); }
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         let root = app.pin_mod_write_instance(instance_id).await.map_err(|e| e.to_string())?;
         let batch = self.owned_batch(&instance, &root, batch_id, actor)?;
         {

@@ -120,6 +120,7 @@ struct JvmView {
 struct PlayerView {
     name: Option<String>,
     uuid: Option<String>,
+    latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +234,7 @@ impl TelemetryView {
                         .map(|player| PlayerView {
                             name: player.get("name").and_then(Value::as_str).map(str::to_string),
                             uuid: player.get("uuid").and_then(Value::as_str).map(str::to_string),
+                            latency_ms: player.get("ping").and_then(Value::as_u64),
                         })
                         .collect()
                 })
@@ -531,8 +533,8 @@ mod tests {
                 r#"{"instance_id":"world","state":"running","#,
                 r#""bridge":{"connected":true,"stale":false,"received_at_ms":1793873902000},"#,
                 r#""telemetry":{"tps":19.98,"mspt":3.4,"online_players":2,"#,
-                r#""players":[{"name":"Alice","uuid":"00000000-0000-0000-0000-000000000001"},"#,
-                r#"{"name":"Bob","uuid":"00000000-0000-0000-0000-000000000002"}],"#,
+                r#""players":[{"name":"Alice","uuid":"00000000-0000-0000-0000-000000000001","latency_ms":12},"#,
+                r#"{"name":"Bob","uuid":"00000000-0000-0000-0000-000000000002","latency_ms":30}],"#,
                 r#""players_truncated":false,"#,
                 r#""dimensions":[{"id":"minecraft:overworld","key":"overworld","label":"主世界","icon":"grass_block","known":true,"loaded_chunks":100,"entities":10,"players":0}],"#,
                 r#""dimensions_truncated":false,"timestamp":1793873902000,"#,
@@ -540,6 +542,15 @@ mod tests {
                 r#""memory":null}"#
             )
         );
+    }
+
+    #[test]
+    fn player_latency_keeps_zero_but_rejects_unavailable_samples() {
+        let view = TelemetryView::from_data(&json!({"players": [
+            {"ping": 0}, {}, {"ping": null}, {"ping": -1}, {"ping": "40"}
+        ]}));
+        let latencies: Vec<_> = view.players.iter().map(|p| p.latency_ms).collect();
+        assert_eq!(latencies, [Some(0), None, None, None, None]);
     }
 
     #[test]

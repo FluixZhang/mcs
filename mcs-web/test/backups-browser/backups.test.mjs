@@ -74,6 +74,20 @@ test('backup management dialogs and protected actions', async t => {
     return {page,button,dialog,model,create,finish,begin,noInlineActivity};
   }
 
+  await t.test('peer rollback selects only a sibling backup and confirms against the target', async t=>{
+    const {page,button,dialog,model}=await fixture(t);
+    assert.equal(await button('从同整合包实例回滚').count(),0);
+    await page.route('**/api/instances/old/backups',r=>r.fulfill({json:{items:[{...stored,name:'old.zip'}],total_bytes:4096}}));
+    await page.goto(`${origin}/test/backups-browser/fixture.html?pack=true`);
+    await button('从同整合包实例回滚').click();
+    assert.deepEqual(await dialog.locator('option').evaluateAll(nodes=>nodes.map(n=>n.value)),['old']);
+    await dialog.getByRole('button',{name:'回滚',exact:true}).click();
+    await dialog.getByText('old.zip',{exact:true}).waitFor();
+    assert.equal(model.writes.length,0);
+    await button('确认回滚存档').click();
+    await dialog.getByText('working',{exact:true}).waitFor();
+    assert.deepEqual(model.writes,[['POST',base+'/backups/restore',{name:'old.zip',source_instance_id:'old'},'1']]);
+  });
   for (const kind of ['create','restore']) for (const code of ['succeeded','failed']) for (const fast of [false,true]) {
     await t.test(`${kind} ${code}, ${fast?'already finished on first poll':'live progress'}: retained until acknowledgement`, async t=>{
       const {page,button,dialog,model,finish,begin,noInlineActivity}=await fixture(t);

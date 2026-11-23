@@ -1,6 +1,6 @@
 # 架构与子项目边界
 
-状态：目标架构与阶段实现并存。本轮 `application/`、`api.rs`、`auth.rs` 已将真实实例生命周期、应用 SQLite 与在线 session/admin 鉴权接入 HTTP；main 装配与恢复，前端仍为模拟原型。具体接口/状态机以 [第一阶段 API](stage1-api.md) 为准，隔离五组合真实服证据见 [results](../test-scripts/stage1/results.json) 与 [验收说明](../test-scripts/stage1/README.md)，NeoForge 为既有 runtime 非 fresh install，生产 SSO 未验收。下图包含未来 WS/任务/备份等目标关系，不代表全部交付或生产部署。
+本文包含目标架构与阶段实现。面板认证现由本地用户表和 Cookie 会话提供，见[账号与登录](auth-integration.md)；实例生命周期与恢复语义见[第一阶段 API](stage1-api.md)。
 
 ## 1. 单仓库、模块化单体
 
@@ -8,10 +8,10 @@
 
 ```text
 Browser / mcs-web
-       | HTTPS / WebSocket，auth_session
+       | HTTPS / WebSocket，mcs_session
      Nginx
        |
-mcs-backend ---- auth /api/session/verify（mcs admin）
+mcs-backend ---- SQLite（用户与登录会话）
        |
        +-- InstanceService / Supervisor ---- Java + neoforge-bridge
        +-- Config / World / Player / NBT                |
@@ -19,15 +19,15 @@ mcs-backend ---- auth /api/session/verify（mcs admin）
        +-- SQLite / 实例文件 / 备份
 ```
 
-前端只访问同源 MCS API；不直连 auth 内部接口、Java、Bridge 或宿主文件系统。
+前端只访问同源 MCS API；不直连Java、Bridge 或宿主文件系统。
 
 ## 2. 子项目职责
 
 ### mcs-backend
 
-Rust API 与 WS；auth 验证与 admin 授权；实例状态机、Java 进程生命周期；日志与命令；受限文件访问；配置无损编辑；只读世界/玩家/NBT；持久化任务；备份恢复；安装器；Bridge 连接与指标聚合。
+Rust API 与 WS；本地会话验证；实例状态机、Java 进程生命周期；日志与命令；受限文件访问；配置无损编辑；只读世界/玩家/NBT；持久化任务；备份恢复；安装器；Bridge 连接与指标聚合。
 
-当前应用分层：`api.rs` 处理 HTTP，`auth.rs` 负责在线认证与 CSRF，`application/` 串行化业务生命周期并通过 `ApplicationStore` 持久化，`instance/` 核心保有 child。未来 console、files、data、jobs、backup、metrics、audit 等 HTTP 接入按阶段建设，不先创建空 crate 树。
+当前应用分层：`api.rs` 处理 HTTP，`auth.rs` 负责本地认证与 CSRF，`application/` 串行化业务生命周期并通过 `ApplicationStore` 持久化，`instance/` 核心保有 child。未来 console、files、data、jobs、backup、metrics、audit 等 HTTP 接入按阶段建设，不先创建空 crate 树。
 
 ### mcs-web
 
@@ -48,7 +48,7 @@ Java/Gradle NeoForge 服务端模组，针对明确的 MC/NeoForge 版本构建�
 
 ## 4. 状态与存储
 
-建议实体：Instance、LaunchSpec、Installation、Artifact、Job、JobEvent、Backup、AuditEvent。没有本地 User/Role/Session 实体。audit 用 auth sub 和显示名快照记录 actor，不存 cookie。
+应用实体包括实例、运行、任务、备份和审计等。认证实体为本地用户和登录会话；审计使用已验证的用户标识，不存 Cookie。
 
 LaunchSpec：executable、argv、cwd、受控 env。启动参数不拼接 shell。分别管理 desired_state、process_state、game_readiness、bridge_state，避免把 Java 活着、游戏就绪和 Bridge 在线混成同一状态。
 

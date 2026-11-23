@@ -11,26 +11,32 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::RwLock;
 
 /// Eclipse Adoptium (Temurin) 官方 API 发布索引器
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdoptiumReleaseProvider {
     client: reqwest::Client,
     base_url: String,
+    config: Option<Arc<dyn crate::config::ConfigStore>>,
 }
 
 impl Default for AdoptiumReleaseProvider {
     fn default() -> Self {
-        Self::new("https://api.adoptium.net/v3")
+        Self::new(crate::fetcher::sources::ADOPTIUM.1)
     }
 }
 
 impl AdoptiumReleaseProvider {
+    pub fn configured(store: Arc<dyn crate::config::ConfigStore>) -> Self {
+        Self { config: Some(store), ..Self::default() }
+    }
+
     pub fn new(base_url: &str) -> Self {
         Self {
             client: reqwest::Client::builder()
-                .user_agent("mcs-platform/0.1.0")
+                .user_agent(crate::fetcher::sources::UA.1)
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
+            config: None,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
@@ -51,14 +57,20 @@ impl JvmReleaseProvider for AdoptiumReleaseProvider {
             other => other,
         };
 
+        let base = match self.config.as_deref() {
+            Some(store) => crate::fetcher::sources::ADOPTIUM.base(Some(store)).await,
+            None => self.base_url.clone(),
+        };
         let url = format!(
             "{}/assets/feature_releases/{}/ga?architecture={}&image_type=jdk&os={}&page_size=1",
-            self.base_url, major_version, adoptium_arch, os
+            base, major_version, adoptium_arch, os
         );
 
         let res = self
             .client
             .get(&url)
+            .header(reqwest::header::USER_AGENT, crate::fetcher::sources::UA.read(self.config.as_deref()).await)
+            .timeout(crate::fetcher::sources::api_timeout(self.config.as_deref()).await)
             .send()
             .await
             .map_err(|e| JvmError::DownloadFailed {
@@ -181,7 +193,7 @@ impl ArchiveDownloader {
     pub fn new() -> Self {
         Self {
             client: reqwest::Client::builder()
-                .user_agent("mcs-platform/0.1.0")
+                .user_agent(crate::fetcher::sources::UA.1)
                 .build()
                 .unwrap_or_default(),
         }
@@ -189,24 +201,7 @@ impl ArchiveDownloader {
 
     /// 在解压后的目录中递归查找 bin/java
     pub fn locate_java_binary(root: &Path) -> Option<PathBuf> {
-        let direct_bin = root.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
-        if direct_bin.exists() {
-            return Some(direct_bin);
-        }
-
-        // 处理解压包内常有的顶层单目录 (如 jdk-17.0.10+7/bin/java)
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let sub_bin = path.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
-                    if sub_bin.exists() {
-                        return Some(sub_bin);
-                    }
-                }
-            }
-        }
-        None
+        super::managed_java_candidates(root).into_iter().next()
     }
 
     #[cfg(unix)]
@@ -231,6 +226,16 @@ impl JvmDownloader for ArchiveDownloader {
         target_dir: &Path,
         progress_tx: Option<Sender<DownloadProgress>>,
     ) -> Result<PathBuf, JvmError> {
+        if !target_dir.is_absolute() || target_dir.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(JvmError::ExtractFailed("Expected absolute managed installation directory".into()));
+        }
+        for parent in target_dir.ancestors() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if !meta.is_dir() => return Err(JvmError::ExtractFailed("Managed installation directory is redirected".into())),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => (),
+            }
+        }
         tokio::fs::create_dir_all(target_dir).await?;
 
         let temp_archive = target_dir.join("download.archive.tmp");

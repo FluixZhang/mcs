@@ -54,8 +54,8 @@ impl Provider {
 
     pub fn origin(self) -> &'static str {
         match self {
-            Self::Mr => "https://api.modrinth.com/v2",
-            Self::Cf => "https://api.curseforge.com/v1",
+            Self::Mr => crate::fetcher::sources::MR.1,
+            Self::Cf => crate::fetcher::sources::CF.1,
         }
     }
 }

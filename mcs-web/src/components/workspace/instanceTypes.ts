@@ -106,6 +106,11 @@ export function isRealModpack(info?: ModpackOriginInfo | null): boolean {
   return !!info && info.disabled !== true;
 }
 
+export function sameModpack(a?: ModpackOriginInfo | null, b?: ModpackOriginInfo | null): boolean {
+  return !!a && !!b && isRealModpack(a) && isRealModpack(b) && !!a.project_id?.trim() && a.project_id === b.project_id
+    && (normalizeProvider(a.provider) === 'curseforge' || normalizeProvider(a.provider) === 'modrinth') && normalizeProvider(a.provider) === normalizeProvider(b.provider);
+}
+
 /** Reads the first numeric Java version within `window` chars after `anchor`. */
 function numberAfter(text: string, anchor: RegExp, window = 16): string | null {
   const match = anchor.exec(text);

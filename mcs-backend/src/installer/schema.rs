@@ -67,7 +67,7 @@ impl ConfigurableComponent for InstallerConfigDef {
             },
             ConfigFieldDef {
                 key: "max_archive_file_bytes".into(),
-                label: "归档单文件上限 (字节)".into(),
+                label: "归档单文件上限".into(),
                 description: "归档中单个文件解压后的最大字节数，超过即拒绝整个归档。".into(),
                 field_type: ConfigFieldType::Integer {
                     min: Some(1),
@@ -79,7 +79,7 @@ impl ConfigurableComponent for InstallerConfigDef {
             },
             ConfigFieldDef {
                 key: "max_archive_total_bytes".into(),
-                label: "归档解压总量上限 (字节)".into(),
+                label: "归档解压总量上限".into(),
                 description: "归档解压后所有文件累计的最大字节数，同时约束声明的与实际的解压总量。".into(),
                 field_type: ConfigFieldType::Integer {
                     min: Some(1),

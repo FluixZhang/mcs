@@ -180,8 +180,9 @@ impl CurseForgeArtifactFetcher {
         let mut projects = Vec::new();
         for ids in project_ids.chunks(50) {
             let url = format!("{}/mods", base_url.trim_end_matches('/'));
-            let response = client.post(&url).header("x-api-key", api_key)
-                .json(&serde_json::json!({"modIds": ids})).send().await
+            let mut request = client.post(&url);
+            if !api_key.is_empty() { request = request.header("x-api-key", api_key); }
+            let response = request.json(&serde_json::json!({"modIds": ids})).send().await
                 .map_err(|e| FetcherError::HttpError { url: url.clone(), message: e.to_string() })?;
             if !response.status().is_success() {
                 return Err(FetcherError::HttpStatusError { url, status: response.status().as_u16(), body: response.text().await.unwrap_or_default() });

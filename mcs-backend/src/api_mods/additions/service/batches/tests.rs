@@ -97,6 +97,21 @@ async fn selection_is_metadata_only_and_optional_intent_survives_becoming_requir
     assert!(graph.items().iter().any(|i|i.item_id==leaf && i.locked));
 }
 #[tokio::test]
+async fn failed_metadata_check_finishes_log_without_echoing_platform_input() {
+    let (app, _temp) = additions::tests::application_fixture(ModLoaderType::Fabric).await;
+    let mut bad = version("Root", b"fixture", json!([]));
+    bad["files"][0]["filename"] = json!("https://private.example/secret.jar");
+    let catalog = Catalog::acquisition_fixture(&[("/project/Root", json!({"id":"Root","project_type":"mod"})), ("/version/RootV", bad)]);
+    let (_, op, view) = preview(&app, catalog).await;
+    assert!(!view.capabilities.can_acquire);
+    let root = app.get("instance").await.unwrap().metadata.instance_dir;
+    let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{}.log", op.request.task_id))).unwrap();
+    assert!(log.contains("未能完成模组和依赖检查，未下载文件"));
+    assert!(!log.contains("private.example") && !log.contains("secret.jar") && !log.contains("预计需要获取"));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn preview_replay_passive_get_and_history_reopening_do_not_create_artifacts_or_scan() {
     let (app,_temp)=additions::tests::application_fixture(ModLoaderType::Fabric).await;
     let bytes=jar("selection_root",json!({})); let fixture=catalog(&[("Root",&bytes,json!([]))]);
@@ -104,6 +119,8 @@ async fn preview_replay_passive_get_and_history_reopening_do_not_create_artifact
     assert_eq!(view.phase,BatchPhase::SelectionReady,"{:?}",view.issues); assert!(view.capabilities.can_acquire);
     let instance=app.get("instance").await.unwrap(); let svc=&app.mod_operations().additions;
     assert!(!instance.metadata.instance_dir.join(".mcs/mod-additions/staging").exists());
+    let log = std::fs::read_to_string(instance.metadata.instance_dir.join(format!(".mcs/scan-logs/{}.log", operation.request.task_id))).unwrap();
+    assert!(log.contains("已检查 1 个所选模组，预计需要获取 1 个文件；尚未下载"));
     assert!(!app.mod_operations().native.has_sync_revision(&super::runtime::metadata_context(&instance)).await.unwrap());
     let before=std::fs::read(instance.metadata.instance_dir.join(format!(".mcs/mod-additions/batch-{}.json",view.batch_id))).unwrap();
     for _ in 0..3 { assert_eq!(svc.batch_view(&instance,&view.batch_id,"owner").unwrap().revision,view.revision); }
@@ -197,6 +214,13 @@ async fn explicit_cf_restriction_forbids_direct_download_but_allows_explicit_exa
     assert!(result.capabilities.can_upload && result.capabilities.can_sync_modrinth);
     assert_eq!(result.files[0].reason_code.as_deref(), Some("distribution_restricted"));
     assert!(result.files[0].acquired_via.is_none());
+    let task = result.current_task_id.as_deref().unwrap();
+    let root = app.get("instance").await.unwrap().metadata.instance_dir;
+    let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{task}.log"))).unwrap();
+    assert!(log.contains("开始获取：root.jar") && log.contains("获取或校验失败，未安装；请查看文件状态：root.jar"));
+    assert!(log.contains("部分文件仍需补齐，未安装文件"));
+    assert!(!log.contains(" MB") && !log.contains("https://") && !log.contains("已校验并暂存"));
+    assert!(result.progress.current_file_received_bytes.is_none() && result.progress.current_file_total_bytes.is_none());
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -234,6 +258,23 @@ fn installed(project: &str, version_id: &str, bytes: &[u8]) -> crate::mod_scanne
         is_bridge:false,missing_ms:None,first_seen_ms:0,last_seen_ms:0,parser_version:crate::mod_scanner::PARSER_VERSION,last_generation:1 }
 }
 #[tokio::test]
+async fn root_install_can_add_another_version_without_changing_the_installed_file() {
+    let fixture = catalog(&[("Root", b"new", json!([]))]);
+    let mut old = installed("Root", "OldV", b"old");
+    old.file = "old-version.jar".into();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut graph = Graph::new(&request()).unwrap();
+    graph.rebuild(&fixture, &[], "1.20.1", Some(ModLoaderType::Fabric), &[old], true, &rx).await.unwrap();
+    assert_eq!(graph.files().len(), 1);
+    assert_eq!(graph.files()[0].filename, "root.jar");
+    let mut renamed = installed("Root", "RootV", b"new");
+    renamed.file = "renamed.jar".into(); renamed.enabled_name = renamed.file.clone();
+    let mut graph = Graph::new(&request()).unwrap();
+    graph.rebuild(&fixture, &[], "1.20.1", Some(ModLoaderType::Fabric), &[renamed], true, &rx).await.unwrap();
+    assert_eq!(graph.files().len(), 1, "a differently named byte-identical copy is not the selected root file");
+}
+
+#[tokio::test]
 async fn unversioned_dependency_prefers_unique_installed_version_and_never_implicitly_upgrades() {
     let bytes=b"exact-installed-fixture";
     let unpinned=json!({"project_id":"Req","dependency_type":"required"});
@@ -249,6 +290,10 @@ async fn unversioned_dependency_prefers_unique_installed_version_and_never_impli
     graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),&[old.clone()],true,&rx).await.unwrap();
     let req=graph.items().into_iter().find(|i|i.project_id.as_deref()==Some("Req")).unwrap();
     assert_eq!(req.identity.unwrap().version_id,"OldV"); assert_eq!(req.needs_acquisition,Some(false)); assert_eq!(graph.files().len(),1);
+    let mut spare = old.clone(); spare.enabled = false; spare.file = "spare.jar.disabled".into();
+    let mut coexist = Graph::new(&request()).unwrap();
+    coexist.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),&[old.clone(), spare],true,&rx).await.unwrap();
+    assert_eq!(coexist.files().len(), 1, "disabled spare is neither a provider nor an obstacle");
     for rows in [ {let mut disabled=old.clone(); disabled.enabled=false; vec![disabled]},
         {let mut duplicate=old.clone(); duplicate.file="duplicate.jar".into();vec![old.clone(),duplicate]},
         {let mut different=old.clone(); different.file="different.jar".into(); different.enrichment.file_metadata[0].version_id=Some("NewV".into());vec![old.clone(),different]} ] {
@@ -388,14 +433,20 @@ async fn mismatched_upload_preserves_previously_verified_slots_and_receipt_binds
     assert_eq!(partially.files.iter().filter(|f|f.state==FileState::Verified).count(),1);
     let instance=app.get("instance").await.unwrap();let pinned=crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).unwrap();
     let receipt=svc.read_receipt(&instance,&pinned,&id,"owner").unwrap().unwrap();
+    let log = |task: &str| std::fs::read_to_string(instance.metadata.instance_dir.join(format!(".mcs/scan-logs/{task}.log"))).unwrap();
+    let verified = partially.files.iter().find(|f| f.state == FileState::Verified).unwrap();
+    assert!(log(&receipt.view.task_id).contains(&format!("已校验并暂存：{}", verified.filename)));
     assert_eq!(receipt.upload_size,Some(dependency.len() as u64));assert_eq!(receipt.upload_sha512,Some(format!("{:x}",sha2::Sha512::digest(&dependency))));
     let invalid=nonce();let(status,value)=upload(&routes,&partially,&invalid,b"not the selected bytes").await;
     assert_eq!(status,StatusCode::ACCEPTED,"{value}");assert_eq!(value["request"]["error_code"],"artifact_unmatched");
+    assert!(log(value["request"]["task_id"].as_str().unwrap()).contains("上传文件与所需文件不匹配"));
     let still_waiting=wait(svc,&app,&waiting.batch_id).await;assert_eq!(still_waiting.files.iter().filter(|f|f.state==FileState::Verified).count(),1);
     let(status,_)=upload(&routes,&still_waiting,&nonce(),&root).await;assert_eq!(status,StatusCode::ACCEPTED);
     let ready=wait(svc,&app,&waiting.batch_id).await;assert_eq!(ready.phase,BatchPhase::FinalReview,"{:?}",ready.issues);
+    assert!(log(ready.current_task_id.as_ref().unwrap()).contains("已生成安装计划，请查看后确认；尚未安装"));
     assert!(!instance.metadata.instance_dir.join("mods/root.jar").exists());
-    svc.cancel_batch("instance",&ready.batch_id,CancelBatchRequest {client_request_id:nonce()},"owner").await.unwrap();
+    let cancel = svc.cancel_batch("instance",&ready.batch_id,CancelBatchRequest {client_request_id:nonce()},"owner").await.unwrap();
+    assert!(log(&cancel.request.task_id).contains("已取消添加模组，未安装文件"));
     assert_eq!(svc.batch_view(&instance,&ready.batch_id,"owner").unwrap().phase,BatchPhase::Cancelled);
     app.shutdown().await.unwrap();
 }

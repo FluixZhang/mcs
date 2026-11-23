@@ -238,6 +238,21 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
             }
         }
     }
+    // A matching range for one file does not prove a dependency is satisfied
+    // when another enabled file declares the same ID. Keep both target rows.
+    let duplicate_ids: BTreeSet<_> = report.into_iter().flat_map(|r| r["duplicate_groups"].as_array().into_iter().flatten())
+        .filter(|g| g["kind"] == "mod_id" && g["enabled_count"].as_u64().unwrap_or(0) > 1)
+        .filter_map(|g| g["key"].as_str()).collect();
+    let ambiguous_edges: BTreeSet<_> = graph.rows.iter().filter(|e| e["status"] == "ambiguous_provider")
+        .map(|e| (e["source_file"].as_str().unwrap_or_default().to_string(), e["dependency_id"].as_str().unwrap_or_default().to_string())).collect();
+    for edge in &mut graph.rows {
+        if edge["status"] != "satisfied" { continue; }
+        let id = edge["dependency_id"].as_str().unwrap_or_default();
+        if (edge["source"] == "file" && !runtime(id) && duplicate_ids.contains(id.to_ascii_lowercase().as_str()))
+            || ambiguous_edges.contains(&(edge["source_file"].as_str().unwrap_or_default().to_string(), id.to_owned())) {
+            edge["status"] = json!("ambiguous_provider"); edge["status_label"] = json!("多个文件提供此模组");
+        }
+    }
     let grouped = grouping::group(&graph.rows, &mut graph.partial);
     let mut outgoing: BTreeMap<&str,Vec<&Value>> = BTreeMap::new();
     let mut incoming: BTreeMap<&str,Vec<&Value>> = BTreeMap::new();

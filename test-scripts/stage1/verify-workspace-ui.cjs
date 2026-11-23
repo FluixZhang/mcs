@@ -1,6 +1,8 @@
 // Real-browser verification of the rebuilt instance workspace, task drawer and base-server creation.
 // It performs ONE real vanilla install (downloads the official server.jar inside the container)
 // and never starts Minecraft.
+const {login, testOrigin} = require('./local-login.cjs');
+const base = testOrigin();
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const pause = ms => new Promise(r => setTimeout(r, ms));
@@ -25,8 +27,8 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
   try {
     await send('Page.enable'); await send('Network.enable');
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
-    await send('Network.setCookie', { name: 'auth_session', value: process.env.MCS_TEST_SESSION || '01522730ea9cdf414624c450eb429bc81583feb320466fda97407a3c7588eac6', domain: '.kczhang.x', path: '/', secure: true, httpOnly: true });
-    await send('Page.navigate', { url: process.env.MCS_URL || 'https://mc.kczhang.x/' });
+    await send('Network.setCookie', await login(base));
+    await send('Page.navigate', { url: base });
     await wait(`document.body.innerText.includes('新建实例')`);
 
     // The instance selector auto-selects the first instance; wait for the workspace.

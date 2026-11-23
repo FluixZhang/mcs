@@ -1,21 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, Loader2, Package, RefreshCw } from 'lucide-react';
+import type { PackUpgrade } from '../installer/PackUpgrade';
 import type { ModpackItem } from '../../types/installer';
 import { isRealModpack, modpackItemFromInfo, normalizeProvider, providerLabel, providerProjectUrl, type InstanceSelectItem } from '../workspace/instanceTypes';
+import { InstalledModpackList } from './InstalledModpackList';
 
 interface Props {
   instance: InstanceSelectItem;
+  onUpgrade: (request: PackUpgrade) => boolean;
   onOpenDetail?: (item: ModpackItem & { raw_id: string }) => void;
 }
 interface UpdateNotice {
   has_update?: boolean;
+  current_version_id?: string;
+  latest_version_id?: string;
   current_version_name?: string;
   latest_version_name?: string;
   release_channel?: string;
 }
 
-/** Provider metadata and read-only update checks live beside the runtime facts. */
-export function InstancePackInfo({ instance, onOpenDetail }: Props) {
+export function InstancePackInfo({ instance, onUpgrade, onOpenDetail }: Props) {
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState<UpdateNotice | null>(null);
   const [message, setMessage] = useState('');
@@ -54,7 +58,6 @@ export function InstancePackInfo({ instance, onOpenDetail }: Props) {
   };
   return (
     <section className="instance-pack-info" aria-label="整合包信息">
-      <h3 className="ui-panel-title">整合包信息</h3>
       <div className="mc-card instance-info-card">
         <div className="instance-pack-identity">
           {info.icon_url ? <img src={info.icon_url} alt="" className="instance-pack-icon" /> : <Package size={32} className="shrink-0 text-[#80bf62]" />}
@@ -76,7 +79,12 @@ export function InstancePackInfo({ instance, onOpenDetail }: Props) {
           {!notice?.has_update && notice?.current_version_name && <div>当前 {notice.current_version_name}</div>}
           {notice?.release_channel && <div>发布通道：{notice.release_channel}</div>}
         </div>}
+          {notice?.has_update && item && <button type="button" className="ui-btn ui-btn-sm mc-btn-green" onClick={() => {
+            const opened = onUpgrade({ pack: item, sourceId: instance.id, currentVersionId: notice.current_version_id ?? info.version_id, latestVersionId: notice.latest_version_id });
+            if (!opened) setMessage('请先完成或取消当前安装任务');
+          }}>升级整合包</button>}
       </div>
+      <InstalledModpackList instanceId={instance.id} />
     </section>
   );
 }

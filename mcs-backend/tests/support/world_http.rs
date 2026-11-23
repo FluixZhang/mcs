@@ -90,6 +90,36 @@ async fn modern_disk_registry_tiles_and_revision_work_with_empty_nether() {
     assert_eq!(occ["present"].as_str().unwrap(), "00".repeat(128));
 }
 #[tokio::test]
+async fn occupancy_distinguishes_missing_invalid_and_unreadable() {
+    let f = Fixture::new().await;
+    let dim = f.dir.join("world/dimensions/example/caves");
+    let region = dim.join("region");
+    let file = region.join("r.0.0.mca");
+    let url = "occupancy?dimension=example%3Acaves&rx=0&rz=0";
+    let empty = json!({"present": "00".repeat(128), "invalid": "00".repeat(128)});
+    assert_eq!(get(&f, url).await.status(), 404); // unknown dimension
+    fs::create_dir_all(dim.join("data")).unwrap();
+    assert_eq!(document(&f, url).await, empty); // known dimension, no region directory
+    fs::write(&region, b"not a directory").unwrap();
+    assert_eq!(get(&f, url).await.status(), 415);
+    fs::remove_file(&region).unwrap();
+    fs::create_dir(&region).unwrap();
+    assert_eq!(document(&f, url).await, empty); // no region file
+    fs::write(&file, [0; 8191]).unwrap();
+    assert_eq!(get(&f, url).await.status(), 415); // truncated timestamp sector
+    let mut bytes = vec![0; 3 * 4096];
+    bytes[..8].copy_from_slice(&[0, 0, 2, 1, 0, 0, 3, 1]);
+    fs::write(&file, bytes).unwrap();
+    assert_eq!(document(&f, url).await, json!({
+        "present": format!("01{}", "00".repeat(127)),
+        "invalid": format!("02{}", "00".repeat(127)),
+    }));
+    fs::remove_file(&file).unwrap();
+    symlink("nonexistent", file).unwrap();
+    assert_eq!(get(&f, url).await.status(), 403); // dangling link is not absence
+}
+
+#[tokio::test]
 async fn world_http_does_not_proxy_arbitrary_paths_or_linked_artifacts() {
     let f = Fixture::new().await;
     let tiles = f.dir.join("squaremap/web/tiles");
@@ -124,7 +154,7 @@ async fn world_http_does_not_proxy_arbitrary_paths_or_linked_artifacts() {
     assert_eq!(f.send(req).await.status(), 401);
     let mut req = f.request("GET", &format!("{WORLD}/map/players"), Value::Null);
     req.headers_mut()
-        .insert("cookie", "auth_session=reader".parse().unwrap());
+        .insert("cookie", "mcs_session=reader".parse().unwrap());
     assert_eq!(f.send(req).await.status(), 403);
     assert_eq!(
         f.send(f.request(

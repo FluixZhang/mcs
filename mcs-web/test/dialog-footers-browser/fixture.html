@@ -16,7 +16,7 @@ window.openConfig = () => root.render(React.createElement(MessageConfigDialog, {
 }));
 window.openLink = () => root.render(React.createElement(CatalogExternalLink,{key:++key,url:'https://example.test/mod',onClose:close}));
 window.openBatch = () => root.render(React.createElement(ModAdditionsDialog,{
-  key:++key,instanceId:'fixture',mcVersion:'1.21.1',loader:'fabric',initialBatchId:'batch',onClose:close,onTaskStarted:()=>{}
+  key:++key,instanceId:'fixture',mcVersion:'1.21.1',loader:'fabric',initialBatchId:'batch',onMinimize:()=>{},onClose:close,onTaskStarted:()=>{}
 }));
 window.openConfig();
 </script></body></html>

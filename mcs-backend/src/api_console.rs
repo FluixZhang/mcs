@@ -385,9 +385,10 @@ async fn get_console_complete(
 async fn console_stream(
     State(state): State<Arc<ConsoleState>>,
     Path(id): Path<String>,
+    axum::Extension(session): axum::Extension<auth::SocketSession>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| stream_console(socket, state.app.clone(), id))
+    ws.on_upgrade(move |socket| session.guard(stream_console(socket, state.app.clone(), id)))
 }
 
 /// Snapshot a run log plus a tracker positioned at its end, so only lines
@@ -1216,7 +1217,7 @@ mod tests {
 
         let tail = client
             .get(format!("{base}/api/instances/srv/console?tail=1"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1235,7 +1236,7 @@ mod tests {
 
         let missing = client
             .get(format!("{base}/api/instances/ghost/console"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1244,7 +1245,7 @@ mod tests {
         // POST without the CSRF pair is forbidden, even with a session.
         let no_csrf = client
             .post(format!("{base}/api/instances/srv/console"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", &origin)
             .json(&serde_json::json!({"command": "say hi"}))
             .send()
@@ -1255,7 +1256,7 @@ mod tests {
         // With the CSRF pair but a stopped instance: 409 (no stdin).
         let stopped = client
             .post(format!("{base}/api/instances/srv/console"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", &origin)
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"command": "say hi"}))
@@ -1268,7 +1269,7 @@ mod tests {
         // fixture instance is stopped, so there is no stdin).
         let slash = client
             .post(format!("{base}/api/instances/srv/console"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", &origin)
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"command": "/say hi"}))
@@ -1291,7 +1292,7 @@ mod tests {
             .get(format!(
                 "{base}/api/instances/srv/console/complete?buffer=say+h&cursor=5"
             ))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1308,7 +1309,7 @@ mod tests {
             .get(format!(
                 "{base}/api/instances/srv/console/complete?buffer=say&cursor=9"
             ))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1321,7 +1322,7 @@ mod tests {
             .get(format!(
                 "{base}/api/instances/ghost/console/complete?buffer=say&cursor=3"
             ))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();

@@ -310,7 +310,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
         let client = reqwest::Client::new();
         let response = client.get(format!("{base}/api/instances/srv/events?limit=100"))
-            .header("Cookie", "auth_session=test").send().await.unwrap();
+            .header("Cookie", "mcs_session=test").send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let body: serde_json::Value = response.json().await.unwrap();
         for (kind, id) in expected {
@@ -319,7 +319,7 @@ mod tests {
             assert_eq!(row["log_kind"], "scan");
             let url = format!("{base}/api/instances/srv/mod-scans/{id}/log?tail=100");
             assert_eq!(client.get(&url).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
-            let log = client.get(&url).header("Cookie", "auth_session=test").send().await.unwrap();
+            let log = client.get(&url).header("Cookie", "mcs_session=test").send().await.unwrap();
             assert_eq!(log.status(), reqwest::StatusCode::OK);
             let log: serde_json::Value = log.json().await.unwrap();
             assert!(log["lines"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().contains("fixture complete")));
@@ -473,7 +473,7 @@ mod tests {
 
         let ok = client
             .get(format!("{base}/api/instances/srv/events?limit=2"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -484,7 +484,7 @@ mod tests {
 
         let missing = client
             .get(format!("{base}/api/instances/ghost/events"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();

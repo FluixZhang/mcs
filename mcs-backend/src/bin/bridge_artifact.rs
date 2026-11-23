@@ -4,9 +4,36 @@ mod retire;
 
 use mcs_backend::{
     bridge::artifact::{BridgeArtifactConfig, BridgeArtifactManager, BridgeCompatibility},
-    config::{ConfigStore, ConfigValue, InMemoryConfigStore},
+    application::ApplicationConfig,
     modpack::ModLoaderType,
 };
+
+/// A CLI pointed at a service data root must enforce the same durable limit as
+/// the supervisor. An explicit --store has no associated service configuration.
+async fn managed_config(root: &std::path::Path) -> Result<BridgeArtifactConfig, Box<dyn std::error::Error>> {
+    use mcs_backend::config::{ConfigStore, FileConfigStore};
+    if !root.join("config/overrides.json").try_exists()? {
+        return Ok(BridgeArtifactConfig::new(root.join("bridge-artifacts")));
+    }
+    let store = FileConfigStore::open(root)?;
+    store.register_schema(BridgeArtifactConfig::NAMESPACE, BridgeArtifactConfig::schema()).await?;
+    Ok(BridgeArtifactConfig::from_store(&store, root).await?)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cli_uses_managed_size_but_never_legacy_store_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    assert_eq!(managed_config(root).await.unwrap().max_jar_bytes, BridgeArtifactConfig::default().max_jar_bytes);
+    assert!(!root.join("config").exists());
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(root.join("config/overrides.json"),
+        br#"{"bridge_artifacts":{"max_jar_bytes":2048,"store_dir":"/ignored"}}"#).unwrap();
+    let config = managed_config(root).await.unwrap();
+    assert_eq!(config.max_jar_bytes, 2048);
+    assert_eq!(config.store_dir, root.join("bridge-artifacts"));
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,18 +45,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return retire::upgrade(&args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("import-offline") {
-        return retire::import(&args[1..]);
+        return retire::import(&args[1..]).await;
     }
-    let config = InMemoryConfigStore::new();
-    config.register_schema(BridgeArtifactConfig::NAMESPACE, BridgeArtifactConfig::schema()).await?;
-    if args.first().map(String::as_str) == Some("--store") {
+    let config = if args.first().map(String::as_str) == Some("--store") {
         if args.len() < 3 { return Err("--store needs an absolute private directory and a command".into()); }
         let root = args.remove(1);
         if !std::path::Path::new(&root).is_absolute() { return Err("store must be absolute".into()); }
         args.remove(0);
-        config.set(BridgeArtifactConfig::NAMESPACE, "store_dir", ConfigValue::String(root)).await?;
-    }
-    let manager = BridgeArtifactManager::new(BridgeArtifactConfig::from_store(&config).await?)?;
+        BridgeArtifactConfig::new(root)
+    } else {
+        managed_config(ApplicationConfig::from_env()?.data_root()).await?
+    };
+    let manager = BridgeArtifactManager::new(config)?;
     let manifest = match args.first().map(String::as_str) {
         Some("import") if args.len() == 3 => manager.import(&args[1], &args[2])?,
         Some("select") if args.len() == 4 => manager.select(&BridgeCompatibility {

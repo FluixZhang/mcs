@@ -133,11 +133,11 @@ fn nested_provider_uses_own_version_and_alias_version() {
     let installed = cached(bundle, true);
     let result = batch(&[("consumer.jar", fabric(json!({"id":"consumer","version":"1","depends":{"child":">=90"}})))], env(), &[installed]).remove(0);
     assert!(result.blockers.iter().any(|b| b.contains("child")));
-    assert!(has_risk(&result, "installed_nested_breaks_unknown"));
+    assert!(!has_risk(&result, "installed_nested_breaks_unknown"));
 }
 
 #[test]
-fn root_nested_and_reverse_installed_breaks_are_checked_with_versions() {
+fn checks_only_forward_root_and_nested_breaks_with_versions() {
     let target = fabric(json!({"id":"target","version":"2.0.0"}));
     for bad in [fabric(json!({"id":"bad","version":"1","breaks":{"target":">=2"}})),
         nested(json!({"id":"child","version":"1","breaks":{"target":">=2"}}))] {
@@ -148,6 +148,9 @@ fn root_nested_and_reverse_installed_breaks_are_checked_with_versions() {
     assert!(results[0].blockers.is_empty(), "{:?}", results[0]);
     let installed = cached(fabric(json!({"id":"old_mod","version":"1","breaks":{"target":"[2,3)"}})), true);
     let result = batch(&[("target.jar", target)], env(), &[installed]).remove(0);
+    assert!(result.blockers.is_empty(), "{:?}", result.blockers);
+    let installed_target = cached(fabric(json!({"id":"target","version":"2.0.0"})), true);
+    let result = batch(&[("bad.jar", nested(json!({"id":"child","version":"1","breaks":{"target":">=2"}})))], env(), &[installed_target]).remove(0);
     assert!(result.blockers.iter().any(|b| b.contains("breaks")));
 }
 
@@ -192,13 +195,16 @@ fn missing_declared_nested_jar_blocks_instead_of_claiming_complete() {
 }
 
 #[test]
-fn duplicate_names_disabled_variants_hashes_and_mod_ids_block() {
+fn distinct_filenames_can_share_content_or_id_but_logical_names_cannot_collide() {
     let a = fabric(json!({"id":"same_id","version":"1"}));
     let b = fabric(json!({"id":"same_id","version":"2"}));
     let results = batch(&[("one.jar", a.clone()), ("two.jar", b)], env(), &[]);
-    assert!(results.iter().all(|r| r.blockers.iter().any(|b| b.contains("模组 ID"))));
+    assert!(results.iter().all(|r| r.ensure_publishable(&[]).is_ok()));
+    let installed = cached(a.clone(), true);
+    let results = batch(&[("copy.jar", a.clone()), ("another-copy.jar", a.clone())], env(), &[installed]);
+    assert!(results.iter().all(|r| r.ensure_publishable(&[]).is_ok()));
     let results = batch(&[("one.jar", a.clone()), ("ONE.jar", a.clone())], env(), &[]);
-    assert!(results.iter().all(|r| r.blockers.iter().any(|b| b.contains("重复文件名")) && r.blockers.iter().any(|b| b.contains("SHA-512"))));
+    assert!(results.iter().all(|r| r.blockers.iter().any(|b| b.contains("重复文件名"))));
     let installed = cached(a, false);
     let result = batch(&[("provider.jar", fabric(json!({"id":"new_id","version":"1"})))], env(), &[installed]).remove(0);
     assert!(result.blockers.iter().any(|b| b.contains("停用变体")));
@@ -270,9 +276,32 @@ fn forge_and_neoforge_dependency_ranges_use_actual_loader_versions() {
         (ModLoaderType::Forge, "META-INF/mods.toml", "forge", "47.2.0"),
         (ModLoaderType::NeoForge, "META-INF/neoforge.mods.toml", "neoforge", "20.1.10"),
     ] {
-        let text = format!("modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\n[[mods]]\nmodId=\"consumer\"\nversion=\"1\"\n[[dependencies.consumer]]\nmodId=\"{id}\"\nmandatory=true\ntype=\"required\"\nversionRange=\"[99,)\"\nside=\"BOTH\"\n");
-        let result = batch(&[("consumer.jar", jar(&[(descriptor, text.into_bytes())]))], ValidationEnvironment { loader: Some(loader), loader_version: Some(version), ..env() }, &[]).remove(0);
-        assert!(result.blockers.iter().any(|b| b.contains(id)), "{:?}", result);
+        let descriptor_text = |root: &str, dependency: &str, range: &str| format!(
+            "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\n[[mods]]\nmodId=\"{root}\"\nversion=\"1\"\n\
+             [[dependencies.{root}]]\nmodId=\"{dependency}\"\nmandatory=true\ntype=\"required\"\nversionRange=\"{range}\"\nside=\"BOTH\"\n"
+        );
+        let text = descriptor_text("consumer", id, "[99,)");
+        let languages = [("javafml".into(), "1".into())];
+        let environment = ValidationEnvironment { loader: Some(loader), loader_version: Some(version), language_versions: &languages, ..env() };
+        let dependent = descriptor_text("downstream", "consumer", "[1,)");
+        let files = |text: &str| [("consumer.jar", jar(&[(descriptor, text.as_bytes().to_vec())])), ("downstream.jar", jar(&[(descriptor, dependent.as_bytes().to_vec())]))];
+        let results = batch(&files(&text), environment, &[]);
+        let result = &results[0];
+        if loader == ModLoaderType::NeoForge {
+            let risk = result.risks.iter().find(|risk| risk.code == "neoforge_version_mismatch").unwrap();
+            assert!(risk.message.contains(version) && risk.message.contains("[99,)"));
+            assert!(result.ensure_publishable(&[]).is_err());
+            assert!(result.ensure_publishable(&[risk.code.clone()]).is_ok());
+            assert!(results[1].ensure_publishable(&[]).is_ok(), "{:?}", results[1]);
+            let mixed = text + "\n[[dependencies.consumer]]\nmodId=\"minecraft\"\ntype=\"required\"\nversionRange=\"[99,)\"\n";
+            let results = batch(&files(&mixed), environment, &[]);
+            assert!(!results[0].blockers.is_empty());
+            assert!(has_risk(&results[1], "missing_dependency_consumer"));
+        } else {
+            assert!(result.blockers.iter().any(|b| b.contains(id) && b.contains(version) && b.contains("[99,)")));
+            assert!(!has_risk(result, "neoforge_version_mismatch"));
+            assert!(has_risk(&results[1], "missing_dependency_consumer"));
+        }
     }
 }
 #[test]
@@ -354,6 +383,7 @@ fn hundreds_of_installed_language_requirements_are_grouped_once_and_task_seriali
     resolution::resolve(&mut mixed, ValidationEnvironment { language_versions: &known, ..environment }, &rows);
     assert_eq!(mixed.iter().map(|r| r.blockers.len()).sum::<usize>(), 1);
     assert!(mixed[0].blockers[0].contains("1 项不同约束，影响 200 个文件"));
+    assert!(mixed[0].blockers[0].contains("当前 3.0.45"));
     assert_eq!(mixed.iter().flat_map(|r| &r.risks).filter(|r| r.code == "loader_language_version_unknown").count(), 1);
     assert!(mixed[0].risks[0].message.contains("200 项不同约束，影响 200 个文件"));
     assert!(mixed[0].ensure_publishable(&["loader_language_version_unknown".into()]).is_err(), "acknowledgement cannot bypass a real incompatibility");

@@ -5,7 +5,7 @@
 //! and crash recovery endpoints for interrupted commits.
 
 pub mod community;
-mod inventory;
+pub(super) mod inventory;
 mod language_runtime;
 pub mod resolver;
 pub mod service;
@@ -153,6 +153,7 @@ async fn cancel_task(
     if let Some(batch)=&task.batch_id {
         additions.batch_view(&instance,batch,&actor.sub).map_err(|_|AdditionsError::NotFound("未找到指定的模组任务".into()))?;
     }
+    let _admission = state.app.mod_edit_lease(&id).await?;
     let cancelled = additions
         .cancel_task(&id, &task_id)
         .map_err(AdditionsError::Conflict)?;

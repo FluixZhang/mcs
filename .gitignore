@@ -19,6 +19,8 @@ t1.extracted.txt
 
 # Local test fixtures and evidence (not source, not committed)
 /test-data/
+/.test-data/compat/
+/.test-data/verification/
 *.db
 *.db-*
 *.sqlite

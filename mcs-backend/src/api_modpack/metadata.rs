@@ -19,8 +19,8 @@ use std::{
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 16384;
-const CF: &str = "https://api.curseforge.com/v1";
-const MR: &str = "https://api.modrinth.com/v2";
+#[cfg(test)]
+use crate::fetcher::sources::{CF, MR};
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,7 +51,7 @@ struct Dependency {
 
 const CACHE_CAPACITY: usize = 16;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-type CacheKey = (String, String, String);
+type CacheKey = (String, String, String, String);
 
 #[derive(Default)]
 struct MetadataCache {
@@ -97,7 +97,10 @@ async fn cached_load(
     let cache = CACHE.get_or_init(|| Mutex::new(MetadataCache::default()));
     let provider = provider.to_lowercase().replace('_', "");
     let id = id.strip_prefix(&format!("{provider}:")).unwrap_or(id);
-    let key = (provider.clone(), id.to_string(), version.to_string());
+    let cf = state.base(super::sources::CF).await;
+    let mr = state.base(super::sources::MR).await;
+    let source = if provider == "curseforge" { &cf } else { &mr };
+    let key = (provider.clone(), source.clone(), id.to_string(), version.to_string());
     let cached = {
         let mut cache = cache
             .lock()
@@ -107,7 +110,7 @@ async fn cached_load(
     if let Some(metadata) = cached {
         return Ok(metadata);
     }
-    let metadata = load(state, &provider, id, version, CF, MR).await?;
+    let metadata = load(state, &provider, id, version, &cf, &mr).await?;
     {
         let mut cache = cache
             .lock()
@@ -462,10 +465,7 @@ async fn remote_manifest_archive(client: &reqwest::Client, url: &str, cf: bool) 
 async fn request_json(request: reqwest::RequestBuilder) -> Result<Value> {
     serde_json::from_slice(&bytes(request, MAX_MANIFEST as usize).await?).map_err(|e| e.to_string())
 }
-fn cf_request(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    let key = std::env::var("CURSEFORGE_API_KEY")
-        .or_else(|_| std::env::var("CURSE_FORGE_API_KEY"))
-        .unwrap_or_default();
+fn cf_request(request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
     if key.is_empty() {
         request
     } else {
@@ -493,12 +493,20 @@ async fn load(
     cf: &str,
     mr: &str,
 ) -> Result<Metadata> {
+    load_with_archive_transport(state, provider, id, version, cf, mr, str::to_owned).await
+}
+
+async fn load_with_archive_transport(
+    state: &ModpackApiState, provider: &str, id: &str, version: &str, cf: &str, mr: &str,
+    archive_transport_url: impl FnOnce(&str) -> String,
+) -> Result<Metadata> {
     let provider = provider.to_lowercase().replace('_', "");
     let id = id.strip_prefix(&format!("{provider}:")).unwrap_or(id);
     if !valid_id(id) || !valid_id(version) {
         return Err("invalid_project_or_version_id".into());
     }
     let client = &state.http_client;
+    let key = if provider == "curseforge" { state.fetcher.cf_key_for(cf).await.unwrap_or_default() } else { String::new() };
     let url = match provider.as_str() {
         "curseforge" => {
             if id.parse::<u64>().ok().filter(|v| *v > 0).is_none()
@@ -507,7 +515,7 @@ async fn load(
                 return Err("invalid_project_or_version_id".into());
             }
             let v = request_json(cf_request(
-                client.get(format!("{cf}/mods/{id}/files/{version}")),
+                client.get(format!("{cf}/mods/{id}/files/{version}")), &key,
             ))
             .await?;
             let file = &v["data"];
@@ -543,6 +551,11 @@ async fn load(
         }
         _ => return Err("invalid_provider".into()),
     };
+    let origin = if provider == "curseforge" { crate::catalog::Provider::Cf } else { crate::catalog::Provider::Mr };
+    if !crate::api_mods::additions::resolver::is_trusted_cdn_url(origin, &url) {
+        return Err("Untrusted archive download URL".into());
+    }
+    let url = archive_transport_url(&url);
     let archive = match remote_manifest_archive(client, &url, provider == "curseforge").await {
         Ok(archive) => archive,
         Err(error)
@@ -567,7 +580,7 @@ async fn load(
         .await
         .map_err(|e| e.to_string())??;
     if is_cf {
-        resolve_cf(client, cf, &mut metadata.dependencies).await?;
+        resolve_cf(client, cf, &key, &mut metadata.dependencies).await?;
     } else {
         resolve_mr(client, mr, &mut metadata.dependencies).await?;
     }
@@ -727,13 +740,13 @@ fn apply_presentation(deps: &mut [Dependency], projects: &HashMap<String, Projec
         }
     }
 }
-async fn resolve_cf(client: &reqwest::Client, base: &str, deps: &mut [Dependency]) -> Result<()> {
+async fn resolve_cf(client: &reqwest::Client, base: &str, key: &str, deps: &mut [Dependency]) -> Result<()> {
     let mut ids: Vec<u64> = deps.iter().filter_map(|d| d.project_id.as_ref()?.parse().ok()).collect();
     ids.sort_unstable();
     ids.dedup();
     let mut projects = HashMap::new();
     for chunk in ids.chunks(50) {
-        let value = request_json(cf_request(client.post(format!("{base}/mods")).json(&json!({"modIds":chunk})))).await?;
+        let value = request_json(cf_request(client.post(format!("{base}/mods")).json(&json!({"modIds":chunk})), key)).await?;
         for item in value["data"].as_array().ok_or("Invalid CurseForge project batch response")? {
             if let (Some(id), Some(name)) = (item["id"].as_u64(), nonempty_string(&item["name"])) {
                 let mut authors = Vec::new();
@@ -923,7 +936,7 @@ mod tests {
         }));
         let (base, task) = serve(app).await;
         let mut m = parse_archive(&cf_pack(123), true).unwrap();
-        resolve_cf(&reqwest::Client::new(), &base, &mut m.dependencies).await.unwrap();
+        resolve_cf(&reqwest::Client::new(), &base, "", &mut m.dependencies).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![50, 50, 23]);
         for (index, dependency) in m.dependencies.iter().enumerate() {
             let id = index + 1;
@@ -997,6 +1010,7 @@ mod tests {
         let app = Router::new()
             .route("/mods/1/files/2", get(|| async { Json(json!({"data":{"modId":1,"id":2,"downloadUrl":null,"dependencies":[{"modId":999}]}})) }))
             .route("/project/pack", get(|| async { Json(json!({"id":"pack"})) }))
+            .route("/version/badcdn", get(|| async { Json(json!({"id":"badcdn","project_id":"pack","files":[{"filename":"pack.mrpack","url":"http://127.0.0.1/no-fetch"}]})) }))
             .route("/version/ver", get(|| async { Json(json!({"id":"ver","project_id":"other"})) }));
         let (base, task) = serve(app).await;
         let state = ModpackApiState::default();
@@ -1008,6 +1022,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("does not belong"));
+        let error = load(&state, "modrinth", "pack", "badcdn", &base, &base).await.unwrap_err();
+        assert_eq!(error, "Untrusted archive download URL");
         let error = load(&state, "local", "pack", "ver", &base, &base)
             .await
             .unwrap_err();
@@ -1035,19 +1051,19 @@ mod tests {
     }
     #[tokio::test]
     async fn selected_cf_archive_is_downloaded_and_parsed_end_to_end() {
-        let app = Router::new().route("/mods/1/files/2", get(|headers: axum::http::HeaderMap| async move {
-            let host = headers["host"].to_str().unwrap();
-            Json(json!({"data":{"modId":1,"id":2,"downloadUrl":format!("http://{host}/pack"),"dependencies":[{"modId":999}]}}))
+        let app = Router::new().route("/mods/1/files/2", get(|| async {
+            Json(json!({"data":{"modId":1,"id":2,"downloadUrl":"https://edge.forgecdn.net/files/0/2/pack.zip","dependencies":[{"modId":999}]}}))
         })).route("/pack", get(|| async { cf_pack(2) }))
           .route("/mods", post(|| async { Json(json!({"data":[{"id":1,"name":"First"},{"id":2,"name":"Second"}]})) }));
         let (base, task) = serve(app).await;
-        let m = load(
+        let m = load_with_archive_transport(
             &ModpackApiState::default(),
             "curseforge",
             "curseforge:1",
             "2",
             &base,
             &base,
+            |_| format!("{base}/pack"),
         )
         .await
         .unwrap();
@@ -1060,19 +1076,19 @@ mod tests {
     #[tokio::test]
     async fn selected_mrpack_hash_misses_keep_honest_filenames() {
         let app = Router::new().route("/project/pack", get(|| async { Json(json!({"id":"pack"})) }))
-            .route("/version/ver", get(|headers: axum::http::HeaderMap| async move {
-                let host = headers["host"].to_str().unwrap();
-                Json(json!({"id":"ver","project_id":"pack","dependencies":[{"project_id":"wrong"}],"files":[{"filename":"pack.mrpack","primary":true,"url":format!("http://{host}/pack")}]}))
+            .route("/version/ver", get(|| async {
+                Json(json!({"id":"ver","project_id":"pack","dependencies":[{"project_id":"wrong"}],"files":[{"filename":"pack.mrpack","primary":true,"url":"https://cdn.modrinth.com/data/test/pack.mrpack"}]}))
             })).route("/pack", get(|| async { mr_pack(1) }))
             .route("/version_files", post(|| async { Json(json!({})) }));
         let (base, task) = serve(app).await;
-        let m = load(
+        let m = load_with_archive_transport(
             &ModpackApiState::default(),
             "modrinth",
             "pack",
             "ver",
             &base,
             &base,
+            |_| format!("{base}/pack"),
         )
         .await
         .unwrap();
@@ -1087,7 +1103,7 @@ mod tests {
     fn successful_metadata_cache_is_bounded_and_expires_without_sliding_ttl() {
         let mut cache = MetadataCache::default();
         let start = Instant::now();
-        let key = |i: usize| ("curseforge".to_string(), i.to_string(), "1".to_string());
+        let key = |i: usize| ("curseforge".to_string(), "origin".to_string(), i.to_string(), "1".to_string());
         for i in 0..=CACHE_CAPACITY {
             cache.insert(
                 key(i),
@@ -1283,7 +1299,7 @@ mod tests {
     async fn live_selected_pack_metadata() {
         let state = ModpackApiState::default();
         let m = if let Ok(version) = std::env::var("MCS_METADATA_LIVE_VERSION") {
-            load(&state, "curseforge", "925200", &version, CF, MR)
+            load(&state, "curseforge", "925200", &version, CF.1, MR.1)
                 .await
                 .unwrap()
         } else {
@@ -1414,8 +1430,8 @@ mod tests {
             "modrinth",
             "fabulously-optimized",
             "FLkaba1E",
-            CF,
-            MR,
+            CF.1,
+            MR.1,
         )
         .await
         .unwrap();

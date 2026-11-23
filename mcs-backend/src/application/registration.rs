@@ -113,15 +113,9 @@ impl RegisterInstance {
             .java_path
             .canonicalize()
             .map_err(|_| AppError::Invalid("Java executable does not exist".into()))?;
-        if java.file_name().and_then(|s| s.to_str()) != Some("java")
-            || !java.is_file()
-            || !config
-                .java_roots
-                .iter()
-                .any(|root| canonical_child(&java, root).is_ok())
-        {
+        if !config.contains_java(&java) {
             return Err(AppError::Invalid(
-                "java_path must be a java executable inside MCS_JAVA_ROOTS".into(),
+                "java_path must be a java executable inside the managed runtimes/java directory".into(),
             ));
         }
         let relative = match &self.entrypoint {

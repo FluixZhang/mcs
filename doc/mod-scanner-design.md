@@ -65,7 +65,7 @@
 
 ## 3. scanner-core 契约（`mod_scanner.rs`，`[已实现]`）
 
-独立 SQLite：`<MCS_DATABASE_PATH 的目录>/mods-scanner.sqlite3`（`MCS_MODS_SCANNER_DB` 可覆盖，WAL）。
+独立 SQLite：`<MCS_DATA_PATH>/state/mods-scanner.sqlite3`（WAL）。
 所有读写走阻塞池；同实例扫描/刷新串行（per-instance async mutex），全实例共享有界全局 IO 许可。
 
 ### 3.1 变更检测（三层，从便宜到贵）
@@ -159,7 +159,7 @@
 
 ### 4.6 配置
 `EnrichmentConfig::new/from_env`；环境变量 `MCS_MODS_ENRICH`、`MCS_MODS_ENRICH_TTL_DAYS`、
-`MCS_MODS_ASSET_MAX_KB`、`MCS_MODS_ASSET_CACHE_DAYS`、`MCS_MODS_ASSET_ROOT`（非法值忽略，用默认）。
+`MCS_MODS_ASSET_MAX_KB`、`MCS_MODS_ASSET_CACHE_DAYS`（非法值忽略，用默认）；图标位于 `<MCS_DATA_PATH>/mod-assets`。
 
 ---
 
@@ -258,8 +258,7 @@ pub fn valid_scan_log_id(id: &str) -> bool;        // `<prefix>-<digits>-<digits
 
 | 变量 | 默认 | 归属 |
 |---|---|---|
-| `MCS_MODS_SCANNER_DB` | `<state>/mods-scanner.sqlite3` | core |
-| `MCS_MODS_ASSET_ROOT` | `<data_root>/mod-assets` | core / enrichment 共享 |
+| `MCS_DATA_PATH` | 数据根；扫描数据库在 `state/`，图标在 `mod-assets/` | core / enrichment 共享 |
 | `MCS_MODS_SCAN_CONCURRENCY` | 4（1..32） | core 解析并发 |
 | `MCS_MODS_SCAN_GLOBAL_CONCURRENCY` | 2（1..16） | core 全局 IO 并发 |
 | `MCS_MODS_ENRICH` | true | core / enrichment 开关 |

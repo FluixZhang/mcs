@@ -1,6 +1,6 @@
 //! Explicitly invoked, key-free CDN transport probe. No API, instance, extraction,
 //! or game launch. Run only with the owner's cargo/network verification approval.
-//! Creates a new direct child under /data/srv/mcs/data/verification/mod-management.
+//! Creates a new direct child under /data/srv/build/mcs/.test-data/verification/mod-management.
 use mcs_backend::{
     config::InMemoryConfigStore,
     fetcher::{types::OfficialArtifactOrigin, ArtifactDownloadOptions, ArtifactFetcher, FetcherError, UnifiedArtifactFetcher},
@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("run ID must contain only ASCII letters, digits, and hyphens".into());
     }
-    let root = Path::new("/data/srv/mcs/data/verification/mod-management");
+    let root = Path::new("/data/srv/build/mcs/.test-data/verification/mod-management");
     if root.canonicalize()?.as_path() != root {
         return Err("verification base must exist without a symlink alias".into());
     }

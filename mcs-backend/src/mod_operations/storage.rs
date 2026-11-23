@@ -1,5 +1,6 @@
 //! Pinned instance-local operation/metadata directories; no archive-controlled
 //! symlink is followed and atomic JSON publication never writes through a link.
+use crate::instance::paths::{open_or_create_child_dir, MCS_META_DIR, MOD_DIAGNOSTICS, MOD_METADATA, MOD_OPERATIONS};
 use crate::instance::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
 use serde::{de::DeserializeOwned, Serialize};
 use std::ffi::CString;
@@ -17,11 +18,11 @@ impl Directory {
     }
 
     pub fn instance_with_root(root: &File, name: &str, create: bool) -> io::Result<Option<Self>> {
-        if !matches!(name, "mod-metadata" | "mod-diagnostics" | "mod-operations") {
+        if !matches!(name, MOD_METADATA | MOD_DIAGNOSTICS | MOD_OPERATIONS) {
             return Err(io::Error::other("invalid metadata directory"));
         }
-        let Some(mcs) = child(root, ".mcs", create)? else { return Ok(None); };
-        Ok(child(&mcs, name, create)?.map(|file| Self { file }))
+        let Some(mcs) = open_or_create_child_dir(root, MCS_META_DIR, create)? else { return Ok(None); };
+        Ok(open_or_create_child_dir(&mcs, name, create)?.map(|file| Self { file }))
     }
 
     /// Keep this directory handle alive for the entire lifetime of any SQLite
@@ -100,11 +101,11 @@ impl Directory {
     /// Remove only named metadata subtrees. Rename under the pinned `.mcs`
     /// descriptor first; recursive removal never follows a source symlink.
     pub fn clear(root: &Path, name: &str) -> io::Result<()> {
-        if !matches!(name, "mod-metadata" | "mod-diagnostics") {
+        if !matches!(name, MOD_METADATA | MOD_DIAGNOSTICS) {
             return Err(io::Error::other("invalid metadata directory"));
         }
         let root = open_directory_nofollow(root)?;
-        let Some(mcs) = child(&root, ".mcs", false)? else { return Ok(()); };
+        let Some(mcs) = open_or_create_child_dir(&root, MCS_META_DIR, false)? else { return Ok(()); };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let trash = format!(".removed-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         match rename(&mcs, name, &trash) {
@@ -136,25 +137,6 @@ fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) || name.contains("..") {
         Err(io::Error::other("invalid metadata file name"))
     } else { Ok(()) }
-}
-
-fn child(parent: &File, name: &str, create: bool) -> io::Result<Option<File>> {
-    let cname = CString::new(name).map_err(io::Error::other)?;
-    if create {
-        let result = unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700) };
-        if result != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
-        }
-    }
-    match open_relative(parent, name.as_ref(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
-        Ok(file) => {
-            if create && unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 { return Err(io::Error::last_os_error()); }
-            Ok(Some(file))
-        }
-        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 fn rename(parent: &File, from: &str, to: &str) -> io::Result<()> {

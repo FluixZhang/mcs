@@ -43,6 +43,7 @@ impl Graph {
     }
     fn installed_version(&self, project: &str, records: &[CachedFile], work: &mut usize) -> Result<Option<String>, String> {
         let mut choices = BTreeSet::new();
+        let mut has_disabled = false;
         for record in records {
             *work += 1; if *work > 131072 { return Err("本地身份匹配超过检查预算".into()); }
             for association in &record.enrichment.file_metadata {
@@ -50,11 +51,12 @@ impl Graph {
                 if association.provider.as_str() != self.platform.name() || association.project_id != project { continue; }
                 if !crate::mod_enrichment::ProjectName::valid_root(association)
                     || crate::mod_platform::verified_file_facts(association, &record.hashes.sha1, &record.hashes.sha512, record.size).is_none() { continue; }
-                if !record.enabled { return Err("已有关联项目处于禁用状态，不能隐式启用或并排新增".into()); }
+                if !record.enabled { has_disabled = true; continue; }
                 let version = if self.platform == Platform::Modrinth { &association.version_id } else { &association.file_id };
                 choices.insert((record.file.clone(), version.clone().ok_or("已安装项目缺少精确版本")?));
             }
         }
+        if choices.is_empty() && has_disabled { return Err("已有关联项目处于禁用状态，不能隐式启用".into()); }
         if choices.len() > 1 { return Err("关联项目对应多个已安装文件或版本，身份存在歧义".into()); }
         Ok(choices.pop_first().map(|(_, version)| version))
     }
@@ -269,6 +271,7 @@ impl Graph {
             node.item.satisfied_by = None;
             if !known { continue; }
             let mut matches = Vec::new();
+            let mut has_disabled = false;
             for record in records {
                 work += 1;
                 if work > 131072 { return Err("本地身份匹配超过检查预算".into()); }
@@ -279,13 +282,23 @@ impl Graph {
                     if !crate::mod_enrichment::ProjectName::valid_root(association) { continue; }
                     if crate::mod_platform::verified_file_facts(association, &record.hashes.sha1, &record.hashes.sha512, record.size).is_none() { continue; }
                     let version = if identity.provider == Platform::Modrinth { &association.version_id } else { &association.file_id };
-                    if !record.enabled || version.as_deref() != Some(&identity.version_id)
-                        || !candidate.matches(record.size, &record.hashes.sha1, &record.hashes.sha512) {
+                    if !record.enabled { has_disabled = true; continue; }
+                    if version.as_deref() != Some(&identity.version_id) {
+                        // An explicitly selected root may coexist with other versions. Never
+                        // implicitly replace/enable them or use them to satisfy dependencies.
+                        if node.item.role == Role::Root { continue; }
                         return Err("已有关联项目处于禁用或不同精确版本，不能隐式启用、升级或并排新增".into());
                     }
+                    if !candidate.matches(record.size, &record.hashes.sha1, &record.hashes.sha512) {
+                        return Err("关联版本与候选文件校验值不一致".into());
+                    }
+                    // Dependencies can be satisfied by any unambiguous physical provider;
+                    // the explicitly requested root is a file to add at its canonical name.
+                    if node.item.role == Role::Root && !record.file.eq_ignore_ascii_case(&candidate.file.filename) { continue; }
                     matches.push(record.file.clone());
                 }
             }
+            if matches.is_empty() && has_disabled && node.item.role != Role::Root { return Err("已有关联项目处于禁用状态，不能隐式启用".into()); }
             matches.sort(); matches.dedup();
             if matches.len() > 1 { return Err("同一精确项目对应多个已安装文件，身份存在歧义".into()); }
             if let Some(file) = matches.pop() {

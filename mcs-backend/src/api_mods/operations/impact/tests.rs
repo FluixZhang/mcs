@@ -19,7 +19,7 @@ async fn impact_capacity_rejects_idle_fixture_without_mutation_and_recovers_afte
     assert!(!ops.tasks.busy("inst"));
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
     let preview_request = || client.post(format!("{base}/api/instances/inst/mods/impact/preview"))
-        .header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000")
+        .header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000")
         .header("X-MCS-Request", "1")
         .json(&json!({"action":"delete", "file":"plain.jar", "cascade_files":[]}));
 
@@ -38,7 +38,7 @@ async fn impact_capacity_rejects_idle_fixture_without_mutation_and_recovers_afte
     let plan: Value = ready.json().await.unwrap();
     let token = plan["confirmation_token"].as_str().unwrap();
     let delete_request = || client.delete(format!("{base}/api/instances/inst/mods/plain.jar"))
-        .header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000")
+        .header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000")
         .header("X-MCS-Request", "1")
         .json(&json!({"action":"delete", "file":"plain.jar", "cascade_files":[],
             "confirmation_token":token, "acknowledge_risks":true}));

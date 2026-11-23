@@ -24,6 +24,7 @@ impl Service {
         let instance = app.get(instance_id).await.map_err(outcome_unknown)?;
         let read_root = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(outcome_unknown)?;
         if let Some(existing) = self.replay(&instance, &read_root, request_id, actor, &digest)? { return Ok(existing); }
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         let root = app.pin_mod_write_instance(instance_id).await.map_err(|e| e.to_string())?;
         if let Some((code, _)) = acquisition_precondition(&instance) { return Err(code.into()); }
         if crate::api_mods::additions::storage::pending_commit_with_root(&root)? { return Err("recovery_required".into()); }
@@ -63,6 +64,7 @@ impl Service {
         // Never claim that a second multipart body equals the first merely because
         // its nonce/revision match. Original byte identity is stored on completion.
         if self.read_receipt(&instance, &read_root, request_id, actor)?.is_some() { return Err("upload_request_already_received".into()); }
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         let root = app.pin_mod_write_instance(instance_id).await.map_err(|e| e.to_string())?;
         if let Some((code, _)) = acquisition_precondition(&instance) { return Err(code.into()); }
         let batch = self.owned_batch(&instance, &root, batch_id, actor)?;
@@ -88,6 +90,7 @@ impl Service {
         let read_root = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(outcome_unknown)?;
         let digest = payload("cancel", Some(batch_id), &request)?;
         if let Some(existing) = self.replay(&instance, &read_root, &request.client_request_id, actor, &digest)? { return Ok(existing); }
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         let root = app.pin_mod_write_instance(instance_id).await.map_err(|e| e.to_string())?;
         let batch = self.owned_batch(&instance, &root, batch_id, actor)?;
         {
@@ -151,7 +154,10 @@ impl Service {
             }
             let admission = Admission { svc: self.clone(), job, staging: batch.staging.lock().unwrap().take(), permit: None, root };
             let accepted = receipt.view.clone();
-            drop(Work { batch, receipt, admission, fallback_phase: BatchPhase::Cancelled });
+            let work = Work { batch, receipt, admission, fallback_phase: BatchPhase::Cancelled };
+            let _ = crate::api_mods::additions::community::begin_task_audit(&app, instance_id, &work.admission.root,
+                &accepted.task_id, "mod_add_cancel", "已取消添加模组，未安装文件".into(), serde_json::json!({})).await;
+            drop(work);
             response = self.accepted_response(&instance, accepted, actor);
         }
         Ok(response)

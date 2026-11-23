@@ -66,11 +66,11 @@
   ```
   例如 NeoForge：
   ```bash
-  /usr/lib/jvm/temurin-21/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.80/unix_args.txt nogui
+  /data/runtimes/java/temurin-21/bin/java -Xms2048M -Xmx6144M -XX:+UseG1GC @libraries/net/neoforged/neoforge/20.4.80/unix_args.txt nogui
   ```
   对于 Fabric 或 Vanilla（无 `unix_args.txt`）：
   ```bash
-  /usr/lib/jvm/temurin-17/bin/java -Xms2048M -Xmx4096M -jar fabric-server-launch.jar nogui
+  /data/runtimes/java/temurin-17/bin/java -Xms2048M -Xmx4096M -jar fabric-server-launch.jar nogui
   ```
 - **配置与修改支持**：
   - 允许在实例概览中自由切换已探测到的系统/托管 Java 运行时（Java 8/17/21 等）；
@@ -147,7 +147,7 @@
 2. **高级代码编辑器 (Advanced Code Editor)**：
    - 支持主流配置文件语法高亮（JSON, TOML, YAML, INI, Properties, CFG）。
    - **保存前备份与一键版本回滚 (Config Revisions)**：
-     - 每次在前端点击保存修改时，服务端在 `.mcs/backups/configs/{filename}.bak.{timestamp}` 自动存档最近 5 个版本；
+     - 文件编辑器在覆盖文件前将原始内容和版本清单一起写入 `.mcs/file-editor/*.bak`，每个路径最多 3 个版本、每个实例合计最多 20 MiB。它与世界归档目录 `.mcs/backup/` 的内容和保留策略不同；
      - 提供 Diff 差异对比，若因手滑修改导致服务无法开机，支持一键还原。
 
 ---
@@ -227,7 +227,7 @@
   - **请求体**：
     ```json
     {
-      "java_path": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
+      "java_path": "/data/runtimes/java/java-21-openjdk-amd64/bin/java",
       "xms": "2048M",
       "xmx": "6144M",
       "custom_flags": ["-XX:+UseG1GC"]

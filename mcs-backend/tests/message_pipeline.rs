@@ -15,7 +15,7 @@ use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString, fs, io::Write, net::SocketAddr, os::unix::fs::PermissionsExt,
+    fs, io::Write, net::SocketAddr, os::unix::fs::PermissionsExt,
     panic::AssertUnwindSafe, path::{Path, PathBuf}, sync::Arc, time::Duration,
 };
 use tokio::{
@@ -46,7 +46,7 @@ exit 0
 "#;
 
 // Authorize a fixed test principal; production cookie/origin middleware still runs.
-// Online mini-auth verification is covered by stage1_api, not by this fixture.
+// Local login and revocation are covered by auth::tests, not by this stream fixture.
 struct TestAuth;
 #[async_trait::async_trait]
 impl Authenticator for TestAuth {
@@ -71,30 +71,6 @@ impl ProcessInspector for TestInspector {
         Ok(())
     }
     fn identity(&self, pid: u32) -> Option<String> { LinuxProcessInspector.identity(pid) }
-}
-
-// There is intentionally one test in this integration-test executable. Set these
-// before constructing its Tokio runtime; never read/write a production CAS/socket.
-struct Environment(Vec<(&'static str, Option<OsString>)>);
-impl Environment {
-    fn temporary(root: &Path) -> Self {
-        let mut previous = Vec::new();
-        for (key, path) in [
-            ("MCS_BRIDGE_RUNTIME_ROOT", root.join("ipc")),
-            ("MCS_BRIDGE_ARTIFACT_STORE", root.join("bridge-artifacts")),
-        ] {
-            previous.push((key, std::env::var_os(key)));
-            std::env::set_var(key, path);
-        }
-        Self(previous)
-    }
-}
-impl Drop for Environment {
-    fn drop(&mut self) {
-        for (key, previous) in &self.0 {
-            match previous { Some(value) => std::env::set_var(key, value), None => std::env::remove_var(key) }
-        }
-    }
 }
 
 fn seed_artifact(root: &Path) {
@@ -144,7 +120,7 @@ impl Harness {
     }
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client.request(method, format!("http://{}{path}", self.address))
-            .header("Cookie", "auth_session=message-fixture")
+            .header("Cookie", "mcs_session=message-fixture")
             .header("Origin", ORIGIN).header("X-MCS-Request", "1")
     }
     async fn json(&self, method: Method, path: &str, input: Option<Value>, status: u16) -> Value {
@@ -238,7 +214,7 @@ impl Live {
         let mut socket = BufReader::new(TcpStream::connect(h.address).await.unwrap());
         let selected = run.map(|run| format!("&run_id={run}")).unwrap_or_default();
         socket.get_mut().write_all(format!(
-            "GET {API}/ws?after={after}{selected} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: auth_session=message-fixture\r\nOrigin: {ORIGIN}\r\n\r\n", h.address
+            "GET {API}/ws?after={after}{selected} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: mcs_session=message-fixture\r\nOrigin: {ORIGIN}\r\n\r\n", h.address
         ).as_bytes()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut headers = String::new();
@@ -277,7 +253,6 @@ impl Live {
 fn bridge_event_wire_persists_and_streams_and_say_reaches_the_owned_dummy_child() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let _environment = Environment::temporary(&root);
     seed_artifact(&root);
     let config = ApplicationConfig {
         database_path: root.join("state/application.sqlite"), instances_root: root.join("instances"),
@@ -370,7 +345,7 @@ fn bridge_event_wire_persists_and_streams_and_say_reaches_the_owned_dummy_child(
 
 async fn exercise(h: &Harness) {
     assert_eq!(h.client.get(format!("http://{}{API}", h.address)).send().await.unwrap().status(), 401);
-    assert_eq!(h.client.post(format!("http://{}{API}", h.address)).header("Cookie", "auth_session=message-fixture")
+    assert_eq!(h.client.post(format!("http://{}{API}", h.address)).header("Cookie", "mcs_session=message-fixture")
         .json(&json!({"message":"not authorized by origin"})).send().await.unwrap().status(), 403);
     let configuration = json!({"retention_runs":2,"max_total_bytes":4*1024*1024,"batch_interval_ms":100});
     assert_eq!(h.json(Method::PUT, &format!("{API}/config"), Some(configuration.clone()), 200).await["effective"], "next_run");

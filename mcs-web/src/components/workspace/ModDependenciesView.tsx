@@ -154,6 +154,7 @@ const statusClass = (status: string) => {
     case 'missing':
     case 'conflict':
       return 'text-[#e07a5f]';
+    case 'ambiguous_provider':
     case 'version_mismatch':
       return 'text-[#e5c158]';
     case 'unknown':
@@ -366,6 +367,8 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
         };
       }
 
+      if (rel.status === 'ambiguous_provider') return { label: '多份已启用', badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]' };
+
       if (rel.status === 'missing') {
         return {
           label: '缺少依赖',
@@ -414,7 +417,7 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
 };
 
 const isProblemStatus = (status: string) => {
-  return ['missing', 'disabled', 'version_mismatch', 'conflict', 'unknown', 'mixed'].includes(status);
+  return ['missing', 'disabled', 'version_mismatch', 'conflict', 'ambiguous_provider', 'unknown', 'mixed'].includes(status);
 };
 
 export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({

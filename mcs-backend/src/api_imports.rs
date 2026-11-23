@@ -56,7 +56,7 @@ const MAX_JOBS: usize = 16;
 const MAX_ACTIVE_PER_OWNER: usize = 4;
 const MAX_LOGS: usize = 500;
 const TTL: u64 = 24 * 3600;
-const USER_AGENT: &str = "MCS-Backend/0.1.0";
+const USER_AGENT: &str = crate::fetcher::sources::UA.1;
 /// Per-owner live-update fan-out capacity. A subscriber that falls further
 /// behind than this is re-synchronized with a fresh `snapshot` frame.
 const BROADCAST_CAPACITY: usize = 256;
@@ -266,7 +266,6 @@ struct Coordinator {
     http: reqwest::Client,
     /// Mojang version-manifest endpoint. Injectable so offline tests never call
     /// the network; production uses the real launcher metadata endpoint.
-    mojang_manifest_url: String,
     fetcher: Arc<dyn ArtifactFetcher>,
     config_store: Arc<dyn ConfigStore>,
     jvm_store: Arc<dyn JvmStore>,
@@ -277,6 +276,9 @@ struct Coordinator {
 }
 
 impl Coordinator {
+    async fn manifest_url(&self) -> String {
+        crate::fetcher::sources::MOJANG.read(Some(self.config_store.as_ref())).await
+    }
     fn dir(&self, id: &str) -> PathBuf {
         self.root.join(id)
     }
@@ -569,21 +571,6 @@ fn import_http_client() -> reqwest::Client {
         .expect("import HTTP client")
 }
 
-fn java_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut candidates = vec![PathBuf::from("/usr/bin/java")];
-    for root in roots {
-        candidates.push(root.join("bin/java"));
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    candidates.push(path.join("bin/java"));
-                }
-            }
-        }
-    }
-    candidates
-}
 
 fn load_jobs(root: &FsPath) -> HashMap<String, Record> {
     let mut jobs = HashMap::new();
@@ -633,15 +620,7 @@ fn load_jobs(root: &FsPath) -> HashMap<String, Record> {
 /// All endpoints share the same online admin/Origin/CSRF policy as instances.
 /// The parent router mounts this; handlers only ever see service-owned paths.
 pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
-    let database_parent = app
-        .config()
-        .database_path
-        .parent()
-        .expect("database path needs a parent directory");
-    let data_root = database_parent
-        .parent()
-        .map(FsPath::to_path_buf)
-        .unwrap_or_else(|| database_parent.to_path_buf());
+    let data_root = app.config().data_root();
     let root = data_root.join("imports");
     private_dir(&root).expect("Cannot initialize private import storage");
     let root_meta = std::fs::symlink_metadata(&root).expect("import storage metadata");
@@ -659,10 +638,10 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
     ));
     let jvm_store: Arc<dyn JvmStore> = Arc::new(InMemoryJvmStore::new());
     let jvm_probe: Arc<dyn JvmProbe> = Arc::new(SystemProcessProbe::new());
-    let jvm_release: Arc<dyn JvmReleaseProvider> = Arc::new(AdoptiumReleaseProvider::default());
+    let jvm_release: Arc<dyn JvmReleaseProvider> = Arc::new(AdoptiumReleaseProvider::configured(config_store.clone()));
     let jvm_downloader: Arc<dyn JvmDownloader> = Arc::new(ArchiveDownloader::new());
     let runtimes_root = data_root.join("runtimes/java");
-    // Shared manager used only to discover already-installed system/managed JVMs
+    // Shared manager used only to discover already-installed managed JVMs
     // into the shared store. Installation builds a per-job manager whose rule
     // engine is pinned to the Mojang-declared Java major (see worker.rs).
     let scan_manager = Arc::new(JvmManager::new(
@@ -673,11 +652,10 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         jvm_downloader.clone(),
         runtimes_root.clone(),
     ));
-    let candidates = java_candidates(&app.config().java_roots);
     {
         let scan_manager = scan_manager.clone();
         tokio::spawn(async move {
-            scan_manager.scan_system_candidates(&candidates).await;
+            scan_manager.scan_managed().await;
         });
     }
 
@@ -689,7 +667,6 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         install_gate: Arc::new(Semaphore::new(1)),
         analysis_gate: Arc::new(Semaphore::new(2)),
         http: import_http_client(),
-        mojang_manifest_url: worker::MOJANG_MANIFEST.to_string(),
         fetcher,
         config_store,
         jvm_store,
@@ -824,9 +801,10 @@ async fn list_tasks(
 async fn tasks_stream(
     State(state): State<Arc<Coordinator>>,
     Extension(actor): Extension<Actor>,
+    axum::Extension(session): axum::Extension<auth::SocketSession>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| stream_tasks(socket, state, actor.sub))
+    ws.on_upgrade(move |socket| session.guard(stream_tasks(socket, state, actor.sub)))
 }
 
 async fn stream_tasks(mut socket: WebSocket, state: Arc<Coordinator>, owner: String) {
@@ -1258,7 +1236,6 @@ async fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::InMemoryConfigStore;
     use crate::auth::AuthError;
 
     fn running_record() -> Record {
@@ -1693,6 +1670,8 @@ mod tests {
             )
             .await;
 
+        let config_store = app.config_store();
+        config_store.set("fetcher", "mojang_manifest_url", crate::config::ConfigValue::String("http://127.0.0.1:1/mojang/manifest.json".into())).await.unwrap();
         let coordinator = Arc::new(Coordinator {
             app,
             root: root.join("imports"),
@@ -1704,11 +1683,8 @@ mod tests {
                 .timeout(std::time::Duration::from_millis(500))
                 .build()
                 .unwrap(),
-            // Unreachable local endpoint keeps Java resolution offline and
-            // deterministic (falls back to the built-in rule engine).
-            mojang_manifest_url: "http://127.0.0.1:1/mojang/manifest.json".into(),
             fetcher: fetcher.clone(),
-            config_store: Arc::new(InMemoryConfigStore::new()),
+            config_store,
             jvm_store,
             jvm_probe,
             jvm_release: Arc::new(MockReleaseProvider::new()),
@@ -1738,6 +1714,27 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("install gate was never released");
+    }
+
+    #[tokio::test]
+    async fn pack_upgrade_cannot_replace_an_existing_instance_directory() {
+        let harness = base_harness().await;
+        let state = &harness.coordinator;
+        let existing = state.app.config().instances_root.join("source-pack");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("level.dat"), b"original").unwrap();
+        let analysis = state.create("user:test".into(), "import", json!({})).unwrap();
+        let id = analysis["id"].as_str().unwrap();
+        state.mutate(id, |record| record.snapshot["status"] = json!("succeeded")).unwrap();
+
+        let rejected = install(
+            State(state.clone()),
+            Extension(Actor { sub: "user:test".into(), username: "test".into() }),
+            Ok(Json(InstallInput { import_id: id.into(), name: "New pack".into(), instance_id: "source-pack".into(), agree_eula: true, sync_mod_info: false })),
+        ).await.unwrap_err();
+        assert_eq!(rejected.0, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(existing.join("level.dat")).unwrap(), b"original");
+        assert!(!state.jobs.lock().unwrap()[id].in_use, "user can retry with a fresh ID");
     }
 
     #[tokio::test]
@@ -1910,7 +1907,7 @@ mod tests {
 
         let no_csrf = client
             .post(format!("{base}/api/imports"))
-            .header("cookie", "auth_session=good")
+            .header("cookie", "mcs_session=good")
             .send()
             .await
             .unwrap();
@@ -1918,7 +1915,7 @@ mod tests {
 
         let wrong_origin = client
             .post(format!("{base}/api/imports"))
-            .header("cookie", "auth_session=good")
+            .header("cookie", "mcs_session=good")
             .header("origin", "https://evil.test")
             .header("x-mcs-request", "1")
             .send()
@@ -1928,7 +1925,7 @@ mod tests {
 
         let accepted = client
             .post(format!("{base}/api/imports"))
-            .header("cookie", "auth_session=good")
+            .header("cookie", "mcs_session=good")
             .header("origin", &origin)
             .header("x-mcs-request", "1")
             .send()

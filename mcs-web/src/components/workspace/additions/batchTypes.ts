@@ -113,7 +113,13 @@ export type BatchView = {
   files: AcquisitionFile[];
   environment_checks: CheckView[];
   issues: IssueView[];
-  progress: { completed: number; total: number; current_file: string | null };
+  progress: {
+    completed: number;
+    total: number;
+    current_file: string | null;
+    current_file_received_bytes?: number | null;
+    current_file_total_bytes?: number | null;
+  };
   capabilities: {
     can_select: boolean;
     can_acquire: boolean;
@@ -255,11 +261,11 @@ export function getBatchModrinthSyncDisabledReason(
   options: ModrinthSyncDisabledOptions & { eligibleFileIds: string[] }
 ): string {
   if (options.unknownPostLocked) return '请求核实中，已暂停提交';
-  if (options.inFlightAction === 'sync_modrinth') return '正在从 Modrinth 同步中…';
+  if (options.inFlightAction === 'sync_modrinth') return '正在从 Modrinth 获取文件…';
   if (options.inFlightAction) return '其他操作进行中，请稍候';
   if (options.batchUploading) return '正在上传文件，请稍候';
-  if (!options.capabilities?.can_sync_modrinth) return '当前批次暂不支持从 Modrinth 同步';
-  if (options.eligibleFileIds.length === 0) return '当前没有支持从 Modrinth 精确同步的待补齐项';
+  if (!options.capabilities?.can_sync_modrinth) return '暂时无法从 Modrinth 获取文件';
+  if (options.eligibleFileIds.length === 0) return '没有可从 Modrinth 获取的文件';
   return '';
 }
 
@@ -267,14 +273,14 @@ export function getSingleModrinthSyncDisabledReason(
   options: ModrinthSyncDisabledOptions & { file: AcquisitionFile }
 ): string {
   if (options.unknownPostLocked) return '请求核实中，已暂停提交';
-  if (options.inFlightAction === 'sync_modrinth') return '正在从 Modrinth 同步中…';
+  if (options.inFlightAction === 'sync_modrinth') return '正在从 Modrinth 获取文件…';
   if (options.inFlightAction) return '其他操作进行中，请稍候';
   if (options.batchUploading) return '正在上传文件，请稍候';
   if (options.file.state === 'verified') return '该文件已就绪';
   if (!options.file.allowed_methods?.includes('modrinth_exact')) {
-    return '该项不支持 Modrinth 精确同步（若 Modrinth 无匹配文件需手动上传）';
+    return '请从官方页面下载这个文件后上传';
   }
-  if (!options.capabilities?.can_sync_modrinth) return '当前批次暂不支持从 Modrinth 同步';
+  if (!options.capabilities?.can_sync_modrinth) return '暂时无法从 Modrinth 获取文件';
   return '';
 }
 
@@ -282,9 +288,9 @@ export const MODRINTH_SYNC_ACTION = 'sync_modrinth';
 
 export function getModrinthSyncLoadingLabel(inFlightAction: string | null, isSingle = false): string {
   if (inFlightAction === 'sync_modrinth') {
-    return isSingle ? '同步中…' : '从 Modrinth 同步中…';
+    return isSingle ? '同步中…' : '正在获取文件…';
   }
-  return '从 Modrinth 同步';
+  return isSingle ? '从 Modrinth 获取此文件' : '从 Modrinth 获取文件';
 }
 
 export function buildModrinthSyncRequest(

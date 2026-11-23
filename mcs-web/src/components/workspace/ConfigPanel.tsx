@@ -46,6 +46,8 @@ interface ConfigEntry {
   env_var?: string | null;
   requires_restart?: boolean;
   sensitive?: boolean;
+  /** Exact display literals supplied for file-size settings; legacy values remain numeric. */
+  size?: { unit: string; value: string; default: string; min?: string | null; max?: string | null } | null;
   bounds?: ConfigBounds | null;
   options?: string[] | null;
 }
@@ -93,6 +95,7 @@ const isEditable = (entry: ConfigEntry): boolean => !isReadOnly(entry) && !isSec
 
 /** Current editor value: boolean for switches, string for everything else. */
 function rawToEditValue(entry: ConfigEntry): string | boolean {
+  if (entry.size) return entry.size.value;
   const value = entry.value;
   if (entryType(entry) === 'boolean') return value === true || value === 'true';
   if (value === null || value === undefined) return '';
@@ -104,6 +107,7 @@ function coerceForSave(entry: ConfigEntry, raw: string | boolean): unknown {
   const type = entryType(entry);
   if (type === 'boolean') return raw === true || raw === 'true';
   const text = typeof raw === 'boolean' ? String(raw) : raw;
+  if (entry.size) return text.trim(); // the server parses size literals in the field's native unit
   if (type === 'integer' || type === 'float') {
     const trimmed = text.trim();
     if (trimmed === '') return text; // let the server reject an empty number honestly
@@ -115,6 +119,7 @@ function coerceForSave(entry: ConfigEntry, raw: string | boolean): unknown {
 
 /** True when an editor value still equals the value loaded from the server. */
 function sameAsOriginal(entry: ConfigEntry, raw: string | boolean): boolean {
+  if (entry.size) return entry.size.value === raw;
   const value = entry.value;
   if (entryType(entry) === 'boolean') {
     return (value === true || value === 'true') === (raw === true || raw === 'true');
@@ -381,6 +386,29 @@ export const ConfigSection: React.FC = () => {
               }`}
             />
           </button>
+        </div>
+      );
+    }
+
+    if (entry.size) {
+      const { unit, default: defaultSize, min, max } = entry.size;
+      return (
+        <div className="space-y-1">
+          <input
+            type="text"
+            aria-label={`${entry.label || entry.key} 文件大小`}
+            spellCheck={false}
+            className="mc-input w-full !py-1 text-[11px] text-right"
+            value={textValue}
+            disabled={disabled}
+            onChange={(event) => updateEntry(namespace, entry, event.target.value)}
+          />
+          <div className="text-right text-[10px] font-mono-code text-[#a4ad9f]">
+            默认 {defaultSize}{(min != null || max != null) && ` · 范围 ${min ?? '−∞'} ~ ${max ?? '+∞'}`}
+          </div>
+          {!disabled && <div className="text-right text-[10px] text-[#a4ad9f]">
+            可输入 512 KB、128 MB 或 1.5 GB；按 1024 换算，无单位时按 {unit}。
+          </div>}
         </div>
       );
     }

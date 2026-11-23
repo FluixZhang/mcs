@@ -1157,13 +1157,35 @@ fn compare_range_versions(a: &RangeVersion, b: &RangeVersion, maven: bool) -> Op
     if core != Ordering::Equal {
         return Some(core);
     }
-    // Maven's qualifier aliases and hyphen ordering differ from Fabric/semver.
-    // Do not invent precedence for those: the numeric Maven subset is supported,
-    // and identical suffixes are safe; differing qualifiers remain Unknown.
+    // NeoForge publishes -alpha.N snapshots and -beta builds. Maven orders
+    // those qualifiers before the release, with numeric milestone numbers.
     if maven && a.prerelease != b.prerelease {
-        return None;
+        let stage = |v: &RangeVersion| {
+            let (name, n) = match v.prerelease.as_deref() {
+                None => return Some((2, 0)),
+                Some([VerPart::Text(name)]) => (name, 0),
+                Some([VerPart::Text(name), VerPart::Num(n)]) => (name, *n),
+                _ => return None,
+            };
+            if name.eq_ignore_ascii_case("alpha") { Some((0, n)) }
+            else if name.eq_ignore_ascii_case("beta") { Some((1, n)) }
+            else { None }
+        };
+        return Some(stage(a)?.cmp(&stage(b)?));
     }
     Some(compare_prerelease(&a.prerelease, &b.prerelease))
+}
+
+pub(crate) fn compare_neoforge_loader_versions(a: &str, b: &str) -> Option<Ordering> {
+    // Fabric allows an empty prerelease as a range sentinel; bridge pins do not.
+    // NeoForge's +snapshot-N/+pre-N names a different Minecraft runtime,
+    // not interchangeable build metadata. Do not cross those boundaries.
+    let a = a.trim();
+    let b = b.trim();
+    if a.ends_with('-') || b.ends_with('-') || a.split_once('+').map(|(_, tag)| tag) != b.split_once('+').map(|(_, tag)| tag) {
+        return None;
+    }
+    compare_range_versions(&parse_range_version(a)?, &parse_range_version(b)?, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1325,7 +1347,7 @@ fn parse_range(range: &str) -> Option<Vec<Vec<RangePredicate>>> {
 ///
 /// Numeric cores are zero-padded for comparison; `-prerelease` remains significant
 /// and sorts below a release; `+build` does not affect precedence. Unsupported
-/// opaque versions, Maven qualifier precedence, malformed expressions and integer
+/// opaque versions, unsupported Maven qualifier precedence, malformed expressions and integer
 /// overflow yield `Unknown`, never an assumed match. The entire expression is
 /// parsed before evaluation, including OR branches and Maven union tails.
 pub fn range_match(range: &str, target: &str) -> RangeMatch {
@@ -1570,7 +1592,7 @@ mod tests {
         assert!(version_in_range("[1.20.1,1.21)", "1.20.4"));
         assert!(!version_in_range("[1.20.1,1.21)", "1.21.0"));
         assert!(version_in_range("[1.20.1,)", "1.21.9"));
-        // Suffixed loader versions normalise: 20.4.166-beta → 20.4.166.
+        // The greater numeric core wins even with a prerelease qualifier.
         assert!(version_in_range(">=20.4", "20.4.166-beta"));
         // `~` is now parsed: `~1.20.1` means `>=1.20.1 <1.21.0`, so 1.7.10 is a
         // definite mismatch (no longer "never block").
@@ -1703,7 +1725,11 @@ mod tests {
             ("[1.0],[2.0,3.0)", "2.5", Match),
             ("[1.0],[2.0,3.0)", "3.0", NoMatch),
             ("[1.0,2.0) || [3.0,4.0)", "3.5", Match),
-            // Maven qualifier aliases/ordering are not semver: stay neutral.
+            ("[26.1.0.0-alpha.2,26.1.0.0-beta)", "26.1.0.0-alpha.10", Match),
+            ("[26.1.0.19-alpha,26.1.0.19)", "26.1.0.19-beta", Match),
+            ("[26.1.0.19-beta,)", "26.1.0.19-alpha", NoMatch),
+            ("[26.1.0.19-beta]", "26.1.0.19", NoMatch),
+            // Unsupported Maven qualifier aliases/ordering: stay neutral.
             ("[1.0,2.0)", "1.0-final", Unknown),
             ("[1.0-rc,1.0]", "1.0-beta", Unknown),
         ] {

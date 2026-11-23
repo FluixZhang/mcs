@@ -1,3 +1,4 @@
+pub(crate) mod paths;
 pub mod manager;
 pub mod types;
 pub mod vfs;

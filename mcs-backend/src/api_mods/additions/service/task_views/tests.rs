@@ -15,6 +15,10 @@ async fn terminal(svc: &Service, root: &Path, id: &str) -> Task {
 }
 
 async fn prepared() -> (Arc<Application>, tempfile::TempDir, StoredInstance, String, Plan) {
+    prepare_upload(false).await
+}
+
+async fn prepare_upload(with_copy: bool) -> (Arc<Application>, tempfile::TempDir, StoredInstance, String, Plan) {
     let (app, temp) = fixtures::application_fixture(ModLoaderType::Fabric).await;
     for provider in ["mods_modrinth_enabled", "mods_curseforge_enabled"] {
         app.config_store().set("fetcher", provider, crate::config::ConfigValue::Boolean(false)).await.unwrap();
@@ -22,6 +26,11 @@ async fn prepared() -> (Arc<Application>, tempfile::TempDir, StoredInstance, Str
     let instance = app.get("instance").await.unwrap();
     let bytes = fixtures::jar_fixture(&[("fabric.mod.json", br#"{"schemaVersion":1,"id":"fixture","version":"1.0"}"#)]);
     let svc = &app.mod_operations().additions;
+    if with_copy {
+        let mods = instance.metadata.instance_dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("original.jar"), &bytes).unwrap();
+    }
     let (task, admission) = svc.reserve_upload_slot("instance").await.unwrap();
     std::fs::write(admission.staging.as_ref().unwrap().file_path("fixture.jar"), &bytes).unwrap();
     svc.launch_upload_inspect(admission, "fixture.jar".into(), bytes.len() as u64,
@@ -56,7 +65,7 @@ fn mutate_plan(root: &Path, id: &str, edit: impl FnOnce(&mut InternalPlan)) {
 #[tokio::test(flavor = "current_thread")]
 async fn plan_views_real_upload_select_and_commit_consume_immediately_and_never_return_old_token() {
     let _fixture = community::lock_validation_fixture().await;
-    let (app, _temp, instance, task_id, plan) = prepared().await;
+    let (app, _temp, instance, task_id, plan) = prepare_upload(true).await;
     let svc = &app.mod_operations().additions;
     let root = &instance.metadata.instance_dir;
     let original_task_bytes = std::fs::read(root.join(format!(".mcs/mod-additions/{task_id}.json"))).unwrap();
@@ -83,7 +92,7 @@ async fn plan_views_real_upload_select_and_commit_consume_immediately_and_never_
     assert!(svc.commit_plan("instance", request, Some("owner".into())).await.unwrap().plan.is_none());
     assert_eq!(std::fs::read(root.join(format!(".mcs/mod-additions/{task_id}.json"))).unwrap(), original_task_bytes,
         "GET/select/commit projection must not rewrite historical preparation audit");
-    assert!(root.join("mods/fixture.jar").is_file());
+    assert_eq!(std::fs::read(root.join("mods/fixture.jar")).unwrap(), std::fs::read(root.join("mods/original.jar")).unwrap());
     app.shutdown().await.unwrap();
 }
 
@@ -212,7 +221,7 @@ async fn plan_views_http_gets_are_read_only_owner_scoped_and_use_selected_author
         }
     }
     async fn get(routes: &axum::Router, uri: &str, actor: &str) -> (StatusCode, serde_json::Value) {
-        let response = routes.clone().oneshot(Request::builder().uri(uri).header("Cookie", format!("auth_session={actor}")).body(Body::empty()).unwrap()).await.unwrap();
+        let response = routes.clone().oneshot(Request::builder().uri(uri).header("Cookie", format!("mcs_session={actor}")).body(Body::empty()).unwrap()).await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())

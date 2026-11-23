@@ -158,9 +158,9 @@ const AREAS: &[AreaSpec] = &[
     AreaSpec {
         key: "logs",
         label: "后端日志",
-        description: "后端自身的日志目录（容器内挂载为 /app/logs）。",
-        cleanable: true,
-        clean_hint: "清理只删除日志文件，不影响运行中的服务。",
+        description: "后端服务日志，同时输出到标准输出与 logs/mcs-backend.log。",
+        cleanable: false,
+        clean_hint: "仅查看；日志按 10 MiB 自动轮转，最多保留 4 个归档文件。",
         kind: AreaKind::Logs,
         path: |r| r.logs.clone(),
     },
@@ -186,47 +186,26 @@ struct DataRoots {
 }
 
 impl DataRoots {
-    /// Derive every root from the application configuration. The data root is
-    /// the grandparent of the database file (mirroring
-    /// `application::service::application_data_root`).
+    /// Derive every root from the same application layout as its writer.
     fn from_config(config: &ApplicationConfig) -> Self {
         let db_parent = config
             .database_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| config.database_path.clone());
-        let data_root = db_parent
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| db_parent.clone());
+        let data_root = config.data_root();
         Self {
             download_cache: data_root.join("cache").join("cas"),
             upload_cache: data_root.join("imports"),
             install_staging: data_root.join("install-staging"),
-            // Matches `bridge::ipc` precedence: absolute env override, else the
-            // container-correct default under the data root.
-            bridge_runtime: absolute_env("MCS_BRIDGE_RUNTIME_ROOT")
-                .unwrap_or_else(|| data_root.join("bridge-runtime")),
-            // Matches `application::service::bridge_artifact_store_dir`.
-            bridge_artifacts: absolute_env("MCS_BRIDGE_ARTIFACT_STORE")
-                .unwrap_or_else(|| data_root.join("bridge-artifacts")),
+            bridge_runtime: data_root.join("bridge-runtime"),
+            bridge_artifacts: data_root.join("bridge-artifacts"),
             java_runtimes: data_root.join("runtimes").join("java"),
             instances: config.instances_root.clone(),
             state: db_parent,
-            // The backend log volume documented in docker-compose (`/app/logs`).
-            logs: absolute_env("MCS_LOG_DIR").unwrap_or_else(|| PathBuf::from("/app/logs")),
+            logs: data_root.join("logs"),
         }
     }
-}
-
-/// An absolute environment override, or `None` when unset/relative/blank.
-fn absolute_env(name: &str) -> Option<PathBuf> {
-    let value = std::env::var(name).ok()?;
-    if value.trim().is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(value);
-    path.is_absolute().then_some(path)
 }
 
 struct DataState {
@@ -854,7 +833,7 @@ mod tests {
         assert!(by_key("upload_cache").cleanable);
         assert!(by_key("install_staging").cleanable);
         assert!(by_key("bridge_runtime").cleanable);
-        assert!(by_key("logs").cleanable);
+        assert!(!by_key("logs").cleanable);
         assert!(!by_key("bridge_artifacts").cleanable);
         assert!(!by_key("java_runtimes").cleanable);
         assert!(!by_key("instances").cleanable);
@@ -974,13 +953,15 @@ mod tests {
 
     #[tokio::test]
     async fn clean_refuses_non_cleanable_and_unknown_areas() {
-        let (app, _temp) = empty_application().await;
+        let (app, temp) = empty_application().await;
+        let log = temp.path().join("logs/mcs-backend.log");
+        write_file(&log, 32);
         let base = spawn_router(app).await;
         let client = reqwest::Client::new();
         let post = |area: &str| {
             client
                 .post(format!("{base}/api/data/{area}/clean"))
-                .header("Cookie", "auth_session=test")
+                .header("Cookie", "mcs_session=test")
                 .header("Origin", "http://localhost:3000")
                 .header("X-MCS-Request", "1")
                 .header("Content-Type", "application/json")
@@ -988,10 +969,11 @@ mod tests {
                 .send()
         };
 
-        for area in ["state", "instances", "bridge_artifacts", "java_runtimes", "config", "nope"] {
+        for area in ["state", "instances", "bridge_artifacts", "java_runtimes", "logs", "config", "nope"] {
             let response = post(area).await.unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "area={area}");
         }
+        assert_eq!(std::fs::metadata(log).unwrap().len(), 32);
     }
 
     #[tokio::test]
@@ -1005,7 +987,7 @@ mod tests {
         // GET summary needs only the session cookie.
         let summary = client
             .get(format!("{base}/api/data"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1016,7 +998,7 @@ mod tests {
         // A write without the CSRF pair is rejected by the shared middleware.
         let no_csrf = client
             .post(format!("{base}/api/data/download_cache/clean"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .body("{}")
             .send()
             .await
@@ -1026,7 +1008,7 @@ mod tests {
         // Dry run reports a figure but deletes nothing.
         let dry = client
             .post(format!("{base}/api/data/download_cache/clean"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .header("Content-Type", "application/json")
@@ -1043,7 +1025,7 @@ mod tests {
         // A real clean removes the contents but keeps the area root.
         let real = client
             .post(format!("{base}/api/data/download_cache/clean"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .header("Content-Type", "application/json")
@@ -1071,7 +1053,7 @@ mod tests {
 
         let response = client
             .get(format!("{base}/api/data/download_cache/entries?limit=5"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -1088,7 +1070,7 @@ mod tests {
         // A request above the cap is clamped to MAX_ENTRIES_LIMIT.
         let clamped = client
             .get(format!("{base}/api/data/download_cache/entries?limit=9999"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();

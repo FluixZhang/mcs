@@ -62,6 +62,10 @@ impl EnrichmentConfig {
     /// valid legacy environment override > shared store > compiled default.
     /// Other settings here use store > default; no parallel configuration store.
     pub async fn apply_store(&mut self, store: &dyn ConfigStore) {
+        use crate::fetcher::sources;
+        self.modrinth_base_url = sources::MR.base(Some(store)).await;
+        self.curseforge_base_url = sources::CF.base(Some(store)).await;
+        self.user_agent = sources::UA.read(Some(store)).await;
         self.modrinth_enabled = provider_value(store, 0).await;
         self.curseforge_enabled = provider_value(store, 1).await;
         self.concurrency = super::env_u64("MCS_MODS_ENRICH_CONCURRENCY")

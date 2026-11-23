@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { FileFailure } from '../files/api';
 
-/** All paths under /api/instances/:id/world are read-only. IDs are opaque, not file paths. */
+/** Map and dimension IDs are opaque, not file paths. */
 export type MapMeta = {
   min_zoom: number;
   max_zoom: number;
@@ -14,7 +14,9 @@ export type Dimension = { id: string; disk_path: string | null; map_name: string
 export type Overview = {
   published_at_ms?: number | null;
   instance_state: string;
+  world_root?: 'world' | null;
   installed: boolean | null;
+  installation_state?: 'absent' | 'enabled' | 'disabled' | 'unknown';
   squaremap_running?: boolean | null;
   data_ready: boolean;
   runtime_evidence: string;
@@ -36,9 +38,16 @@ export type WorldSettings = {
 export type RegionEntry = { path: string; revision: string };
 
 type Result<T> = { data?: T; error?: string; status?: number };
-export function useWorldRead<T>(url: string | null, poll = 0) {
+export function useWorldRead<T>(
+  url: string | null,
+  poll = 0,
+  keepDataDuringRetry = false,
+): Result<T> & { retry: () => void } {
   const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<Result<T> & { key: string }>({ key: '' });
+  const [result, setResult] = useState<Result<T> & { key: string; url: string | null }>({
+    key: '',
+    url: null,
+  });
   const key = `${url}:${attempt}`;
   useEffect(() => {
     if (!url) return;
@@ -58,14 +67,16 @@ export function useWorldRead<T>(url: string | null, poll = 0) {
             (await res.json().catch(() => null))?.message || `读取失败 (${res.status})`,
           );
         const data: T = await res.json();
-        if (!controller.signal.aborted) setResult({ key, data });
+        if (!controller.signal.aborted) setResult({ key, url, data });
       } catch (e) {
         if (!controller.signal.aborted)
-          setResult({
+          setResult(previous => ({
+            ...(keepDataDuringRetry && previous.url === url ? { data: previous.data } : {}),
             key,
+            url,
             status: e instanceof FileFailure ? e.status : undefined,
             error: e instanceof Error ? e.message : '读取失败',
-          });
+          }));
       } finally {
         if (poll && !controller.signal.aborted) timer = setTimeout(load, poll);
       }
@@ -75,6 +86,7 @@ export function useWorldRead<T>(url: string | null, poll = 0) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [url, key, poll]);
-  return { ...(result.key === key ? result : {}), retry: () => setAttempt((n) => n + 1) };
+  }, [url, key, poll, keepDataDuringRetry]);
+  const retained = keepDataDuringRetry && result.url === url ? { data: result.data } : {};
+  return { ...(result.key === key ? result : retained), retry: () => setAttempt((n) => n + 1) };
 }

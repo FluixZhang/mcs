@@ -12,6 +12,10 @@
         instanceId: 'fixture',
         state: new URLSearchParams(location.search).get('state') || 'STOPPED',
         recoveryRequired: false,
+        ...(location.search.includes('pack=true') && {
+          origin: {provider:'modrinth',project_id:'pack'},
+          instances: ['fixture','old','unrelated'].map(id=>({id,name:id,modpack_info:{provider:'modrinth',project_id:id==='unrelated'?'other':'pack',version_name:'1.0'}})),
+        }),
       }));
     </script>
   </body>

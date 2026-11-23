@@ -44,6 +44,17 @@ pub struct ModpackOriginInfo {
     pub disabled: bool,
 }
 
+impl ModpackOriginInfo {
+    pub fn has_project_identity(&self) -> bool {
+        !self.disabled && !self.project_id.trim().is_empty()
+            && matches!(self.provider, ModpackProvider::CurseForge | ModpackProvider::Modrinth)
+    }
+
+    pub fn same_project(&self, other: &Self) -> bool {
+        self.has_project_identity() && !other.disabled && self.provider == other.provider && self.project_id == other.project_id
+    }
+}
+
 /// 整合包新版本更新提醒
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModpackUpdateNotice {

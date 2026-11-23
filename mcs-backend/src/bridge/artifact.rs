@@ -89,7 +89,7 @@ pub struct BridgeArtifactConfig {
 }
 impl Default for BridgeArtifactConfig {
     fn default() -> Self {
-        Self::new("/data/srv/mcs/data/bridge-artifacts")
+        Self::new("/data/bridge-artifacts")
     }
 }
 impl ConfigurableComponent for BridgeArtifactConfig {
@@ -110,14 +110,14 @@ impl BridgeArtifactConfig {
         vec![
             ConfigFieldDef {
                 key: "store_dir".into(), label: "Private bridge CAS root".into(),
-                description: "Private immutable artifact store outside instance roots. Administrator-only; restart manager after changes.".into(),
+                description: "Private immutable artifact store outside instance roots. Derived from the service data root.".into(),
                 field_type: ConfigFieldType::Path,
                 default_value: ConfigValue::String(defaults.store_dir.to_string_lossy().into_owned()),
                 requires_restart: true, group: "Bridge artifacts".into(),
             },
             ConfigFieldDef {
-                key: "max_jar_bytes".into(), label: "Maximum bridge JAR bytes".into(),
-                description: "Bound for local imports and owned bridge reads; maximum 128 MiB.".into(),
+                key: "max_jar_bytes".into(), label: "Bridge JAR 大小上限".into(),
+                description: "制品库读取和校验 Bridge JAR 的大小上限，新服务进程和使用数据目录的导入命令生效。".into(),
                 field_type: ConfigFieldType::Integer { min: Some(1), max: Some(HARD_MAX_JAR as i64) },
                 default_value: ConfigValue::Integer(defaults.max_jar_bytes as i64),
                 requires_restart: true, group: "Bridge artifacts".into(),
@@ -126,16 +126,9 @@ impl BridgeArtifactConfig {
     }
     /// Caller registers Self::schema() under Self::NAMESPACE during startup.
     /// Errors propagate instead of silently bypassing configured governance.
-    pub async fn from_store(store: &dyn ConfigStore) -> std::result::Result<Self, ConfigError> {
-        let root = store.get(Self::NAMESPACE, "store_dir").await?;
+    pub async fn from_store(store: &dyn ConfigStore, data_root: &Path) -> std::result::Result<Self, ConfigError> {
+        // Older files can contain store_dir. It is not a source of filesystem authority.
         let limit = store.get(Self::NAMESPACE, "max_jar_bytes").await?;
-        let root = root
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 4096)
-            .ok_or_else(|| ConfigError::ValidationError {
-                key: "store_dir".into(),
-                reason: "expected nonempty bounded path".into(),
-            })?;
         let limit = limit
             .as_u64()
             .filter(|v| *v > 0 && *v <= HARD_MAX_JAR)
@@ -144,7 +137,7 @@ impl BridgeArtifactConfig {
                 reason: "expected integer in 1..=134217728".into(),
             })?;
         Ok(Self {
-            store_dir: root.into(),
+            store_dir: data_root.join("bridge-artifacts"),
             max_jar_bytes: limit,
         })
     }
@@ -190,8 +183,8 @@ impl BridgeArtifactManifest {
             // bytecode runs on that JVM and any newer one, so a Java 17 bridge is valid on a
             // Java 21/25 instance; a Java-8-only server still rejects a newer artifact.
             && self.java_major <= target.java_major
-            && matches_version(&self.mc_versions, &target.mc_version)
-            && matches_version(&self.loader_versions, &target.loader_version)
+            && matches_version(&self.mc_versions, &target.mc_version, compare_releases)
+            && matches_version(&self.loader_versions, &target.loader_version, loader_comparison(&self.loader))
     }
     /// Read-only release verification used by import and offline rollback preparation.
     pub fn verify_release(&self, bytes: &[u8]) -> Result<()> {
@@ -212,8 +205,8 @@ impl BridgeArtifactManifest {
             || !digest_string(&self.sha256)
             || self.size == 0
             || self.size > max
-            || !version_specs(&self.mc_versions)
-            || !version_specs(&self.loader_versions)
+            || !version_specs(&self.mc_versions, compare_releases)
+            || !version_specs(&self.loader_versions, loader_comparison(&self.loader))
         {
             return Err(invalid(
                 "unsupported manifest or invalid bounded version fields",
@@ -222,6 +215,10 @@ impl BridgeArtifactManifest {
         Ok(())
     }
 }
+/// A start during upgrade review may verify a bridge, but must not repair it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BridgeWritePolicy { Allow, VerifyOnly }
+
 impl BridgeArtifactManager {
     pub fn new(mut config: BridgeArtifactConfig) -> Result<Self> {
         if config.max_jar_bytes == 0 || config.max_jar_bytes > HARD_MAX_JAR {
@@ -444,6 +441,13 @@ impl BridgeArtifactManager {
         artifact_id: &str,
         java_major: u32,
     ) -> Result<BridgeInstallReceipt> {
+        self.selected_with_policy(instance, artifact_id, java_major, BridgeWritePolicy::Allow, None)
+    }
+
+    pub(crate) fn selected_with_policy(
+        &self, instance: &InstanceMetadata, artifact_id: &str, java_major: u32, policy: BridgeWritePolicy,
+        exact_target: Option<&BridgeCompatibility>,
+    ) -> Result<BridgeInstallReceipt> {
         let _guard = self
             .lock
             .lock()
@@ -464,6 +468,7 @@ impl BridgeArtifactManager {
         if manifest.artifact_id != artifact_id
             || manifest.loader != expected_loader
             || manifest.java_major > java_major
+            || exact_target.is_some_and(|target| !manifest.is_compatible(target))
         {
             return Err(BridgeArtifactError::Incompatible);
         }
@@ -475,7 +480,7 @@ impl BridgeArtifactManager {
         if jar_identity(&bytes)?.as_deref() != Some(&manifest.bridge_version) {
             return Err(invalid("CAS identity mismatch"));
         }
-        let (mods, mcs) = self.instance_paths(instance)?;
+        let (mods, mcs) = self.instance_paths_policy(instance, policy)?;
         let jar = mods.join(MANAGED_JAR);
         let receipt_path = mcs.join(RECEIPT);
         let old_receipt = optional_read(&receipt_path, MAX_MANIFEST)?;
@@ -503,6 +508,9 @@ impl BridgeArtifactManager {
                 == Some(&receipt)
         {
             return Ok(receipt);
+        }
+        if policy == BridgeWritePolicy::VerifyOnly {
+            return Err(BridgeArtifactError::Conflict("Bridge 需要修复，请先结束模组升级".into()));
         }
         let staged_jar = Staged::new(&jar, &bytes, false)?;
         let staged_receipt = Staged::new(&receipt_path, &encoded, false)?;
@@ -698,6 +706,9 @@ impl BridgeArtifactManager {
             .join(format!("{sha}.jar"))
     }
     fn instance_paths(&self, instance: &InstanceMetadata) -> Result<(PathBuf, PathBuf)> {
+        self.instance_paths_policy(instance, BridgeWritePolicy::Allow)
+    }
+    fn instance_paths_policy(&self, instance: &InstanceMetadata, policy: BridgeWritePolicy) -> Result<(PathBuf, PathBuf)> {
         reject_symlink_components(&instance.instance_dir)?;
         let root = fs::canonicalize(&instance.instance_dir)?;
         if root.starts_with(&self.config.store_dir) || self.config.store_dir.starts_with(&root) {
@@ -705,8 +716,15 @@ impl BridgeArtifactManager {
         }
         let mods = root.join("mods");
         let mcs = root.join(".mcs");
-        directory(&mods)?;
-        directory(&mcs)?;
+        if policy == BridgeWritePolicy::Allow {
+            directory(&mods)?;
+            directory(&mcs)?;
+        } else {
+            for path in [&mods, &mcs] {
+                reject_symlink_components(path)?;
+                if !fs::symlink_metadata(path)?.is_dir() { return Err(invalid("expected existing bridge directory")); }
+            }
+        }
         Ok((mods, mcs))
     }
 }
@@ -739,39 +757,18 @@ fn digest_string(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-/// A dotted numeric version (`1.20`, `1.20.4`, `0.15.7`).
-///
-/// The platform's own loader endpoints return values that carry a trailing
-/// suffix: a Forge/NeoForge build is frequently listed as
-/// `10.13.4.1614-1.7.10` (the `<mcversion>` appended after a dash) or as
-/// `20.4.166-beta`, and Forge 1.7.10 also ships `-1710ls` builds. Only the
-/// leading dotted numeric core is significant for comparison, so it is split off
-/// before parsing. A single leading `v` and surrounding whitespace are tolerated.
-///
-/// The raw string is never mutated: this only produces the comparison key, while
-/// the manifest field and the incoming target keep their original text for
-/// display. A bare trailing separator (`1.20-`) has no suffix and stays
-/// malformed, as do empty or non-numeric segments.
-fn parse_dotted(version: &str) -> Option<Vec<u64>> {
+/// Historical Forge published branch labels after a dash on its legacy builds
+/// (e.g. 10.13.3.1389-1710ls and 10.13.4.1614-1.7.10). Keep numeric-core
+/// matching there, not on Minecraft releases, Fabric, or modern Forge.
+fn parse_forge_build(version: &str) -> Option<Vec<u64>> {
     let version = version.trim();
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let core = match version.find(['-', '+']) {
-        Some(index) if index + 1 < version.len() => &version[..index],
-        // A separator with an empty suffix (`1.20-`) is not a valid version.
-        Some(_) => return None,
-        None => version,
-    };
-    if core.is_empty() {
+    let Some((core, branch)) = version.split_once('-') else { return parse_bridge_version(version); };
+    let core = parse_bridge_version(core)?;
+    // Forge through MC 1.12.2 (14.23.x) used these decorated coordinates.
+    if core[0] > 14 || branch.is_empty() || !branch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
         return None;
     }
-    let mut segments = Vec::new();
-    for segment in core.split('.') {
-        if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        segments.push(segment.parse::<u64>().ok()?);
-    }
-    Some(segments)
+    Some(core)
 }
 /// Compare dotted numeric versions segment by segment. A missing segment counts
 /// as `0`, so `1.20` compares equal to `1.20.0`.
@@ -795,8 +792,7 @@ enum Comparator {
     Eq,
 }
 impl Comparator {
-    fn matches(self, version: &[u64], bound: &[u64]) -> bool {
-        let ordering = compare_dotted(version, bound);
+    fn matches(self, ordering: std::cmp::Ordering) -> bool {
         match self {
             Comparator::Ge => ordering != std::cmp::Ordering::Less,
             Comparator::Gt => ordering == std::cmp::Ordering::Greater,
@@ -809,8 +805,8 @@ impl Comparator {
 /// Parse one comparator token (`>=X`, `>X`, `<=X`, `<X`, `=X` or bare `X`) with
 /// `X` a dotted numeric version. The longest operator wins, so `>=` and `<=`
 /// are recognised before `>` and `<`.
-fn parse_comparator(token: &str) -> Option<(Comparator, Vec<u64>)> {
-    let (comparator, rest) = if let Some(rest) = token.strip_prefix(">=") {
+fn split_comparator(token: &str) -> (Comparator, &str) {
+    if let Some(rest) = token.strip_prefix(">=") {
         (Comparator::Ge, rest)
     } else if let Some(rest) = token.strip_prefix("<=") {
         (Comparator::Le, rest)
@@ -822,14 +818,26 @@ fn parse_comparator(token: &str) -> Option<(Comparator, Vec<u64>)> {
         (Comparator::Eq, rest)
     } else {
         (Comparator::Eq, token)
-    };
-    let bound = parse_dotted(rest)?;
-    Some((comparator, bound))
+    }
 }
+type VersionComparison = fn(&str, &str) -> Option<std::cmp::Ordering>;
+
+fn compare_releases(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(compare_dotted(&parse_bridge_version(a.trim())?, &parse_bridge_version(b.trim())?))
+}
+
+fn loader_comparison(loader: &str) -> VersionComparison {
+    match loader {
+        "neoforge" => crate::modmeta::compare_neoforge_loader_versions,
+        "forge" => |a, b| Some(compare_dotted(&parse_forge_build(a)?, &parse_forge_build(b)?)),
+        _ => compare_releases,
+    }
+}
+
 /// A version spec is a non-empty whitespace-separated conjunction of valid
 /// comparators. Empty input, trailing/leading operators, non-numeric segments,
 /// unknown operators, `||`, `*` and spaces inside a version are rejected.
-fn version_spec(spec: &str) -> bool {
+fn version_spec(spec: &str, compare: VersionComparison) -> bool {
     if spec.len() > 128 {
         return false;
     }
@@ -837,32 +845,31 @@ fn version_spec(spec: &str) -> bool {
     if tokens.peek().is_none() {
         return false;
     }
-    tokens.all(|token| parse_comparator(token).is_some())
+    tokens.all(|token| {
+        let (_, bound) = split_comparator(token);
+        compare(bound, bound).is_some()
+    })
 }
 /// Bounded, duplicate-free list of version specs, each either an exact dotted
 /// version or a comparator expression (see [`version_spec`]).
-fn version_specs(v: &[String]) -> bool {
+fn version_specs(v: &[String], compare: VersionComparison) -> bool {
     !v.is_empty()
         && v.len() <= 256
         && v.iter()
             .enumerate()
-            .all(|(i, s)| version_spec(s) && !v[..i].contains(s))
+            .all(|(i, s)| version_spec(s, compare) && !v[..i].contains(s))
 }
 /// Whether any spec entry matches `target`. A bare exact entry is equality; a
 /// comparator entry must have every conjunction term satisfied.
-fn matches_version(specs: &[String], target: &str) -> bool {
-    let target = match parse_dotted(target) {
-        Some(target) => target,
-        None => return false,
-    };
+fn matches_version(specs: &[String], target: &str, compare: VersionComparison) -> bool {
     specs.iter().any(|spec| {
         let mut tokens = spec.split_whitespace().peekable();
         if tokens.peek().is_none() {
             return false;
         }
         tokens.all(|token| {
-            parse_comparator(token)
-                .is_some_and(|(comparator, bound)| comparator.matches(&target, &bound))
+            let (comparator, bound) = split_comparator(token);
+            compare(target, bound).is_some_and(|order| comparator.matches(order))
         })
     })
 }

@@ -21,6 +21,7 @@ type ConfirmationResult = ImportResult & { resource?: SelectedResource | null };
 // the suggested backend ID are editable; the server performs final collision
 // validation. This wizard never collects runtime tuning options.
 interface InstallConfirmationProps {
+  sourceInstanceId?: string;
   importId?: string | null;
   result?: ConfirmationResult | null;
   pack?: ModpackItem | null;
@@ -49,6 +50,7 @@ const loaderLabel = (loader?: string): string => {
 };
 
 export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
+  sourceInstanceId,
   importId,
   result,
   pack,
@@ -61,7 +63,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
   const isImport = !!result;
   const isBase = !isImport && !!baseInfo;
   const [name, setName] = useState(result?.name || pack?.name || baseInfo?.name || '');
-  const [instanceId, setInstanceId] = useState(result?.suggested_id || baseInfo?.suggestedId || '');
+  const [instanceId, setInstanceId] = useState(sourceInstanceId ? `${sourceInstanceId.slice(0, 56)}-upgrade` : result?.suggested_id || baseInfo?.suggestedId || '');
   const [agreeEula, setAgreeEula] = useState(false);
   const [syncModInfo, setSyncModInfo] = useState(true);
   const [nameError, setNameError] = useState('');
@@ -99,6 +101,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
       setIdError('实例 ID 仅支持 1–64 位字母、数字、连字符或下划线');
       valid = false;
     }
+    if (trimmedId === sourceInstanceId) { setIdError('新实例不能使用原实例 ID'); valid = false; }
     if (!agreeEula) {
       setEulaError('需确认同意 Minecraft 最终用户许可协议 (EULA) 后方可安装');
       valid = false;
@@ -256,7 +259,7 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
               className="ui-btn mc-btn mc-btn-green"
             >
               <CheckCircle2 size={15} />
-              <span>{submitting ? '正在提交…' : '确认安装'}</span>
+              <span>{submitting ? '正在提交…' : sourceInstanceId ? '确认新建实例' : '确认安装'}</span>
             </button>
           </div>
         </form>

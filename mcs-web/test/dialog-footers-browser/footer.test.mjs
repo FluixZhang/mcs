@@ -95,19 +95,36 @@ test('batch selection and download cancellation actions move into the existing f
   });
   const dialog = page.getByRole('dialog');
   await dialog.getByText('Fixture Mod',{exact:true}).waitFor();
-  await assertFooter(dialog,['取消批次','确认选择并开始下载 (1 项)','关闭']);
-  await dialog.getByRole('button',{name:'确认选择并开始下载 (1 项)',exact:true}).click();
-  await dialog.getByRole('heading',{name:'下载与暂存候选'}).waitFor();
+  await assertFooter(dialog,['取消添加','开始下载 (1 项)','稍后继续']);
+  await dialog.getByRole('button',{name:'开始下载 (1 项)',exact:true}).click();
+  await dialog.getByRole('heading',{name:'下载模组'}).waitFor();
   assert.equal(writes[0].header,'1');
   assert.equal(writes[0].body.expected_revision,1);
   assert.equal(writes[0].body.selection_token,'fixture-selection');
   assert.equal(writes[0].body.action,'start');
-  await assertFooter(dialog,['取消下载并排空','关闭']);
-  await dialog.getByRole('button',{name:'取消下载并排空',exact:true}).click();
-  await dialog.getByRole('heading',{name:'安装批次已取消',exact:true}).waitFor();
+  await assertFooter(dialog,['取消下载','稍后继续']);
+  await dialog.getByRole('button',{name:'取消下载',exact:true}).click();
+  await dialog.getByRole('heading',{name:'已取消添加',exact:true}).waitFor();
   await assertFooter(dialog,['关闭','重新选择模组']);
   assert.equal(writes.length,2);
   assert.match(writes[1].url,/\/cancel$/);
+});
+
+test('the active file shows byte progress independent of file count, including unknown sizes', async t => {
+  const page = await fixture(t), snapshot = batch({phase:'acquiring'});
+  snapshot.progress = {completed:0,total:1,current_file:'one.jar',current_file_received_bytes:2_000_000,current_file_total_bytes:4_000_000};
+  await openBatch(page,snapshot,() => { throw new Error('unexpected write'); });
+  const dialog = page.getByRole('dialog'), bar = dialog.getByRole('progressbar',{name:'当前文件下载进度'});
+  await dialog.getByText('已处理 0 / 1 个文件',{exact:true}).waitFor();
+  await dialog.getByText('已下载 2.00 MB / 4.00 MB',{exact:true}).waitFor();
+  assert.equal(await bar.evaluate(el => el.position),0.5);
+  snapshot.progress = {completed:0,total:1,current_file:'one.jar',current_file_received_bytes:3_000_000};
+  await dialog.getByText('已下载 3.00 MB · 总大小未知',{exact:true}).waitFor();
+  assert.equal(await bar.evaluate(el => el.position),-1);
+  snapshot.progress = {completed:0,total:1,current_file:'two.jar'};
+  await dialog.getByText('two.jar',{exact:true}).waitFor();
+  assert.equal(await bar.count(),0);
+  assert.equal(await dialog.getByText(/3.00 MB/).count(),0);
 });
 
 test('batch selection disabled state and terminal recovery guard survive footer extraction', async t => {
@@ -116,13 +133,13 @@ test('batch selection disabled state and terminal recovery guard survive footer 
   await openBatch(page,snapshot,() => {throw new Error('unexpected write');});
   const dialog = page.getByRole('dialog');
   await dialog.getByText('Fixture Mod',{exact:true}).waitFor();
-  assert.equal(await dialog.getByRole('button',{name:'确认选择并开始下载 (1 项)',exact:true}).isDisabled(),true);
+  assert.equal(await dialog.getByRole('button',{name:'开始下载 (1 项)',exact:true}).isDisabled(),true);
   snapshot.phase = 'recovery_required'; snapshot.changed_files = ['fixture.jar'];
   await page.evaluate(() => window.openBatch());
-  await dialog.getByRole('heading',{name:'实例需先恢复状态',exact:true}).waitFor();
-  await assertFooter(dialog,['关闭并查看当前模组']);
+  await dialog.getByRole('heading',{name:'请先恢复实例',exact:true}).waitFor();
+  await assertFooter(dialog,['返回模组列表']);
   assert.equal(await dialog.getByRole('button',{name:'重新选择模组',exact:true}).count(),0);
-  await dialog.getByRole('button',{name:'关闭并查看当前模组',exact:true}).click();
+  await dialog.getByRole('button',{name:'返回模组列表',exact:true}).click();
   await dialog.waitFor({state:'detached'});
 });
 
@@ -133,14 +150,38 @@ test('pending-file cancellation is in the footer while file-level upload actions
     return route.fulfill({status:409,json:{message:'Fixture cancel rejected'}});
   });
   const dialog = page.getByRole('dialog');
-  await dialog.getByText('需要人工介入补齐文件',{exact:true}).waitFor();
-  await assertFooter(dialog,['取消批次并排空','关闭']);
+  await dialog.getByRole('heading',{name:'补齐模组文件',exact:true}).waitFor();
+  await assertFooter(dialog,['取消添加','稍后继续']);
   assert.equal(await dialog.locator('footer input[type=file]').count(),0);
   assert.equal(await dialog.locator('input[type=file][multiple]').count(),1);
-  await dialog.getByRole('button',{name:'取消批次并排空',exact:true}).click();
+  await dialog.getByRole('button',{name:'取消添加',exact:true}).click();
   await dialog.getByText('Fixture cancel rejected',{exact:true}).waitFor();
   assert.equal(writes.length,1);
   assert.match(writes[0],/\/cancel$/);
+});
+
+test('missing files offer only the available download actions, and retry targets that file', async t => {
+  const page = await fixture(t), snapshot = batch({phase:'awaiting_files'}), writes = [];
+  snapshot.capabilities.can_retry = true;
+  snapshot.files = [{file_id:'missing',filename:'fixture.jar',identity:{provider:'modrinth'},state:'awaiting_file',
+    expected_hashes:{sha1:'example-hash'},allowed_methods:['official_download','upload_exact']}];
+  await openBatch(page,snapshot,async (route,req) => {
+    const body = req.postDataJSON();
+    writes.push(body);
+    snapshot.phase = 'acquiring';
+    snapshot.revision++;
+    return route.fulfill({json:{request:{client_request_id:body.client_request_id,batch_id:'batch',status:'succeeded'},batch:snapshot}});
+  });
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText('fixture.jar',{exact:true}).waitFor();
+  assert.equal(await dialog.getByRole('button',{name:/从 Modrinth/}).count(),0);
+  assert.equal(await dialog.locator('input[type=file]').count(),1,'one file picker matches uploaded files');
+  assert.equal(await dialog.getByText('SHA-1: example-hash',{exact:true}).isVisible(),false);
+  await dialog.getByRole('button',{name:'重试下载',exact:true}).click();
+  await dialog.getByRole('heading',{name:'下载模组',exact:true}).waitFor();
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].action,'retry');
+  assert.deepEqual(writes[0].file_ids,['missing']);
 });
 
 test('FileManager unsaved and create confirmations use one footer and retain their callbacks', async t => {

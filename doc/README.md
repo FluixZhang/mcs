@@ -5,15 +5,17 @@
 | [product-roadmap.md](product-roadmap.md) | 确认范围、排除项、阶段与验收 |
 | [architecture.md](architecture.md) | 子项目边界、状态、数据与协议建议 |
 | [stage1-api.md](stage1-api.md) | 第一阶段真实实例 API、在线鉴权、应用 SQLite、启动配置、JSON、错误码与恢复语义 |
-| [auth-integration.md](auth-integration.md) | 现有 auth session、唯一 admin、无本地用户表 |
+| [auth-integration.md](auth-integration.md) | 本地用户、唯一管理员初始化/密码重置、Cookie 登录与退出 |
 | [ui-design.md](ui-design.md) | MC 风格组件、页面、可访问性 |
 | [data-config-design.md](data-config-design.md) | 配置发现与编辑、世界/玩家/NBT 浏览 |
 | [deployment.md](deployment.md) | 路径、Compose、Nginx、游戏入口与验收 |
+| [instance-storage.md](instance-storage.md) | `.mcs` 实例与全局目录的归属、内容重复的判定及只读走查命令 |
 | [modpack-browse-and-import.md](modpack-browse-and-import.md) | CurseForge / Modrinth 整合包检索、服务端包判定与统一元数据模型 |
 | [jvm-management-design.md](jvm-management-design.md) | JVM 运行时管理、多版本探测、版本推荐匹配与环境抽象设计 |
 | [jvm-parameters.md](jvm-parameters.md) | JVM 参数实际管理接口、来源/锁定/内存控件、安全探测与精确 Java 主版本修复 |
 | [mod-platform-policy.md](mod-platform-policy.md) | 独立同步与诊断、精确平台事实、确认停用与必需依赖保护 |
 | [mod-dependency-views.md](mod-dependency-views.md) | 已安装模组只读正反向关系、来源证据与 ATM10 Athena/Chipped 展示修复 |
+| [mod-upgrade.md](mod-upgrade.md) | 文件级升级、重复模组、递归依赖抉择和中断核对 |
 | [mod-dependency-labels.md](mod-dependency-labels.md) | 依赖名称、自然状态文案、Angel Ring 可选项目及展示与兼容性证据边界 |
 | [mod-language-evidence.md](mod-language-evidence.md) | 语言加载器静态版本证据、完整语言约束、重复风险合并与安装日志修复 |
 | [mod-community-acquisition.md](mod-community-acquisition.md) | 社区候选下载准入、分发限制与地址缺失区分、官方页面及独立手动上传 |
@@ -31,6 +33,8 @@
 | [instance-management-design.md](instance-management-design.md) | 实例管理组件架构与功能设计规范 (启动前预飞巡检、Scoped VFS、配置可视化表单、模组生命周期、快照秒级回滚与崩溃诊断) |
 | [instance-runtime-and-monitoring-design.md](instance-runtime-and-monitoring-design.md) | 实例启动、实时运行与监控架构设计规范 (分 Loader 专有启动设计、双向流式控制台、三轨日志、3秒性能采样与看门狗) |
 | [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md) | 已验证的 Bridge MVP 制品、无认证私有 UDS 协议、版本矩阵与历史验收证据 |
+| [bridge-compatibility-matrix.md](bridge-compatibility-matrix.md) | MC 1.20 至 26.x：按官方版本目录快速检查三种 loader 的选包覆盖、识别缺口，再用真服验证功能 |
+| [instance-feature-matrix.md](instance-feature-matrix.md) | 系统管理中的实例功能兼容矩阵：三态、版本选择及更新方式 |
 | [mod-scanner-design.md](mod-scanner-design.md) | 模组扫描器（scanner-core/enrichment/events/ui）实际接口、派生缓存与审计分层、安装器平台提示契约，以及设计 vs 已实现差距 |
 | [manual-mod-acquisition.md](manual-mod-acquisition.md) | 受限模组人工介入、逐项哈希校验上传、持久化等待任务与恢复安装 |
 

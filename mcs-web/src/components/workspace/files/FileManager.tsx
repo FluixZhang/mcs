@@ -66,6 +66,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const [editorSearchOpen, setEditorSearchOpen] = useState(false);
   const [viewerEntry, setViewerEntry] = useState<FileEntry | null>(null);
   const [viewerMode, setViewerMode] = useState<ViewerMode>('info');
+  const [nbtResumeSlot, setNbtResumeSlot] = useState<number>();
   const [viewerSequence, setViewerSequence] = useState(0);
   const [pendingModeConfirm, setPendingModeConfirm] = useState<{ path: string; revision: string; mode: ViewerMode } | null>(null);
   const [openTarget, setOpenTarget] = useState<string>('');
@@ -148,8 +149,11 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
   const effectiveBusy = busy || transferBusy;
   const snapshot = useRef({ dirty, operation: false, transferBusy: false, canEdit });
   snapshot.current = { dirty, operation: !!operation || !!transferRequest, transferBusy, canEdit };
+  const nbtGuard = useRef<LeaveGuard | null>(null);
+  const registerNbtGuard = useCallback((handler: LeaveGuard | null) => { nbtGuard.current = handler; }, []);
   const guard = useCallback<LeaveGuard>((next) => {
     if (submitting.current || snapshot.current.transferBusy) return false;
+    if (nbtGuard.current) return nbtGuard.current(next);
     if (snapshot.current.dirty) setPendingLeave(() => next);
     else if (snapshot.current.operation) {
       setOperationError('请先完成或取消当前操作');
@@ -215,7 +219,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
     navigate(targetPath);
   });
 
-  const openFile = (entryOrPath: FileEntry | string, hitLine = 1, targetMode?: ViewerMode) => guard(() => {
+  const openFile = (entryOrPath: FileEntry | string, hitLine = 1, targetMode?: ViewerMode, regionSlot?: number) => guard(() => {
+    setNbtResumeSlot(regionSlot);
     setTreeRevealOverride('');
     setMobileView('editor');
     const requestedPath = typeof entryOrPath === 'string' ? entryOrPath : entryOrPath.path;
@@ -1144,7 +1149,12 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
               base={base}
               path={viewerEntry.path}
               revision={viewerEntry.revision}
-              onReload={() => openFile(viewerEntry, 1, 'nbt')}
+              onGuard={registerNbtGuard}
+              editBase={serverState === 'STOPPED' && !recoveryNeeded && !effectiveBusy && !viewerEntry.readonly_reason &&
+                viewerEntry.path.split('/')[0] !== 'world' ? base : undefined}
+              onSaved={() => { setTreeRevision(v => v + 1); void loadDirectory(); }}
+              initialSlot={nbtResumeSlot}
+              onReload={slot => openFile(viewerEntry, 1, 'nbt', slot)}
               onFailure={reason => {
                 if (textRequest.current.sequence === imageSequence) {
                   setPreviewReason(reason);

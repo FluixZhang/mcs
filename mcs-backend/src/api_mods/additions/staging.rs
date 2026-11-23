@@ -12,6 +12,7 @@
 //!    and RAII QuotaReservation to roll back reservation on any creation failure.
 //! 5. Explicit targeted cleanup of expired unreferenced staging task directories (no blind mtime sweeps).
 
+use crate::instance::paths::{open_additions_staging, open_or_create_child_dir, validate_component_name};
 use super::types::{
     MAX_GLOBAL_STAGING_BYTES, MAX_SINGLE_FILE_BYTES,
 };
@@ -82,41 +83,6 @@ pub fn is_valid_task_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-pub fn validate_component_name(name: &str) -> io::Result<()> {
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return Err(io::Error::other("非法或跨路径文件名"));
-    }
-    Ok(())
-}
-
-fn open_or_create_child_dir(parent: &File, name: &str, create: bool) -> io::Result<Option<File>> {
-    validate_component_name(name)?;
-    let cname = CString::new(name).map_err(io::Error::other)?;
-    if create {
-        let ret = unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700) };
-        if ret != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err);
-            }
-        }
-    }
-    match open_relative(
-        parent,
-        name.as_ref(),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    ) {
-        Ok(f) => {
-            if create && unsafe { libc::fchmod(f.as_raw_fd(), 0o700) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Some(f))
-        }
-        Err(e) if !create && e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// RAII handle for an isolated staging task directory.
 ///
 /// Holds the pinned kernel descriptor for `.mcs/mod-additions/staging/<task_id>`.
@@ -149,15 +115,7 @@ impl StagingDir {
         // Global atomic quota check and RAII reservation
         let reservation = QuotaReservation::try_reserve(needed_bytes)?;
 
-        let mcs_dir = open_or_create_child_dir(root_fd, ".mcs", true)
-            .map_err(|e| format!("无法创建 .mcs 目录: {e}"))?
-            .ok_or_else(|| "无法获取 .mcs 目录描述符".to_string())?;
-
-        let mod_additions_dir = open_or_create_child_dir(&mcs_dir, "mod-additions", true)
-            .map_err(|e| format!("无法创建 mod-additions 目录: {e}"))?
-            .ok_or_else(|| "无法获取 mod-additions 目录描述符".to_string())?;
-
-        let staging_parent = open_or_create_child_dir(&mod_additions_dir, "staging", true)
+        let staging_parent = open_additions_staging(root_fd, true)
             .map_err(|e| format!("无法创建 staging 根目录: {e}"))?
             .ok_or_else(|| "无法获取 staging 根目录描述符".to_string())?;
 
@@ -202,11 +160,8 @@ impl StagingDir {
     /// replacement directory as a lease, creates storage, isolates or hashes files.
     pub(super) fn directory_available_at(&self, root: &File) -> bool {
         let check = || -> io::Result<bool> {
-            let mut directory = root.try_clone()?;
-            for name in [".mcs", "mod-additions", "staging", self.task_id.as_str()] {
-                let Some(child) = open_or_create_child_dir(&directory, name, false)? else { return Ok(false); };
-                directory = child;
-            }
+            let Some(parent) = open_additions_staging(root, false)? else { return Ok(false) };
+            let Some(directory) = open_or_create_child_dir(&parent, &self.task_id, false)? else { return Ok(false) };
             let meta = directory.metadata()?;
             Ok((meta.dev(), meta.ino()) == self.identity)
         };
@@ -214,11 +169,8 @@ impl StagingDir {
     }
     pub(super) fn available_at(&self, root: &File, files: &[super::types::InternalArtifact]) -> bool {
         let check = || -> io::Result<bool> {
-            let mut directory = root.try_clone()?;
-            for name in [".mcs", "mod-additions", "staging", self.task_id.as_str()] {
-                let Some(child) = open_or_create_child_dir(&directory, name, false)? else { return Ok(false); };
-                directory = child;
-            }
+            let Some(parent) = open_additions_staging(root, false)? else { return Ok(false) };
+            let Some(directory) = open_or_create_child_dir(&parent, &self.task_id, false)? else { return Ok(false) };
             let meta = directory.metadata()?;
             if (meta.dev(), meta.ino()) != self.identity { return Ok(false); }
             if files.is_empty() || files.len() > super::types::MAX_PLAN_ITEMS { return Ok(false); }
@@ -436,9 +388,7 @@ pub(crate) fn cleanup_operation_tasks(root:&File,ids:&std::collections::BTreeSet
 pub(crate) fn cleanup_exact_operation_tasks(root:&File,ids:&std::collections::BTreeSet<String>)->io::Result<()> { cleanup_claimed_tasks(root,ids,false) }
 fn cleanup_claimed_tasks(root:&File,ids:&std::collections::BTreeSet<String>,indexed:bool)->io::Result<()> {
     let live=live_staging().lock().unwrap_or_else(|e|e.into_inner());
-    let Some(mcs)=open_or_create_child_dir(root,".mcs",false)? else { return Ok(()); };
-    let Some(additions)=open_or_create_child_dir(&mcs,"mod-additions",false)? else { return Ok(()); };
-    let Some(staging)=open_or_create_child_dir(&additions,"staging",false)? else { return Ok(()); };
+    let Some(staging) = open_additions_staging(root, false)? else { return Ok(()) };
     let mut budget=MAX_SPOOL_ENTRIES;
     if ids.len()>128 { return Err(io::Error::other("operation stage manifest exceeds limit")); }
     for id in ids {
@@ -472,9 +422,7 @@ fn purge_with_budget(root_fd: &File, budget: &mut usize) -> io::Result<u64> {
         .map_err(io::Error::other)?.is_some_and(|j| j.in_progress) {
         return Err(io::Error::other("存在未决提交，拒绝清理暂存"));
     }
-    let Some(mcs) = open_or_create_child_dir(root_fd, ".mcs", false)? else { return Ok(0) };
-    let Some(additions) = open_or_create_child_dir(&mcs, "mod-additions", false)? else { return Ok(0) };
-    let Some(staging) = open_or_create_child_dir(&additions, "staging", false)? else { return Ok(0) };
+    let Some(staging) = open_additions_staging(root_fd, false)? else { return Ok(0) };
     let mut freed = 0;
     for name in names(&staging, budget)? {
         if !is_valid_task_id(&name) { return Err(io::Error::other("未知暂存目录")); }

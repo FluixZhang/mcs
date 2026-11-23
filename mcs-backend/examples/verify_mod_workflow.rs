@@ -44,7 +44,7 @@ async fn call(router: &Router, method: &str, path: &str) -> Result<Value, Box<dy
     call_json(router, method, path, json!({})).await
 }
 async fn call_json(router: &Router, method: &str, path: &str, body: Value) -> Result<Value, Box<dyn std::error::Error>> {
-    let request = Request::builder().method(method).uri(path).header("Cookie", "auth_session=verification").header("Origin", "http://verification.invalid").header("X-MCS-Request", "1").header("Content-Type", "application/json").body(Body::from(serde_json::to_vec(&body)?))?;
+    let request = Request::builder().method(method).uri(path).header("Cookie", "mcs_session=verification").header("Origin", "http://verification.invalid").header("X-MCS-Request", "1").header("Content-Type", "application/json").body(Body::from(serde_json::to_vec(&body)?))?;
     let response = router.clone().oneshot(request).await?;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024).await?;
@@ -74,7 +74,7 @@ async fn workflow(root: &Path, source: &Path, java: &Path, before: &BTreeMap<Str
     }
     std::fs::copy(source.join("fabric-server-launch.jar"), target.join("fabric-server-launch.jar"))?;
     let java = java.canonicalize()?;
-    let config = ApplicationConfig { database_path: root.join("state/mcs.sqlite3"), instances_root: instances, java_roots: vec![java.parent().and_then(Path::parent).ok_or("bad Java path")?.to_path_buf()] };
+    let config = ApplicationConfig { database_path: root.join("state/mcs.sqlite3"), instances_root: instances, java_roots: ApplicationConfig::from_env()?.java_roots };
     let store = Arc::new(SqliteStore::open(&config.database_path).await?);
     eprintln!("verification: source copied; initializing isolated application");
     let app = Application::initialize_with_inspector(config, store, Arc::new(OwnedNoLaunchInspector(target.clone()))).await.map_err(|error| format!("verification application initialization: {error}"))?;
@@ -143,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 3 { return Err("expected WORK_ROOT SOURCE_INSTANCE JAVA".into()); }
     let requested = PathBuf::from(&args[0]); let source = PathBuf::from(&args[1]); let java = PathBuf::from(&args[2]);
-    let verification = Path::new("/data/srv/mcs/data/verification").canonicalize()?;
+    let verification = Path::new("/data/srv/build/mcs/.test-data/verification").canonicalize()?;
     if !requested.is_absolute() || requested.components().any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir)) { return Err("WORK_ROOT must be an absolute, non-traversing path".into()); }
     let parent = requested.parent().ok_or("missing parent")?.canonicalize()?;
     let root = parent.join(requested.file_name().ok_or("missing directory name")?);

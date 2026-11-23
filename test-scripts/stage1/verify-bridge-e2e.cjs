@@ -3,16 +3,12 @@
 // This starts a real Minecraft server inside the container and stops it again.
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const base = process.env.MCS_URL || 'https://mc.kczhang.x';
+const {login, testOrigin} = require('./local-login.cjs');
+const base = testOrigin();
 const pause = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
-  const pages = await (await fetch('http://127.0.0.1:9222/json')).json();
-  const ws = new WebSocket(pages.find(p => p.type === 'page').webSocketDebuggerUrl);
-  await new Promise(r => ws.addEventListener('open', r, { once: true }));
-  const cookies = await new Promise((res, rej) => { ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.id === 1) m.error ? rej(m.error) : res(m.result); }); ws.send(JSON.stringify({ id: 1, method: 'Network.getCookies', params: { urls: [base] } })); });
-  ws.close();
-  const session = process.env.MCS_TEST_SESSION || cookies.cookies.find(c => c.name === 'auth_session').value;
-  const H = { Cookie: `auth_session=${session}`, Origin: base, 'X-MCS-Request': '1' };
+  const session = await login(base);
+  const H = { Cookie: `${session.name}=${session.value}`, Origin: base, 'X-MCS-Request': '1' };
   const req = async (path, method = 'GET', body) => {
     const response = await fetch(base + path, { method, headers: { ...H, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const text = await response.text();

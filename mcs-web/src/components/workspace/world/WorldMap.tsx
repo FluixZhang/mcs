@@ -1,9 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Crosshair, Minus, Plus } from 'lucide-react';
 import { coords, limit, projection, type Camera, type Point } from './geometry';
-import type { MapMeta, WorldSettings } from './worldApi';
-import { TileLayer } from './TileLayer';
+import type { Dimension, MapMeta, WorldSettings } from './worldApi';
+import { RegionMask } from './RegionMask';
+import { regionWindow } from './occupancy';
+import { TileLayer, tileUrl } from './TileLayer';
 import { MapOverlays } from './MapOverlays';
 
 const BORDER = 30_000_000;
@@ -11,8 +13,35 @@ function saneZoom(value: number | undefined, fallback: number) {
   return Number.isFinite(value) ? limit(Math.floor(value!), 0, 30) : fallback;
 }
 const within = (n: number) => (Number.isFinite(n) ? limit(n, -BORDER, BORDER) : 0);
+function MapSwitch({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label className="inline-flex cursor-pointer gap-2 items-center self-center font-bold">
+      <span className="relative inline-flex">
+        <input
+          role="switch"
+          className="peer absolute inset-0 z-10 size-full cursor-pointer opacity-0"
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        <span className="h-6 w-11 border-2 border-black bg-[#464c40] peer-checked:bg-[#548a3f] peer-focus-visible:outline-2 peer-focus-visible:outline-white" />
+        <span className="pointer-events-none absolute left-1 top-1 size-4 bg-[#e3eadb] transition-transform peer-checked:translate-x-5" />
+      </span>
+      {label}
+    </label>
+  );
+}
 export function WorldMap({
   base,
+  dim,
   map,
   settings,
   live,
@@ -23,6 +52,7 @@ export function WorldMap({
   tileEpoch,
 }: {
   base: string;
+  dim: Dimension;
   map: string | null;
   settings?: WorldSettings;
   live: boolean;
@@ -32,6 +62,18 @@ export function WorldMap({
   tileEpoch: number;
   onSelect: (p: Point) => void;
 }) {
+  const mapBase = `${base}/map`;
+  const [coverage, setCoverage] = useState(!map && Boolean(dim.disk_path));
+  const tileBase = `${mapBase}/${encodeURIComponent(map || '')}/tiles`;
+  const [missing, setMissing] = useState<Set<string>>(() => new Set());
+  const onMissing = useCallback((url: string, absent: boolean) => {
+    setMissing((previous) => {
+      const next = new Set(previous);
+      if (absent) next.add(url);
+      else next.delete(url);
+      return next;
+    });
+  }, []);
   const min = saneZoom(meta?.min_zoom, 0),
     max = Math.max(min, saneZoom(meta?.max_zoom, 4));
   const ceiling = max + Math.min(saneZoom(meta?.extra_zoom, 2), 8);
@@ -48,9 +90,46 @@ export function WorldMap({
     drag = useRef<{ id: number; x: number; y: number; camera: Camera; moved: boolean } | null>(null);
   const patternId = useId(),
     g = useMemo(() => projection(camera, max, size.w, size.h), [camera, max, size]);
+  const regions = regionWindow(g.left, g.top, size.w, size.h, g.scale);
+  const regionsPerTile = 2 ** (max - g.native);
+  const isTileAbsent = (rx: number, rz: number) =>
+    !map ||
+    missing.has(
+      tileUrl(
+        tileBase,
+        g.native,
+        Math.floor(rx / regionsPerTile),
+        Math.floor(rz / regionsPerTile),
+        tileEpoch,
+      ),
+    );
+  // Some squaremap defaults show dozens of regions. Start at a useful detail level
+  // without raising the header-read budget or overriding subsequent wheel zoom.
+  function spawnCamera(w: number, h: number) {
+    let zoom = spawn.zoom;
+    while (zoom < ceiling) {
+      const scale = 2 ** (zoom - max);
+      if (
+        scale >= 0.5 &&
+        !regionWindow(spawn.x - w / (2 * scale), spawn.z - h / (2 * scale), w, h, scale).limited
+      )
+        break;
+      zoom++;
+    }
+    return { ...spawn, zoom };
+  }
   useLayoutEffect(() => {
     const view = ref.current!;
-    const update = () => setSize({ w: view.clientWidth, h: view.clientHeight });
+    let framed = false;
+    const update = () => {
+      const w = view.clientWidth,
+        h = view.clientHeight;
+      setSize({ w, h });
+      if (!framed && w > 0 && h > 0) {
+        framed = true;
+        setCamera(spawnCamera(w, h));
+      }
+    };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(view);
@@ -111,35 +190,37 @@ export function WorldMap({
   }
   return (
     <section className="world-map-shell mc-panel-sub">
-      {toolsHost && createPortal(
-        <div className="world-map-tools">
-          <label className="inline-flex cursor-pointer gap-2 items-center self-center font-bold"><span className="relative inline-flex">
-            <input role="switch" className="peer absolute inset-0 z-10 size-full cursor-pointer opacity-0" type="checkbox" checked={grid} onChange={e=>setGrid(e.target.checked)}/>
-            <span className="h-6 w-11 border-2 border-black bg-[#464c40] peer-checked:bg-[#548a3f] peer-focus-visible:outline-2 peer-focus-visible:outline-white"/>
-            <span className="pointer-events-none absolute left-1 top-1 size-4 bg-[#e3eadb] transition-transform peer-checked:translate-x-5"/>
-          </span>网格</label>
-          <button aria-label="出生点" className="mc-btn mc-btn-gray" onClick={() => setCamera(spawn)}>
-            <Crosshair size={15} />
-          </button>
-          <button
-            aria-label="缩小"
-            className="mc-btn mc-btn-gray"
-            disabled={camera.zoom === min}
-            onClick={() => zoomBy(-1)}
-          >
-            <Minus size={15} />
-          </button>
-          <button
-            aria-label="放大"
-            className="mc-btn mc-btn-gray"
-            disabled={camera.zoom === ceiling}
-            onClick={() => zoomBy(1)}
-          >
-            <Plus size={15} />
-          </button>
-        </div>,
-        toolsHost,
-      )}
+      {toolsHost &&
+        createPortal(
+          <div className="world-map-tools">
+            <MapSwitch label="网格" checked={grid} onChange={setGrid} />
+            <MapSwitch label="区块分布" checked={coverage} onChange={setCoverage} />
+            <button
+              aria-label="出生点"
+              className="mc-btn mc-btn-gray"
+              onClick={() => setCamera(spawnCamera(size.w, size.h))}
+            >
+              <Crosshair size={15} />
+            </button>
+            <button
+              aria-label="缩小"
+              className="mc-btn mc-btn-gray"
+              disabled={camera.zoom === min}
+              onClick={() => zoomBy(-1)}
+            >
+              <Minus size={15} />
+            </button>
+            <button
+              aria-label="放大"
+              className="mc-btn mc-btn-gray"
+              disabled={camera.zoom === ceiling}
+              onClick={() => zoomBy(1)}
+            >
+              <Plus size={15} />
+            </button>
+          </div>,
+          toolsHost,
+        )}
       <div
         className="world-map"
         ref={ref}
@@ -200,7 +281,32 @@ export function WorldMap({
         }}
         onPointerLeave={() => setHover(null)}
       >
-        {meta && map && <TileLayer base={`${base}/${encodeURIComponent(map)}/tiles`} g={g} tileEpoch={tileEpoch} live={live} />}
+        {meta && map && size.w > 0 && size.h > 0 && (
+          <TileLayer
+            coverage={coverage}
+            base={tileBase}
+            g={g}
+            tileEpoch={tileEpoch}
+            live={live}
+            onMissing={onMissing}
+          />
+        )}
+        {coverage && dim.disk_path && regions.active && (
+          <svg className="world-disk-mask" width="100%" height="100%" aria-label="存档区块分布">
+            <RegionMask
+              key={`${dim.id}:${tileEpoch}`}
+              base={base}
+              id={dim.id}
+              left={g.left}
+              top={g.top}
+              scale={g.scale}
+              {...size}
+              regions={regions}
+              isTileAbsent={isTileAbsent}
+            />
+          </svg>
+        )}
+        {coverage && !dim.disk_path && <div className="world-unknown" />}
         <svg aria-hidden="true" width="100%" height="100%">
           {grid && (
             <>
@@ -214,14 +320,14 @@ export function WorldMap({
               y={g.pixel({ x: sel.cx * 16, z: sel.cz * 16 }).y}
               width={Math.max(2, 16 * g.scale)}
               height={Math.max(2, 16 * g.scale)}
-              fill="#55ff5540"
+              fill="none"
               stroke="#8dff78"
               strokeWidth="2"
             />
           )}
           {settings && map && (
             <MapOverlays
-              base={base}
+              base={mapBase}
               map={map}
               settings={settings}
               scale={g.scale}
@@ -234,10 +340,37 @@ export function WorldMap({
           )}
         </svg>
       </div>
+      {!map && <small className="world-map-caption">暂无 squaremap 瓦片</small>}
+      {coverage && (
+        <aside className="world-coverage-key" aria-label="区块分布图例">
+          <span data-kind="saved">已保存区块</span>
+          <span data-kind="present">仅有存档</span>
+          <span data-kind="empty" title="有瓦片时暗化，无瓦片时显示背景">
+            无已保存区块
+          </span>
+          {dim.disk_path && regions.limited && <small role="status">仅检查中心区域，外围分布未知</small>}
+          {!dim.disk_path && <small>无关联存档，区块分布未知</small>}
+          <details>
+            <summary>其他状态</summary>
+            <div className="world-coverage-states">
+              <span data-kind="unknown">分布未知</span>
+              <span data-kind="invalid">槽位无效</span>
+              <span data-kind="loading">瓦片读取中</span>
+              <span data-kind="unavailable">瓦片不可用</span>
+            </div>
+          </details>
+        </aside>
+      )}
       <footer className="world-coords">
-        <span title={hover ? '指针坐标' : '中心坐标'}>坐标 {cur.x}, {cur.z}</span>
-        <span>Chunk: {cur.cx}, {cur.cz}</span>
-        <span>Region {cur.rx}, {cur.rz}</span>
+        <span title={hover ? '指针坐标' : '中心坐标'}>
+          坐标 {cur.x}, {cur.z}
+        </span>
+        <span>
+          Chunk: {cur.cx}, {cur.cz}
+        </span>
+        <span>
+          Region {cur.rx}, {cur.rz}
+        </span>
       </footer>
     </section>
   );

@@ -3,6 +3,8 @@
 //! separately from diagnostics, and writes share the application lifecycle gate.
 pub(crate) mod operations;
 pub(crate) mod additions;
+mod squaremap;
+pub(crate) mod upgrades;
 use crate::application::{AppError, Application};
 use crate::auth::{self, Authenticator};
 use crate::instance::InstanceState;
@@ -31,14 +33,12 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 /// Suffix appended after `.jar` for a platform disable (installer convention).
-const PLATFORM_SUFFIX: &str = ".client-only-disabled";
+use crate::installer::staging::CLIENT_ONLY_SIDECAR_SUFFIX as PLATFORM_SUFFIX;
 /// Suffix appended after `.jar` for a user disable.
 const USER_SUFFIX: &str = ".disabled";
 /// The managed bridge companion jar; never modified, only reported.
 pub(crate) const BRIDGE_COMPANION: &str = "mcs-bridge-companion.jar";
-/// Internal per-instance metadata directory.
-const MCS_DIR: &str = ".mcs";
-const STATE_FILE: &str = "mods-state.json";
+use crate::instance::paths::{MCS_META_DIR, MOD_STATE};
 /// Upper bound for the state file we read back.
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 /// Bodies are tiny; keep them bounded.
@@ -57,6 +57,8 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
 fn routes(state: Arc<ModsState>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
     let routes = Router::new()
         .merge(additions::routes())
+        .merge(upgrades::routes())
+        .merge(squaremap::routes(state.app.clone()))
         .route("/api/instances/:id/mods/impact/preview", post(operations::mutations::impact::preview))
         .route("/api/instances/:id/mods/impact/commit", post(operations::mutations::impact::commit))
         .route("/api/instances/:id/mods", get(operations::information))
@@ -697,12 +699,16 @@ fn platform_dependencies(assessment: &crate::mod_platform::EffectiveMetadata, in
             else { dep.project_id.as_ref().and_then(|id| inventory.projects.get(&(dep.provider.clone(), id.clone()))) };
         fn choose(items: Option<&Vec<PlatformProvider>>) -> Option<&PlatformProvider> { items.and_then(|items| items.iter().find(|p| p.enabled).or_else(|| items.first())) }
         let exact = choose(candidates);
-        let project = choose(dep.project_id.as_ref().and_then(|id| inventory.projects.get(&(dep.provider.clone(), id.clone()))));
+        let project_candidates = dep.project_id.as_ref().and_then(|id| inventory.projects.get(&(dep.provider.clone(), id.clone())));
+        let project = choose(project_candidates);
+        let mut active = candidates.into_iter().chain(project_candidates).flatten().filter(|p| p.enabled).map(|p| &p.file);
+        let ambiguous = dep.kind != Incompatible && active.next().is_some_and(|first| active.any(|file| file != first));
         let project_conflict = exact.is_some_and(|p| dep.project_id.as_ref().is_some_and(|id| *id != p.project));
         let wrong_version = dep.version_id.is_some() && exact.is_none() && project.is_some();
-        let found = exact.or(project.filter(|_| wrong_version));
+        let found = exact.or(project.filter(|_| wrong_version)).filter(|_| !ambiguous);
         let optional = matches!(dep.kind, Optional | Embedded | Tool | Include);
         let (status, status_label, satisfied) = if project_conflict || dep.kind == Unknown || assessment.dependency_source == "conflict" { ("unknown", "平台关系不确定", false) }
+            else if ambiguous { ("ambiguous_provider", "多个文件提供此模组", false) }
             else if dep.kind == Incompatible {
                 if !wrong_version && found.is_some_and(|p| p.enabled) { ("conflict", "平台声明不兼容", false) } else { ("no_problem", "未发现冲突提供者", true) }
             } else if wrong_version && !optional { ("version_mismatch", "平台要求的精确版本不匹配", false)
@@ -715,6 +721,25 @@ fn platform_dependencies(assessment: &crate::mod_platform::EffectiveMetadata, in
             kind: if dep.kind == Incompatible { "breaks" } else if optional { "recommends" } else { "depends" }, satisfied, version_range: None,
             satisfied_by: found.filter(|p| p.enabled).map(|p| p.file.clone()), status, status_label,
             provider_file: found.map(|p| p.file.clone()), provider_version: found.and_then(|p| p.version.clone()), provider_enabled: found.map(|p| p.enabled) }
+    }).collect()
+}
+
+/// Store membership once per group, rather than an O(n²) list of peers on every row.
+fn duplicate_groups(records: &[ModRecord]) -> Vec<serde_json::Value> {
+    let mut groups = BTreeMap::new();
+    for record in records {
+        let mut add = |kind, key: String| {
+            groups.entry((kind, key)).or_insert_with(BTreeMap::new)
+                .insert(record.file.as_str(), record.state.enabled());
+        };
+        if record.hashes.is_valid() { add("sha512", record.hashes.sha512.clone()); }
+        for id in record.metadata.mod_id.iter().chain(record.provided.iter().map(|p| &p.id)) {
+            add("mod_id", id.to_ascii_lowercase());
+        }
+    }
+    groups.into_iter().filter(|(_, files)| files.len() > 1).map(|((kind, key), files)| {
+        json!({"kind":kind, "key":key, "files":files.keys().collect::<Vec<_>>(),
+            "enabled_count":files.values().filter(|enabled| **enabled).count()})
     }).collect()
 }
 
@@ -1062,6 +1087,7 @@ fn dependency_entry(
 /// Short, punctuation-free Chinese label for a dependency status.
 fn status_label(status: &str) -> &'static str {
     match status {
+        "ambiguous_provider" => "多个文件提供此模组",
         "satisfied" => "正常",
         "missing" => "缺少该模组",
         "disabled" => "依赖的模组已被禁用",
@@ -1244,6 +1270,11 @@ fn resolve_dependency(
         return ResolvedDependency::plain("no_problem");
     }
 
+    let mut active = candidates.iter().filter(|p| p.enabled).map(|p| &p.file);
+    if active.next().is_some_and(|first| active.any(|file| file != first)) {
+        return ResolvedDependency::plain("ambiguous_provider");
+    }
+
     // A present, enabled provider explicitly inside the declared range.
     if let Some(provider) = pick_provider(candidates.iter().filter(|candidate| {
         candidate.enabled
@@ -1322,7 +1353,7 @@ fn now_ms() -> u64 {
 }
 
 fn load_state(dir: &FsPath) -> ModsStateFile {
-    let path = dir.join(MCS_DIR).join(STATE_FILE);
+    let path = dir.join(MCS_META_DIR).join(MOD_STATE);
     let Ok(meta) = std::fs::metadata(&path) else {
         return ModsStateFile::new();
     };
@@ -1339,16 +1370,16 @@ fn load_state(dir: &FsPath) -> ModsStateFile {
 }
 
 fn write_state(dir: &FsPath, state: &ModsStateFile) -> Result<(), ModsError> {
-    let mcs = dir.join(MCS_DIR);
+    let mcs = dir.join(MCS_META_DIR);
     std::fs::create_dir_all(&mcs).map_err(|error| ModsError::Io(error.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&mcs, std::fs::Permissions::from_mode(0o700));
     }
-    let path = mcs.join(STATE_FILE);
+    let path = mcs.join(MOD_STATE);
     let bytes = serde_json::to_vec_pretty(state).map_err(|error| ModsError::Io(error.to_string()))?;
-    let tmp = mcs.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
+    let tmp = mcs.join(format!("{MOD_STATE}.tmp.{}", std::process::id()));
     std::fs::write(&tmp, &bytes).map_err(|error| ModsError::Io(error.to_string()))?;
     #[cfg(unix)]
     {
@@ -1368,6 +1399,20 @@ fn write_state(dir: &FsPath, state: &ModsStateFile) -> Result<(), ModsError> {
 mod tests {
     use super::*;
     use crate::mod_scanner::{curseforge_fingerprint, murmur2_32};
+
+    #[test]
+    fn disabled_mod_intent_round_trips_at_existing_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".mcs/mods-state.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"client.jar":{"by":"user","reason":"manual"}}"#).unwrap();
+        let mut state = load_state(root.path());
+        assert_eq!(state["client.jar"].reason, "manual");
+        state.get_mut("client.jar").unwrap().reason = "updated".into();
+        write_state(root.path(), &state).unwrap();
+        let on_disk: ModsStateFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(on_disk["client.jar"].reason, "updated");
+    }
 
     // Parser fixtures exercise the same cached-record conversion and pure
     // diagnostic projection as current operations. No legacy mutation path.
@@ -1422,6 +1467,10 @@ mod tests {
         let resolved = platform_dependencies(&assessment, &inventory);
         assert_eq!(resolved[0].status, "satisfied"); assert!(resolved[0].version_range.is_none());
         assert!(resolved[0].mod_id.starts_with("modrinth:"));
+        inventory.projects.get_mut(&("modrinth".into(), "dep-project".into())).unwrap()[0].file = "other-version.jar".into();
+        let resolved = platform_dependencies(&assessment, &inventory);
+        assert_eq!(resolved[0].status, "ambiguous_provider");
+        assert!(!resolved[0].satisfied && resolved[0].provider_file.is_none());
     }
 
     fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -2232,6 +2281,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_files_list_separately_and_diagnose_active_providers() {
+        let (base, app, _store, _temp) = http_fixture().await;
+        operations::mutations::impact::install_test_transport(&app).await;
+        let ctx = load_context(&app, "inst").await.unwrap();
+        let dir = ctx.mods_dir();
+        std::fs::copy(dir.join("plain.jar"), dir.join("copy.jar")).unwrap();
+        write_jar(&dir, "old.jar.disabled", &[("fabric.mod.json", &fabric("plain", "0.2", ""))]);
+        write_jar(&dir, "consumer.jar", &[("fabric.mod.json", &fabric("consumer", "1", r#", "depends":{"plain":"*"}"#))]);
+        app.request_mod_operation("inst", crate::mod_operations::Kind::Diagnose, "test").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();
+        let info: serde_json::Value = reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/information"))
+            .header("Cookie", "mcs_session=test").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let rows = info["mods"].as_array().unwrap();
+        assert_eq!(rows.iter().filter(|r| r["mod_id"] == "plain").count(), 3);
+        let groups = info["diagnostic"]["duplicate_groups"].as_array().unwrap();
+        assert!(groups.iter().any(|g| g["kind"] == "sha512" && g["files"] == json!(["copy.jar", "plain.jar"])));
+        assert!(groups.iter().any(|g| g["kind"] == "mod_id" && g["key"] == "plain" && g["enabled_count"] == 2 && g["files"] == json!(["copy.jar", "old.jar.disabled", "plain.jar"])));
+        let consumer = rows.iter().find(|r| r["file"] == "consumer.jar").unwrap();
+        assert!(consumer["dependencies"].as_array().unwrap().iter().any(|d| d["mod_id"] == "plain" && d["status"] == "ambiguous_provider" && d["satisfied"] == false));
+    }
+
+    #[tokio::test]
     async fn explicit_diagnosis_syncs_first_and_keeps_information_separate() {
         let (base, app, _store, _temp) = http_fixture().await;
         let ctx = load_context(&app, "inst").await.unwrap();
@@ -2258,7 +2329,7 @@ mod tests {
         assert_eq!(report["candidates"], json!([]));
         assert_eq!(report["counts"]["total"], 0);
         let response = reqwest::Client::new().delete(format!("{base}/api/instances/inst/mods/metadata"))
-            .header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
+            .header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
         assert!(!ctx.dir.join(".mcs/mod-metadata").exists());
         assert!(!ctx.dir.join(".mcs/mod-diagnostics").exists());
@@ -2279,7 +2350,7 @@ mod tests {
         // GET list is read-only: no CSRF headers required.
         let list = client
             .get(url("/api/instances/inst/mods"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -2308,7 +2379,7 @@ mod tests {
         // Enabling a platform-disabled mod without force is a 409.
         let blocked = client
             .post(url("/api/instances/inst/mods/client.jar.client-only-disabled/enable"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"force": false}))
@@ -2322,7 +2393,7 @@ mod tests {
         // With force:true it succeeds and the mod becomes enabled.
         let forced = client
             .post(url("/api/instances/inst/mods/client.jar.client-only-disabled/enable"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"force": true}))
@@ -2336,7 +2407,7 @@ mod tests {
         // Bridge deletion is refused with an honest Chinese message.
         let bridge_delete = client
             .delete(url("/api/instances/inst/mods/mcs-bridge-companion.jar"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .send()
@@ -2350,7 +2421,7 @@ mod tests {
         // Unconfirmed delete without confirmation body is refused with 409.
         let unconfirmed = client
             .delete(url("/api/instances/inst/mods/plain.jar"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .send()
@@ -2364,7 +2435,7 @@ mod tests {
         // Running preview -> diagnose -> confirmed delete flow.
         let preview_del = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"action": "delete", "file": "plain.jar"}))
@@ -2376,7 +2447,7 @@ mod tests {
         }
         let preview_ready = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"action": "delete", "file": "plain.jar"}))
@@ -2390,7 +2461,7 @@ mod tests {
         // Calling legacy delete with confirmation body forwards to impact commit.
         let deleted = client
             .delete(url("/api/instances/inst/mods/plain.jar"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2413,7 +2484,7 @@ mod tests {
         // Detail view for a missing file is 404.
         let missing = client
             .get(url("/api/instances/inst/mods/nope.jar"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .send()
             .await
             .unwrap();
@@ -2428,7 +2499,7 @@ mod tests {
         // 1. Unconfirmed disable is rejected with 409
         let unconfirmed_dis = client
             .post(url("/api/instances/inst/mods/client.jar/disable"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .send()
@@ -2439,7 +2510,7 @@ mod tests {
         // Preview client.jar for disable
         let preview_dis = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
@@ -2451,7 +2522,7 @@ mod tests {
         }
         let preview_dis_ready = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
@@ -2465,7 +2536,7 @@ mod tests {
         // 2. Confirmed disable while running is rejected by lifecycle gate
         let refused = client
             .post(url("/api/instances/inst/mods/client.jar/disable"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2491,7 +2562,7 @@ mod tests {
 
         let preview_cr = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
@@ -2503,7 +2574,7 @@ mod tests {
         }
         let preview_cr_ready = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({"action": "disable", "file": "client.jar"}))
@@ -2516,7 +2587,7 @@ mod tests {
 
         let accepted = client
             .post(url("/api/instances/inst/mods/client.jar/disable"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2537,7 +2608,7 @@ mod tests {
         store.save_instance(unknown).await.unwrap();
         let refused = client
             .delete(url("/api/instances/inst/mods/client.jar.disabled"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2581,7 +2652,7 @@ mod tests {
         // 1. Commit without token -> 409 Conflict, files unchanged
         let no_token_resp = client
             .post(url("/api/instances/inst/mods/impact/commit"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2600,7 +2671,7 @@ mod tests {
         // 2. Preview plain.jar with dep_mod.jar unselected (cascade_files: [])
         let preview_resp = client
             .post(url("/api/instances/inst/mods/impact/preview"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2618,7 +2689,7 @@ mod tests {
         // Commit without acknowledging risks -> 409 Conflict, files unchanged
         let unack_resp = client
             .post(url("/api/instances/inst/mods/impact/commit"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2652,7 +2723,7 @@ mod tests {
 
         let stale_commit = client
             .post(url("/api/instances/inst/mods/impact/commit"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2676,7 +2747,7 @@ mod tests {
         std::fs::write(ctx.mods_dir().join("plain.jar"), orig_plain).unwrap();
         let ok_commit = client
             .post(url("/api/instances/inst/mods/impact/commit"))
-            .header("Cookie", "auth_session=test")
+            .header("Cookie", "mcs_session=test")
             .header("Origin", "http://localhost:3000")
             .header("X-MCS-Request", "1")
             .json(&serde_json::json!({
@@ -2701,19 +2772,19 @@ mod tests {
         let (base, app, _store, _temp) = http_fixture().await;
         let ctx = load_context(&app, "inst").await.unwrap();
         let client = reqwest::Client::new();
-        let body: serde_json::Value = client.get(format!("{base}/api/instances/inst/mods")).header("Cookie", "auth_session=test").send().await.unwrap().json().await.unwrap();
+        let body: serde_json::Value = client.get(format!("{base}/api/instances/inst/mods")).header("Cookie", "mcs_session=test").send().await.unwrap().json().await.unwrap();
         assert_eq!(body["mods"], json!([]));
         assert_eq!(body["counts"]["pending"], 3);
         assert!(!ctx.dir.join(".mcs/mod-metadata").exists());
         assert!(app.events("inst", 100).await.unwrap().is_empty());
-        let old = client.post(format!("{base}/api/instances/inst/mods/scan")).header("Cookie", "auth_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&json!({"mode":"full"})).send().await.unwrap();
+        let old = client.post(format!("{base}/api/instances/inst/mods/scan")).header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").json(&json!({"mode":"full"})).send().await.unwrap();
         assert_eq!(old.status(), reqwest::StatusCode::GONE);
         seed_info(&app).await;
-        let body: serde_json::Value = client.get(format!("{base}/api/instances/inst/mods")).header("Cookie", "auth_session=test").send().await.unwrap().json().await.unwrap();
+        let body: serde_json::Value = client.get(format!("{base}/api/instances/inst/mods")).header("Cookie", "mcs_session=test").send().await.unwrap().json().await.unwrap();
         assert_eq!(body["mods"].as_array().unwrap().len(), 3);
         assert!(body["diagnostic"].is_null());
         assert!(body["mods"].as_array().unwrap().iter().all(|row| row["diagnosis"].is_null()));
-        let desc = client.get(format!("{base}/api/instances/inst/mods/plain.jar/description?provider=modrinth")).header("Cookie", "auth_session=test").send().await.unwrap();
+        let desc = client.get(format!("{base}/api/instances/inst/mods/plain.jar/description?provider=modrinth")).header("Cookie", "mcs_session=test").send().await.unwrap();
         assert_eq!(desc.status(), reqwest::StatusCode::NOT_FOUND);
     }
 }

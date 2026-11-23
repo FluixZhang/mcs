@@ -1,5 +1,6 @@
 //! Safety-grade installed metadata comes from explicit Diagnose, never info-only
 //! Sync rows or the bounded presentation graph. Call under the lifecycle gate.
+use crate::instance::paths::{MOD_DIAGNOSTICS, MOD_METADATA};
 use super::*;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -19,11 +20,11 @@ impl Native {
         let physical = physical.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let metadata = Directory::instance_with_root(&root, "mod-metadata", false).map_err(|e| e.to_string())?
+            let metadata = Directory::instance_with_root(&root, MOD_METADATA, false).map_err(|e| e.to_string())?
                 .ok_or("缺少模组信息，请先同步并分析模组依赖")?;
             let owner = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?.ok_or("缺少模组信息来源，请重新同步")?;
             let revision = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or("缺少同步版本，请重新同步")?;
-            let diagnostics = Directory::instance_with_root(&root, "mod-diagnostics", false).map_err(|e| e.to_string())?
+            let diagnostics = Directory::instance_with_root(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())?
                 .ok_or("缺少完整已安装事实，请先分析模组依赖")?;
             let report = diagnostics.read::<Value>("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?
                 .ok_or("缺少依赖分析报告，请先分析模组依赖")?;

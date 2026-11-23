@@ -31,6 +31,7 @@ impl From<std::io::Error> for Error {
         )
     }
 }
+pub const NBT_BACKUP_LIMIT: u64 = 20 * 1024 * 1024 - 8192;
 pub fn valid(path: &str) -> Result<()> {
     if path.len() > 4096
         || path.split('/').count() > 32
@@ -141,6 +142,10 @@ impl Root {
         if path.is_empty() || protected(path) {
             return Err(Error(403, "受保护路径"));
         }
+        self.edit_parent(path)
+    }
+    // Caller has already authorized this exact destination for its operation.
+    fn edit_parent(&self, path: &str) -> Result<(File, String, String)> {
         let (p, n) = path.rsplit_once('/').unwrap_or(("", path));
         let f = self.open(p)?;
         if !f.metadata()?.is_dir() {
@@ -347,7 +352,7 @@ impl Root {
                 return Err(std::io::Error::last_os_error().into());
             }
         } else {
-            let temp = format!(".mcs-upload-{}", crate::mod_operations::operation_id("f"));
+            let temp = format!(".mcs-upload-{}", crate::operation_id("f"));
             let mut guard = Temp::new(&parent, &temp)?;
             if let Some(src) = source.as_mut() {
                 src.seek(SeekFrom::Start(0))?;
@@ -429,7 +434,37 @@ impl Root {
         self.revision(to, &mut f, false).map_err(committed)
     }
     pub fn edit(&self, path: &str, expected: &str, content: &str) -> Result<String> {
-        self.ensure_write(path)?;
+        self.editor_source(path, false)?;
+        self.replace_text(path, expected, content)
+    }
+    pub fn edit_world_text(&self, path: &str, expected: &str, content: &str) -> Result<String> {
+        self.editor_source(path, true)?;
+        self.replace_text(path, expected, content)
+    }
+    pub fn authorize_editor(&self, path: &str, world: bool) -> Result<()> {
+        valid(path)?;
+        if world {
+            if !path.starts_with("world/") { return Err(Error(403, "仅允许编辑世界目录内的文件")); }
+        } else { self.ensure_write(path)?; }
+        Ok(())
+    }
+    pub fn editor_source(&self, path: &str, world: bool) -> Result<File> {
+        self.authorize_editor(path, world)?;
+        if world && path.rsplit('/').next() == Some("session.lock") {
+            return Err(Error(403, "世界会话锁仅可查看"));
+        }
+        let (parent, _, _) = self.edit_parent(path)?;
+        if parent.metadata()?.mode() & 0o222 == 0 { return Err(Error(403, "目录只读")); }
+        let f = self.open(path)?;
+        let m = f.metadata()?;
+        check_permissions(&f)?;
+        check_editor_attributes(&f)?;
+        if !m.is_file() || m.mode() & 0o200 == 0 || m.uid() != unsafe { libc::geteuid() } {
+            return Err(Error(403, "需要可写的普通文件"));
+        }
+        Ok(f)
+    }
+    fn replace_text(&self, path: &str, expected: &str, content: &str) -> Result<String> {
         validate_text(content)?;
         let old = self.check(path, expected, true)?;
         if old.metadata()?.mode() & 0o7000 != 0 {
@@ -448,20 +483,44 @@ impl Root {
         {
             return Err(Error(415, "必须保留BOM与换行格式，混合换行只读"));
         }
-        self.backup(path, expected, &before)?;
-        let (p, _, n) = self.parent(path)?;
-        let temp = format!(".mcs-edit-{}", crate::mod_operations::operation_id("f"));
+        if content.split('\n').any(|line| line.len() > 16 * 1024) { return Err(Error(413, "单行文本超过 16 KiB")); }
+        self.backup(path, expected, before.as_bytes())?;
+        self.replace_existing(path, expected, content.as_bytes(), &old, true)
+    }
+    pub fn edit_nbt(&self, edit: &nbt::Edit, world: bool) -> Result<String> {
+        let mut old = self.editor_source(&edit.path, world)?;
+        let (original, meta) = read_stable_limit(&mut old, NBT_BACKUP_LIMIT, "NBT 文件超过编辑备份限额")?;
+        if self.digest(&edit.path, &meta, None) != edit.expected_revision { return Err(Error(409, "文件已变化，请刷新")); }
+        let bytes = self.prepare_nbt_edit(edit, &std::sync::atomic::AtomicBool::new(false), std::time::Instant::now())?;
+        self.check(&edit.path, &edit.expected_revision, false)?;
+        self.backup(&edit.path, &edit.expected_revision, &original)?;
+        self.replace_existing(&edit.path, &edit.expected_revision, &bytes, &old, false)
+    }
+    fn replace_existing(&self, path: &str, expected: &str, bytes: &[u8], old: &File, text: bool) -> Result<String> {
+        let (p, parent_path, n) = self.edit_parent(path)?;
+        let temp = format!(".mcs-edit-{}", crate::operation_id("f"));
         let mut guard = Temp::new(&p, &temp)?;
-        guard.file.write_all(content.as_bytes())?;
-        if unsafe { libc::fchmod(guard.file.as_raw_fd(), old.metadata()?.mode() & 0o777) } != 0 {
+        guard.file.write_all(bytes)?;
+        let previous = old.metadata()?;
+        // A parent default ACL may have been inherited by this fresh inode.
+        check_editor_attributes(&guard.file)?;
+        let staged = guard.file.metadata()?;
+        if (previous.uid(), previous.gid()) != (staged.uid(), staged.gid()) &&
+            unsafe { libc::fchown(guard.file.as_raw_fd(), previous.uid(), previous.gid()) } != 0 {
+            return Err(Error(403, "无法保留原文件归属"));
+        }
+        if unsafe { libc::fchmod(guard.file.as_raw_fd(), previous.mode() & 0o777) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         guard.file.sync_all()?;
-        self.check(path, expected, true)?;
+        let parent = self.open(&parent_path)?.metadata()?;
+        let pinned = p.metadata()?;
+        if parent.dev() != pinned.dev() || parent.ino() != pinned.ino() { return Err(Error(409, "父目录已变化")); }
+        self.check(path, expected, text)?;
         guard.commit(&p, &n, false)?;
         self.sync_committed(&p)?;
         let mut f = self.open(path).map_err(committed)?;
-        self.revision(path, &mut f, true).map_err(committed)
+        self.revision(path, &mut f, text).map_err(committed)
     }
     fn sync_committed(&self, directory: &File) -> Result<()> {
         #[cfg(test)]
@@ -503,16 +562,17 @@ impl Root {
             p.as_raw_fd()
         ))?)
     }
-    fn backup(&self, path: &str, revision: &str, content: &str) -> Result<()> {
+    fn backup(&self, path: &str, revision: &str, content: &[u8]) -> Result<()> {
         // Self-describing bundles: first line JSON manifest, then exact original
-        // UTF-8 bytes. FIFO retention, <=3 versions/path, <=20MiB/instance.
+        // source bytes. FIFO retention, <=3 versions/path, <=20MiB/instance.
         let p = self.private_dir("file-editor")?;
         let key = format!("{:x}", Sha256::digest(path.as_bytes()));
-        let operation = crate::mod_operations::operation_id("backup");
+        let operation = crate::operation_id("backup");
         let header = format!(
             "{}\n",
-            json!({"path":path,"revision":revision,"operation_id":operation,"bytes":content.len(),"sha256":format!("{:x}",Sha256::digest(content.as_bytes()))})
+            json!({"path":path,"revision":revision,"operation_id":operation,"bytes":content.len(),"sha256":format!("{:x}",Sha256::digest(content))})
         );
+        if header.len() > 8192 { return Err(Error(413, "备份清单超过限额")); }
         let size = (header.len() + content.len()) as u64;
         let mut files = Vec::new();
         let mut total = 0u64;
@@ -530,32 +590,34 @@ impl Root {
             if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 {
                 return Err(Error(403, "备份文件不安全"));
             }
-            total += m.len();
+            total = total.saturating_add(m.len());
             files.push((m.mtime(), m.mtime_nsec(), name, m.len()));
         }
         files.sort();
+        let mut count = files.len();
         let mut same = files.iter().filter(|x| x.2.starts_with(&key)).count();
         for (_, _, name, len) in files {
-            if total + size <= 20 * 1024 * 1024 && (!name.starts_with(&key) || same < 3) {
+            if count < 1024 && total.saturating_add(size) <= 20 * 1024 * 1024 && (!name.starts_with(&key) || same < 3) {
                 continue;
             }
             let n = cs(&name)?;
             if unsafe { libc::unlinkat(p.as_raw_fd(), n.as_ptr(), 0) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            count -= 1;
             total = total.saturating_sub(len);
             if name.starts_with(&key) {
                 same -= 1
             }
         }
-        if total + size > 20 * 1024 * 1024 {
+        if total.saturating_add(size) > 20 * 1024 * 1024 {
             return Err(Error(413, "备份配额不足"));
         }
         let name = format!("{key}-{operation}.bak");
         let temp = format!(".backup-{operation}");
         let mut g = Temp::new(&p, &temp)?;
         g.file.write_all(header.as_bytes())?;
-        g.file.write_all(content.as_bytes())?;
+        g.file.write_all(content)?;
         g.file.sync_all()?;
         g.commit(&p, &name, true)?;
         p.sync_all()?;
@@ -710,6 +772,17 @@ fn revision_key() -> &'static [u8; 32] {
             .expect("OS randomness unavailable");
         key
     })
+}
+// Replacing the inode must not discard an access ACL, security capability, or
+// user metadata, nor grant an inherited ACL when restoring the mode. We don't
+// implement xattr copying; fail closed on files that require it.
+fn check_editor_attributes(f: &File) -> Result<()> {
+    let count = unsafe { libc::flistxattr(f.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if count == 0 { return Ok(()); }
+    if count < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) {
+        return Ok(());
+    }
+    Err(Error(403, "扩展权限或属性文件仅可查看"))
 }
 fn check_permissions(f: &File) -> Result<()> {
     let m = f.metadata()?;

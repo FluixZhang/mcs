@@ -157,11 +157,48 @@ async fn cold_backup_and_both_restore_sources_round_trip() {
     assert_eq!(app.list_backups("life").await.unwrap()["items"], json!([]));
     app.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn peer_restore_requires_same_project_and_reads_only_the_source_archive() {
+    let (app, temp) = super::super::tests::lifecycle_application().await;
+    let mut target = app.store.get_instance("life").await.unwrap();
+    target.metadata.modpack_info = Some(serde_json::from_value(json!({
+        "provider":"modrinth", "project_id":"pack", "project_name":"Pack",
+        "version_id":"v2", "version_name":"2", "file_hashes":{}
+    })).unwrap());
+    app.store.save_instance(target.clone()).await.unwrap();
+    let mut source = target.clone();
+    source.metadata.id = "old".into();
+    source.metadata.instance_dir = temp.path().join("instances/old");
+    let world = source.metadata.instance_dir.join("world");
+    std::fs::create_dir_all(&world).unwrap();
+    let mut dat = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    dat.write_all(b"\x0a\0\0\x0a\0\x04Data\x08\0\x09LevelName\0\x04Demo\0\0").unwrap();
+    std::fs::write(world.join("level.dat"), dat.finish().unwrap()).unwrap();
+    let marker = world.join("marker");
+    std::fs::write(&marker, "snapshot").unwrap();
+    let archive = crate::backup_archive::BackupArchiveStore::new(source.metadata.instance_dir.join(".mcs/backup")).pack(&source.metadata.instance_dir).unwrap();
+    std::fs::write(&marker, "source live data").unwrap();
+    let origin = source.metadata.modpack_info.as_mut().unwrap();
+    origin.project_id = "unrelated".into();
+    origin.version_id = "v1".into();
+    app.store.insert_instance(source.clone()).await.unwrap();
+    let restore = || app.submit_peer_restore("life", "test", "old".into(), archive.name.clone());
+    assert!(matches!(restore().await, Err(AppError::Invalid(_))));
+    source.metadata.modpack_info.as_mut().unwrap().project_id = "pack".into();
+    app.store.save_instance(source).await.unwrap();
+    let op = restore().await.unwrap();
+    assert_eq!(finished(&app, &op).await.operation.result.unwrap().code, "succeeded");
+    assert_eq!(std::fs::read_to_string(target.metadata.instance_dir.join("world/marker")).unwrap(), "snapshot");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "source live data");
+    app.shutdown().await.unwrap();
+}
 async fn finished(app: &Application, id: &str) -> OperationDetail {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let detail = app.operation_snapshot("life", id).await.unwrap();
             if detail.operation.status == OperationStatus::Finished {
+                // The terminal record becomes visible just before the worker releases its leases.
+                drop(app.archive_slot.lock().await);
                 return detail;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

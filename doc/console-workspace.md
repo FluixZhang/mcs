@@ -68,7 +68,8 @@
   "instance_id": "my-server",
   "state": "running",
   "bridge": { "connected": true, "stale": false, "received_at_ms": 1793873902000 },
-  "telemetry": { "tps": 19.98, "mspt": 3.4, "online_players": 2, "players": [], "dimensions": [],
+  "telemetry": { "tps": 19.98, "mspt": 3.4, "online_players": 1,
+                 "players": [{ "name": "Alex", "uuid": "927d9aa5-55cb-4636-b122-071915eb4fb1", "latency_ms": 42 }], "dimensions": [],
                  "jvm": { "heap_used_bytes": 268435456, "heap_committed_bytes": 536870912, "heap_max_bytes": 2147483648, "nonheap_used_bytes": 104857600, "threads": 42, "uptime_ms": 987654 } },
   "memory": { "source": "proc_rss", "rss_bytes": 123456789, "vm_size_bytes": 234567890 }
 }
@@ -78,10 +79,14 @@
 - `telemetry.tps` 可能为 `null`（采样不足），如实透传，不强行归零。
 - `memory` 来自 `/proc/<pid>/status` 的 `VmRSS`/`VmSize`，如实标注为进程内存（RSS），不代表 JVM 堆；不可读时为 `null`。
 
+### 在线玩家头像
+
+首页通过 `GET /api/instances/:id/players/:uuid/avatar` 请求头像，不让浏览器访问第三方站点。后端仅为该实例最新有效快照里的玩家向 Mojang 查询公开皮肤，并裁取脸部（含帽子图层）。每个实例的 `.mcs/avatars/` 最多缓存 256 个槽位；头像有效期 24 小时，无皮肤或上游失败的结果缓存 5 分钟。槽位冲突时允许提前替换。没有有效 UUID、离线模式账号查不到皮肤或上游不可用时，显示玩家名首字符，不影响名单和延迟。
+
 ### JVM 内存来自桥
 
 `telemetry.jvm` 由 mc-bridge 在 JVM 内部通过 `MemoryMXBean` 直接读取（堆已用/已提交/上限、非堆已用、线程数、运行时长），比外部进程 RSS 更准确。前端在桥已连接时展示“JVM 内存（桥上报）”，未连接时明确显示“桥未连接，暂无 JVM 数据”，不会用 RSS 冒充堆内存。
 
 桥的构建版本为 `0.1.3`（`mc-bridge/`），已导入 `/data/srv/mcs/data/bridge-artifacts`。清单支持版本范围：Fabric 桥只依赖 Fabric Loader（用反射访问服务端，无 mixin），因此声明 `mc_versions: [">=1.20.0"]`、`loader_versions: [">=0.14.0"]`，一个产物覆盖所有常见 Fabric 版本，无需逐个小版本构建；NeoForge 桥直接编译 `net.minecraft.*`/`net.neoforged.*`，必须按 MC/loader 精确构建。
 
-**诚实边界**：Fabric 桥没有服务端实例钩子，因此不采集 TPS/玩家/维度（前端显示为“暂无”），只上报真实 JVM 内存；NeoForge 桥通过真实 TickEvent/ServerStartedEvent 上报真实 TPS、玩家与 JVM 内存（已用真实 NeoForge 1.20.4 服务端端到端验证）。
+以上 `0.1.3` 的能力说明为历史记录。当前 Fabric、Forge 和 NeoForge 适配器均支持玩家快照；实际可用字段取决于实例安装的 bridge 和游戏版本。首页把玩家快照中的 `ping` 映射为 `latency_ms`：这是游戏服务端记录的连接延迟，不是浏览器到控制台的耗时。缺失或无效时返回 `null`，与上报的 `0 ms` 区分。

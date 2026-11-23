@@ -63,7 +63,7 @@ export function CatalogResults({
             }
             onClick={() => open(hit)}
           >
-            {installMode ? '选择版本安装' : '查看详情'}
+            {installMode ? '选择版本' : '查看详情'}
           </button>
         </article>
       ))}
@@ -73,7 +73,10 @@ export function CatalogResults({
 
 export function CatalogPagination({ page, provider, offset, setOffset, disabled = false, truncated = false }: { page: CatalogPage; provider: CatalogProvider; offset: number; setOffset: (offset: number) => void; disabled?: boolean; truncated?: boolean }) {
   const capped = page.max_reachable != null && page.total != null && page.total >= page.max_reachable;
-  const total = page.total === null ? '平台未提供总数' : capped ? `平台计数已达可浏览上限 ${page.max_reachable?.toLocaleString('zh-CN')}，非精确总量` : `平台返回总数 ${page.total.toLocaleString('zh-CN')}`;
+  const total = page.total === null ? `本页 ${page.returned} 项` : `共 ${page.total.toLocaleString('zh-CN')}${capped ? '+' : ''} 项`;
   const more = page.has_more && (page.max_reachable === null || offset + page.limit < page.max_reachable);
-  return <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t-2 border-black pt-4"><div className="text-xs leading-6 text-[#8e9988]"><p>{total} · 本页 {page.returned} 项</p>{page.max_reachable != null && <p>{platformLabel(provider)} 最多可浏览 {page.max_reachable.toLocaleString('zh-CN')} 项；可缩小条件继续查找。</p>}{truncated && <p className="text-[#d6b893]">平台列表达到读取预算，结果并非完整列表，不能据此认定不存在匹配版本。</p>}</div><div className="flex items-center gap-3"><button type="button" className={catalogButton} disabled={disabled || offset === 0} onClick={() => setOffset(Math.max(0, offset - page.limit))}>上一页</button><span className="text-xs text-[#c8d6bf]">第 {Math.floor(offset / page.limit) + 1} 页</span><button type="button" className={catalogButton} disabled={disabled || !more} onClick={() => setOffset(offset + page.limit)}>下一页</button></div></div>;
+  return <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t-2 border-black pt-4">
+    <div className="text-xs leading-6 text-[#8e9988]"><p>{total}</p>{capped && <p>{platformLabel(provider)} 最多显示 {page.max_reachable?.toLocaleString('zh-CN')} 项。</p>}{truncated && <p className="text-[#d6b893]">仅显示部分结果，请缩小筛选范围。</p>}</div>
+    <div className="flex items-center gap-3"><button type="button" className={catalogButton} disabled={disabled || offset === 0} onClick={() => setOffset(Math.max(0, offset - page.limit))}>上一页</button><span className="text-xs text-[#c8d6bf]">第 {Math.floor(offset / page.limit) + 1} 页</span><button type="button" className={catalogButton} disabled={disabled || !more} onClick={() => setOffset(offset + page.limit)}>下一页</button></div>
+  </div>;
 }

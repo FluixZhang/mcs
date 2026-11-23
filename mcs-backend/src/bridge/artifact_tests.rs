@@ -524,13 +524,14 @@ async fn config_store_schema_round_trip() {
         )
         .await
         .unwrap();
-    let config = BridgeArtifactConfig::from_store(&store).await.unwrap();
+    store.set(BridgeArtifactConfig::NAMESPACE, "store_dir", ConfigValue::String("/ignored/path".into())).await.unwrap();
+    let config = BridgeArtifactConfig::from_store(&store, Path::new("/data")).await.unwrap();
     let defaults = BridgeArtifactConfig::default();
     assert_eq!(config.store_dir, defaults.store_dir);
     assert_eq!(config.max_jar_bytes, defaults.max_jar_bytes);
     assert_eq!(
         config.store_dir,
-        PathBuf::from("/data/srv/mcs/data/bridge-artifacts")
+        PathBuf::from("/data/bridge-artifacts")
     );
     assert_eq!(config.max_jar_bytes, 32 * 1024 * 1024);
     store
@@ -542,7 +543,7 @@ async fn config_store_schema_round_trip() {
         .await
         .unwrap();
     assert_eq!(
-        BridgeArtifactConfig::from_store(&store)
+        BridgeArtifactConfig::from_store(&store, Path::new("/data"))
             .await
             .unwrap()
             .max_jar_bytes,
@@ -593,37 +594,76 @@ fn platform_loader_version_shapes_normalise_for_matching() {
     ];
     let neoforge = ["20.4.166-beta", "20.4.169", "20.4.237", "21.1.72"];
     let fabric = ["0.14.0", "0.15.7", "0.16.9"];
-    // Each raw shape parses to its dotted numeric core.
-    assert_eq!(parse_dotted("10.13.4.1614-1.7.10"), Some(vec![10, 13, 4, 1614]));
-    assert_eq!(parse_dotted("20.4.166-beta"), Some(vec![20, 4, 166]));
-    assert_eq!(parse_dotted("0.15.7"), Some(vec![0, 15, 7]));
-    // Leading `v` and surrounding whitespace are tolerated.
-    assert_eq!(parse_dotted("  v20.4.237  "), Some(vec![20, 4, 237]));
-
-    // A manifest declaring the exact platform string matches a target carrying
-    // the suffix (and vice versa), because both sides are normalised.
-    for raw in forge_1710.iter().chain(neoforge.iter()).chain(fabric.iter()) {
-        let manifest = range_manifest(&["1.7.10"], &[raw]);
-        assert!(manifest.validate(u64::MAX).is_ok(), "{raw}");
-        let target_loader = raw.trim_start_matches('v');
-        assert!(
-            manifest.is_compatible(&target("1.7.10", target_loader)),
-            "manifest {raw} must match target {target_loader}"
-        );
+    for (family, loader, versions) in [
+        ("forge", ModLoaderType::Forge, forge_1710.as_slice()),
+        ("neoforge", ModLoaderType::NeoForge, neoforge.as_slice()),
+        ("fabric", ModLoaderType::Fabric, fabric.as_slice()),
+    ] {
+        for raw in versions {
+            let mut manifest = range_manifest(&["1.7.10"], &[raw]);
+            manifest.loader = family.into();
+            assert!(manifest.validate(u64::MAX).is_ok(), "{raw}");
+            assert!(manifest.is_compatible(&BridgeCompatibility { loader, ..target("1.7.10", raw) }), "{raw}");
+        }
     }
 
     // A suffixed target matches an exact plain manifest entry, and a range
     // declared on the plain core still bounds the suffixed target.
-    let exact = range_manifest(&["1.7.10"], &["10.13.4.1614"]);
-    assert!(exact.is_compatible(&target("1.7.10", "10.13.4.1614-1.7.10")));
-    let range = range_manifest(&["1.7.10"], &[">=10.13.0.1150 <10.13.5"]);
+    let forge_target = |version| BridgeCompatibility { loader: ModLoaderType::Forge, ..target("1.7.10", version) };
+    let mut exact = range_manifest(&["1.7.10"], &["10.13.4.1614"]);
+    exact.loader = "forge".into();
+    assert!(exact.is_compatible(&forge_target("10.13.4.1614-1.7.10")));
+    let mut range = range_manifest(&["1.7.10"], &[">=10.13.0.1150 <10.13.5"]);
+    range.loader = "forge".into();
     for raw in ["10.13.0.1150", "10.13.3.1389-1710ls", "10.13.4.1614-1.7.10"] {
-        assert!(range.is_compatible(&target("1.7.10", raw)), "{raw}");
+        assert!(range.is_compatible(&forge_target(raw)), "{raw}");
     }
-    assert!(!range.is_compatible(&target("1.7.10", "10.13.5.0")));
+    assert!(!range.is_compatible(&forge_target("10.13.5.0")));
     // A NeoForge prerelease core still participates in the range comparison.
     let neo = range_manifest(&["1.20.4"], &[">=20.4.0 <20.5.0"]);
     assert!(neo.is_compatible(&target("1.20.4", "20.4.166-beta")));
+}
+
+#[test]
+fn release_specs_never_select_preview_games_or_fabric_builds() {
+    let fabric_target = |mc, version| BridgeCompatibility { loader: ModLoaderType::Fabric, ..target(mc, version) };
+    for (game, loader) in [("26.3", "0.16.9"), (">=26.1 <=26.3", ">=0.14 <0.17")] {
+        let mut manifest = range_manifest(&[game], &[loader]);
+        manifest.loader = "fabric".into();
+        assert!(manifest.is_compatible(&fabric_target("26.3.0", "0.16.9")));
+        for preview in ["26.3-pre1", "26.3+custom", "26.3-rc.1", "26.2-snapshot-1"] {
+            assert!(!manifest.is_compatible(&fabric_target(preview, "0.16.9")), "{preview}");
+        }
+        for tagged in ["0.16.9-beta.1", "0.16.9+custom"] {
+            assert!(!manifest.is_compatible(&fabric_target("26.3", tagged)), "{tagged}");
+        }
+    }
+    for (game, loader) in [("26.3-pre1", "0.16.9"), (">=26.3+custom", "0.16.9"),
+        ("26.3", "0.16.9-beta.1"), ("26.3", ">=0.16.9+custom")] {
+        let mut manifest = range_manifest(&[game], &[loader]);
+        manifest.loader = "fabric".into();
+        assert!(manifest.validate(u64::MAX).is_err());
+        assert!(!manifest.is_compatible(&fabric_target("26.3", "0.16.9")));
+    }
+    let mut forge = range_manifest(&["1.20.1"], &["47.3.0"]);
+    forge.loader = "forge".into();
+    assert!(!forge.is_compatible(&BridgeCompatibility { loader: ModLoaderType::Forge, ..target("1.20.1", "47.3.0-beta") }));
+}
+
+#[test]
+fn neoforge_bridge_pin_distinguishes_alpha_beta_and_release() {
+    let beta = range_manifest(&["26.1"], &["26.1.0.19-beta"]);
+    assert!(beta.is_compatible(&target("26.1", "26.1.0.19-beta")));
+    for other in ["26.1.0.19-alpha", "26.1.0.19", "26.1.0.19-experimental"] {
+        assert!(!beta.is_compatible(&target("26.1", other)), "{other}");
+    }
+    let snapshot = range_manifest(&["26.1"], &["26.1.0.0-alpha.1+snapshot-1"]);
+    assert!(snapshot.is_compatible(&target("26.1", "26.1.0.0-alpha.1+snapshot-1")));
+    assert!(!snapshot.is_compatible(&target("26.1", "26.1.0.0-alpha.1+snapshot-2")));
+    assert!(!snapshot.is_compatible(&target("26.1", "26.1.0.0-alpha.2+snapshot-1")));
+    let prereleases = range_manifest(&["26.1"], &[">=26.1.0.19-alpha <26.1.0.19"]);
+    assert!(prereleases.is_compatible(&target("26.1", "26.1.0.19-beta")));
+    assert!(!prereleases.is_compatible(&target("26.1", "26.1.0.19")));
 }
 
 #[test]

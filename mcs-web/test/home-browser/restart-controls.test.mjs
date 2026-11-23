@@ -36,6 +36,7 @@ test('home confirms both lifecycle actions; daily restart reads and persists ins
     if(path==='/api/instances') return route.fulfill({json:[{metadata:{id:'fixture',name:'Test server',state,mc_version:'1.21'}}]});
     return route.fulfill({json:{items:[],running:0,blocked:0,cleanup_pending:0}});
   });
+  await page.route('**/api/auth/me', route => route.fulfill({json:{sub:'fixture',username:'operator'}}));
   await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}`);
   const btn = name => page.getByRole('button',{name,exact:true});
   const dialog = page.getByRole('dialog');

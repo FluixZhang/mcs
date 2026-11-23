@@ -12,7 +12,7 @@ async fn unified_native_cancel_contract_is_real_and_terminal_log_is_durable() {
     assert_eq!(detail.operation.status,OperationStatus::Running);
     let action=detail.operation.capabilities.cancel_action.unwrap();
     assert_eq!(action.method,"POST"); assert_eq!(action.identity,"admin"); assert!(action.body_schema.is_null());
-    let response=reqwest::Client::new().post(format!("{base}{}",action.url)).header("Cookie","auth_session=test")
+    let response=reqwest::Client::new().post(format!("{base}{}",action.url)).header("Cookie","mcs_session=test")
         .header("Origin","http://localhost:3000").header("X-MCS-Request","1").send().await.unwrap();
     assert_eq!(response.status(),reqwest::StatusCode::OK);
     transport.release.add_permits(20); idle(&app).await;

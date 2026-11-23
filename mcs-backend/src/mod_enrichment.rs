@@ -100,9 +100,9 @@ use tokio::sync::Mutex;
 
 pub(crate) mod settings;
 /// Modrinth v2 API base.
-pub const DEFAULT_MODRINTH_BASE_URL: &str = "https://api.modrinth.com/v2";
+pub const DEFAULT_MODRINTH_BASE_URL: &str = crate::fetcher::sources::MR.1;
 /// CurseForge v1 API base.
-pub const DEFAULT_CURSEFORGE_BASE_URL: &str = "https://api.curseforge.com/v1";
+pub const DEFAULT_CURSEFORGE_BASE_URL: &str = crate::fetcher::sources::CF.1;
 /// Positive metadata TTL (days).
 pub const DEFAULT_TTL_DAYS: u64 = 30;
 /// Negative ("definitively not found") TTL (hours).
@@ -749,11 +749,6 @@ impl EnrichmentConfig {
         if let Some(value) = env_u64("MCS_MODS_ENRICH_CONCURRENCY") {
             config.concurrency = value.clamp(2, settings::MAX_FILE_CONCURRENCY as u64) as usize;
         }
-        // Share the scanner core's asset root so both writers use one
-        // content-addressed directory (idempotent for identical sha256).
-        if let Some(root) = absolute_env("MCS_MODS_ASSET_ROOT") {
-            config.assets_dir = root;
-        }
         config
     }
 
@@ -794,11 +789,6 @@ fn env_bool(name: &str) -> Option<bool> {
 
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.trim().parse().ok()
-}
-
-fn absolute_env(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os(name)?);
-    path.is_absolute().then_some(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,6 +1363,11 @@ impl EnrichmentService {
     pub fn with_dns(mut self, dns: Arc<dyn DnsResolver>) -> Self {
         self.dns = dns;
         self
+    }
+
+    fn curseforge_headers(&self) -> Option<Vec<(String, String)>> {
+        if !crate::fetcher::sources::official_cf(&self.config.curseforge_base_url) { return Some(Vec::new()); }
+        self.keys.curseforge_api_key().map(|key| vec![("x-api-key".into(), key)])
     }
 
     /// Replace the API-key provider (core may adapt the fetcher's secret store).
@@ -1954,7 +1949,7 @@ impl EnrichmentService {
         if !self.config.provider_enabled(Provider::CurseForge) || murmur_group.is_empty() {
             return out;
         }
-        let Some(api_key) = self.keys.curseforge_api_key() else {
+        let Some(auth) = self.curseforge_headers() else {
             for (idx, _) in murmur_group {
                 out.insert(*idx, LookupResult::failed("curseforge api key missing"));
             }
@@ -1965,7 +1960,6 @@ impl EnrichmentService {
             let fingerprints: Vec<u32> = chunk.iter().map(|(_, fp)| *fp).collect();
             let url = format!("{}/fingerprints/432", self.config.curseforge_base_url.trim_end_matches('/'));
             let body = json!({ "fingerprints": fingerprints });
-            let auth = [("x-api-key".to_string(), api_key.clone())];
             let response = match self.api_post(&url, &auth, &body).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -2040,7 +2034,7 @@ impl EnrichmentService {
 
             // Keep project details for both platforms; Modrinth preference is a
             // presentation decision, not a reason to omit CurseForge information.
-            let mod_details = self.curseforge_mods(&wanted_mods, &api_key).await;
+            let mod_details = self.curseforge_mods(&wanted_mods, &auth).await;
             for (idx, mod_id, file) in wanted_mods {
                 let detail = mod_details.get(&mod_id).cloned();
                 let matched = build_curseforge_match(mod_id, &file, detail.as_ref(), inputs[idx].platform_hint.as_ref());
@@ -2062,7 +2056,7 @@ impl EnrichmentService {
     async fn curseforge_mods(
         &self,
         wanted: &[(usize, u64, Value)],
-        api_key: &str,
+        auth: &[(String, String)],
     ) -> HashMap<u64, Value> {
         let unique: Vec<u64> = {
             let mut set: HashSet<u64> = HashSet::new();
@@ -2075,12 +2069,11 @@ impl EnrichmentService {
             ordered
         };
         let base = self.config.curseforge_base_url.trim_end_matches('/').to_string();
-        let auth = [("x-api-key".to_string(), api_key.to_string())];
         let mut map = HashMap::new();
         if unique.len() > 1 {
             let batch_url = format!("{base}/mods");
             let body = json!({ "modIds": unique });
-            if let Ok(resp) = self.api_post(&batch_url, &auth, &body).await {
+            if let Ok(resp) = self.api_post(&batch_url, auth, &body).await {
                 if (200..300).contains(&resp.status) {
                     if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
                         if let Some(items) = parsed.get("data").and_then(|v| v.as_array()) {
@@ -2099,9 +2092,8 @@ impl EnrichmentService {
         }
         let results = futures_util::stream::iter(unique.into_iter().map(|mod_id| {
             let url = format!("{base}/mods/{mod_id}");
-            let auth = auth.clone();
             async move {
-                let response = self.api_get(&url, &auth, 1024 * 1024).await?;
+                let response = self.api_get(&url, auth, 1024 * 1024).await?;
                 if !(200..300).contains(&response.status) {
                     return Err::<(u64, Value), EnrichmentError>(EnrichmentError::Transport(format!("curseforge mod HTTP {}", response.status)));
                 }
@@ -2613,16 +2605,13 @@ impl EnrichmentService {
                 let mod_id = project_id.parse::<u64>().map_err(|_| {
                     EnrichmentError::InvalidProviderId { provider: provider.as_str() }
                 })?;
-                let api_key = self
-                    .keys
-                    .curseforge_api_key()
+                let auth = self.curseforge_headers()
                     .ok_or(EnrichmentError::MissingApiKey)?;
                 let url = format!(
                     "{}/mods/{}/description",
                     self.config.curseforge_base_url.trim_end_matches('/'),
                     mod_id
                 );
-                let auth = [("x-api-key".to_string(), api_key)];
                 let response = self
                     .api_get(&url, &auth, self.config.description_max_bytes)
                     .await?;

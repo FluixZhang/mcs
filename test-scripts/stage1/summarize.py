@@ -2,7 +2,7 @@
 """Condense local runtime evidence into a small, reviewable, credential-free result."""
 import hashlib,json,pathlib,subprocess,time
 SRC=pathlib.Path(__file__).resolve().parent
-ROOT=pathlib.Path('/data/srv/mcs/data/integration-stage1'); E=ROOT/'evidence'
+ROOT=pathlib.Path('/data/srv/mcs-stage1/data'); E=ROOT/'evidence'
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 lock=json.loads((ROOT/'fixtures.lock.json').read_text()); image=json.loads((E/'runtime-image.json').read_text())[0]
 phases={p:json.loads((E/f'api-{p}.json').read_text()) for p in ['matrix','retention','crash-start','recovery']}
@@ -23,7 +23,7 @@ result={
     'stop_clears_pid_and_ends_run':True,'container_delete_recreate_preserves_registrations_and_runs':phases['retention']['passed'],
     'running_server_sigkill_container_delete_recreate':phases['recovery']['passed'],
     'quarantine_blocks_start_409':True,'false_recovery_confirmation_400':True,'explicit_recovery_new_game_ready_then_stop':True},
- 'teardown':{'compose_project':'mcs-stage1','dedicated_compose':'/data/srv/mcs/docker-compose.integration-stage1.yml',
+ 'teardown':{'compose_project':'mcs-stage1','dedicated_compose':'/data/srv/mcs-stage1/compose.yml',
     'down_completed':not containers,'remaining_project_containers':containers,'host_published_ports':False},
  'limitations':[
    'Container outbound HTTPS times out; official Forge dependencies prefetched on host with upstream checksums before real Compose installation.',

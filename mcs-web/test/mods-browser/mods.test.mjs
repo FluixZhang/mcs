@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'vite';
+import {upgradeCases} from './upgrade-cases.mjs';
 
 const base = '/api/instances/fixture/mods';
 const mod = (overrides = {}) => ({
@@ -11,7 +12,7 @@ const mod = (overrides = {}) => ({
   description:'Local summary', enabled:true, size:1024, is_bridge:false, toggleable:true, deletable:true,
   platforms:[], hashes:{sha1:'abc',sha512:'def'}, environment:'both', ...overrides,
 });
-async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTasks = [], batches = {}, startTasks = {}, diagnostic = null, disablePreview = null, mutationDetails = []} = {}) {
+async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTasks = [], batches = {}, startTasks = {}, diagnostic = null, disablePreview = null, mutationDetails = [], respond = null} = {}) {
   const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_PATH || 'playwright');
   // Keep concurrent implementation edits from hot-reloading an in-flight browser assertion.
   const vite = await createServer({configLoader:'runner',root:fileURLToPath(new URL('../../',import.meta.url)),logLevel:'error',server:{host:'127.0.0.1',port:0,hmr:false,watch:null},cacheDir:'/tmp/mods-vite-cache'});
@@ -43,6 +44,9 @@ async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTask
       return route.fulfill({json:{}});
     }
     reads.push(path);
+    const response = respond?.(new URL(req.url()));
+    if (response !== undefined) return route.fulfill({json:response});
+    if (path === base+'/upgrades') return route.fulfill({body:'null',contentType:'application/json'});
     if (path === '/api/instances/fixture/operations') {
       const status=new URL(req.url()).searchParams.get('status');
       operationReads.push(status);
@@ -65,11 +69,45 @@ async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTask
     return route.fulfill({json:{lines:[],items:[],batches:[]}});
   });
   await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/test/mods-browser/fixture.html${state}`);
-  await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).waitFor();
+  await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).first().waitFor();
   t.after(() => assert.deepEqual(errors,[], 'no React/runtime errors'));
   return {page,mutations,reads,operationReads,setTasks:value => {tasks=value;},setAdditionsTasks:value => {additionsTasks=value;}};
 }
 
+upgradeCases(fixture, mod, base);
+
+test('duplicate IDs and identical hashes retain separately addressable files', async t => {
+  const files = [mod(), mod({file:'example-copy.jar'}), mod({file:'example-next.jar.disabled',enabled:false,version:'2.0',hashes:{sha1:'other',sha512:'other'}})];
+  const {page,mutations} = await fixture(t,{mods:files});
+  assert.equal(await page.locator('tbody tr').count(),3);
+  const row=page.locator('tbody tr').filter({hasText:'example-copy.jar'});
+  await row.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'模组详情'});
+  await dialog.getByText('example-copy.jar',{exact:true}).first().waitFor();
+  assert.equal(await dialog.getByText('example.jar',{exact:true}).count(),0);
+  assert.deepEqual(mutations,[]);
+});
+
+test('upgrade chooser switches exact projects and backing out creates no operation', async t => {
+  const projects = [{provider:'modrinth',project_id:'mr-example',version_id:'old'},{provider:'curseforge',project_id:'1234',file_id:'25'}];
+  const versionQueries=[];
+  const {page,mutations} = await fixture(t,{mods:[mod({platforms:projects,upgrade_projects:projects})],respond:url=>{
+    if (!url.pathname.startsWith('/api/catalog/mods/')) return undefined;
+    if (!url.pathname.endsWith('/versions')) return {project_id:url.pathname.split('/').at(-1),name:'Example Mod'};
+    versionQueries.push([url.pathname,url.searchParams.get('game_version'),url.searchParams.get('loader')]);
+    return {versions:[{version_id:'new',name:'Example 2',game_versions:['1.21.1'],loaders:['fabric'],release_type:'release'}],pagination:{offset:0,limit:16,returned:1,total:1,has_more:false}};
+  }});
+  await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
+  await page.getByRole('button',{name:'版本升级',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'版本升级',exact:true});
+  await dialog.getByRole('button',{name:'使用此版本升级'}).waitFor();
+  await dialog.getByRole('button',{name:'CurseForge',exact:true}).click();
+  await dialog.getByRole('button',{name:'使用此版本升级'}).waitFor();
+  await dialog.getByRole('button',{name:'返回模组详情'}).click();
+  await page.getByRole('dialog',{name:'模组详情',exact:true}).waitFor();
+  assert.deepEqual(versionQueries,[['/api/catalog/mods/modrinth/mr-example/versions','1.21.1','fabric'],['/api/catalog/mods/curseforge/1234/versions','1.21.1','fabric']]);
+  assert.deepEqual(mutations,[]);
+});
 test('header exposes maintenance actions with icons and explanatory tooltips, without More', async t => {
   const {page,mutations} = await fixture(t);
   assert.ok(await page.getByRole('heading',{name:'模组管理'}).evaluate(e => e.classList.contains('ui-panel-title')));
@@ -303,10 +341,10 @@ const criticalCases = [
   {name:'follow-up analysis failure',value:{kind:'install',refresh_error:'Fixture follow-up analysis failed'},text:/Fixture follow-up analysis failed/},
   {name:'failed recovery',value:{kind:'recovery_accept',status:'failed',error:'Fixture recovery required'},text:'Fixture recovery required'},
   {name:'failed installation',value:{kind:'install',status:'failed',error:'Fixture installation failed'},text:'Fixture installation failed'},
-  {name:'unconfirmed upload plan',value:{kind:'upload_inspect',phase:'plan_ready',plan_expires_at_ms:Date.now()+60000},action:'查看并确认'},
-  {name:'dependency selection',value:{kind:'community_batch',phase:'selection_ready',batch_id:'select'},action:'继续选择依赖'},
-  {name:'missing files',value:{kind:'community_batch',phase:'awaiting_files',batch_id:'files'},action:'前往补齐文件'},
-  {name:'final review',value:{kind:'community_batch',phase:'final_review',batch_id:'review'},action:'查看并确认'},
+  {name:'unconfirmed upload plan',value:{kind:'upload_inspect',phase:'plan_ready',plan_expires_at_ms:Date.now()+60000},action:'确认安装'},
+  {name:'dependency selection',value:{kind:'community_batch',phase:'selection_ready',batch_id:'select'},action:'选择前置模组'},
+  {name:'missing files',value:{kind:'community_batch',phase:'awaiting_files',batch_id:'files'},action:'补齐文件'},
+  {name:'final review',value:{kind:'community_batch',phase:'final_review',batch_id:'review'},action:'确认安装'},
   {name:'partial file changes',value:{kind:'community_prepare',status:'failed',changed_files:['partial.jar']},text:'已实际改动文件：partial.jar'},
 ];
 for (const {name,value,text,action} of criticalCases) {
@@ -377,8 +415,8 @@ test('continuing a dependency batch opens its existing selection, and minimize p
     plan:null,execution_task_id:null,changed_files:[],refresh_error:null};
   const {page,mutations,reads}=await fixture(t,{additionsTasks:[task({id:'selection-task',kind:'community_batch',phase:'selection_ready',batch_id:'existing-batch'})],batches:{'existing-batch':batch}});
   await page.locator('section > header').getByRole('button',{name:/^添加模组/}).click();
-  await monitor(page).getByRole('button',{name:'继续选择依赖',exact:true}).click();
-  const selection=page.getByRole('dialog',{name:'选择模组与依赖',exact:true});
+  await monitor(page).getByRole('button',{name:'选择前置模组',exact:true}).click();
+  const selection=page.getByRole('dialog',{name:'选择前置模组',exact:true});
   await selection.getByText('Fixture batch root',{exact:true}).waitFor();
   assert.ok(reads.includes(base+'/additions/batches/existing-batch'));
   await selection.getByRole('button',{name:/^最小化/}).first().click();

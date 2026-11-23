@@ -74,7 +74,7 @@ test('getBatchModrinthSyncDisabledReason accurately identifies every disable con
   // 2. Currently syncing
   assert.equal(
     getBatchModrinthSyncDisabledReason({ capabilities: baseCaps, eligibleFileIds: ['f1'], inFlightAction: 'sync_modrinth' }),
-    '正在从 Modrinth 同步中…'
+    '正在从 Modrinth 获取文件…'
   );
 
   // 3. Another in-flight action
@@ -92,13 +92,13 @@ test('getBatchModrinthSyncDisabledReason accurately identifies every disable con
   // 5. Capability says cannot sync Modrinth
   assert.equal(
     getBatchModrinthSyncDisabledReason({ capabilities: { can_sync_modrinth: false }, eligibleFileIds: ['f1'] }),
-    '当前批次暂不支持从 Modrinth 同步'
+    '暂时无法从 Modrinth 获取文件'
   );
 
   // 6. No eligible files
   assert.equal(
     getBatchModrinthSyncDisabledReason({ capabilities: baseCaps, eligibleFileIds: [] }),
-    '当前没有支持从 Modrinth 精确同步的待补齐项'
+    '没有可从 Modrinth 获取的文件'
   );
 
   // 7. All conditions satisfied -> empty string (enabled)
@@ -117,7 +117,7 @@ test('getSingleModrinthSyncDisabledReason accurately identifies single file disa
   // 1. File does not support modrinth_exact
   assert.equal(
     getSingleModrinthSyncDisabledReason({ capabilities: baseCaps, file: unsupportedFile }),
-    '该项不支持 Modrinth 精确同步（若 Modrinth 无匹配文件需手动上传）'
+    '请从官方页面下载这个文件后上传'
   );
 
   // 2. File is already verified
@@ -129,13 +129,13 @@ test('getSingleModrinthSyncDisabledReason accurately identifies single file disa
   // 3. Batch capability disabled
   assert.equal(
     getSingleModrinthSyncDisabledReason({ capabilities: { can_sync_modrinth: false }, file: eligibleFile }),
-    '当前批次暂不支持从 Modrinth 同步'
+    '暂时无法从 Modrinth 获取文件'
   );
 
   // 4. In flight sync
   assert.equal(
     getSingleModrinthSyncDisabledReason({ capabilities: baseCaps, file: eligibleFile, inFlightAction: 'sync_modrinth' }),
-    '正在从 Modrinth 同步中…'
+    '正在从 Modrinth 获取文件…'
   );
 
   // 5. Normal enabled state -> empty string
@@ -149,13 +149,13 @@ test('MODRINTH_SYNC_ACTION constant and loading labels conform to expected actio
   assert.equal(MODRINTH_SYNC_ACTION, 'sync_modrinth');
 
   // Batch labels
-  assert.equal(getModrinthSyncLoadingLabel('sync_modrinth', false), '从 Modrinth 同步中…');
-  assert.equal(getModrinthSyncLoadingLabel(null, false), '从 Modrinth 同步');
-  assert.equal(getModrinthSyncLoadingLabel('upload', false), '从 Modrinth 同步');
+  assert.equal(getModrinthSyncLoadingLabel('sync_modrinth', false), '正在获取文件…');
+  assert.equal(getModrinthSyncLoadingLabel(null, false), '从 Modrinth 获取文件');
+  assert.equal(getModrinthSyncLoadingLabel('upload', false), '从 Modrinth 获取文件');
 
   // Single item labels
   assert.equal(getModrinthSyncLoadingLabel('sync_modrinth', true), '同步中…');
-  assert.equal(getModrinthSyncLoadingLabel(null, true), '从 Modrinth 同步');
+  assert.equal(getModrinthSyncLoadingLabel(null, true), '从 Modrinth 获取此文件');
 });
 
 test('buildModrinthSyncRequest constructs authoritative FileActionRequest payload without extraneous fields', () => {

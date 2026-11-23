@@ -50,8 +50,17 @@ impl JvmRuleEngine for DefaultJvmRuleEngine {
             ))
         })?;
 
+        if major == 26 {
+            return Ok(JvmRequirement {
+                recommended_major: 25,
+                min_major: 25,
+                max_major: None,
+                allow_higher_compatible: true,
+                blacklisted_versions: vec![],
+                explanation: "Minecraft 26.x requires Java 25 or newer.".into(),
+            });
+        }
         if major != 1 {
-            // 目前所有正式发行版 MC 都是 1.x
             return Ok(JvmRequirement {
                 recommended_major: 21,
                 min_major: 21,

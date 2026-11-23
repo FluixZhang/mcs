@@ -1,20 +1,15 @@
-//! Real TCP HTTP -> online SessionAuth -> Application -> SQLite -> owned child.
+//! Real TCP HTTP -> fixture authentication -> Application -> SQLite -> owned child.
 //! Linux-only: the production ownership/recovery checks intentionally use /proc.
 #![cfg(target_os = "linux")]
 
-use axum::{
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::get,
-    Json, Router,
-};
+use axum::Router;
 use mcs_backend::{
     api,
     application::{
         AppError, Application, ApplicationConfig, ApplicationStore, LinuxProcessInspector,
         ProcessInspector, RunRecord, SqliteStore, StoredInstance,
     },
-    auth::{AuthConfig, SessionAuth},
+    auth::{Actor, AuthError, Authenticator},
     instance::InstanceState,
 };
 use reqwest::{Client, Method, RequestBuilder};
@@ -77,20 +72,16 @@ done
 exit 7
 "##;
 
-async fn verify(headers: HeaderMap) -> axum::response::Response {
-    // Assert the real SessionAuth scopes upstream verification, forwarding only
-    // the session cookie (not client-provided identity or unrelated cookies).
-    assert_eq!(headers.get("x-app-client-id").unwrap(), "mcs");
-    assert!(headers.get("x-auth-sub").is_none());
-    let cookie = headers.get("cookie").unwrap().to_str().unwrap();
-    let roles = match cookie {
-        "auth_session=admin" => json!(["admin"]),
-        "auth_session=reader" => json!(["user"]),
-        "auth_session=broken" => return StatusCode::BAD_GATEWAY.into_response(),
-        "auth_session=malformed" => return (StatusCode::OK, "not-json").into_response(),
-        _ => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    Json(json!({"valid":true,"sub":ACTOR,"username":"stage1","roles":roles})).into_response()
+struct FixtureAuth;
+#[async_trait::async_trait]
+impl Authenticator for FixtureAuth {
+    async fn authenticate(&self, token: &str) -> Result<Actor, AuthError> {
+        match token {
+            "admin" => Ok(Actor { sub: ACTOR.into(), username: "stage1".into() }),
+            "broken" => Err(AuthError::Unavailable),
+            _ => Err(AuthError::Unauthorized),
+        }
+    }
 }
 
 async fn serve(router: Router) -> (String, JoinHandle<()>, tokio::sync::oneshot::Sender<()>) {
@@ -301,20 +292,8 @@ impl Fixture {
         .await
         .unwrap();
         let reconciler = app.spawn_reconciler();
-        let (auth_url, upstream, upstream_shutdown) =
-            serve(Router::new().route("/verify", get(verify))).await;
-        let auth = SessionAuth::with_limits(
-            AuthConfig {
-                verify_url: format!("{auth_url}/verify"),
-                client_id: "mcs".into(),
-                allowed_origin: ORIGIN.into(),
-            },
-            Duration::from_millis(500),
-            32,
-        )
-        .unwrap();
         let (url, server, server_shutdown) =
-            serve(api::router(app.clone(), Arc::new(auth), ORIGIN.into())).await;
+            serve(api::router(app.clone(), Arc::new(FixtureAuth), ORIGIN.into())).await;
         Harness {
             app,
             store,
@@ -324,8 +303,8 @@ impl Fixture {
                 .timeout(Duration::from_secs(8))
                 .build()
                 .unwrap(),
-            tasks: vec![server, upstream, reconciler],
-            shutdown: vec![server_shutdown, upstream_shutdown],
+            tasks: vec![server, reconciler],
+            shutdown: vec![server_shutdown],
         }
     }
 }
@@ -343,7 +322,7 @@ impl Harness {
     }
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.raw(method, path)
-            .header("Cookie", "auth_session=admin; unrelated=not-forwarded")
+            .header("Cookie", "mcs_session=admin; unrelated=not-forwarded")
             .header("Origin", ORIGIN)
             .header("X-MCS-Request", "1")
     }
@@ -437,7 +416,7 @@ async fn launch_parameter_http_contract_is_authenticated_durable_and_never_start
     check(harness.raw(Method::GET, path), 401).await;
     let before = harness.json(Method::GET, path, None, 200).await;
     let input = json!({"revision": before["revision"], "xms":"2048MB", "xmx":"4GB", "flags":["-XX:+UseG1GC"]});
-    check(harness.raw(Method::PUT, path).header("Cookie", "auth_session=admin").json(&input), 403).await;
+    check(harness.raw(Method::PUT, path).header("Cookie", "mcs_session=admin").json(&input), 403).await;
     let saved = harness.json(Method::PUT, path, Some(input.clone()), 200).await;
     assert_eq!(saved["xms"], "2048M"); assert_eq!(saved["xmx"], "4G");
     harness.json(Method::PUT, path, Some(input), 409).await;
@@ -480,7 +459,6 @@ async fn authentication_and_csrf_fail_closed_on_every_api() {
     let fixture = Fixture::new();
     let h = fixture.open().await;
     let routes = [
-        (Method::GET, "/api/me"),
         (Method::GET, "/api/instances"),
         (Method::POST, "/api/instances"),
         (Method::GET, "/api/instances/a"),
@@ -505,14 +483,13 @@ async fn authentication_and_csrf_fail_closed_on_every_api() {
         )
         .await;
         for (cookie, expected) in [
-            ("reader", 403),
             ("expired", 401),
             ("broken", 503),
-            ("malformed", 503),
+            ("malformed", 401),
         ] {
             check(
                 h.raw(method.clone(), path)
-                    .header("Cookie", format!("auth_session={cookie}"))
+                    .header("Cookie", format!("mcs_session={cookie}"))
                     .header("Origin", ORIGIN)
                     .header("X-MCS-Request", "1")
                     .header("X-Auth-Role", "admin"),
@@ -530,7 +507,7 @@ async fn authentication_and_csrf_fail_closed_on_every_api() {
             ] {
                 let mut req = h
                     .raw(method.clone(), path)
-                    .header("Cookie", "auth_session=admin");
+                    .header("Cookie", "mcs_session=admin");
                 if let Some(value) = origin {
                     req = req.header("Origin", value);
                 }
@@ -541,14 +518,6 @@ async fn authentication_and_csrf_fail_closed_on_every_api() {
             }
         }
     }
-    let me = check(
-        h.request(Method::GET, "/api/me")
-            .header("X-Auth-Sub", "forged"),
-        200,
-    )
-    .await;
-    assert_eq!(me["user_id"], ACTOR);
-    assert_eq!(me["role"], "admin");
     assert_eq!(
         h.json(Method::GET, "/api/instances", None, 200).await,
         json!([])
@@ -1255,4 +1224,21 @@ async fn different_databases_cannot_supervise_the_same_canonical_instances_root(
     .await
     .unwrap();
     second.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn avatar_requires_auth_and_live_membership_before_cache_access() {
+    let fixture = Fixture::new();
+    let h = fixture.open().await;
+    let id = "avatar-test";
+    h.register(fixture.registration(id)).await;
+    let path = format!("/api/instances/{id}/players/abcdef01-2345-6789-abcd-ef0123456789/avatar");
+    assert_eq!(h.raw(Method::GET, &path).send().await.unwrap().status(), 401);
+    let offline = h.request(Method::GET, &path).send().await.unwrap();
+    assert_eq!(offline.status(), 404);
+    assert_eq!(offline.headers()["cache-control"], "private, no-store");
+    let invalid = format!("/api/instances/{id}/players/not-a-uuid/avatar");
+    assert_eq!(h.request(Method::GET, &invalid).send().await.unwrap().status(), 400);
+    assert!(!fixture.config.instances_root.join(id).join(".mcs/avatars").exists());
+    h.close().await;
 }

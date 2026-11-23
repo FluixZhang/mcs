@@ -158,6 +158,42 @@ async fn upload(app: &std::sync::Arc<crate::application::Application>, name: &st
 }
 
 #[tokio::test]
+async fn neoforge_version_override_requires_explicit_ack_before_publication() {
+    use super::super::types::{CommitRequest, TaskStatus};
+    let _fixture = super::super::community::lock_validation_fixture().await;
+    let (app, _temp) = super::super::tests::application_fixture_with_launch(ModLoaderType::NeoForge,
+        vec![format!("@{ARGS}")], Some(("1.20.6", "20.6.144"))).await;
+    for provider in ["mods_modrinth_enabled", "mods_curseforge_enabled"] {
+        app.config_store().set("fetcher", provider, crate::config::ConfigValue::Boolean(false)).await.unwrap();
+    }
+    let dir = app.get("instance").await.unwrap().metadata.instance_dir;
+    runtime(&dir);
+    let bytes = jar(&[("META-INF/neoforge.mods.toml", br#"modLoader="javafml"
+loaderVersion="[2,)"
+[[mods]]
+modId="version_fixture"
+version="1.0"
+[[dependencies.version_fixture]]
+modId="neoforge"
+type="required"
+versionRange="[20.6.115]"
+"#)]);
+    let plan = upload(&app, "version-fixture.jar", &bytes).await;
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    let risk = plan.risks.iter().find(|r| r.code == "neoforge_version_mismatch").unwrap();
+    assert!(risk.message.contains("20.6.144") && risk.message.contains("20.6.115"), "{}", risk.message);
+    let commit = |acknowledge_risks| CommitRequest { plan_id: plan.plan_id.clone(), confirmation_token: plan.confirmation_token.clone(), acknowledge_risks };
+    let svc = &app.mod_operations().additions;
+    assert!(svc.commit_plan("instance", commit(vec![]), Some("owner".into())).await.is_err());
+    assert!(!dir.join("mods/version-fixture.jar").exists());
+    let task = svc.commit_plan("instance", commit(vec![risk.code.clone()]), Some("owner".into())).await.unwrap();
+    let done = wait(svc, &task.id, &dir).await;
+    assert_eq!(done.status, TaskStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(std::fs::read(dir.join("mods/version-fixture.jar")).unwrap(), bytes);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn neoforge_language_match_mismatch_unknown_install_again_migrates_facts_and_rejects_old_confirmation() {
     use super::super::types::{CommitRequest, TaskStatus};
     let _fixture = super::super::community::lock_validation_fixture().await;

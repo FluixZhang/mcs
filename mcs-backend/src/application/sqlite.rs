@@ -13,7 +13,8 @@ mod restart_scheduler;
 mod backup_scheduler;
 #[cfg(test)]
 mod operations_tests;
-const SCHEMA_VERSION: i64 = 6;
+mod users;
+const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -180,6 +181,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     if version < 3 { operations::migrate(&tx)?; }
     if version < 5 { restart_scheduler::migrate(&tx)?; }
     if version < 6 { backup_scheduler::migrate(&tx)?; }
+    if version < 7 { users::migrate(&tx)?; }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(database_error)?;
     tx.commit().map_err(database_error)

@@ -1,5 +1,5 @@
 use super::{registration::{canonical_child, normalize_synthetic_origin}, *};
-use crate::bridge::artifact::{BridgeArtifactConfig, BridgeArtifactError, BridgeArtifactManager, BridgeArtifactManifest};
+use crate::bridge::artifact::{BridgeArtifactConfig, BridgeArtifactError, BridgeArtifactManager, BridgeArtifactManifest, BridgeWritePolicy};
 use crate::config::{ConfigStore, ConfigurableComponent, FileConfigStore};
 use crate::fetcher::{ArtifactFetcher, ArtifactFetcherConfigDef};
 use crate::instance::{InstanceError, InstanceState, ModpackInstanceManager, ModpackUpdateNotice};
@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 
 mod operations;
 mod lifecycle_actions;
+mod mod_interlock;
 mod backups;
 mod restart_scheduler;
 mod backup_scheduler;
@@ -34,54 +35,15 @@ pub struct BridgeStatusView {
     pub reason: Option<String>,
 }
 
-/// Resolve the private bridge artifact store root exactly like the imports API
-/// derives its data root, with an absolute-path environment override.
-fn bridge_artifact_store_dir(config: &ApplicationConfig) -> Result<PathBuf, AppError> {
-    if let Ok(value) = std::env::var("MCS_BRIDGE_ARTIFACT_STORE") {
-        if !value.trim().is_empty() {
-            let path = PathBuf::from(&value);
-            if !path.is_absolute() {
-                return Err(AppError::Invalid(
-                    "MCS_BRIDGE_ARTIFACT_STORE must be an absolute path".into(),
-                ));
-            }
-            return Ok(path);
-        }
-    }
-    let database_parent = config
-        .database_path
-        .parent()
-        .ok_or_else(|| AppError::Invalid("Database needs a parent directory".into()))?;
-    let data_root = database_parent
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| database_parent.to_path_buf());
-    Ok(data_root.join("bridge-artifacts"))
-}
-
-fn build_bridge_artifacts(config: &ApplicationConfig) -> Result<BridgeArtifactManager, AppError> {
-    let store_dir = bridge_artifact_store_dir(config)?;
-    let bridge_config = BridgeArtifactConfig {
-        store_dir,
-        max_jar_bytes: BridgeArtifactConfig::default().max_jar_bytes,
-    };
+async fn build_bridge_artifacts(config: &ApplicationConfig, store: &dyn ConfigStore) -> Result<BridgeArtifactManager, AppError> {
+    let bridge_config = BridgeArtifactConfig::from_store(store, config.data_root()).await.map_err(|error| {
+        tracing::error!(%error, "Invalid bridge artifact configuration");
+        AppError::Unavailable
+    })?;
     BridgeArtifactManager::new(bridge_config).map_err(|error| {
         tracing::error!(%error, "Bridge artifact store initialization failed");
         AppError::Unavailable
     })
-}
-
-/// The application data root already used for imports, cache and bridge
-/// artifacts: the grandparent of the database file.
-fn application_data_root(config: &ApplicationConfig) -> Result<PathBuf, AppError> {
-    let database_parent = config
-        .database_path
-        .parent()
-        .ok_or_else(|| AppError::Invalid("Database needs a parent directory".into()))?;
-    Ok(database_parent
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| database_parent.to_path_buf()))
 }
 
 /// Build the one durable, shared configuration store for the whole process and
@@ -89,12 +51,13 @@ fn application_data_root(config: &ApplicationConfig) -> Result<PathBuf, AppError
 /// artifacts). Registration is idempotent and never clears stored overrides, so
 /// restarting the process re-attaches the same durable state.
 async fn build_config_store(config: &ApplicationConfig) -> Result<Arc<dyn ConfigStore>, AppError> {
-    let data_root = application_data_root(config)?;
-    let store = FileConfigStore::open(&data_root).map_err(|error| {
+    let data_root = config.data_root();
+    let store = FileConfigStore::open(data_root).map_err(|error| {
         tracing::error!(%error, "Config store initialization failed");
         AppError::Unavailable
     })?;
     for (namespace, fields) in [
+        (crate::api_mods::operations::watch::NAMESPACE, crate::api_mods::operations::watch::schema()),
         (
             ArtifactFetcherConfigDef.namespace(),
             ArtifactFetcherConfigDef.config_schema(),
@@ -179,6 +142,7 @@ pub struct Application {
     gate: Mutex<()>,
     active: Mutex<HashMap<String, RunRecord>>,
     pending: Mutex<HashMap<String, PendingCommit>>,
+    mod_interlock: mod_interlock::Interlock,
     mod_operations: std::sync::OnceLock<Arc<crate::api_mods::operations::Operations>>,
     patch_jobs: Mutex<HashMap<String, Arc<patches::Job>>>,
     archive_slot: Arc<Mutex<()>>,
@@ -208,12 +172,15 @@ impl Application {
             .open(config.instances_root.canonicalize().map_err(|_| AppError::Unavailable)?.join(".mcs-supervisor.lock"))
             .map_err(|_| AppError::Unavailable)?;
         root_lock.try_lock().map_err(|_| AppError::Conflict("Another supervisor owns this instances root".into()))?;
-        let manager = Arc::new(ModpackInstanceManager::new());
-        // Governance must not silently disable: a broken artifact store fails startup.
-        let bridge_artifacts = Arc::new(build_bridge_artifacts(&config)?);
+        let manager = Arc::new(ModpackInstanceManager::new_with_bridge_config(crate::bridge::BridgeConfig {
+            runtime_root: config.data_root().join("bridge-runtime"),
+            ..Default::default()
+        }));
         // The durable configuration store is created once and shared by the
         // config API, the fetcher and the installer for the whole process.
         let config_store = build_config_store(&config).await?;
+        // The artifact manager snapshots its validated size limit on startup.
+        let bridge_artifacts = Arc::new(build_bridge_artifacts(&config, config_store.as_ref()).await?);
         store.recover_operations().await?;
         let patch_config=config.clone();
         tokio::task::spawn_blocking(move||patches::cleanup_stale_workspaces(&patch_config)).await.map_err(|_|AppError::Unavailable)??;
@@ -243,7 +210,7 @@ impl Application {
             }
             manager.restore_instance(instance.metadata).await?;
         }
-        let app=Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
+        let app=Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_interlock: Default::default(), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
         app.mod_operations(); // Revalidate already-persisted executor-owned operations.
         Ok(app)
     }
@@ -291,6 +258,7 @@ impl Application {
     }
 
     pub(crate) async fn request_mod_operation(self: &Arc<Self>, id: &str, kind: crate::mod_operations::Kind, source: &str) -> Result<crate::mod_operations::View, AppError> {
+        let _admission = self.mod_edit_lease(id).await?;
         let _lease = self.mutation_lease(id)?;
         let _guard = self.gate.lock().await;
         self.writable()?;
@@ -389,7 +357,7 @@ impl Application {
 
     /// Called only inside mod_files_write's lifecycle lease. Conservative global
     /// reserve for one maximum-sized backup bundle across registered instances.
-    pub(crate) async fn check_file_backup_budget(&self) -> Result<(), AppError> {
+    pub(crate) async fn check_file_backup_budget(&self, reserve: u64) -> Result<(), AppError> {
         let instances = self.store.list_instances().await?;
         tokio::task::spawn_blocking(move || {
             let mut total = 0u64;
@@ -397,7 +365,7 @@ impl Application {
                 let fd = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(|_| AppError::Unavailable)?;
                 let bytes = crate::instance_files::Root::backup_bytes_at(fd).map_err(|_| AppError::Unavailable)?;
                 total = total.saturating_add(bytes);
-                if total + crate::instance_files::TEXT_LIMIT + 8192 > 100 * 1024 * 1024 {
+                if total.saturating_add(reserve).saturating_add(8192) > 100 * 1024 * 1024 {
                     return Err(AppError::Conflict("实例文件备份达到全局100MiB预算，请先由运维归档".into()));
                 }
             }
@@ -459,7 +427,7 @@ impl Application {
             None => json!({}),
         };
         if let Some(text) = installation_log {
-            let log_id = crate::mod_operations::operation_id("install");
+            let log_id = crate::operation_id("install");
             self.begin_scan_log(&instance.metadata.id, &log_id, "安装任务留存的最近进度记录\n").await?;
             let lines: Vec<_> = text.lines().map(str::to_owned).collect();
             self.append_scan_log(&instance.metadata.id, &log_id, &lines).await?;
@@ -713,20 +681,23 @@ impl Application {
     /// turn a successful start into an error. On success the manager records the
     /// in-memory `ManagedBridge` binding that `prepare_bridge` needs to bind the
     /// IPC runtime at launch (and that is otherwise lost on a supervisor restart).
-    async fn ensure_bridge_locked(&self, id: &str) -> Result<(), AppError> {
+    async fn ensure_bridge_locked(&self, id: &str, policy: BridgeWritePolicy) -> Result<(), AppError> {
         if let Some(inst) = self.manager.get_instance(id).await {
             let disabled_marker = inst.instance_dir.join(".mcs/bridge-disabled");
             if disabled_marker.exists() {
                 return Ok(());
             }
-            if let Ok(Some(receipt)) = self.bridge_artifacts.inspect_installed(&inst) {
-                let _ = self
-                    .manager
-                    .install_bridge_selected(id, self.bridge_artifacts.clone(), &receipt.artifact_id)
-                    .await;
-                return Ok(());
+            match self.bridge_artifacts.inspect_installed(&inst) {
+                Ok(Some(receipt)) => {
+                    self.manager.bind_bridge_selected(id, self.bridge_artifacts.clone(), &receipt.artifact_id, policy)
+                        .await.map_err(bridge_instance_error)?;
+                    return Ok(());
+                }
+                Err(error) if policy == BridgeWritePolicy::VerifyOnly => return Err(bridge_artifact_error(error)),
+                _ => (),
             }
         }
+        if policy == BridgeWritePolicy::VerifyOnly { return Ok(()); }
         let target = match self.manager.resolve_bridge_target(id).await {
             Ok(target) => target,
             Err(_) => return Ok(()),
@@ -757,6 +728,7 @@ impl Application {
         &self, id: &str, operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
         let _lease = self.mutation_lease(id)?;
+        let _admission = self.mod_edit_lease(id).await?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -791,6 +763,7 @@ impl Application {
         operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<crate::bridge::artifact::BridgeInstallReceipt, AppError> {
         let _lease = self.mutation_lease(id)?;
+        let _admission = self.mod_edit_lease(id).await?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -823,6 +796,7 @@ impl Application {
         &self, id: &str, operation: Option<&mut crate::short_operation::ShortOperation>,
     ) -> Result<bool, AppError> {
         let _lease = self.mutation_lease(id)?;
+        let _admission = self.mod_edit_lease(id).await?;
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
@@ -872,7 +846,7 @@ impl Application {
             return;
         };
         details["unified_operation_id"] = json!(operation.id());
-        let log = crate::mod_operations::operation_id("bridge");
+        let log = crate::operation_id("bridge");
         let log_id = match self.begin_scan_log(id, &log, "Bridge 操作记录\n").await {
             Ok(()) => {
                 // Exclusive creation succeeded: only now may history own this log.
@@ -1008,7 +982,7 @@ impl Application {
         let mut log_id = log_id;
         let mut details = details;
         if log_id.is_none() && matches!(kind, "bridge_install" | "bridge_replace" | "bridge_uninstall") {
-            let id = crate::mod_operations::operation_id("bridge");
+            let id = crate::operation_id("bridge");
             let audit = async {
                 self.begin_scan_log(instance_id, &id, "Bridge 操作记录\n").await?;
                 self.finish_scan_log(instance_id, &id, &[message.clone(), "操作完成".into()]).await
@@ -1052,6 +1026,7 @@ impl Application {
         let _guard = self.gate.lock().await;
         let instance = self.store.get_instance(id).await?;
         self.validate_paths(&instance).await?;
+        let _admission = self.mod_launch_lease(&instance).await?;
         self.check_mod_additions_before_start(&instance).await?;
         Ok(self.manager.run_preflight(id).await?)
     }
@@ -1080,7 +1055,7 @@ impl Application {
             return Err(AppError::Invalid("Registered directory has changed".into()));
         }
         let java = meta.launch_spec.java_path.canonicalize().map_err(|_| AppError::Invalid("Java executable is unavailable".into()))?;
-        if java != meta.launch_spec.java_path || !self.config.java_roots.iter().any(|root| canonical_child(&java, root).is_ok()) {
+        if java != meta.launch_spec.java_path || !self.config.contains_java(&java) {
             return Err(AppError::Invalid("Registered Java path has changed".into()));
         }
         let args = &meta.launch_spec.jvm_args;
@@ -1104,12 +1079,16 @@ impl Application {
         if instance.recovery_required || instance.metadata.state != InstanceState::Stopped {
             return Err(AppError::Conflict("Instance is not stopped or requires explicit recovery".into()));
         }
+        let (_admission, bridge_policy) = self.mod_launch_lease(&instance).await?;
         self.check_mod_additions_before_start(&instance).await?;
         // The instance is provably stopped here, so the manager's stopped-state
         // bridge install is legal. Best-effort: a missing target/artifact or any
         // install error leaves the instance without a bridge and never fails the
         // start (the result is deliberately discarded rather than propagated).
-        let _ = self.ensure_bridge_locked(id).await;
+        // Review can launch the existing inventory, but may not repair a broken
+        // Bridge receipt or jar. Never silently fall back after failed verification.
+        let bridge = self.ensure_bridge_locked(id, bridge_policy).await;
+        if bridge_policy == BridgeWritePolicy::VerifyOnly { bridge?; }
         let validation = self.validate_paths(&instance).await
             .and_then(|_| self.inspector.ensure_stopped(&instance.metadata.instance_dir));
         if let Err(error) = validation {
@@ -1149,7 +1128,7 @@ impl Application {
             Ok(false) => {}
             Err(error) => tracing::warn!(%error, instance = id, "Best-effort pause-when-empty patch failed; start continues"),
         }
-        match self.manager.start_instance_owned(id).await {
+        match self.manager.start_instance_owned(id, bridge_policy).await {
             Ok(pid) => {
                 run.pid = Some(pid);
                 run.process_identity = self.inspector.identity(pid);
@@ -1824,6 +1803,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn size_config_bridge_startup_applies_legacy_jar_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = ApplicationConfig::from_data_root(temp.path()).unwrap();
+        let database = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        std::fs::create_dir(temp.path().join("config")).unwrap();
+        std::fs::write(temp.path().join("config/overrides.json"),
+            br#"{"bridge_artifacts":{"max_jar_bytes":1024,"store_dir":"/ignored"}}"#).unwrap();
+        let app = Application::initialize_with_inspector(config, database, Arc::new(NoopInspector)).await.unwrap();
+        for (id, size) in [("small", 1024), ("large", 1025)] {
+            let manifest = json!({"schema":1,"artifact_id":id,"bridge_version":"1.0","protocol":1,
+                "loader":"neoforge","mc_versions":["1.20.4"],"loader_versions":["20.4.237"],
+                "java_major":17,"sha256":"0".repeat(64),"size":size,"file":"bridge.jar"});
+            std::fs::write(temp.path().join("bridge-artifacts/manifests").join(id), manifest.to_string()).unwrap();
+        }
+        let listed = app.list_bridge_artifacts().await.unwrap();
+        assert_eq!(listed.iter().map(|m| m.artifact_id.as_str()).collect::<Vec<_>>(), ["small"]);
+    }
+
+    #[tokio::test]
     async fn unfinished_or_unreadable_mod_publication_blocks_preflight_and_start() {
         for mode in ["unfinished", "malformed", "symlink"] {
             let (app, _temp) = application_with_bridge_instance().await;
@@ -1903,7 +1901,10 @@ mod tests {
         let (app, _temp) = application_with_bridge_instance().await;
         let before = app.get("forge-one").await.unwrap();
         let args = before.metadata.launch_spec.jvm_args.clone();
-        let alternate = before.metadata.launch_spec.java_path.with_file_name("alternate-java");
+        // A second managed runtime still has an executable named `java`.
+        let alternate_dir = before.metadata.launch_spec.java_path.parent().unwrap().join("alternate");
+        std::fs::create_dir(&alternate_dir).unwrap();
+        let alternate = alternate_dir.join("java");
         std::fs::copy(&before.metadata.launch_spec.java_path, &alternate).unwrap();
         let revision = crate::instance::jvm_parameters::revision(&before.metadata.launch_spec);
         assert!(app.apply_recommended_java("forge-one", &revision, &alternate, 21, "1.20.1").await.is_err());
@@ -2620,7 +2621,7 @@ exit 7
 
     /// Import one artifact into the application's private CAS so selection finds
     /// it. Returns the object digest so a test can corrupt or remove it.
-    fn seed_bridge_artifact(
+    pub(super) fn seed_bridge_artifact(
         app: &Arc<Application>,
         temp: &tempfile::TempDir,
         artifact_id: &str,
@@ -2763,7 +2764,7 @@ exit 7
         );
         // Selection still succeeds (the manifest is present) but the install now
         // fails because the CAS object is gone.
-        let store = bridge_artifact_store_dir(app.config()).unwrap();
+        let store = app.config().data_root().join("bridge-artifacts");
         std::fs::remove_file(store.join("objects").join(format!("{sha}.jar"))).unwrap();
         app.start("life", "user:test").await.unwrap();
         assert!(app

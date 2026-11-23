@@ -17,6 +17,7 @@ mod operations;
 pub mod query;
 mod settings;
 mod validation;
+mod squaremap;
 #[cfg(test)]
 mod tests;
 

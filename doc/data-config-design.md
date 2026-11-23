@@ -4,7 +4,7 @@
 
 ## 已确认范围
 
-用户确认面向个人使用，优先 NeoForge。只接受 auth 应用 session 中 mcs 应用的 admin 角色，不维护本地用户表或登录 session；不设计其他角色、多租户、计费和多节点。界面遵循 [MC 风格 UI 规范](ui-design.md)，认证遵循 [auth 接入契约](auth-integration.md)。个人使用仍保留路径隔离和关键操作审计。
+面向个人使用，优先 NeoForge。本地用户使用 Cookie 会话，已登录用户均可操作；不设计按用户类型授权、多租户、计费和多节点。界面遵循 [MC 风格 UI 规范](ui-design.md)，认证遵循[账号与登录](auth-integration.md)。个人使用仍保留路径隔离和关键操作审计。
 
 ## 1. 核心边界
 

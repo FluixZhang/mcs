@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Run ONLY through dedicated Compose client service (no published API port)."""
 import concurrent.futures, json, pathlib, socket, sys, time, urllib.error, urllib.request
+from http.cookies import SimpleCookie
+
 ROOT=pathlib.Path('/stage1'); BASE='http://mcs-stage1-backend:8080'; evidence=ROOT/'evidence'
 phase=sys.argv[1] if len(sys.argv)>1 else 'matrix'; records=[]
 fixtures=json.loads((ROOT/'fixtures.lock.json').read_text())['matrix']
 def iid(f): return f['id'].replace('.','_')
-def call(method,path,payload=None,cookie='stage1',origin='http://mcs-stage1.test',marker=True):
+DEFAULT_SESSION=object()
+session=None
+def call(method,path,payload=None,cookie=DEFAULT_SESSION,origin='http://mcs-stage1.test',marker=True):
     headers={}
-    if cookie is not None: headers['Cookie']='auth_session='+cookie
+    global session
+    if cookie is DEFAULT_SESSION: cookie=session
+    if cookie is not None: headers['Cookie']='mcs_session='+cookie
     if method!='GET':
         if origin is not None: headers['Origin']=origin
         if marker: headers['X-MCS-Request']='1'
@@ -15,11 +21,21 @@ def call(method,path,payload=None,cookie='stage1',origin='http://mcs-stage1.test
     if data is not None: headers['Content-Type']='application/json'
     req=urllib.request.Request(BASE+path,data=data,headers=headers,method=method)
     try:
-        with urllib.request.urlopen(req,timeout=100) as r: status=r.status; raw=r.read()
+        with urllib.request.urlopen(req,timeout=100) as r:
+            status=r.status; raw=r.read()
+            if path=='/api/auth/login' and status==200:
+                jar=SimpleCookie(); jar.load(r.headers.get('Set-Cookie',''))
+                c=jar.get('mcs_session')
+                assert c and c.value and c['httponly'] and not c['domain'] and c['path']=='/', 'invalid session cookie'
+                assert c['samesite'].lower()=='strict' and int(c['max-age'])==43200, 'invalid session policy'
+                session=c.value
     except urllib.error.HTTPError as e: status=e.code; raw=e.read()
     try: body=json.loads(raw)
     except Exception: body=raw.decode(errors='replace')
-    records.append({'method':method,'path':path,'status':status,'body':body})
+    record={'method':method,'path':path,'status':status}
+    if not path.startswith('/api/auth/'):
+        record['body']=body
+    records.append(record)
     return status,body
 
 def expect(code,response):
@@ -34,10 +50,12 @@ def wait_api():
         except Exception: pass
         time.sleep(1)
     raise AssertionError('API not available')
-def ready(id,folder,offset):
-    log=folder/'logs/mcs-process.log'; deadline=time.monotonic()+240
+def ready(id,runs,prior_logs):
+    deadline=time.monotonic()+240
     while time.monotonic()<deadline:
-        data=log.read_bytes()[offset:].decode(errors='replace') if log.exists() else ''
+        fresh=set(runs.glob('*.log'))-prior_logs
+        assert len(fresh)<=1, ('multiple new process logs',id,fresh)
+        data=next(iter(fresh)).read_text(errors='replace') if fresh else ''
         if 'Done (' in data:
             try:
                 with socket.create_connection(('mcs-stage1-backend',25565),timeout=2): pass
@@ -50,7 +68,7 @@ def ready(id,folder,offset):
         time.sleep(2)
     raise AssertionError(('Minecraft ready timeout',id,data[-6000:]))
 def start_ready(f,concurrent=False):
-    id=iid(f); folder=ROOT/'servers'/f['id']; log=folder/'logs/mcs-process.log'; offset=log.stat().st_size if log.exists() else 0
+    id=iid(f); runs=ROOT/'instances'/f['id']/'.mcs/runs'; prior_logs=set(runs.glob('*.log'))
     path='/api/instances/'+id+'/start'
     if concurrent:
         with concurrent_futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -58,7 +76,7 @@ def start_ready(f,concurrent=False):
         assert sorted(r[0] for r in results)==[200,409],results
         records.append({'check':'concurrent_start_single_owner','id':id,'codes':sorted(r[0] for r in results)})
     else: expect(200,call('POST',path))
-    ready(id,folder,offset)
+    ready(id,runs,prior_logs)
 
 def stop(id):
     expect(200,call('POST','/api/instances/'+id+'/stop'))
@@ -72,11 +90,25 @@ def stop(id):
     raise AssertionError(('stop timeout',id,d))
 concurrent_futures=concurrent.futures
 try:
+    username=sys.stdin.readline().rstrip('\n')
+    password=sys.stdin.readline().rstrip('\n')
+    assert username and password, 'provide generated fixture credentials on stdin'
     wait_api()
+    credentials={'username':username,'password':password}
+    if phase=='matrix':
+        expect(401,call('POST','/api/auth/login',{**credentials,'password':'incorrect-stage1-password'}))
+        expect(403,call('POST','/api/auth/login',credentials,marker=False))
+    actor=expect(200,call('POST','/api/auth/login',credentials))
+    assert actor['username']==username and actor['sub']
+    expect(200,call('GET','/api/health'))
+    assert expect(200,call('GET','/api/auth/me'))==actor
     if phase=='matrix':
         expect(401,call('GET','/api/instances',cookie=None))
         expect(401,call('GET','/api/instances',cookie='wrong'))
-        expect(200,call('GET','/api/me'))
+        expect(204,call('POST','/api/auth/logout'))
+        expect(401,call('GET','/api/auth/me'))  # Replaying the revoked cookie must fail.
+        session=None
+        assert expect(200,call('POST','/api/auth/login',credentials))==actor
         expect(403,call('POST','/api/instances',{},origin='http://evil.invalid'))
         expect(403,call('POST','/api/instances',{},origin=None))
         expect(403,call('POST','/api/instances',{},marker=False))
@@ -86,14 +118,14 @@ try:
             if loader=='forge': path='forge-1.12.2-14.23.5.2860.jar'
             if loader=='neoforge': kind='args_file'; path='libraries/net/neoforged/neoforge/20.4.237/unix_args.txt'
             request={'id':id,'name':'Stage1 '+f['id'],'mc_version':f['mc'],'loader':None if loader=='vanilla' else loader,
-                'instance_dir':'/stage1/servers/'+f['id'],'java_path':f"/stage1/java/{f['java']}/bin/java",
+                'instance_dir':'/stage1/instances/'+f['id'],'java_path':f"/stage1/runtimes/java/{f['java']}/bin/java",
                 'entrypoint':{'kind':kind,'path':path},'min_memory_mb':256,'max_memory_mb':1024}
             if id not in existing: expect(201,call('POST','/api/instances',request))
             pre=expect(200,call('GET','/api/instances/'+id+'/preflight')); assert pre['passed'],pre
             start_ready(f,concurrent=True)
             stop(id)
             runs=expect(200,call('GET','/api/instances/'+id+'/runs'))
-            assert runs and runs[0]['ended_at'] and runs[0]['actor_sub']=='stage1',runs
+            assert runs and runs[0]['ended_at'] and runs[0]['actor_sub']==actor['sub'],runs
             assert len([r for r in runs if not r['ended_at']])==0,runs
             print('PASS MATRIX',id,flush=True)
         registered=expect(200,call('GET','/api/instances')); assert len(registered)==5,registered
@@ -115,6 +147,7 @@ try:
         runs=expect(200,call('GET','/api/instances/'+id+'/runs')); assert all(r['ended_at'] for r in runs),runs
         print('PASS quarantined run, explicit recovery, restart and stop',flush=True)
     else: raise ValueError('unknown phase')
+    expect(204,call('POST','/api/auth/logout'))
     result={'phase':phase,'passed':True,'records':records}
 except Exception as e:
     result={'phase':phase,'passed':False,'error':repr(e),'records':records}

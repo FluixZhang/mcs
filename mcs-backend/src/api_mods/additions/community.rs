@@ -145,15 +145,13 @@ pub(super) async fn preparation_snapshot(
         }
         // Audit failure is fatal, before any new scan is scheduled. The native
         // source links its own durable Sync/Diagnose events to this actor-bound task.
-        app.append_scan_log(id, task, &[format!("必要扫描：{reason}；补齐必要信息/依赖事实后重新严格核对，仅尝试一次")]).await?;
+        app.append_scan_log(id, task, &["需要先扫描已安装的模组，扫描后会重新核对".into()]).await?;
         app.record_mod_event(id, "mod_add_required_scan", "准备所需的模组扫描", Some(task.into()),
             json!({"reason":reason,"source_task":task,"synchronize":synchronize})).await?;
         app.mod_operations().tasks.prepare_scan(id, task, synchronize).map_err(AppError::Conflict)
     }).await.map_err(|e| e.to_string())?;
     let linked = scan.view();
     let link_audit = app.mod_task_admission(id, root, |_| async {
-        app.append_scan_log(id, task, &[format!("等待 Diagnose {}；Sync {}；新建 Sync={}，新建 Diagnose={}",
-            linked.id, linked.depends_on.as_deref().unwrap_or("无需重新同步"), scan.owned_sync, scan.owned_diagnostic)]).await?;
         app.record_mod_event(id, "mod_add_scan_link", "等待确切模组扫描任务", Some(task.into()),
             json!({"diagnose_task":linked.id,"sync_task":linked.depends_on,
                 "owned_sync":scan.owned_sync,"owned_diagnostic":scan.owned_diagnostic})).await
@@ -423,41 +421,67 @@ pub async fn run_community_install(
     pinned_root: &std::fs::File, acknowledged_risks: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let log_id = task_id.clone();
-    if *cancel_rx.borrow() { return Err("操作已取消".into()); }
     begin_task_audit(&app, &instance_id, pinned_root, &task_id, "mod_install",
-        format!("开始安装已确认计划 {}", plan.plan.plan_id),
+        format!("已确认安装 {} 个文件，正在复核", plan.plan.install_items.len()),
         json!({"plan_id": plan.plan.plan_id, "selected_files": plan.plan.install_items, "actor": plan.actor_sub})).await?;
-    let (instance, records, physical) = verified_snapshot(&app, &instance_id, pinned_root).await?;
-    use std::os::unix::fs::MetadataExt;
-    let identity = pinned_root.metadata().map_err(|e| e.to_string())?;
-    if plan.instance_id != instance_id || plan.instance_created_at != instance.metadata.created_at
-        || plan.instance_dev != identity.dev() || plan.instance_ino != identity.ino() || physical != plan.physical_hashes {
-        return Err("实例身份或物理清单已变化，请重新准备".into());
-    }
-    if environment_fingerprint(&instance, pinned_root)? != plan.environment_fingerprint { return Err("确认环境已变化，请重新准备".into()); }
-    let mut staging_dir = upload_staging.ok_or("准备期暂存租约已失效，请重新准备")?;
-    let selected = selected_artifacts(&plan);
-    let results = validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging_dir.descriptor().map_err(|e| e.to_string())?, selected.clone(), instance.clone(), records, plan.environment_fingerprint.clone(), ()).await?;
-    let mut rechecked = plan.clone();
-    apply_validation(&mut rechecked, &results);
-    let risk_map = |risks: &[RiskView]| -> std::collections::BTreeMap<String, String> { risks.iter().map(|r| (r.code.clone(), r.message.clone())).collect() };
-    if risk_map(&rechecked.plan.risks) != risk_map(&plan.plan.risks) {
-        return Err("校验风险已变化，请重新选择/准备并确认新令牌".into());
-    }
-    if !rechecked.plan.blockers.is_empty() { return Err(rechecked.plan.blockers.join("; ")); }
-    for result in &results { result.ensure_publishable(&acknowledged_risks)?; }
-    let staged_files: Vec<_> = selected.iter().map(|a| (a.file_name.clone(), staging_dir.file_path(&a.file_name))).collect();
+    let preflight = async {
+        if *cancel_rx.borrow() { return Err("操作已取消".into()); }
+        let (instance, records, physical) = verified_snapshot(&app, &instance_id, pinned_root).await?;
+        use std::os::unix::fs::MetadataExt;
+        let identity = pinned_root.metadata().map_err(|e| e.to_string())?;
+        if plan.instance_id != instance_id || plan.instance_created_at != instance.metadata.created_at
+            || plan.instance_dev != identity.dev() || plan.instance_ino != identity.ino() || physical != plan.physical_hashes {
+            return Err("实例身份或物理清单已变化，请重新准备".into());
+        }
+        if environment_fingerprint(&instance, pinned_root)? != plan.environment_fingerprint { return Err("确认环境已变化，请重新准备".into()); }
+        let staging_dir = upload_staging.ok_or("准备期暂存租约已失效，请重新准备")?;
+        let selected = selected_artifacts(&plan);
+        let results = validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging_dir.descriptor().map_err(|e| e.to_string())?, selected.clone(), instance.clone(), records, plan.environment_fingerprint.clone(), ()).await?;
+        let mut rechecked = plan.clone();
+        apply_validation(&mut rechecked, &results);
+        let risk_map = |risks: &[RiskView]| -> std::collections::BTreeMap<String, String> { risks.iter().map(|r| (r.code.clone(), r.message.clone())).collect() };
+        if risk_map(&rechecked.plan.risks) != risk_map(&plan.plan.risks) {
+            return Err("校验风险已变化，请重新选择/准备并确认新令牌".into());
+        }
+        if !rechecked.plan.blockers.is_empty() { return Err(rechecked.plan.blockers.join("; ")); }
+        for result in &results { result.ensure_publishable(&acknowledged_risks)?; }
+        let staged_files: Vec<_> = selected.iter().map(|a| (a.file_name.clone(), staging_dir.file_path(&a.file_name))).collect();
+        let root_for_commit = pinned_root.try_clone().map_err(|e| e.to_string())?;
+        let staging_fd = staging_dir.descriptor().map_err(|e| e.to_string())?;
+        let expected_staged: HashMap<String, String> = plan.artifacts.iter().map(|a| {
+            a.sha512.clone().map(|hash| (a.file_name.clone(), hash)).ok_or_else(|| "暂存制品缺少 SHA-512".to_string())
+        }).collect::<Result<_, _>>()?;
+        if *cancel_rx.borrow() { return Err("操作已取消".into()); }
+        Ok((staging_dir, staged_files, root_for_commit, staging_fd, expected_staged))
+    }.await;
+    let (mut staging_dir, staged_files, root_for_commit, staging_fd, expected_staged) = match preflight {
+        Ok(verified) => verified,
+        Err(error) => {
+            let line = if *cancel_rx.borrow() { "安装已取消，未写入文件" } else { "安装前检查未通过，未写入文件；请查看任务详情" };
+            let _ = app.mod_task_admission(&instance_id, pinned_root, |_| async {
+                app.finish_scan_log(&instance_id, &log_id, &[line.into()]).await
+            }).await;
+            return Err(error);
+        }
+    };
     let ops = app.mod_operations();
     let append_log = |msg: String| {
         let app = Arc::clone(&app); let inst = instance_id.clone(); let log = log_id.clone();
-        async move { let _ = app.mod_metadata_write(&inst, pinned_root, |_| async { app.append_scan_log(&inst, &log, &[msg]).await }).await; }
+        async move { let _ = app.mod_task_admission(&inst, pinned_root, |_| async { app.append_scan_log(&inst, &log, &[msg]).await }).await; }
     };
-    if *cancel_rx.borrow() { return Err("操作已取消".into()); }
     // Step 2: Acquire lifecycle gate & commit
     task_updater(Box::new(|t| {
         t.phase = "installing".into();
     }));
-    append_log("准备完成，等待获取实例生命周期写锁并发布模组...".into()).await;
+    let mut lines = vec!["复核通过，准备写入模组目录".into()];
+    for artifact in &plan.artifacts {
+        if !staged_files.iter().any(|(name, _)| name == &artifact.file_name) {
+            lines.push(format!("未选择，跳过：{}", artifact.file_name));
+        }
+    }
+    let _ = app.mod_task_admission(&instance_id, pinned_root, |_| async {
+        app.append_scan_log(&instance_id, &log_id, &lines).await
+    }).await;
 
     let mut journal = CommitJournal {
         task_id: task_id.clone(), plan_id: plan.plan.plan_id.clone(),
@@ -467,11 +491,6 @@ pub async fn run_community_install(
     };
     let expected_hashes = plan.physical_hashes.clone();
     let cancel_rx_gate = cancel_rx.clone();
-    let root_for_commit = pinned_root.try_clone().map_err(|e| e.to_string())?;
-    let staging_fd = staging_dir.descriptor().map_err(|e| e.to_string())?;
-    let expected_staged: HashMap<String, String> = plan.artifacts.iter().map(|a| {
-        a.sha512.clone().map(|hash| (a.file_name.clone(), hash)).ok_or_else(|| "暂存制品缺少 SHA-512".to_string())
-    }).collect::<Result<_, _>>()?;
     // Full staging inventory is checked in the blocking publication section below, under the gate.
     let installed_tracker = Arc::new(std::sync::Mutex::new(Vec::new()));
     let installed_for_closure = Arc::clone(&installed_tracker);
@@ -479,6 +498,8 @@ pub async fn run_community_install(
 
     let expected_environment = plan.environment_fingerprint.clone();
     let expires_at_ms = plan.plan.expires_at_ms;
+    let attempted = Arc::new(std::sync::Mutex::new(None));
+    let attempted_in_worker = attempted.clone();
     let commit_result: Result<Vec<String>, (Vec<String>, String)> = app
         .mod_files_write(&instance_id, &pinned_root, move |stored| async move {
             if environment_fingerprint(&stored, &root_for_commit).map_err(AppError::Invalid)? != expected_environment {
@@ -511,6 +532,7 @@ pub async fn run_community_install(
                 storage::save_commit_journal_with_root(&root_for_commit, &commit_journal).map_err(AppError::Invalid)?;
                 for (name, _) in staged_files {
                     if *cancel_rx_gate.borrow() { return Err(AppError::Conflict("发布期间任务被取消，请核对未完成记录".into())); }
+                    *attempted_in_worker.lock().unwrap() = Some(name.clone());
                     validate_mod_file_name(&name).map_err(AppError::Invalid)?;
                     for candidate in [name.clone(), format!("{name}.disabled"), format!("{name}.client-only-disabled")] {
                         match open_relative(&mods_fd, candidate.as_ref(), flags) {
@@ -543,6 +565,7 @@ pub async fn run_community_install(
                         != (source_meta.dev(), source_meta.ino(), source_meta.len(), source_meta.mtime(), source_meta.mtime_nsec()) {
                         return Err(AppError::Conflict("发布期间源文件被替换，保留未完成记录等待核对".into()));
                     }
+                    *attempted_in_worker.lock().unwrap() = None;
                 }
                 let mut expected_final = expected_hashes.clone();
                 for name in &commit_journal.changed_files {
@@ -564,8 +587,8 @@ pub async fn run_community_install(
         staging_dir.commit();
         // The durable completed journal already records the outcome. Leaving it
         // present on cleanup failure is preferable to masking that failure.
-        if let Err(error) = storage::clear_commit_journal_with_root(&pinned_root) {
-            append_log(format!("模组已发布；完成记录清理失败：{error}")).await;
+        if storage::clear_commit_journal_with_root(&pinned_root).is_err() {
+            append_log("文件已写入，但安装记录未能清理".into()).await;
         }
     }
 
@@ -575,19 +598,11 @@ pub async fn run_community_install(
 
     match commit_result {
         Ok(installed) => {
-            let msg = if let Some(ref r_err) = refresh_error {
-                format!(
-                    "模组安装完成：已写入 {} 个文件；注意：{}",
-                    installed.len(),
-                    r_err
-                )
-            } else {
-                format!("模组安装完成：已写入 {} 个文件", installed.len())
-            };
-
-            append_log(msg.clone()).await;
-            let _ = app.mod_metadata_write(&instance_id, pinned_root, |_| async {
-                app.finish_scan_log(&instance_id, &log_id, &[msg]).await?;
+            let mut lines: Vec<_> = installed.iter().map(|name| format!("已写入：{name}")).collect();
+            if refresh_error.is_some() { lines.push("依赖缓存未能刷新".into()); }
+            lines.push(format!("模组安装完成，共写入 {} 个文件", installed.len()));
+            let _ = app.mod_task_admission(&instance_id, pinned_root, |_| async {
+                app.finish_scan_log(&instance_id, &log_id, &lines).await?;
                 app
                 .record_mod_event(
                     &instance_id,
@@ -625,19 +640,22 @@ pub async fn run_community_install(
                 journal.in_progress = true;
                 journal.changed_files = partial_installed.clone();
                 journal.failed_files = vec![err.clone()];
-                if let Err(error) = storage::save_commit_journal_with_root(&pinned_root, &journal) {
-                    append_log(format!("未完成记录更新失败，原始发布意图仍需核对：{error}")).await;
+                if storage::save_commit_journal_with_root(&pinned_root, &journal).is_err() {
+                    append_log("安装记录更新失败，请核对已写入的文件".into()).await;
                 }
             }
 
-            let footer = format!(
-                "安装未完全完成（已写入 {} 个文件）：{}",
-                partial_installed.len(),
-                err
-            );
-            append_log(footer.clone()).await;
-            let _ = app.mod_metadata_write(&instance_id, pinned_root, |_| async {
-                app.finish_scan_log(&instance_id, &log_id, &[footer]).await
+            let last = attempted.lock().unwrap().clone();
+            let mut lines: Vec<_> = journal.planned_files.iter().map(|name| {
+                if partial_installed.contains(name) && last.as_ref() == Some(name) { format!("已写入，后续核对未完成：{name}") }
+                else if partial_installed.contains(name) { format!("已写入：{name}") }
+                else if last.as_ref() == Some(name) { format!("写入失败：{name}") }
+                else { format!("未写入：{name}") }
+            }).collect();
+            let stopped = if *cancel_rx.borrow() { "安装已中止" } else { "安装失败" };
+            lines.push(format!("{stopped}，共写入 {} 个文件；请查看任务详情", partial_installed.len()));
+            let _ = app.mod_task_admission(&instance_id, pinned_root, |_| async {
+                app.finish_scan_log(&instance_id, &log_id, &lines).await
             }).await;
 
             if !partial_installed.is_empty() {

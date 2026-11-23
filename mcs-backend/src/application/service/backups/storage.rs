@@ -80,6 +80,10 @@ pub(super) async fn perform_archive(
                 store.restore(&name, &dir).map_err(archive_error)?;
                 Ok(json!({"name": name}))
             }
+            Action::Peer { source, dir: source_dir, name } => {
+                archive_store(&source_dir).restore(&name, &dir).map_err(archive_error)?;
+                Ok(json!({"source_instance_id": source, "name": name}))
+            }
             Action::External(path) => {
                 store.restore_external(&path, &dir).map_err(archive_error)?;
                 Ok(json!({"path":path}))

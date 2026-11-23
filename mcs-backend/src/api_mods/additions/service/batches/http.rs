@@ -80,13 +80,24 @@ async fn upload(State(state): State<Arc<ModsState>>, Extension(actor): Extension
     let service = state.app.mod_operations().additions.clone();
     let instance = state.app.get(&id).await.map_err(|e| Error(super::runtime::outcome_unknown(e)))?;
     let mut work = service.admit_batch_upload(&id, &batch, revision, &request_id, &actor.sub).await?;
-    let result = receive(&mut work, &state.app, multipart).await;
+    let audit = crate::api_mods::additions::community::begin_task_audit(&state.app, &id, &work.admission.root,
+        &work.receipt.view.task_id, "mod_add_upload", "接收上传文件，核对大小和哈希".into(), serde_json::json!({})).await;
+    let logging = audit.is_ok();
+    let result = match audit { Ok(()) => receive(&mut work, &state.app, multipart).await, Err(error) => Err(error) };
     let accepted = match result {
         Ok(()) => {
             let app = state.app.clone();
             let accepted = work.receipt.view.clone();
             tokio::spawn(async move {
-                match super::workers::finalize(&mut work, &app).await {
+                let result = super::workers::finalize(&mut work, &app).await;
+                let line = if work.admission.job.view().cancel_requested { "已取消添加模组，未安装文件" } else { match &result {
+                    Ok(BatchPhase::FinalReview) => "已生成安装计划，请查看后确认；尚未安装",
+                    Ok(BatchPhase::AwaitingFiles) => "还有文件需要补齐，尚未安装",
+                    Ok(BatchPhase::Completed) => "所需文件均已存在，无需安装",
+                    _ => "未能生成安装计划，请查看任务详情",
+                }};
+                work.write_log(&app, &[line.into()], true).await;
+                match result {
                     Ok(phase) => work.finish(phase, None),
                     Err(error) => work.finish(BatchPhase::Stale, Some(("context_stale", error))),
                 }
@@ -97,6 +108,12 @@ async fn upload(State(state): State<Arc<ModsState>>, Extension(actor): Extension
             let (phase, code) = if error.starts_with("context_stale:") { (BatchPhase::Stale, "context_stale") }
                 else if error.starts_with("batch_unavailable:") { (BatchPhase::Unavailable, "batch_unavailable") }
                 else { (BatchPhase::AwaitingFiles, if error == "artifact_unmatched" { "artifact_unmatched" } else { "upload_failed" }) };
+            if logging {
+                let line = if work.admission.job.view().cancel_requested { "上传已取消" }
+                    else if code == "artifact_unmatched" { "上传文件与所需文件不匹配，请检查版本" }
+                    else { "上传未完成，请查看任务详情" };
+                work.write_log(&state.app, &[line.into()], true).await;
+            }
             work.finish(phase, Some((code, error)));
             let accepted = work.receipt.view.clone();
             drop(work);
@@ -163,6 +180,10 @@ async fn receive(work: &mut Work, app: &Arc<crate::application::Application>, mu
         record.save(&work.admission.root).map_err(|e| format!("batch_unavailable: {e}"))?;
         work.receipt.view.matched_file_ids.push(id); work.receipt.save(&work.admission.root).map_err(|e| format!("batch_unavailable: {e}"))?;
     }
+    let verified: Vec<_> = work.batch.record.lock().unwrap().graph.files().iter()
+        .filter(|file| work.receipt.view.matched_file_ids.contains(&file.file_id))
+        .map(|file| format!("已校验并暂存：{}", file.filename)).collect();
+    work.write_log(app, &verified, false).await;
     Ok(())
 }
 pub(in crate::api_mods::additions) fn routes() -> Router<Arc<ModsState>> {

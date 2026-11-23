@@ -40,6 +40,7 @@ import {
   operationKindLabel,
   operationOutcomeTone,
   operationPhaseLabel,
+  operationProgressUnit,
   operationResultLabel,
   operationStatusMeta,
   resolveEffectiveCancelAction,
@@ -107,9 +108,13 @@ const PAYLOAD_FIELD_LABELS: Record<string, string> = {
   failed: '失败数',
   skipped: '跳过数',
   duration_ms: '耗时 (ms)',
-  batch_id: '关联批次',
+  batch_id: '安装编号',
+  task_id: '任务编号',
+  item_ids: '相关模组编号',
+  file_ids: '相关文件编号',
+  severity: '级别',
   source_task_id: '源任务 ID',
-  execution_task_id: '执行任务 ID',
+  execution_task_id: '安装任务编号',
   blocker_count: '阻塞项数',
   risk_codes: '风险项代码',
   cancel_requested: '已请求取消',
@@ -123,7 +128,10 @@ function isNonEmptyPlainObject(value: unknown): value is Record<string, unknown>
   return Boolean(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value as object).length > 0);
 }
 
-function formatScalar(value: unknown): string {
+function formatScalar(value: unknown, key: string): string {
+  if (key === 'severity' && typeof value === 'string') {
+    return ({ blocker: '必须处理', warning: '提醒', info: '提示' } as Record<string, string>)[value] ?? value;
+  }
   if (value === null || value === undefined) return '—';
   if (typeof value === 'boolean') return value ? '是' : '否';
   if (typeof value === 'number') return String(value);
@@ -404,7 +412,7 @@ const StructuredPayload: React.FC<{ value: unknown; emptyText?: string }> = ({ v
             {scalars.map(([key, val]) => (
               <div key={key} className="border border-[#2b3327] bg-[#131711] px-2.5 py-1.5 min-w-0">
                 <dt className="text-[10px] text-[#7f8a78]">{PAYLOAD_FIELD_LABELS[key] ?? key}</dt>
-                <dd className="mt-0.5 text-[#e2e8dd] break-words whitespace-pre-wrap">{formatScalar(val)}</dd>
+                <dd className="mt-0.5 text-[#e2e8dd] break-words whitespace-pre-wrap">{formatScalar(val, key)}</dd>
               </div>
             ))}
           </dl>
@@ -536,7 +544,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
     setCancelNotice('');
     try {
       await executeOperationCancel(action);
-      setCancelNotice('已发送取消请求，等待执行器安全排空后结束。');
+      setCancelNotice('已请求取消，正在等待当前步骤结束。');
       onRefresh();
     } catch (err) {
       if (err instanceof OperationApiError && (err.status === 404 || err.status === 403)) {
@@ -618,7 +626,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
               </h3>
               <span className={`border px-2 py-0.5 font-mono-code text-[10px] ${outcomeToneBadgeClass(operation)}`}>
                 {operation.status === 'finished' && operation.result
-                  ? operationResultLabel(operation.result.code)
+                  ? operationResultLabel(operation.result.code, operation.kind)
                   : operationPhaseLabel(operation.phase)}
               </span>
               {operation.cleanup !== 'retained' && (
@@ -627,38 +635,41 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 </span>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-code text-[10px] text-[#8e9988]">
-              <span>操作 ID：{operation.id}</span>
-              <span>序号：#{operation.sequence}</span>
-              <span>来源：{operation.source_id}</span>
-              {isLifecycle && typeof operation.context?.actor === 'string' && (
-                <span>触发者：{operation.context.trigger === 'daily' ? '定时调度器' : operation.context.actor}</span>
-              )}
-              {isLifecycle && typeof operation.context?.run_id === 'string' && (
-                <span className="break-all">原运行 ID：{operation.context.run_id}</span>
-              )}
-              {typeof operation.context?.batch_id === 'string' && operation.context.batch_id && (
-                <span>批次：{operation.context.batch_id}</span>
-              )}
-              {typeof operation.context?.source_task_id === 'string' &&
-                operation.context.source_task_id &&
-                operation.context.source_task_id !== operation.context?.task_id && (
-                  <span>源任务：{operation.context.source_task_id}</span>
+            <details className="font-mono-code text-[10px] text-[#8e9988]">
+              <summary className="cursor-pointer">记录信息</summary>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-code text-[10px] text-[#8e9988]">
+                <span>操作 ID：{operation.id}</span>
+                <span>序号：#{operation.sequence}</span>
+                <span>来源：{operation.source_id}</span>
+                {isLifecycle && typeof operation.context?.actor === 'string' && (
+                  <span>触发者：{operation.context.trigger === 'daily' ? '定时调度器' : operation.context.actor}</span>
                 )}
-              {typeof operation.context?.task_id === 'string' && operation.context.task_id && (
-                <span>任务：{operation.context.task_id}</span>
-              )}
-              {typeof operation.context?.execution_task_id === 'string' && operation.context.execution_task_id && (
-                <span>执行任务：{operation.context.execution_task_id}</span>
-              )}
-              {typeof operation.context?.plan_id === 'string' && operation.context.plan_id && (
-                <span>计划：{operation.context.plan_id}</span>
-              )}
-            </div>
+                {isLifecycle && typeof operation.context?.run_id === 'string' && (
+                  <span className="break-all">原运行 ID：{operation.context.run_id}</span>
+                )}
+                {typeof operation.context?.batch_id === 'string' && operation.context.batch_id && (
+                  <span>安装编号：{operation.context.batch_id}</span>
+                )}
+                {typeof operation.context?.source_task_id === 'string' &&
+                  operation.context.source_task_id &&
+                  operation.context.source_task_id !== operation.context?.task_id && (
+                    <span>源任务：{operation.context.source_task_id}</span>
+                  )}
+                {typeof operation.context?.task_id === 'string' && operation.context.task_id && (
+                  <span>任务：{operation.context.task_id}</span>
+                )}
+                {typeof operation.context?.execution_task_id === 'string' && operation.context.execution_task_id && (
+                  <span>安装任务：{operation.context.execution_task_id}</span>
+                )}
+                {typeof operation.context?.plan_id === 'string' && operation.context.plan_id && (
+                  <span>计划：{operation.context.plan_id}</span>
+                )}
+              </div>
+            </details>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {operation.status !== 'finished' && resolveTarget && resolveTarget.kind !== 'unsupported' && resumeButtonLabel && (
+            {onResumeOperation && operation.status !== 'finished' && resolveTarget && resolveTarget.kind !== 'unsupported' && resumeButtonLabel && (
               <button
                 type="button"
                 data-testid="operation-resolve-btn"
@@ -678,7 +689,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 className="mc-btn mc-btn-red !px-2.5 !py-1.5 !text-[10px] gap-1 disabled:opacity-50"
               >
                 {cancelling ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
-                {cancelling ? '正在取消…' : operation.kind === 'mod_install_batch' ? '取消批次' : '取消操作'}
+                {cancelling ? '正在取消…' : operation.kind === 'mod_install_batch' ? '取消安装' : '取消操作'}
               </button>
             )}
             <button
@@ -737,7 +748,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
               <span>进度（{operationPhaseLabel(operation.phase)}）</span>
               <span>
                 {operation.progress.completed}
-                {operation.progress.total !== null ? ` / ${operation.progress.total}` : ''} {operation.progress.unit}
+                {operation.progress.total !== null ? ` / ${operation.progress.total}` : ''} {operationProgressUnit(operation.progress.unit)}
                 {progressPct !== null ? ` (${progressPct}%)` : ''}
               </span>
             </div>
@@ -799,10 +810,10 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
               <span>
                 {operation.status === 'blocked'
                   ? resolveTarget && resolveTarget.kind !== 'unsupported'
-                    ? '当前阻断操作支持通过上方按钮重新读取最新状态并继续处理（不缓存旧授权）。'
-                    : '当前阻断项暂无可用的统一续办动作，请核对原因后在对应页面处理。'
+                    ? '可用上方按钮继续处理。'
+                    : '请查看原因，到相应页面处理。'
                   : cancelAction
-                    ? '当前执行器支持安全取消（协同取消请求发出后需等待执行器排空收尾）。'
+                    ? '取消后，当前步骤可能需要一些时间才能结束。'
                     : operation.kind === 'run'
                       ? '实例运行控制请使用首页或控制台的启停按钮。'
                       : '当前阶段暂不允许取消（如正在写入或收尾保存）。'}
@@ -817,7 +828,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
         <section className="mc-panel-sub p-4 space-y-2.5">
           <h4 className="font-pixel text-xs text-[#e5c158] flex items-center gap-2">
             <ShieldAlert size={14} />
-            阻断原因（{operation.blockers.length}）
+            待处理事项（{operation.blockers.length}）
           </h4>
           <IssueList items={operation.blockers} variant="blocker" />
         </section>
@@ -841,11 +852,11 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
               ) : (
                 <CheckCircle2 size={14} className="text-[#8fdf76]" />
               )}
-              <span>执行结果</span>
+              <span>操作结果</span>
             </h4>
             <div className="flex items-center gap-2 font-mono-code text-[11px]">
               <span className={`border px-2 py-0.5 ${outcomeToneBadgeClass(operation)}`} title={operation.result.code}>
-                {operationResultLabel(operation.result.code)}
+                {operationResultLabel(operation.result.code, operation.kind)}
               </span>
             </div>
           </div>
@@ -860,7 +871,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
               <StructuredPayload value={operation.result.payload} />
             </div>
           ) : (
-            <p className="text-[11px] font-mono-code text-[#8e9988]">无额外结构化负载字段。</p>
+            <p className="text-[11px] font-mono-code text-[#8e9988]">没有其他结果说明。</p>
           )}
 
           {operation.result.item_results.length > 0 && (() => {
@@ -981,7 +992,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             <ScrollText size={14} className="text-[#8fdf76]" />
             <span>关联日志（{operation.logs.length}）</span>
           </h4>
-          {operation.logs.length > 0 && (
+          {operation.logs.length > 1 && (
             <div className="flex flex-wrap gap-1.5">
               {operation.logs.map((entry) => {
                 const key = `${entry.kind}:${entry.id}`;
@@ -1068,8 +1079,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 font-medium" style={{ color: visual.color }}>
                       <Icon size={13} className="shrink-0" />
-                      <span>{eventKindLabel(ev.kind)}</span>
-                      <span className="font-mono-code text-[10px] text-[#717d6b]">({ev.kind})</span>
+                      <span title={ev.kind}>{eventKindLabel(ev.kind)}</span>
                     </span>
                     <span className="font-mono-code text-[10px] text-[#819176]">
                       {formatOperationTimestamp(ev.created_at_ms != null ? String(ev.created_at_ms) : ev.created_at)}

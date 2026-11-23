@@ -42,9 +42,10 @@ impl UnifiedArtifactFetcher {
         secret_store: DynSecretStore,
     ) -> Self {
         let client = reqwest::Client::builder()
+            .redirect(super::sources::metadata_redirects())
             .timeout(std::time::Duration::from_secs(defaults::HTTP_CLIENT_TIMEOUT_SECS))
             .build()
-            .unwrap_or_default();
+            .expect("fetcher HTTP client");
 
         Self {
             client,
@@ -54,16 +55,24 @@ impl UnifiedArtifactFetcher {
         }
     }
 
+    pub(crate) fn store(&self) -> &dyn ConfigStore { self.config_store.as_ref() }
+
     async fn get_config_str(&self, key: &str, default: &str) -> String {
         self.config_store
             .get("fetcher", key)
             .await
             .ok()
             .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| crate::config::validator::service_setting_valid(key, s))
             .unwrap_or_else(|| default.to_string())
     }
 
     /// 获取 CurseForge API 密钥 (优先 ConfigStore，其次从 SecretStore 环境变量加载)
+    pub(crate) async fn cf_key_for(&self, base: &str) -> Result<String, FetcherError> {
+        if !super::sources::official_cf(base) { return Ok(String::new()); }
+        self.get_curseforge_api_key().await
+    }
+
     async fn get_curseforge_api_key(&self) -> Result<String, FetcherError> {
         // 1. ConfigStore
         if let Ok(val) = self.config_store.get("fetcher", "curseforge_api_key").await {
@@ -135,7 +144,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                 let base_url = self
                     .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
                     .await;
-                let api_key = self.get_curseforge_api_key().await?;
+                let api_key = self.cf_key_for(&base_url).await?;
                 CurseForgeArtifactFetcher::search(&self.client, &base_url, &api_key, query).await
             }
             ModpackProvider::Local => Ok(ModpackSearchResult {
@@ -166,7 +175,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
                 let base_url = self
                     .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
                     .await;
-                let api_key = self.get_curseforge_api_key().await?;
+                let api_key = self.cf_key_for(&base_url).await?;
                 let clean_id = raw_id.trim_start_matches("curseforge:");
                 let mod_id: u64 = clean_id.parse().map_err(|_| {
                     FetcherError::NotFound(format!("Invalid CurseForge mod ID '{}'", raw_id))
@@ -264,8 +273,9 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         config.modrinth_base_url = self.get_config_str("modrinth_base_url", defaults::MODRINTH_BASE_URL).await;
         config.curseforge_base_url = self.get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL).await;
         config.user_agent = self.get_config_str("user_agent", defaults::USER_AGENT).await;
+        let key = self.cf_key_for(&config.curseforge_base_url).await.ok();
         let service = EnrichmentService::new(config).map_err(|e| FetcherError::CacheError(e.to_string()))?
-            .with_api_keys(Arc::new(Keys(self.get_curseforge_api_key().await.ok())));
+            .with_api_keys(Arc::new(Keys(key)));
         service.enrich_batch(inputs, EnrichOptions::default()).await.map_err(|e| FetcherError::CacheError(e.to_string()))
     }
 
@@ -293,7 +303,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         project_ids: &[u64],
     ) -> Result<Vec<CurseForgeProjectMeta>, FetcherError> {
         let base_url = self.get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL).await;
-        let api_key = self.get_curseforge_api_key().await?;
+        let api_key = self.cf_key_for(&base_url).await?;
         CurseForgeArtifactFetcher::batch_get_projects(&self.client, &base_url, &api_key, project_ids).await
     }
 
@@ -304,7 +314,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         let base_url = self
             .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
             .await;
-        let api_key = self.get_curseforge_api_key().await?;
+        let api_key = self.cf_key_for(&base_url).await?;
         CurseForgeArtifactFetcher::batch_get_files(&self.client, &base_url, &api_key, file_ids).await
     }
 
@@ -315,7 +325,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         let base_url = self
             .get_config_str("curseforge_base_url", defaults::CURSEFORGE_BASE_URL)
             .await;
-        let api_key = self.get_curseforge_api_key().await?;
+        let api_key = self.cf_key_for(&base_url).await?;
         CurseForgeArtifactFetcher::get_mod_files(&self.client, &base_url, &api_key, mod_id).await
     }
 

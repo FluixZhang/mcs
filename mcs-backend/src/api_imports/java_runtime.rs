@@ -11,16 +11,21 @@ fn app_error(error: AppError) -> ApiError {
 pub(super) async fn info(State(coordinator): State<Arc<Coordinator>>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let instance = coordinator.app.get(&id).await.map_err(app_error)?;
     let metadata = instance.metadata;
-    let (major, source) = worker::resolve_java_major(&coordinator.http, &coordinator.mojang_manifest_url, &metadata.mc_version, metadata.loader)
+    let (major, source) = worker::resolve_java_major(&coordinator.http, &coordinator.manifest_url().await, &metadata.mc_version, metadata.loader)
         .await.map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let actual = coordinator.jvm_probe.probe(&metadata.launch_spec.java_path).await;
+    // Old databases can contain a system Java path. Let the operator repair it,
+    // but do not execute it to populate this diagnostic view.
+    let java = &metadata.launch_spec.java_path;
+    let actual = if coordinator.app.config().contains_java(java) {
+        coordinator.jvm_probe.probe(java).await.ok()
+    } else { None };
     let mut warnings = Vec::new();
     let actual_major = match actual {
-        Ok(runtime) => {
+        Some(runtime) => {
             if runtime.major_version != major { warnings.push(format!("当前 Java {} 不等于推荐 Java {major}；更高主版本不代表加载器和模组兼容", runtime.major_version)); }
             Some(runtime.major_version)
         }
-        Err(_) => { warnings.push("无法探测当前 Java 主版本".into()); None }
+        None => { warnings.push("无法探测当前托管 Java 主版本".into()); None }
     };
     if source != "mojang" { warnings.push("Mojang javaVersion 不可用，推荐值来自内置版本规则".into()); }
     Ok(Json(json!({"recommended_major":major,"source":source,"actual_major":actual_major,"warnings":warnings})))
@@ -43,7 +48,7 @@ pub(super) async fn apply(State(coordinator): State<Arc<Coordinator>>, Path(id):
         let mut recommended_major = None;
         let mut phase = "resolve_java";
         let result: ApiResult<_> = async {
-        let (major, _) = worker::resolve_java_major(&coordinator.http, &coordinator.mojang_manifest_url, &instance.metadata.mc_version, instance.metadata.loader)
+        let (major, _) = worker::resolve_java_major(&coordinator.http, &coordinator.manifest_url().await, &instance.metadata.mc_version, instance.metadata.loader)
             .await.map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
         recommended_major = Some(major);
         phase = "prepare_java";

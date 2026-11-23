@@ -169,7 +169,7 @@ mod tests {
         ] {
             let r = app()
                 .oneshot(Request::builder().uri(p)
-                    .header("cookie", "auth_session=fixture")
+                    .header("cookie", "mcs_session=fixture")
                     .body(Body::empty()).unwrap())
                 .await
                 .unwrap();
@@ -183,7 +183,7 @@ mod tests {
             .oneshot(Request::builder()
                 .method("POST")
                 .uri("/api/catalog/mods/search")
-                .header("cookie", "auth_session=fixture")
+                .header("cookie", "mcs_session=fixture")
                 .header("origin", "http://localhost:3000")
                 .header("x-mcs-request", "1")
                 .body(Body::empty()).unwrap())

@@ -269,7 +269,7 @@ pub async fn discard_pack_control_state(instance_dir: &Path) -> Result<(), Insta
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         let root = crate::instance::manager::open_directory_nofollow(&root)?;
-        let path = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd())).join(".mcs");
+        let path = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd())).join(MCS_META_DIR);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => std::fs::remove_dir_all(path)?,
             Ok(_) => std::fs::remove_file(path)?,
@@ -281,11 +281,7 @@ pub async fn discard_pack_control_state(instance_dir: &Path) -> Result<(), Insta
     Ok(())
 }
 
-/// Internal per-instance metadata directory (kept in sync with `api_mods`).
-/// The installer shares it but only ever writes [`MOD_PROVIDER_HINTS_FILE`].
-pub const MCS_META_DIR: &str = ".mcs";
-/// File name of the installer-authored provider hint map.
-pub const MOD_PROVIDER_HINTS_FILE: &str = "mod-provider-hints.json";
+pub use crate::instance::paths::{MCS_META_DIR, MOD_PROVIDER_HINTS_FILE};
 /// On-disk schema version of the hint file.
 pub const MOD_PROVIDER_HINTS_VERSION: u32 = 1;
 /// Hard upper bound for the hint file we serialise or read back.

@@ -376,6 +376,7 @@ impl Service {
         self: &Arc<Self>, instance_id: &str, req: RecoveryConfirmRequest, actor_sub: Option<String>,
     ) -> Result<RecoveryConfirmResponse, String> {
         let app = self.app()?;
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         if app.is_closing() || self.closing.load(std::sync::atomic::Ordering::SeqCst) { return Err("服务正在关闭".into()); }
         let action = req.action.to_lowercase();
         if action != "accept" { return Err("当前安全策略仅支持 accept，不支持自动回滚删除文件".into()); }
@@ -475,6 +476,7 @@ impl Service {
         actor_sub: Option<String>,
     ) -> Result<Task, String> {
         let app = self.app()?;
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         if app.is_closing() {
             return Err("应用正在关闭，拒绝新任务".into());
         }
@@ -566,6 +568,7 @@ impl Service {
         instance_id: &str,
     ) -> Result<(Task, Admission), String> {
         let app = self.app()?;
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         if app.is_closing() {
             return Err("应用正在关闭，拒绝新任务".into());
         }
@@ -692,6 +695,7 @@ impl Service {
         actor_sub: Option<String>,
     ) -> Result<Plan, String> {
         let app = self.app()?;
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         let instance = app.get(instance_id).await.map_err(|e| e.to_string())?;
 
         // Plan lock serialization to prevent race with commit_plan
@@ -782,6 +786,7 @@ impl Service {
         actor_sub: Option<String>,
     ) -> Result<Task, String> {
         let app = self.app()?;
+        let _admission = app.mod_edit_lease(instance_id).await.map_err(|e| e.to_string())?;
         if app.is_closing() {
             return Err("应用正在关闭，拒绝新任务".into());
         }
@@ -1286,7 +1291,11 @@ mod lifecycle_tests {
         assert!(root.join("mods/unrelated-name.jar").is_file());
         assert_eq!(svc.commit_plan("instance", req, Some("owner".into())).await.unwrap().id, task.id);
         assert!(app.mod_operations().tasks.current("instance", crate::mod_operations::Kind::Diagnose).is_some(), "follow-up diagnosis must be explicitly scheduled");
-        assert!(root.join(".mcs/scan-logs").join(format!("{}.log", task.log_id)).is_file());
+        let log = std::fs::read_to_string(root.join(".mcs/scan-logs").join(format!("{}.log", task.log_id))).unwrap();
+        for line in ["已确认安装 2 个文件，正在复核", "已写入：root.jar", "已写入：unrelated-name.jar", "模组安装完成，共写入 2 个文件"] {
+            assert_eq!(log.lines().filter(|s| *s == line).count(), 1, "{log}");
+        }
+        assert!(!log.contains(&selected.confirmation_token));
         app.shutdown().await.unwrap();
     }
 
@@ -1349,6 +1358,9 @@ mod lifecycle_tests {
         assert_eq!(done.status,TaskStatus::Succeeded,"{:?}",done.error);
         assert!(root.join("mods/root.jar").exists());
         assert!(!root.join("mods/platform-required.jar").exists());
+        let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{}.log", task.log_id))).unwrap();
+        assert!(log.contains("未选择，跳过：platform-required.jar"));
+        assert!(!log.contains("已写入：platform-required.jar"));
         app.shutdown().await.unwrap();
     }
 

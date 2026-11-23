@@ -7,9 +7,11 @@ import { FileTreePicker } from '../files/FileTreePicker';
 import { BackupSettings } from './BackupSettings';
 import { backupRequest, message, sizeLabel, type BackupList } from './api';
 import { useBackupOperation } from './useBackupOperation';
+import { isRealModpack, sameModpack, type InstanceSelectItem, type ModpackOriginInfo } from '../instanceTypes';
+import { PeerBackupPicker } from './PeerBackupPicker';
 import './backups.css';
 
-type Action = {kind:'create'} | {kind:'restore'; source:'name'|'path'; target:string} | {kind:'delete'; target:string};
+type Action = {kind:'create'} | {kind:'restore'; source:'name'|'path'; peer?:InstanceSelectItem; target:string} | {kind:'delete'; target:string};
 const titles = {create:'创建备份',restore:'回滚存档',delete:'删除备份'};
 const archiveFile = (file:{name:string}) => /\.zip$/i.test(file.name);
 const operationFailure = (op:Operation|null) => {
@@ -17,7 +19,9 @@ const operationFailure = (op:Operation|null) => {
   return op?.result?.code !== 'succeeded' && payload && typeof payload === 'object' && 'message' in payload && typeof payload.message === 'string' ? payload.message : '';
 };
 
-export default function BackupPanel({instanceId,state,recoveryRequired}: {instanceId:string;state:string;recoveryRequired:boolean}) {
+export default function BackupPanel({instanceId,state,recoveryRequired,origin,instances=[]}: {instanceId:string;state:string;recoveryRequired:boolean;origin?:ModpackOriginInfo|null;instances?:InstanceSelectItem[]}) {
+  const peers = instances.filter(i => i.id !== instanceId && sameModpack(origin, i.modpack_info));
+  const [peerPicker,setPeerPicker] = useState(false);
   const base = `/api/instances/${encodeURIComponent(instanceId)}`;
   const [list,setList] = useState<BackupList>();
   const [revision,setRevision] = useState(0);
@@ -56,7 +60,7 @@ export default function BackupPanel({instanceId,state,recoveryRequired}: {instan
       if (action.kind==='delete') {
         await backupRequest(`${base}/backups/${encodeURIComponent(action.target)}`,'DELETE');refresh();
       } else {
-        const result = await backupRequest<{operation_id:string}>(`${base}/backups${action.kind==='restore'?'/restore':''}`,'POST',action.kind==='restore'?{[action.source]:action.target}:{});
+        const result = await backupRequest<{operation_id:string}>(`${base}/backups${action.kind==='restore'?'/restore':''}`,'POST',action.kind==='restore'?{[action.source]:action.target,source_instance_id:action.peer?.id}:{});
         if (!result?.operation_id) throw new Error('未收到操作编号，请刷新核对');
         activity.accepted(result.operation_id,action.kind==='restore'?'backup_restore':'backup_create');
       }
@@ -72,6 +76,7 @@ export default function BackupPanel({instanceId,state,recoveryRequired}: {instan
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button className="ui-btn mc-btn mc-btn-gray ui-btn-icon" aria-label="刷新备份列表" onClick={refresh}><RefreshCw size={14}/></button>
+          {isRealModpack(origin) && <button className="ui-btn mc-btn mc-btn-gray" disabled={!canRestore} title={!stopped?'需要先停止实例':undefined} onClick={()=>setPeerPicker(true)}><RotateCcw size={14}/>从同整合包实例回滚</button>}
           <button className="ui-btn mc-btn mc-btn-gray" disabled={!restoring && !canRestore} title={!restoring && !stopped?'需要先停止实例':undefined} onClick={()=>{if(restoring) activity.open(); else {setPath('');setPicker(true);}}}><RotateCcw size={14}/>{restoring?'回滚进行中…':'从文件回滚'}</button>
           <button className="ui-btn mc-btn mc-btn-green" disabled={!creating && !canCreate} onClick={()=>creating?activity.open():ask({kind:'create'})}><Plus size={14}/>{creating?'备份进行中…':'创建备份'}</button>
         </div>
@@ -93,12 +98,14 @@ export default function BackupPanel({instanceId,state,recoveryRequired}: {instan
       </div>
     </section>
     <BackupSettings url={`${base}/backups/settings`}/>
+    {peerPicker && <PeerBackupPicker peers={peers} enabled={canRestore} onClose={()=>setPeerPicker(false)} onPick={(peer,name)=>{setPeerPicker(false);ask({kind:'restore',source:'name',target:name,peer});}}/>}
     {picker && <WorkspaceDialog title="选择存档压缩包" onClose={()=>setPicker(false)} footer={<button disabled={!path || !canRestore} className="mc-btn mc-btn-green" onClick={()=>{setPicker(false);ask({kind:'restore',source:'path',target:path});}}>下一步</button>}>
       <FileTreePicker base={`${base}/files`} value={path} onChange={f=>setPath(f.path)} accept={archiveFile}/>
     </WorkspaceDialog>}
     {action && <WorkspaceDialog title={`确认${titles[action.kind]}？`} compact danger={action.kind!=='create'} onClose={()=>{if(!lock.current)setAction(null);}} footer={<>
       <button className="mc-btn mc-btn-gray" disabled={busy} onClick={()=>setAction(null)}>取消</button>
       <button className={`mc-btn ${action.kind==='create'?'mc-btn-green':'mc-btn-red'}`} disabled={!actionAllowed} onClick={submit}>{busy?'提交中…':`确认${titles[action.kind]}`}</button></>}>
+      {action.kind==='restore' && action.peer && <p className="mb-2">{action.peer.name} → {instances.find(i=>i.id===instanceId)?.name || instanceId}</p>}
       {action.kind!=='create' && <p className="mb-2 font-mono-code break-all">{action.target}</p>}
       <p>{action.kind==='restore'?'回滚会覆盖当前世界存档，原存档将丢失。':action.kind==='delete'?'此备份将被永久删除。':'将当前世界存档压缩为新备份。'}</p>
       {error && <p role="alert">{error}</p>}

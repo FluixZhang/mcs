@@ -7,8 +7,8 @@ set -euo pipefail
 }
 SRC=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 BINARY=${1:-/data/srv/build/mcs/mcs-backend/target/release/mcs-backend}
-ROOT=/data/srv/mcs/data/integration-stage1
-FILE=/data/srv/mcs/docker-compose.integration-stage1.yml
+ROOT=/data/srv/mcs-stage1/data
+FILE=/data/srv/mcs-stage1/compose.yml
 [[ "$BINARY" = /* && -x "$BINARY" ]] || { echo 'An absolute executable release binary is required' >&2; exit 2; }
 command -v docker >/dev/null
 command -v python3 >/dev/null
@@ -18,7 +18,7 @@ mkdir -p "$ROOT/evidence"
 # flock on the test data root excludes concurrent executions of this entrypoint.
 exec 9>"$ROOT/orchestration.lock"
 flock -n 9 || { echo 'Another stage1 run owns this test root' >&2; exit 2; }
-cd /data/srv/mcs
+cd /data/srv/mcs-stage1
 compose() { docker compose -f "$FILE" "$@"; }
 # Put only the dedicated project definition here; never read/write production compose.
 cp "$SRC/compose.yml" "$FILE"
@@ -37,7 +37,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$SRC/prefetch-forge.py"
 docker build -t mcs-stage1-runtime:local -f "$SRC/Dockerfile" "$SRC"
 compose config --quiet
 bash "$SRC/install.sh"
-# run-api.sh explicitly starts ONLY auth/backend. Client/runner use one-shot
+# run-api.sh explicitly starts ONLY backend. Client/runner use one-shot
 # compose run --rm -T, whose restart policy is disabled by Compose run.
 bash "$SRC/run-api.sh" "$BINARY"
 compose down --remove-orphans --timeout 75

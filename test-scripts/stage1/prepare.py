@@ -6,7 +6,7 @@ Requires the invoking operator's explicit MCS_ACCEPT_EULA=true.
 import hashlib, json, os, pathlib, shutil, tarfile, urllib.request, time
 if os.environ.get('MCS_ACCEPT_EULA') != 'true':
     raise SystemExit('Refusing preparation: review Minecraft EULA and explicitly set MCS_ACCEPT_EULA=true. A committed fixture lock is NOT consent.')
-ROOT = pathlib.Path('/data/srv/mcs/data/integration-stage1')
+ROOT = pathlib.Path('/data/srv/mcs-stage1/data')
 SEED = pathlib.Path(__file__).resolve().with_name('fixtures.lock.json')
 if not SEED.is_file():
     raise SystemExit('Committed fixtures.lock.json is required; implicit latest resolution is disabled.')
@@ -59,7 +59,7 @@ def acquire(key, spec=None):
     s.update(sha256=actual,size=p.stat().st_size); save(); return p
 for major in [8,17]:
     key='java'+str(major)
-    archive=acquire(key); target=ROOT/f'java/{major}'
+    archive=acquire(key); target=ROOT/f'runtimes/java/{major}'
     if not (target/'bin/java').exists():
         target.mkdir(parents=True,exist_ok=True)
         with tarfile.open(archive) as t:
@@ -76,13 +76,13 @@ for key,version,base in [('neoforge-installer','20.4.237','https://maven.neoforg
                          ('forge-installer','1.12.2-14.23.5.2860','https://maven.minecraftforge.net/net/minecraftforge/forge/1.12.2-14.23.5.2860/forge-1.12.2-14.23.5.2860-installer.jar')]:
     acquire(key)
 for entry in lock['matrix']:
-    d=ROOT/'servers'/entry['id']; d.mkdir(parents=True,exist_ok=True)
+    d=ROOT/'instances'/entry['id']; d.mkdir(parents=True,exist_ok=True)
     (d/'eula.txt').write_text('# Operator explicitly provided MCS_ACCEPT_EULA=true for this preparation.\neula=true\n')
     (d/'server.properties').write_text('server-ip=\nserver-port=25565\nonline-mode=false\nlevel-type=FLAT\nmax-players=2\nview-distance=2\nsimulation-distance=2\nspawn-protection=0\nenable-query=false\nenable-rcon=false\nmotd=MCS isolated stage1 integration\n')
     if entry['loader']=='vanilla': shutil.copy2(ROOT/f"downloads/{entry['id']}.jar",d/'server.jar')
 # Reuse a COPY of existing known NeoForge libraries; originals are never mounted or changed.
 source=pathlib.Path('/data/srv/build/mcs/test-data/bridge-integration/libraries')
-copy=ROOT/'servers/neoforge-1.20.4/libraries'
+copy=ROOT/'instances/neoforge-1.20.4/libraries'
 if source.is_dir():
     inventory_path=pathlib.Path(__file__).resolve().with_name('reused-libraries.sha256.json')
     inventory=json.loads(inventory_path.read_text())

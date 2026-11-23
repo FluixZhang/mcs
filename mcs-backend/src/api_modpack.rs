@@ -20,11 +20,7 @@ use crate::modpack::{
     ModLoaderType, ModpackProvider, ModpackSearchQuery, ModpackSortBy,
 };
 
-/// Official Mojang launcher version manifest. The per-version package JSON it
-/// links to carries `javaVersion.majorVersion`, the authoritative Java
-/// requirement, so the frontend never has to guess it.
-pub const MOJANG_VERSION_MANIFEST: &str =
-    "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
+use crate::fetcher::sources;
 
 /// Response-size guards so a hostile or broken upstream cannot exhaust memory.
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
@@ -59,33 +55,38 @@ impl JavaRequirementCache {
 pub struct ModpackApiState {
     pub fetcher: Arc<UnifiedArtifactFetcher>,
     pub http_client: reqwest::Client,
-    /// Overridable so tests can point at a mock Mojang manifest.
-    pub mojang_manifest_url: String,
     pub java_cache: JavaRequirementCache,
-    /// Loader upstreams are overridable for deterministic HTTP contract tests.
-    pub forge_metadata_url: String,
-    pub neoforge_metadata_url: String,
-    pub fabric_meta_base_url: String,
 }
 
 impl Default for ModpackApiState {
-    fn default() -> Self {
-        let config_store = Arc::new(InMemoryConfigStore::new());
+    fn default() -> Self { Self::new(Arc::new(InMemoryConfigStore::new())) }
+}
+
+impl ModpackApiState {
+    pub fn new(config_store: Arc<dyn crate::config::ConfigStore>) -> Self {
         let fetcher = Arc::new(UnifiedArtifactFetcher::new(config_store, None));
         let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) MCS-Backend/0.1.0")
+            .redirect(sources::metadata_redirects())
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(sources::UA.1)
             .build()
-            .unwrap_or_default();
+            .expect("modpack HTTP client");
         Self {
             fetcher,
             http_client,
-            mojang_manifest_url: MOJANG_VERSION_MANIFEST.to_string(),
             java_cache: JavaRequirementCache::default(),
-            forge_metadata_url: "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml".into(),
-            neoforge_metadata_url: "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml".into(),
-            fabric_meta_base_url: "https://meta.fabricmc.net/v2".into(),
         }
+    }
+
+    async fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        let store = Some(self.fetcher.store());
+        self.http_client.get(url)
+            .header(reqwest::header::USER_AGENT, sources::UA.read(store).await)
+            .timeout(sources::api_timeout(store).await)
+    }
+
+    async fn base(&self, source: sources::Source) -> String {
+        source.base(Some(self.fetcher.store())).await
     }
 }
 
@@ -207,6 +208,23 @@ fn loader_body_error(loader: &str, error: &reqwest::Error) -> Response {
     }))).into_response()
 }
 
+/// NeoForge uses `<minor>.<patch>.<build>` for MC 1.x and
+/// `<year>.<release>.<patch>.<build>` for calendar releases (26.1 means 26.1.0).
+fn neoforge_prefix(mc_version: &str) -> Option<String> {
+    let parts = mc_version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
+    let (major, minor, patch) = match parts.as_slice() {
+        &[major, minor] => (major, minor, 0),
+        &[major, minor, patch] => (major, minor, patch),
+        _ => return None,
+    };
+    match major {
+        1 if (minor, patch) == (20, 1) => Some("1.20.1-47.1.".into()),
+        1 if minor >= 20 => Some(format!("{minor}.{patch}.")),
+        26.. => Some(format!("{major}.{minor}.{patch}.")),
+        _ => None,
+    }
+}
+
 /// 实时拉取 Forge / Fabric / NeoForge 官方适配的版本列表
 async fn get_loader_versions_handler(
     State(state): State<ModpackApiState>,
@@ -216,8 +234,8 @@ async fn get_loader_versions_handler(
     match loader.as_str() {
         // 1. Forge 官方 Maven metadata (通过带 User-Agent 的请求避开 403)
         "forge" => {
-            let url = &state.forge_metadata_url;
-            match state.http_client.get(url).send().await {
+            let url = format!("{}/net/minecraftforge/forge/maven-metadata.xml", state.base(sources::FORGE).await);
+            match state.get(&url).await.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let text = match resp.text().await {
                         Ok(text) => text,
@@ -252,8 +270,8 @@ async fn get_loader_versions_handler(
         }
         // 2. Fabric 官方 Meta API
         "fabric" => {
-            let url = format!("{}/versions/loader/{}", state.fabric_meta_base_url.trim_end_matches('/'), mc_version);
-            match state.http_client.get(&url).send().await {
+            let url = format!("{}/versions/loader/{}", state.base(sources::FABRIC).await, mc_version);
+            match state.get(&url).await.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let items: serde_json::Value = match resp.json().await {
                         Ok(items) => items,
@@ -277,40 +295,25 @@ async fn get_loader_versions_handler(
         }
         // 3. NeoForge 官方 Maven
         "neoforge" => {
-            let url = &state.neoforge_metadata_url;
-            match state.http_client.get(url).send().await {
+            // The original 1.20.1 fork was published as net.neoforged:forge.
+            let legacy = mc_version == "1.20.1";
+            let artifact = if legacy { "forge" } else { "neoforge" };
+            let url = format!("{}/net/neoforged/{artifact}/maven-metadata.xml", state.base(sources::NEO).await);
+            match state.get(&url).await.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let text = match resp.text().await {
                         Ok(text) => text,
                         Err(error) => return loader_body_error("neoforge", &error),
                     };
-                    let parts: Vec<u32> = mc_version.split('.').filter_map(|p| p.parse().ok()).collect();
-                    let major = parts.get(0).copied().unwrap_or(0);
-                    let minor = parts.get(1).copied().unwrap_or(0);
-                    let patch = parts.get(2).copied().unwrap_or(0);
-
-                    let target_prefix = if major >= 26 {
-                        format!("{}.{}.", major, minor)
-                    } else if major == 1 {
-                        if minor == 20 && patch == 1 {
-                            "20.1.".to_string()
-                        } else if minor >= 20 {
-                            format!("{}.{}.", minor, patch)
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-
                     let mut matched = Vec::new();
-                    if !target_prefix.is_empty() {
+                    if let Some(prefix) = neoforge_prefix(&mc_version) {
                         for line in text.lines() {
                             let trimmed = line.trim();
                             if trimmed.starts_with("<version>") && trimmed.ends_with("</version>") {
                                 let ver = &trimmed[9..trimmed.len() - 10];
-                                if ver.starts_with(&target_prefix) || (minor == 20 && patch == 1 && ver.starts_with("47.1.")) {
-                                    matched.push(ver.to_string());
+                                // +snapshot-N/+pre-N target a preview game build, not the requested release.
+                                if ver.starts_with(&prefix) && !ver.contains('+') {
+                                    matched.push(ver.strip_prefix("1.20.1-").unwrap_or(ver).to_string());
                                 }
                             }
                         }
@@ -335,8 +338,8 @@ async fn get_loader_versions_handler(
 async fn get_mc_versions_handler(
     State(state): State<ModpackApiState>,
 ) -> Response {
-    let url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-    match state.http_client.get(url).send().await {
+    let url = sources::MOJANG.read(Some(state.fetcher.store())).await;
+    match state.get(&url).await.send().await {
         Ok(resp) if resp.status().is_success() => {
             let data: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
             let mut releases = Vec::new();
@@ -376,12 +379,11 @@ enum JavaLookupError {
 /// bytes, so a broken upstream cannot exhaust memory. A non-success status or
 /// oversized/malformed body is an explicit upstream error, never a fallback.
 async fn fetch_json_bounded(
-    client: &reqwest::Client,
+    state: &ModpackApiState,
     url: &str,
     max_bytes: usize,
 ) -> Result<Value, JavaLookupError> {
-    let resp = client
-        .get(url)
+    let resp = state.get(url).await
         .send()
         .await
         .map_err(|e| JavaLookupError::Upstream(format!("request to {url} failed: {e}")))?;
@@ -435,10 +437,11 @@ fn mojang_java_major_from_json(value: &Value) -> Option<u32> {
 async fn resolve_java_requirement(
     state: &ModpackApiState,
     mc_version: &str,
+    manifest_url: &str,
 ) -> Result<Value, JavaLookupError> {
     let manifest = fetch_json_bounded(
-        &state.http_client,
-        &state.mojang_manifest_url,
+        state,
+        manifest_url,
         MAX_MANIFEST_BYTES,
     )
     .await?;
@@ -455,7 +458,7 @@ async fn resolve_java_requirement(
 
     if let Some(url) = entry.get("url").and_then(Value::as_str) {
         let detail =
-            fetch_json_bounded(&state.http_client, url, MAX_VERSION_PACKAGE_BYTES).await?;
+            fetch_json_bounded(state, url, MAX_VERSION_PACKAGE_BYTES).await?;
         if let Some(java_major) = mojang_java_major_from_json(&detail) {
             return Ok(json!({
                 "mc_version": mc_version,
@@ -486,13 +489,15 @@ async fn get_mc_java_handler(
     State(state): State<ModpackApiState>,
     Path(mc_version): Path<String>,
 ) -> Response {
-    if let Some(cached) = state.java_cache.get(&mc_version) {
+    let manifest = sources::MOJANG.read(Some(state.fetcher.store())).await;
+    let key = format!("{manifest}\n{mc_version}");
+    if let Some(cached) = state.java_cache.get(&key) {
         return Json(cached).into_response();
     }
 
-    match resolve_java_requirement(&state, &mc_version).await {
+    match resolve_java_requirement(&state, &mc_version, &manifest).await {
         Ok(value) => {
-            state.java_cache.insert(mc_version.clone(), value.clone());
+            state.java_cache.insert(key, value.clone());
             Json(value).into_response()
         }
         Err(JavaLookupError::UnknownVersion) => (
@@ -540,9 +545,8 @@ async fn get_modpack_changelog_handler(
 ) -> Response {
     match provider_str.to_lowercase().replace('_', "").as_str() {
         "curseforge" => {
-            let base_url = "https://api.curseforge.com/v1";
-            let api_key = std::env::var("CURSEFORGE_API_KEY")
-                .or_else(|_| std::env::var("CURSE_FORGE_API_KEY"))
+            let base_url = state.base(sources::CF).await;
+            let api_key = state.fetcher.cf_key_for(&base_url).await
                 .unwrap_or_default();
             let clean_mod_id = raw_id.trim_start_matches("curseforge:");
             let mod_id: u64 = match clean_mod_id.parse() {
@@ -556,7 +560,7 @@ async fn get_modpack_changelog_handler(
 
             match crate::fetcher::curseforge::CurseForgeArtifactFetcher::get_file_changelog(
                 &state.http_client,
-                base_url,
+                &base_url,
                 &api_key,
                 mod_id,
                 file_id,
@@ -569,9 +573,12 @@ async fn get_modpack_changelog_handler(
             }
         }
         "modrinth" => {
+            if version_id.is_empty() || version_id.len() > 128 || !version_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_version_id"}))).into_response();
+            }
             // Modrinth 的 version_id 是 base62 hash，直接请求 /v2/version/:id
-            let url = format!("https://api.modrinth.com/v2/version/{}", version_id);
-            match state.http_client.get(&url).send().await {
+            let url = format!("{}/version/{}", state.base(sources::MR).await, version_id);
+            match state.get(&url).await.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let data: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
                     let changelog = data.get("changelog").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -587,188 +594,13 @@ async fn get_modpack_changelog_handler(
     }
 }
 
-#[path = "api_modpack_metadata.rs"]
 mod metadata;
 
 #[cfg(test)]
-#[path = "api_modpack_tests.rs"]
 mod api_modpack_tests;
 
 /// Deterministic tests for the per-version Java requirement endpoint. A mock
 /// Mojang manifest/package server stands in for the network so the assertions
 /// never depend on live upstream data.
 #[cfg(test)]
-mod java_tests {
-    use super::*;
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::net::TcpListener;
-    use tokio::sync::oneshot;
-
-    #[derive(Clone)]
-    struct MockMojang {
-        base: String,
-        package_hits: Arc<AtomicUsize>,
-    }
-
-    async fn mock_manifest(State(mock): State<MockMojang>) -> Json<Value> {
-        Json(json!({
-            "latest": { "release": "26.3", "snapshot": "26.3" },
-            "versions": [
-                { "id": "26.3", "type": "release", "url": format!("{}/pkg/26.3", mock.base) },
-                { "id": "1.12.2", "type": "release", "url": format!("{}/pkg/1.12.2", mock.base) },
-                { "id": "9.9.9", "type": "release", "url": format!("{}/pkg/9.9.9", mock.base) }
-            ]
-        }))
-    }
-
-    async fn mock_package(
-        State(mock): State<MockMojang>,
-        Path(id): Path<String>,
-    ) -> Response {
-        mock.package_hits.fetch_add(1, Ordering::SeqCst);
-        match id.as_str() {
-            // Modern release: Mojang declares the authoritative Java major.
-            "26.3" => {
-                Json(json!({ "id": "26.3", "javaVersion": { "majorVersion": 25 } }))
-                    .into_response()
-            }
-            // Old release that predates `javaVersion`.
-            "1.12.2" => Json(json!({ "id": "1.12.2" })).into_response(),
-            // Simulates an upstream package failure.
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "boom" })),
-            )
-                .into_response(),
-        }
-    }
-
-    struct MockServer {
-        base_url: String,
-        package_hits: Arc<AtomicUsize>,
-        _shutdown: oneshot::Sender<()>,
-    }
-
-    async fn start_mock_mojang() -> MockServer {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr: SocketAddr = listener.local_addr().unwrap();
-        let base_url = format!("http://{}", addr);
-        let package_hits = Arc::new(AtomicUsize::new(0));
-        let mock = MockMojang { base: base_url.clone(), package_hits: package_hits.clone() };
-        let app = Router::new()
-            .route("/mc/game/version_manifest_v2.json", get(mock_manifest))
-            .route("/pkg/:id", get(mock_package))
-            .with_state(mock);
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await
-                .unwrap();
-        });
-        MockServer { base_url, package_hits, _shutdown: tx }
-    }
-
-    fn manifest_url(mock: &MockServer) -> String {
-        format!("{}/mc/game/version_manifest_v2.json", mock.base_url)
-    }
-
-    struct ApiServer {
-        base_url: String,
-        _shutdown: oneshot::Sender<()>,
-    }
-
-    async fn start_api(manifest_url: String) -> ApiServer {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr: SocketAddr = listener.local_addr().unwrap();
-        let base_url = format!("http://{}", addr);
-        let state = ModpackApiState { mojang_manifest_url: manifest_url, ..Default::default() };
-        let app = router(state);
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await
-                .unwrap();
-        });
-        ApiServer { base_url, _shutdown: tx }
-    }
-
-    async fn get_java(api: &ApiServer, mc_version: &str) -> (reqwest::StatusCode, Value) {
-        let client = reqwest::Client::new();
-        let resp = client
-            .get(format!("{}/api/mc/versions/{}/java", api.base_url, mc_version))
-            .send()
-            .await
-            .unwrap();
-        let status = resp.status();
-        let body = resp.json().await.unwrap_or(Value::Null);
-        (status, body)
-    }
-
-    #[tokio::test]
-    async fn mojang_java_version_is_authoritative() {
-        let mock = start_mock_mojang().await;
-        let api = start_api(manifest_url(&mock)).await;
-        let (status, body) = get_java(&api, "26.3").await;
-        assert_eq!(status, reqwest::StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({ "mc_version": "26.3", "java_major": 25, "source": "mojang" })
-        );
-    }
-
-    #[tokio::test]
-    async fn old_version_falls_back_to_rule_engine() {
-        let mock = start_mock_mojang().await;
-        let api = start_api(manifest_url(&mock)).await;
-        let (status, body) = get_java(&api, "1.12.2").await;
-        assert_eq!(status, reqwest::StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({ "mc_version": "1.12.2", "java_major": 8, "source": "rule_fallback" })
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_version_id_is_404() {
-        let mock = start_mock_mojang().await;
-        let api = start_api(manifest_url(&mock)).await;
-        let (status, body) = get_java(&api, "does-not-exist").await;
-        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert_eq!(body, json!({ "error": "unknown_mc_version", "mc_version": "does-not-exist" }));
-        assert!(body.get("java_major").is_none());
-    }
-
-    #[tokio::test]
-    async fn upstream_error_never_fabricates_value() {
-        let mock = start_mock_mojang().await;
-        let api = start_api(manifest_url(&mock)).await;
-        let (status, body) = get_java(&api, "9.9.9").await;
-        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
-        assert_eq!(body.get("error").and_then(Value::as_str), Some("upstream_error"));
-        assert!(body.get("java_major").is_none());
-        assert!(body.get("source").is_none());
-    }
-
-    #[tokio::test]
-    async fn successful_lookup_is_cached() {
-        let mock = start_mock_mojang().await;
-        let api = start_api(manifest_url(&mock)).await;
-        let (first_status, first) = get_java(&api, "26.3").await;
-        let (second_status, second) = get_java(&api, "26.3").await;
-        assert_eq!(first_status, reqwest::StatusCode::OK);
-        assert_eq!(second_status, reqwest::StatusCode::OK);
-        assert_eq!(first, second);
-        assert_eq!(
-            mock.package_hits.load(Ordering::SeqCst),
-            1,
-            "the second lookup must be served from the in-process cache"
-        );
-    }
-}
+mod java_tests;

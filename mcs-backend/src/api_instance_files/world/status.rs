@@ -1,61 +1,12 @@
 use super::*;
-use crate::{application::StoredInstance, instance::InstanceState, modpack::ModLoaderType};
+use crate::{application::StoredInstance, instance::InstanceState};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    io::{Cursor, Read},
+    io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// Treat the installation and previously published files as independent facts.
-// Only top-level, enabled Fabric jars count. A filename is a priority hint,
-// never evidence: renamed jars work and fake squaremap jars do not.
-fn installation(r: &Root) -> Option<bool> {
-    let (mut names, truncated) = match r.names("mods", 256) {
-        Ok(x) => x,
-        Err(Error(404, _)) => return Some(false),
-        Err(_) => return None,
-    };
-    names.retain(|n| !n.starts_with('.') && n.ends_with(".jar"));
-    names.sort_by_key(|n| !n.to_ascii_lowercase().contains("squaremap"));
-    let mut remaining = 32 * 1024 * 1024u64;
-    let mut uncertain = truncated;
-    for n in names {
-        let found = (|| {
-            let mut f = r.open(&format!("mods/{n}")).ok()?;
-            let size = f.metadata().ok()?.len();
-            if size > 16 * 1024 * 1024 || size > remaining {
-                return None;
-            }
-            remaining -= size;
-            let bytes = fs::read_stable_limit(&mut f, size, "模组过大").ok()?.0;
-            let mut input = Cursor::new(bytes);
-            crate::api_mods::additions::validation::preflight_directory(&mut input, 8192).ok()?;
-            let mut zip = zip::ZipArchive::new(input).ok()?;
-            let descriptor = match zip.by_name("fabric.mod.json") {
-                Ok(d) => d,
-                Err(zip::result::ZipError::FileNotFound) => return Some(false),
-                Err(_) => return None,
-            };
-            if descriptor.size() > 65536 {
-                return None;
-            }
-            let mut data = Vec::new();
-            descriptor.take(65537).read_to_end(&mut data).ok()?;
-            if data.len() > 65536 {
-                return None;
-            }
-            let value = serde_json::from_slice::<Value>(&data).ok()?;
-            Some(value["id"].as_str()? == "squaremap")
-        })();
-        match found {
-            Some(true) => return Some(true),
-            None => uncertain = true,
-            _ => (),
-        }
-    }
-    (!uncertain).then_some(false)
-}
 struct Registry<'a> {
     root: &'a Root,
     disk: BTreeMap<String, String>,
@@ -164,13 +115,13 @@ pub(super) fn probe_eligible(
     pid: Option<u32>,
     recovery: bool,
     run: Option<&str>,
-    installed: Option<bool>,
+    enabled: Option<bool>,
 ) -> bool {
     state == InstanceState::Running
         && pid.is_some_and(|p| p > 0)
         && !recovery
         && run.is_some_and(crate::instance::valid_run_log_id)
-        && installed == Some(true)
+        && enabled == Some(true)
 }
 pub(super) fn squaremap_completion(result: &crate::bridge::CompletionResult) -> bool {
     // Brigadier ranges refer to UTF-16 offsets: all eight ASCII units of
@@ -241,9 +192,7 @@ fn ready(r: &Root, map: &str, budget: &mut usize, partial: &mut bool) -> bool {
     false
 }
 pub(super) fn snapshot(r: &Root, i: &StoredInstance, run: Option<&str>) -> Value {
-    let installed = (i.metadata.loader == Some(ModLoaderType::Fabric))
-        .then(|| installation(r))
-        .flatten();
+    let installation = installation::scan(r, i.metadata.loader);
     let mut reg = Registry {
         root: r,
         disk: BTreeMap::new(),
@@ -296,7 +245,9 @@ pub(super) fn snapshot(r: &Root, i: &StoredInstance, run: Option<&str>) -> Value
         stamp,
         now,
     );
-    json!({"instance_state":i.metadata.state,"installed":installed,"runtime_evidence":runtime,
+    json!({"instance_state":i.metadata.state,"installed":installation.installed,
+        "installation_scope":"top_level_mods",
+        "enabled":installation.enabled,"installation_state":installation.state,"runtime_evidence":runtime,
         "squaremap_running":running_without_probe(i.metadata.state,i.recovery_required),
         "world_root":world_root,"published_at_ms":stamp.map(|v|v.min(u64::MAX as u128) as u64),
         "data_ready":data_ready,"dimensions":dimensions,"incomplete":reg.partial})
@@ -304,36 +255,7 @@ pub(super) fn snapshot(r: &Root, i: &StoredInstance, run: Option<&str>) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs::{self, File},
-        io::Write,
-    };
-    fn jar(path: &std::path::Path, id: &str) {
-        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
-        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(
-            json!({"id":id,"schemaVersion":1,"version":"1"})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap();
-        zip.finish().unwrap();
-    }
-    #[test]
-    fn renamed_jar_checked_by_descriptor_never_by_filename_or_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = Root::new(File::open(dir.path()).unwrap()).unwrap();
-        let mods = dir.path().join("mods");
-        fs::create_dir(&mods).unwrap();
-        jar(&mods.join("squaremap-fabric.jar"), "something_else");
-        jar(&mods.join("disabled.jar.disabled"), "squaremap");
-        assert_eq!(installation(&r), Some(false));
-        fs::write(mods.join("broken.jar"), "not zip").unwrap();
-        assert_eq!(installation(&r), None);
-        jar(&mods.join("manual.jar"), "squaremap");
-        assert_eq!(installation(&r), Some(true));
-    }
+    use crate::modpack::ModLoaderType;
     #[test]
     fn current_run_publication_not_process_or_wall_clock_alone() {
         assert_eq!(evidence(true, Some(50), Some(49), 100), "stale");
@@ -359,7 +281,7 @@ mod tests {
             crate::instance::manager::open_directory_nofollow(std::path::Path::new(&path)).unwrap(),
         )
         .unwrap();
-        assert_eq!(installation(&root), Some(true));
+        assert_eq!(installation::scan(&root, Some(ModLoaderType::Fabric)).enabled, Some(true));
         let mut reg = Registry {
             root: &root,
             disk: BTreeMap::new(),
@@ -408,7 +330,7 @@ mod tests {
         }
     }
     #[test]
-    fn probe_requires_installed_mod_healthy_process_and_current_run() {
+    fn probe_requires_enabled_mod_healthy_process_and_current_run() {
         use InstanceState::*;
         for s in [Starting, Running, Stopping, Stopped, Crashed] {
             assert_eq!(
@@ -421,16 +343,16 @@ mod tests {
             );
             assert_eq!(running_without_probe(s, true), None);
         }
-        for (pid, recovery, run, installed) in [
-            (None, false, Some("123"), Some(true)),
-            (Some(0), false, Some("123"), Some(true)),
-            (Some(42), true, Some("123"), Some(true)),
+        for (pid, recovery, run, enabled) in [
+            (None, false, Some("123-1"), Some(true)),
+            (Some(0), false, Some("123-1"), Some(true)),
+            (Some(42), true, Some("123-1"), Some(true)),
             (Some(42), false, None, Some(true)),
             (Some(42), false, Some("invalid"), Some(true)),
-            (Some(42), false, Some("123"), None),
-            (Some(42), false, Some("123"), Some(false)),
+            (Some(42), false, Some("123-1"), None),
+            (Some(42), false, Some("123-1"), Some(false)),
         ] {
-            assert!(!probe_eligible(Running, pid, recovery, run, installed));
+            assert!(!probe_eligible(Running, pid, recovery, run, enabled));
         }
     }
 }

@@ -1,16 +1,17 @@
 use axum::{body::Body, http::{header, HeaderValue, StatusCode, Uri}, response::{IntoResponse, Json, Response}, routing::get, Router};
-use mcs_backend::{application::Application, auth::Authenticator};
+use mcs_backend::{application::Application, auth::{self,SessionAuth}};
 use rust_embed::RustEmbed;
 use serde::Serialize;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
-pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
+pub fn router(app: Arc<Application>, authenticator: Arc<SessionAuth>, origin: String) -> Router {
     Router::new()
+        .merge(auth::session_routes(authenticator.clone(), origin.clone()))
         .route("/api/health", get(health_handler))
+        .merge(auth::protected_router(mcs_backend::api_modpack::router(mcs_backend::api_modpack::ModpackApiState::new(app.config_store())), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api::router(app.clone(), authenticator.clone(), origin.clone()))
-        .merge(mcs_backend::api_modpack::router(mcs_backend::api_modpack::ModpackApiState::default()))
         .merge(mcs_backend::api_catalog::router(app.config_store(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_imports::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_ops::router(app.clone(), authenticator.clone(), origin.clone()))
@@ -70,16 +71,9 @@ async fn static_or_spa_handler(uri: Uri) -> Response {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn catalog_routes_are_authenticated_in_real_web_router() {
-        use mcs_backend::{application::{ApplicationConfig, SqliteStore}, auth::{Actor, AuthError}};
+    async fn application_routes_require_a_session_and_allow_normal_users() {
+        use mcs_backend::application::{ApplicationConfig, SqliteStore};
         use tower::ServiceExt;
-        struct Deny;
-        #[async_trait::async_trait]
-        impl Authenticator for Deny {
-            async fn authenticate(&self, _: &str) -> Result<Actor, AuthError> {
-                Err(AuthError::Unauthorized)
-            }
-        }
         let temp = tempfile::tempdir().unwrap();
         let config = ApplicationConfig {
             database_path: temp.path().join("state/test.sqlite"),
@@ -89,9 +83,15 @@ mod tests {
         std::fs::create_dir_all(&config.instances_root).unwrap();
         std::fs::create_dir_all(&config.java_roots[0]).unwrap();
         let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
-        let app = Application::initialize(config, store).await.unwrap();
-        let routes = router(app.clone(), Arc::new(Deny), "http://localhost:3000".into());
+        // No public account-management API: install a normal account in this disposable fixture.
+        let hash = auth::hash_password("normal-access-fixture").unwrap();
+        rusqlite::Connection::open(&config.database_path).unwrap().execute(
+            "INSERT INTO users(id,username,password_hash,usertype) VALUES ('normal-id','local',?1,'normal')", [hash],
+        ).unwrap();
+        let app = Application::initialize(config, store.clone()).await.unwrap();
+        let routes = router(app.clone(), Arc::new(SessionAuth::new(store)), "http://localhost:3000".into());
         for path in [
+            "/api/modpacks/search", "/api/mc/versions", "/api/instances/test/messages/ws", "/api/tasks/stream",
             "/api/catalog/mods/capabilities?provider=modrinth",
             "/api/catalog/mods/filters?provider=curseforge",
             "/api/catalog/mods/search?provider=modrinth",
@@ -104,6 +104,22 @@ mod tests {
                 .uri(path).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
         }
+        let health = routes.clone().oneshot(axum::http::Request::get("/api/health").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(health.status(),StatusCode::OK);
+        // Use only the server-issued cookie, never a fixture identity header.
+        let login = routes.clone().oneshot(axum::http::Request::post("/api/auth/login")
+            .header(header::ORIGIN, "http://localhost:3000").header("x-mcs-request", "1")
+            .header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(r#"{"username":"local","password":"normal-access-fixture"}"#)).unwrap()).await.unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap();
+        for path in ["/api/instances", "/api/health", "/api/auth/me"] {
+            let response = routes.clone().oneshot(axum::http::Request::get(path).header(header::COOKIE,cookie).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+        let bad_socket = routes.clone().oneshot(axum::http::Request::get("/api/instances/test/messages/ws")
+            .header(header::COOKIE,cookie).header(header::UPGRADE,"websocket").header(header::ORIGIN,"https://evil.example").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(bad_socket.status(),StatusCode::FORBIDDEN);
         app.shutdown().await.unwrap();
     }
 

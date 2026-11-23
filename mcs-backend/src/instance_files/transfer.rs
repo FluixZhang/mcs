@@ -327,7 +327,7 @@ impl Root {
         } else {
             let before = source.metadata()?;
             if before.len() > UPLOAD_LIMIT { return Err(Error(413, "单个复制文件超过64MiB")); }
-            let mut temp = Temp::new(&parent, &format!(".mcs-copy-{}", crate::mod_operations::operation_id("f")))?;
+            let mut temp = Temp::new(&parent, &format!(".mcs-copy-{}", crate::operation_id("f")))?;
             let copied = std::io::copy(&mut (&mut source).take(UPLOAD_LIMIT + 1), &mut temp.file)?;
             if copied > UPLOAD_LIMIT { return Err(Error(413, "单个复制文件超过64MiB")); }
             if copied != before.len() || stamp(&before) != stamp(&source.metadata()?) { return Err(Error(409, "复制期间来源已变化")); }

@@ -68,6 +68,7 @@ async fn create(
 struct Restore {
     name: Option<String>,
     path: Option<String>,
+    source_instance_id: Option<String>,
 }
 async fn restore(
     State(app): State<Arc<Application>>,
@@ -76,8 +77,11 @@ async fn restore(
     input: Result<Json<Restore>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Json(req) = input.map_err(|e| ApiError(AppError::Invalid(e.body_text())))?;
-    let op = app
-        .submit_restore(&id, &actor.sub, req.name, req.path)
-        .await?;
+    let op = if let Some(source) = req.source_instance_id {
+        let name = req.name.filter(|_| req.path.is_none()).ok_or_else(|| ApiError(AppError::Invalid("请选择来源实例的备份".into())))?;
+        app.submit_peer_restore(&id, &actor.sub, source, name).await?
+    } else {
+        app.submit_restore(&id, &actor.sub, req.name, req.path).await?
+    };
     Ok((StatusCode::ACCEPTED, Json(json!({"operation_id":op}))))
 }

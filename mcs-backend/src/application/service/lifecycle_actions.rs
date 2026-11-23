@@ -69,12 +69,13 @@ impl Application {
             return Err(InstanceError::LifecycleBusy.into());
         }
         if restart {
+            let _admission = self.mod_launch_lease(&instance).await?;
             self.check_mod_additions_before_start(&instance).await?;
         }
         let mut op = Operation::new(
             id,
             "lifecycle",
-            &crate::mod_operations::operation_id("action"),
+            &crate::operation_id("action"),
             if restart {
                 "lifecycle_restart"
             } else {

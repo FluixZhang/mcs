@@ -57,6 +57,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 thiserror = "1.0"
 toml = "0.8"
 tempfile = "3.17"
+png = "0.18"
+base64 = "0.22"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

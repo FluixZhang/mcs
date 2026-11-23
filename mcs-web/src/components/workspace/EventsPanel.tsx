@@ -32,6 +32,7 @@ import {
   operationKindLabel,
   operationOutcomeTone,
   operationPhaseLabel,
+  operationProgressUnit,
   operationResultLabel,
   operationStatusMeta,
   type ActivitySummary,
@@ -113,6 +114,7 @@ export const EventsPanel: React.FC<Props> = ({
   const [detailError, setDetailError] = useState('');
   const [detailRevision, setDetailRevision] = useState(0);
   const [resumeBatchId, setResumeBatchId] = useState<string | null>(null);
+  const [resumeMinimized, setResumeMinimized] = useState(false);
   const [resumeTaskId, setResumeTaskId] = useState<string | null>(null);
   const [recoveryUrl, setRecoveryUrl] = useState<string | null>(null);
   const resetTailRef = useRef(true);
@@ -165,6 +167,7 @@ export const EventsPanel: React.FC<Props> = ({
     setLegacyError('');
     setResumeBatchId(null);
     setResumeTaskId(null);
+    setResumeMinimized(false);
     setRecoveryUrl(null);
   }, [instanceId, resetListScope]);
 
@@ -512,7 +515,7 @@ export const EventsPanel: React.FC<Props> = ({
     return operations.filter((op) => {
       const fileSummary = extractOperationFiles(op);
       const fileText = fileSummary.files.join(' ');
-      const text = `${operationKindLabel(op.kind)} ${op.kind} ${lifecycleOperationSummary(op)} ${operationPhaseLabel(op.phase)} ${op.phase} ${op.result?.code ?? ''} ${op.source_id} ${op.id} ${fileText}`.toLowerCase();
+      const text = `${operationKindLabel(op.kind)} ${op.kind} ${lifecycleOperationSummary(op)} ${operationPhaseLabel(op.phase)} ${op.phase} ${op.result ? operationResultLabel(op.result.code, op.kind) : ''} ${op.result?.code ?? ''} ${op.source_id} ${op.id} ${fileText}`.toLowerCase();
       return text.includes(q);
     });
   }, [operations, opQuery]);
@@ -545,7 +548,7 @@ export const EventsPanel: React.FC<Props> = ({
               )}
               {activity.blocked > 0 && (
                 <span className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[#e5c158]">
-                  阻断 {activity.blocked}
+                  待处理 {activity.blocked}
                 </span>
               )}
               {activity.cleanup_pending > 0 && (
@@ -558,6 +561,9 @@ export const EventsPanel: React.FC<Props> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {resumeMinimized && (resumeTaskId || resumeBatchId) && (
+            <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={() => setResumeMinimized(false)}>恢复添加模组</button>
+          )}
           <div role="tablist" aria-label="视图切换" className="flex border border-black bg-[#151813] p-0.5 text-[10px] font-mono-code">
             <button
               type="button"
@@ -656,7 +662,7 @@ export const EventsPanel: React.FC<Props> = ({
                   [
                     { id: 'all', label: '全部' },
                     { id: 'running', label: '进行中' },
-                    { id: 'blocked', label: '阻断' },
+                    { id: 'blocked', label: '待处理' },
                     { id: 'finished', label: '已结束' },
                   ] as const
                 ).map((tab) => (
@@ -710,7 +716,7 @@ export const EventsPanel: React.FC<Props> = ({
                     const lifecycleSummary = lifecycleOperationSummary(op);
                     const outcomeText =
                       op.status === 'finished' && op.result
-                        ? operationResultLabel(op.result.code)
+                        ? operationResultLabel(op.result.code, op.kind)
                         : operationPhaseLabel(op.phase);
                     const outcomeColor =
                       tone === 'danger'
@@ -747,7 +753,7 @@ export const EventsPanel: React.FC<Props> = ({
                           {op.progress && (
                             <span className="shrink-0 text-[10px] text-[#8e9988]">
                               {op.progress.completed}
-                              {op.progress.total !== null ? `/${op.progress.total}` : ''} {op.progress.unit}
+                              {op.progress.total !== null ? `/${op.progress.total}` : ''} {operationProgressUnit(op.progress.unit)}
                             </span>
                           )}
                         </div>
@@ -835,6 +841,10 @@ export const EventsPanel: React.FC<Props> = ({
                   setViewMode('run-logs');
                 }}
                 onResumeOperation={(_op, target: ResolveTarget) => {
+                  if (target.kind !== 'recovery') {
+                    setResumeMinimized(false);
+                    if (resumeBatchId || resumeTaskId) return; // Restore the mounted session without interrupting it.
+                  }
                   if (target.kind === 'batch') {
                     setResumeTaskId(null);
                     setResumeBatchId(target.batchId);
@@ -987,6 +997,8 @@ export const EventsPanel: React.FC<Props> = ({
           instanceId={instanceId}
           mcVersion={mcVersion}
           loader={loader}
+          minimized={resumeMinimized}
+          onMinimize={() => setResumeMinimized(true)}
           initialBatchId={resumeBatchId ?? undefined}
           initialTaskId={resumeTaskId ?? undefined}
           initialPendingLocks={resumeBatchId ? instancePendingLocks : undefined}

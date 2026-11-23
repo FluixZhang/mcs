@@ -11,8 +11,9 @@ test('instance context, actions and task drawer at desktop and phone widths', as
       const { page } = session;
       await page.routeWebSocket('**/api/**', () => {});
       await page.route('**/api/**', route => route.fulfill({ json: new URL(route.request().url()).pathname === '/api/instances'
-        ? [{ metadata: { id: 'sample', name: '测试实例', state: 'stopped', mc_version: '1.21', modpack_info: { provider: 'modrinth', project_name: '测试整合包', version_name: '1.0' } } }]
+        ? [{ metadata: { id: 'sample', name: '测试实例', state: 'stopped', mc_version: '1.21', modpack_info: { provider: 'modrinth', project_id: 'sample', project_name: '测试整合包', version_name: '1.0' } } }]
         : { items: [], running: 0, blocked: 0, cleanup_pending: 0 } }));
+      await page.route('**/api/auth/me', route => route.fulfill({json:{sub:'fixture',username:'operator'}}));
       await page.goto(new URL('/', harness.baseUrl).href);
       const header = page.locator('.workspace-header');
       const selector = header.getByRole('button', { name: '切换实例：测试实例' });
@@ -20,11 +21,24 @@ test('instance context, actions and task drawer at desktop and phone widths', as
       await selector.waitFor();
       const a = await selector.boundingBox(), b = await create.boundingBox();
       assert.ok(a.x < b.x && b.x + b.width <= width && Math.abs(a.y - b.y) < 8);
+      const manage = header.getByRole('button', { name: '系统管理', exact: true });
+      await manage.focus(); await page.keyboard.press('Tab');
+      assert.ok(await create.evaluate(el => el === document.activeElement), '系统管理 immediately precedes 新建实例 in tab order');
+      await manage.click();
+      const menu = page.getByRole('navigation', { name: '系统管理子菜单' });
+      for (const [name, heading] of [['系统配置', '系统配置'], ['Bridge 文件', 'Bridge 文件管理'], ['数据管理', '数据管理'], ['功能兼容矩阵', '功能兼容矩阵']]) {
+        await menu.getByRole('button', { name: new RegExp(`^${name}`) }).click();
+        await page.getByRole('heading', { name: heading, exact: true }).waitFor();
+      }
+      await page.getByRole('combobox', { name: 'MC 版本' }).waitFor();
+      await page.getByRole('button', { name: /返回/ }).click();
+      await selector.waitFor();
+      assert.equal(await menu.count(), 0);
       assert.equal(await header.getByText('浏览平台模组').count(), 0);
       assert.equal(await page.locator('#instance-overview, [aria-controls="instance-overview"]').count(), 0);
       await header.getByText('MC 1.21').waitFor();
-      await header.locator('summary').click();
-      await header.locator('details[open]').waitFor();
+      await header.getByTitle('查看整合包信息').click();
+      await page.getByRole('dialog', {name:'整合包信息'}).waitFor();
       await page.keyboard.press('Escape');
       await create.hover();
       assert.equal(await create.getAttribute('title'), '新建实例');

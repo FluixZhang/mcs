@@ -26,6 +26,7 @@ fn backup_notice(summary: &Value) -> String {
 enum Action {
     Create,
     Managed(String),
+    Peer { source: String, dir: PathBuf, name: String },
     External(String),
 }
 impl Action {
@@ -48,7 +49,7 @@ impl Application {
         actor: &str,
         scheduled: bool,
     ) -> Result<String, AppError> {
-        self.submit_archive(id, actor, scheduled, Action::Create)
+        self.submit_archive(id, actor, scheduled, Action::Create, None)
             .await
     }
     pub async fn submit_restore(
@@ -87,7 +88,13 @@ impl Application {
             }
             _ => return Err(AppError::Invalid("请选择一个有效的存档文件".into())),
         };
-        self.submit_archive(id, actor, false, action).await
+        self.submit_archive(id, actor, false, action, None).await
+    }
+    pub async fn submit_peer_restore(self: &Arc<Self>, id: &str, actor: &str, source: String, name: String) -> Result<String, AppError> {
+        if id == source || !crate::backup_archive::is_managed_archive_name(&name) {
+            return Err(AppError::Invalid("请选择其他实例中的备份".into()));
+        }
+        self.submit_archive(id, actor, false, Action::Managed(name), Some(source)).await
     }
     async fn submit_archive(
         self: &Arc<Self>,
@@ -95,6 +102,7 @@ impl Application {
         actor: &str,
         scheduled: bool,
         action: Action,
+        peer: Option<String>,
     ) -> Result<String, AppError> {
         self.writable()?;
         let slot = self
@@ -113,6 +121,18 @@ impl Application {
         self.writable()?;
         self.reconcile().await?;
         let inst = self.store.get_instance(id).await?;
+        let (action, source_lease) = match (peer, action) {
+            (Some(source), Action::Managed(name)) => {
+                let lease = self.manager.lifecycle_lease(&source)?;
+                let other = self.store.get_instance(&source).await?;
+                if !matches!((&inst.metadata.modpack_info, &other.metadata.modpack_info), (Some(a), Some(b)) if a.same_project(b)) {
+                    return Err(AppError::Invalid("来源实例不属于同一整合包".into()));
+                }
+                (Action::Peer { source, dir: other.metadata.instance_dir, name }, Some(lease))
+            }
+            (None, action) => (action, None),
+            _ => return Err(AppError::Invalid("请选择来源实例的备份".into())),
+        };
         let live = inst.metadata.state == InstanceState::Running && action.creating();
         let dir = inst.metadata.instance_dir;
         if inst.recovery_required
@@ -152,7 +172,7 @@ impl Application {
             return Err(InstanceError::LifecycleBusy.into());
         }
         let settings = self.backup_settings(id).await?;
-        let log = crate::mod_operations::operation_id("backup");
+        let log = crate::operation_id("backup");
         let mut op = Operation::new(
             id,
             "backup",
@@ -168,12 +188,16 @@ impl Application {
         match &action {
             Action::External(path) => op.context["path"] = json!(path),
             Action::Managed(name) => op.context["name"] = json!(name),
+            Action::Peer { source, name, .. } => {
+                op.context["source_instance_id"] = json!(source);
+                op.context["name"] = json!(name);
+            }
             _ => (),
         }
         let app = self.clone();
         let (accepted, receipt) = oneshot::channel();
         let worker = tokio::spawn(async move {
-            let (_slot, _lease) = (slot, lease);
+            let (_slot, _lease, _source_lease) = (slot, lease, source_lease);
             let admitted = async {
                 app.begin_scan_log(
                     &op.instance_id,

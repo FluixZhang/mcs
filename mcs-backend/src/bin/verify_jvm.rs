@@ -191,7 +191,7 @@ fn print_usage() {
     println!();
     println!("Examples:");
     println!("  cargo run --bin verify-jvm -- --query 17");
-    println!("  cargo run --bin verify-jvm -- --probe /usr/bin/java");
+    println!("  cargo run --bin verify-jvm -- --probe /data/runtimes/java/jdk/bin/java");
     println!("  cargo run --bin verify-jvm -- --download 17");
-    println!("  cargo run --bin verify-jvm -- --download 21 --keep --dir /data/srv/mcs/data/runtimes/java");
+    println!("  cargo run --bin verify-jvm -- --download 21 --keep --dir /tmp/mcs-verification/runtimes/java");
 }

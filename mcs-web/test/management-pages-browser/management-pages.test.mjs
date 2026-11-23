@@ -35,7 +35,7 @@ async function openPages(viewport = { width: 1280, height: 1000 }) {
   await session.page.goto(new URL('/test/management-pages-browser/fixture.html', harness.baseUrl).href);
   await session.page.getByRole('textbox', { name: '倒计时开始时间' }).waitFor();
   await session.page.getByText('暂无备份', { exact: true }).waitFor();
-  await session.page.getByText('未发现维度', { exact: true }).waitFor();
+  await session.page.getByText('暂无世界存档', { exact: true }).waitFor();
   return { ...session, requests };
 }
 
@@ -64,7 +64,7 @@ test('management headers share height, dark background, border and left title/ri
     assert.equal(widths.panel, widths.available);
     assert.ok(widths.form <= 832 && widths.form < widths.panel);
     const refreshed = session.page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/world/status'));
-    await session.page.getByRole('button', { name: '刷新世界', exact: true }).click();
+    await session.page.getByRole('button', { name: '刷新世界和地图', exact: true }).click();
     assert.equal((await refreshed).status(), 200);
     assert.deepEqual(session.pageErrors, []);
   } finally { await session.close(); }
@@ -101,7 +101,7 @@ test('narrow management pages wrap actions and schedule without horizontal overf
       first: el.children[0].getBoundingClientRect().bottom, second: el.children[1].getBoundingClientRect().top,
     }));
     assert.ok(grid.second > grid.first);
-    for (const name of ['刷新世界', '创建备份', '保存设置']) {
+    for (const name of ['刷新世界和地图', '创建备份', '保存设置']) {
       const box = await page.getByRole('button', { name, exact: true }).boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= 390);
     }

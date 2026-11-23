@@ -402,6 +402,9 @@ fn file_record(name: &str, file: &File) -> Result<BackupRecord> {
         created_at: epoch_millis(m.modified()?).to_string(),
     })
 }
+pub(crate) fn is_managed_archive_name(name: &str) -> bool {
+    validate_archive_name(name).is_ok()
+}
 fn validate_archive_name(name: &str) -> Result<()> {
     if valid_name(name).is_err()
         || name.contains('/')

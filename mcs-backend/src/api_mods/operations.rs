@@ -1,4 +1,5 @@
 //! Production adapter for the explicit sync -> diagnose workflow.
+use crate::instance::paths::{MOD_DIAGNOSTICS, MOD_METADATA, MOD_OPERATIONS};
 use super::*;
 pub(super) mod mutations;
 mod unified;
@@ -77,7 +78,7 @@ impl Native {
         let dir = ctx.dir.clone();
         let id = ctx.id.clone();
         let prepared = tokio::task::spawn_blocking(move || -> Result<Option<Directory>, String> {
-            let Some(directory) = Directory::instance(&dir, "mod-metadata", create).map_err(|e| e.to_string())? else { return Ok(None); };
+            let Some(directory) = Directory::instance(&dir, MOD_METADATA, create).map_err(|e| e.to_string())? else { return Ok(None); };
             let owner = directory.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?;
             if let Some(owner) = owner {
                 if owner["instance_id"] != id || owner["schema"] != 1 { return Err("模组信息来源不匹配，请先清空模组信息".into()); }
@@ -137,8 +138,8 @@ impl Native {
         handles.remove(&ctx.id);
         let root = ctx.dir.clone();
         tokio::task::spawn_blocking(move || {
-            Directory::clear(&root, "mod-metadata")?;
-            Directory::clear(&root, "mod-diagnostics")
+            Directory::clear(&root, MOD_METADATA)?;
+            Directory::clear(&root, MOD_DIAGNOSTICS)
         }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         drop(handles);
         Ok(())
@@ -154,7 +155,7 @@ impl Native {
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             #[cfg(test)]
             if let Some(gate) = &progress_gate { gate.before_write(&view); }
-            let dir = Directory::instance(&root, "mod-operations", true).map_err(|e| e.to_string())?.ok_or("操作目录不可用")?;
+            let dir = Directory::instance(&root, MOD_OPERATIONS, true).map_err(|e| e.to_string())?.ok_or("操作目录不可用")?;
             dir.write(&format!("{}.json", view.id), &view, TASK_CAP).map_err(|e| e.to_string())?;
             let latest = match view.kind { Kind::Sync => "latest-sync.json", Kind::Diagnose => "latest-diagnose.json" };
             dir.write(latest, &view, TASK_CAP).map_err(|e| e.to_string())?;
@@ -170,7 +171,7 @@ impl Native {
     pub async fn last_task(&self, ctx: &ModsContext, kind: Kind) -> Result<Option<View>, String> {
         let root = ctx.dir.clone();
         tokio::task::spawn_blocking(move || -> Result<Option<View>, String> {
-            let Some(dir) = Directory::instance(&root, "mod-operations", false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let Some(dir) = Directory::instance(&root, MOD_OPERATIONS, false).map_err(|e| e.to_string())? else { return Ok(None); };
             let name = match kind { Kind::Sync => "latest-sync.json", Kind::Diagnose => "latest-diagnose.json" };
             let mut view: Option<View> = dir.read(name, TASK_CAP as u64).map_err(|e| e.to_string())?;
             // No live slot owns a record loaded through this method after a
@@ -189,7 +190,7 @@ impl Native {
         let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?;
         let root = ctx.dir.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-            let Some(dir) = Directory::instance(&root, "mod-diagnostics", false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let Some(dir) = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else { return Ok(None); };
             let report: Option<Value> = dir.read("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?;
             Ok(report.filter(|report| &report["revision"] == revision.as_ref().map(|r| &r["id"]).unwrap_or(&Value::Null)))
         }).await.map_err(|e| e.to_string())??;
@@ -323,8 +324,9 @@ impl Backend for Native {
         }
         context.checkpoint()?;
         let result = build_entries(&ctx, &records, &load_state(&ctx.dir));
+        let duplicate_groups = duplicate_groups(&records);
         let candidates: Vec<_> = result.entries.iter().filter(|row| row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge).map(|row| row.file.clone()).collect();
-        context.report(&format!("依赖分析结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖", candidates.len(), result.counts.missing_deps), |_| {}).await?;
+        context.report(&format!("依赖分析结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖，{} 组重复文件或模组标识", candidates.len(), result.counts.missing_deps, duplicate_groups.len()), |_| {}).await?;
         for row in &result.entries {
             if row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge {
                 context.report(&format!("仅客户端：{:?}", row.file), |_| {}).await?;
@@ -352,14 +354,14 @@ impl Backend for Native {
             "archive_kind":if modmeta::is_declared_library(&row.metadata) {"loader_library"} else if row.metadata.mod_id.is_some() {"mod"} else {"unknown"},
         })).collect();
         if mutations::generation(&ctx)? != instance_generation { return Err("实例世代在分析期间变化，请重新分析".into()); }
-        let report = json!({"schema":1,"graph_schema":2,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
+        let report = json!({"schema":1,"graph_schema":2,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"duplicate_groups":duplicate_groups,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
             "facts_schema":1,"facts_parser_version":crate::mod_scanner::PARSER_VERSION,"facts_context":installed_facts::context_key(&ctx)});
         let root = ctx.dir.clone();
         let write_context = context.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             write_context.checkpoint()?;
             let _publication = write_context.publication()?;
-            Directory::instance(&root, "mod-diagnostics", true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?
+            Directory::instance(&root, MOD_DIAGNOSTICS, true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?
                 .write("latest.json", &report, REPORT_CAP).map_err(|e| e.to_string())
         }).await.map_err(|e| e.to_string())?
     }
@@ -482,6 +484,7 @@ pub(super) async fn cancel(State(state): State<Arc<ModsState>>, Path((id, operat
 pub(super) async fn clear(State(state): State<Arc<ModsState>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     // Keep the lifecycle lease and cleanup alive if the HTTP caller leaves.
     tokio::spawn(async move {
+        let _admission = state.app.mod_edit_lease(&id).await?;
         let pinned = state.app.pin_mod_write_instance(&id).await?;
         let ops = state.app.mod_operations();
         state.app.mod_metadata_write(&id, &pinned, |instance| async {
@@ -535,6 +538,7 @@ pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): P
         let environment = facts.iter().find_map(|(_, facts)| facts.environment.clone()).or_else(|| meta.environment.map(|env| match env { ModEnvironment::Client => "client".into(), ModEnvironment::Server => "server".into(), ModEnvironment::Both => "both".into() }));
         mods.push(json!({
             "file":row.file,"name":row.enrichment.title.as_ref().or(meta.name.as_ref()),"mod_id":meta.mod_id,"version":meta.version,
+            "upgrade_projects":facts.iter().map(|(m,_)| json!({"provider":m.provider.as_str(),"project_id":m.project_id})).collect::<Vec<_>>(),
             "authors":meta.authors,"description":row.enrichment.summary.as_ref().or(meta.description.as_ref()),"enabled":row.enabled,
             "disabled_by":if row.enabled { None } else { Some(if row.platform { "platform" } else { "user" }) },
             "disabled_reason":if row.enabled { None } else { Some(if row.platform { "platform" } else { "user" }) },

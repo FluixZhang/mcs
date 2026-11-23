@@ -2,6 +2,7 @@
 use crate::instance_files::{Error, Result};
 use serde_json::{json, Value};
 use std::{mem::size_of, ops::Range, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
+mod edit;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -86,8 +87,10 @@ impl Document {
             8 => { let (s, truncated) = display(&self.bytes[n.body()], 256)?; (Some(s), truncated) }
             _ => (None, false),
         };
-        Ok(json!({"id":id,"name":name,"name_truncated":name_truncated,"tag":tag_name(n.kind()),
-            "value":value,"value_truncated":value_truncated,"count":n.count()}))
+        let mut view = json!({"id":id,"name":name,"name_truncated":name_truncated,"tag":tag_name(n.kind()),
+            "value":value,"value_truncated":value_truncated,"count":n.count()});
+        if n.kind() == 9 { view["element_tag"] = json!(tag_name(n.element)); }
+        Ok(view)
     }
     /// Retained allocation capacities; excludes allocator metadata and temporary JSON/scan stack.
     pub fn memory_bytes(&self) -> usize {

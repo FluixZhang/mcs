@@ -91,7 +91,15 @@ pub struct IssueView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckView { pub kind: CheckKind, pub state: CheckState, pub message: String }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Progress { pub completed: usize, pub total: usize, pub current_file: Option<String> }
+pub struct Progress {
+    pub completed: usize,
+    pub total: usize,
+    pub current_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_file_received_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_file_total_bytes: Option<u64>,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
     pub can_select: bool, pub can_acquire: bool, pub can_retry: bool, pub can_upload: bool,

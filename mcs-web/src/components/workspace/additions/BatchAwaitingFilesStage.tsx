@@ -30,20 +30,18 @@ interface BatchAwaitingFilesStageProps {
   isCancelling: boolean;
   inFlightAction: string | null;
   unknownPostLocked?: boolean;
-  onResolveUnknownPost?: () => void;
 }
 
 export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = ({
   batch,
   onUploadFile,
   onSyncModrinth,
-  onRetryFiles: _onRetryFiles,
+  onRetryFiles,
   onCancel,
   footerTarget,
   isCancelling,
   inFlightAction,
   unknownPostLocked = false,
-  onResolveUnknownPost,
 }) => {
   const pendingFiles = useMemo(
     () => batch.files.filter(f => f.state === 'awaiting_file' || f.state === 'invalid' || f.state === 'pending'),
@@ -73,6 +71,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
   // Sequential multi-file upload queue: waits for each receipt and updated batch revision before next
   const handleFilesSelected = async (files: File[]) => {
     if (batchUploading || files.length === 0 || !batch.capabilities.can_upload || unknownPostLocked) return;
+    cancelRequestedLocalRef.current = false;
     setBatchUploading(true);
     setUploadResults([]);
     const outcomes: Array<{ filename: string; success: boolean; message: string }> = [];
@@ -90,7 +89,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
           outcomes.push({
             filename: file.name,
             success: true,
-            message: outcome.request.message || '预期摘要校验通过并已收录',
+            message: outcome.request.message || '校验通过',
           });
           setUploadResults([...outcomes]);
         } else {
@@ -98,7 +97,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
           outcomes.push({
             filename: file.name,
             success: false,
-            message: outcome.error || outcome.request?.message || '文件未匹配当前待补齐项或哈希不符',
+            message: outcome.error || outcome.request?.message || '文件与所需版本不符',
           });
           setUploadResults([...outcomes]);
           break;
@@ -132,43 +131,16 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
 
   return (
     <div className="space-y-4 text-xs">
-      {/* Unknown POST lock alert */}
-      {unknownPostLocked && (
-        <div role="alert" className="border-2 border-[#802f2f] bg-[#291414] p-3 text-[#f09c9c] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <AlertTriangle size={16} className="shrink-0 text-[#f7adad]" />
-            <span>网络超时或提交结果待核实，为防重复写入已暂停上传。</span>
-          </div>
-          {onResolveUnknownPost && (
-            <button
-              type="button"
-              onClick={onResolveUnknownPost}
-              className="mc-btn mc-btn-green !px-3 !py-1 text-xs font-bold shrink-0"
-            >
-              核实状态
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Alert Header */}
-      <div className="border border-[#685333] bg-[#2b251a] p-3 text-[#ebd29a] space-y-2">
-        <div className="flex items-center gap-2 font-bold text-[#f2bf79]">
-          <AlertTriangle size={16} className="shrink-0" />
-          <span>需要人工介入补齐文件</span>
-        </div>
-        <p className="text-[11px] leading-5 text-[#dec38c]">
-          可从 Modrinth 同步哈希和大小均匹配的文件。若没有精确匹配，请从官方页面下载对应版本后上传。
+      <div className="space-y-2">
+        <p className="text-xs leading-5 text-[#bdc7b7]">
+          {eligibleModrinthFileIds.length > 0 && '可从 Modrinth 获取相同文件。'}
+          {batch.capabilities.can_upload && '手动上传时，请从官方页面下载对应版本。'}
         </p>
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#514322] text-[11px]">
-          <span className="text-[#e5c158] font-mono-code">
-            待补齐 {pendingFiles.length} 项 · 已就绪 {verifiedFiles.length} 项（共 {batch.files.length} 项）
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
+        <div className="flex flex-wrap items-center gap-2">
+            {eligibleModrinthFileIds.length > 1 && <button
               type="button"
               disabled={!canBatchSync}
-              title={batchSyncDisabledReason || `本次从 Modrinth 同步 ${eligibleModrinthFileIds.length} 个文件（每批最多 32 个）`}
+              title={batchSyncDisabledReason || `从 Modrinth 获取 ${eligibleModrinthFileIds.length} 个文件（每次最多 32 个）`}
               onClick={() => {
                 if (canBatchSync && eligibleModrinthFileIds.length > 0) {
                   onSyncModrinth(eligibleModrinthFileIds);
@@ -182,21 +154,21 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                 <Globe size={12} />
               )}
               <span>{getModrinthSyncLoadingLabel(inFlightAction, false)}</span>
-            </button>
+            </button>}
             <label
-              className={`mc-btn mc-btn-green !px-2.5 !py-1 text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer ${
-                batchUploading || inFlightAction !== null || unknownPostLocked ? 'opacity-50 pointer-events-none' : ''
+              className={`mc-btn mc-btn-green !px-2.5 !py-1 text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer focus-within:outline ${
+                !batch.capabilities.can_upload || batchUploading || inFlightAction !== null || unknownPostLocked ? 'opacity-50 pointer-events-none' : ''
               }`}
             >
               <Upload size={12} />
-              <span>上传补齐文件（支持多选）</span>
+              <span>选择本地文件（可多选）</span>
               <input
                 ref={fileInputRef}
                 type="file"
                 multiple
                 accept=".jar"
-                className="hidden"
-                disabled={batchUploading || inFlightAction !== null || unknownPostLocked}
+                className="sr-only"
+                disabled={!batch.capabilities.can_upload || batchUploading || inFlightAction !== null || unknownPostLocked}
                 onChange={e => {
                   const files = Array.from(e.target.files ?? []);
                   e.target.value = '';
@@ -204,12 +176,11 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                 }}
               />
             </label>
-          </div>
         </div>
         {inFlightAction === 'sync_modrinth' && (
           <div className="pt-1 text-[10px] text-[#87cf69] font-mono-code flex items-center gap-1.5">
             <Loader2 size={11} className="animate-spin" />
-            <span>正在请求 Modrinth 精确匹配文件同步…</span>
+            <span>正在从 Modrinth 获取文件…</span>
           </div>
         )}
         {uploadProgressText && (
@@ -224,7 +195,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
       {uploadResults.length > 0 && (
         <div className="border border-[#35402e] bg-[#141812] p-2.5 text-[11px] space-y-1">
           <div className="font-bold text-[#cad8c2] pb-1 border-b border-[#263121]">
-            本次上传处理结果：
+            上传结果
           </div>
           {uploadResults.map((r, i) => (
             <div
@@ -240,16 +211,16 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
       )}
 
       {/* Pending Items List */}
-      <div className="border-2 border-black bg-[#1a2017] p-3.5 space-y-2.5">
+      <div className="space-y-2.5">
         <div className="flex items-center justify-between text-xs font-bold text-[#e5c158] border-b border-[#2b3b23] pb-1.5">
           <span>待补齐文件 ({pendingFiles.length} 项)</span>
           <span className="text-[10px] text-[#8e9988] font-normal">
-            补齐后将自动进行预期摘要与结构校验
+            上传后自动校验
           </span>
         </div>
         {pendingFiles.length === 0 ? (
           <div className="border border-dashed border-[#35532b] bg-[#141b11] p-3 text-center text-xs text-[#87cf69]">
-            ✓ 全部拟获取文件已就绪并通过完整性校验。
+            所有文件均已就绪。
           </div>
         ) : (
           <div className="space-y-2">
@@ -269,25 +240,28 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                       <div className="font-mono-code font-bold text-xs text-[#cad8c2] break-all">
                         {file.filename}
                       </div>
-                      <div className="text-[10px] text-[#8e9988] mt-0.5 font-mono-code">
-                        {file.expected_size ? `${(file.expected_size / 1048576).toFixed(2)} MiB · ` : ''}
-                        {file.expected_hashes.sha1 ? `SHA-1: ${file.expected_hashes.sha1}` : file.expected_hashes.sha512 ? `SHA-512: ${file.expected_hashes.sha512}` : '摘要：平台未提供'}
-                      </div>
+                      {file.expected_size != null && <p className="text-[11px] text-[#8e9988]">{(file.expected_size / 1048576).toFixed(2)} MiB</p>}
+                      {(file.expected_hashes.sha1 || file.expected_hashes.sha512) && (
+                        <details className="text-[11px] text-[#8e9988]">
+                          <summary className="cursor-pointer">查看校验值</summary>
+                          <p className="break-all font-mono-code">{file.expected_hashes.sha1 ? `SHA-1: ${file.expected_hashes.sha1}` : `SHA-512: ${file.expected_hashes.sha512}`}</p>
+                        </details>
+                      )}
                     </div>
                     <span className="border border-[#7a4833] bg-[#291b16] px-2 py-0.5 text-[10px] text-[#e5aa95] shrink-0 font-medium">
                       {isDistributionRestricted ? '限制自动分发' : file.reason_code === 'download_unavailable' ? '无直接下载地址' : file.reason_code === 'hash_mismatch' ? '哈希校验不符' : file.reason_code === 'unsafe_origin' ? '非官方来源' : file.reason_code === 'artifact_invalid' ? '文件无效' : '待补齐'}
                     </span>
                   </div>
 
-                  <p className="text-[11px] leading-relaxed text-[#bdc5b7]">
-                    {file.message ||
-                      (isDistributionRestricted
-                        ? '限制自动分发。可尝试从 Modrinth 同步；若 Modrinth 无匹配仍需手动上传。'
-                        : '暂未取得可验证的文件，支持时可尝试 Modrinth 同步或手动上传。')}
-                  </p>
+                  {file.message && <p className="text-[11px] leading-relaxed text-[#bdc5b7]">{file.message}</p>}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#3b2d1c]">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {file.allowed_methods.includes('official_download') && batch.capabilities.can_retry && (
+                        <button type="button" className="mc-btn mc-btn-gray !px-2.5 !py-1 text-[11px]"
+                          disabled={batchUploading || inFlightAction !== null || unknownPostLocked}
+                          onClick={() => onRetryFiles([file.file_id])}>重试下载</button>
+                      )}
                       {officialUrl ? (
                         <a
                           href={officialUrl}
@@ -297,12 +271,12 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                           title="在新标签页打开官方项目页面手动下载"
                         >
                           <ExternalLink size={12} />
-                          <span>官方项目页</span>
+                          <span>{trustedFileUrl ? '打开官方文件页' : '打开官方项目页'}</span>
                         </a>
                       ) : (
                         <span className="text-[10px] text-[#8e9988]">暂无官方直达链接</span>
                       )}
-                      {(() => {
+                      {file.allowed_methods.includes('modrinth_exact') && (() => {
                         const singleSyncDisabledReason = getSingleModrinthSyncDisabledReason({
                           file,
                           capabilities: batch.capabilities,
@@ -315,7 +289,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                           <button
                             type="button"
                             disabled={!canSingleSync}
-                            title={singleSyncDisabledReason || '从 Modrinth 精确同步此文件（无匹配时需手动上传）'}
+                            title={singleSyncDisabledReason || '获取同一版本的文件'}
                             onClick={() => {
                               if (canSingleSync) {
                                 onSyncModrinth([file.file_id]);
@@ -333,20 +307,6 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                         );
                       })()}
                     </div>
-                    <label className="mc-btn mc-btn-gray !px-2.5 !py-1 text-[11px] cursor-pointer text-[#cad8c2] hover:text-white">
-                      <span>单项上传</span>
-                      <input
-                        type="file"
-                        accept=".jar"
-                        className="hidden"
-                        disabled={batchUploading || inFlightAction !== null || unknownPostLocked}
-                        onChange={e => {
-                          const f = e.target.files?.[0];
-                          e.target.value = '';
-                          if (f) void handleFilesSelected([f]);
-                        }}
-                      />
-                    </label>
                   </div>
                 </div>
               );
@@ -360,12 +320,13 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
         <div className="border border-[#2d3a27] bg-[#141812]">
           <button
             type="button"
+            aria-expanded={completedOpen}
             onClick={() => setCompletedOpen(open => !open)}
             className="w-full p-2.5 flex items-center justify-between text-xs text-[#87cf69] font-bold hover:bg-[#1a2117] transition-colors"
           >
             <span className="flex items-center gap-1.5">
               {completedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              已就绪文件 ({verifiedFiles.length} 项) · 预期摘要校验通过
+              已就绪（{verifiedFiles.length}）
             </span>
             <span className="text-[10px] font-normal text-[#8e9988]">
               {completedOpen ? '点击收起' : '点击查看'}
@@ -394,7 +355,7 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
                       )}
                     </div>
                     <span className="text-[10px] text-[#718465] shrink-0">
-                      {file.acquired_via === 'manual_upload' ? '手动上传收录' : file.acquired_via === 'modrinth_exact' ? 'Modrinth同步' : '自动下载'}
+                      {file.acquired_via === 'manual_upload' ? '本地上传' : file.acquired_via === 'modrinth_exact' ? 'Modrinth同步' : '自动下载'}
                     </span>
                   </div>
                 );
@@ -406,18 +367,18 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
 
       {/* Cancel Footer Notice */}
       <div className="flex items-center justify-between text-[11px] text-[#8e9988] pt-2 border-t border-[#2b3b23]">
-        <span>待补齐项清空后将自动进行结构检查；关闭弹窗不取消批次。</span>
+        <span>待补齐项清空后将自动进行结构检查；关闭弹窗不取消添加。</span>
         {batch.capabilities.can_cancel && footerTarget && createPortal(
           <button
             type="button"
-            disabled={isCancelling}
+            disabled={isCancelling || unknownPostLocked}
             onClick={() => {
               cancelRequestedLocalRef.current = true;
               onCancel();
             }}
             className="ui-btn mc-btn mc-btn-gray text-[#e07a5f] hover:text-white"
           >
-            {isCancelling ? '正在取消…' : '取消批次并排空'}
+            {isCancelling ? '正在取消…' : '取消添加'}
           </button>
         , footerTarget)}
       </div>

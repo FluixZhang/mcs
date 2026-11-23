@@ -17,7 +17,7 @@ fn identity(m: &Metadata) -> (u64, u64, u64, u64, u32, i64, i64, i64, i64) {
     (m.dev(), m.ino(), m.len(), m.nlink(), m.mode(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
 
-pub(super) fn at_root(root: &File) -> Result<Inventory, String> {
+pub(in crate::api_mods) fn at_root(root: &File) -> Result<Inventory, String> {
     match open_relative(root, "mods".as_ref(), FLAGS | libc::O_DIRECTORY) {
         Ok(dir) => from_directory(&dir),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Inventory::new()),
@@ -34,7 +34,7 @@ pub(super) fn at_path(path: &Path) -> Result<Inventory, String> {
     }
 }
 
-pub(super) fn from_directory(dir: &File) -> Result<Inventory, String> {
+pub(in crate::api_mods) fn from_directory(dir: &File) -> Result<Inventory, String> {
     let start = Instant::now();
     let before = dir.metadata().map_err(|e| e.to_string())?;
     let path = format!("/proc/self/fd/{}", dir.as_raw_fd());

@@ -95,10 +95,12 @@ pub fn router(
     let r = Router::new()
         .merge(world::routes())
         .route("/api/instances/:id/files", get(list))
-        .route("/api/instances/:id/files/text", get(text).put(edit))
+        .route("/api/instances/:id/files/text", get(text::<false>).put(edit))
         .route("/api/instances/:id/files/download", get(download))
         .route("/api/instances/:id/files/image", get(image))
-        .route("/api/instances/:id/files/nbt", get(nbt))
+        .route("/api/instances/:id/files/nbt", get(nbt::<false>).put(edit_nbt::<false>))
+        .route("/api/instances/:id/world/nbt", get(nbt::<true>).put(edit_nbt::<true>))
+        .route("/api/instances/:id/world/text", get(text::<true>).put(edit_world_text))
         .route("/api/instances/:id/files/search", post(search))
         .route("/api/instances/:id/files/create", post(create))
         .route("/api/instances/:id/files/delete", post(delete))
@@ -127,10 +129,8 @@ struct Location {
 }
 async fn context(app: &Application, id: &str) -> Result<(Root, bool), Error> {
     let i = app.get(id).await?;
-    let stopped = matches!(
-        i.metadata.state,
-        InstanceState::Stopped | InstanceState::Crashed
-    ) && i.metadata.pid.is_none()
+    let stopped = i.metadata.state == InstanceState::Stopped
+        && i.metadata.pid.is_none()
         && !i.recovery_required
         && !app.syncing_mod_info(id);
     let root = Root::new(app.pin_mod_write_instance(id).await?)?.scoped(id, &i.metadata.created_at);
@@ -151,7 +151,7 @@ async fn list(
     .map_err(|_| Error(503, "读取失败"))??;
     Ok(value(v))
 }
-async fn text(
+async fn text<const WORLD: bool>(
     State(app): State<Arc<Application>>,
     Path(id): Path<String>,
     Query(q): Query<Location>,
@@ -160,14 +160,17 @@ async fn text(
     let (r, s) = context(&app, &id).await?;
     let v = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if WORLD { r.authorize_editor(&q.path, true)?; }
         if !q.expected_revision.is_empty() { r.check(&q.path, &q.expected_revision, false)?; }
         let (content, rev) = r.text(&q.path)?;
-        let mut editable = r.entry(&q.path, s)["capabilities"]["editable"].as_bool().unwrap_or(false);
-        if fs::newline(&content) == "mixed" { editable = false; }
+        let edit_error = r.editor_source(&q.path, WORLD).err();
+        let editable = s && edit_error.is_none() && fs::newline(&content) != "mixed";
+        let reason = if WORLD { None } else { fs::readonly_reason(&q.path) }
+            .or(edit_error.map(|e| e.1)).unwrap_or(if editable { "" } else { "混合换行或实例未停止，仅可查看" });
         if !q.expected_revision.is_empty() { r.check(&q.path, &q.expected_revision, false)?; }
         Ok::<_, Error>(json!({"path":q.path,"bom":content.starts_with('\u{feff}'),"newline":fs::newline(&content),
             "content":content,"revision":rev,"encoding":"utf-8","editable":editable,
-            "reason":fs::readonly_reason(&q.path).unwrap_or(if editable{""}else{"混合换行、特殊权限或实例未停止，仅可查看"}),"truncated":false}))
+            "reason":reason,"truncated":false}))
     }).await.map_err(|_| Error(503, "读取失败"))??;
     Ok(value(v))
 }
@@ -191,17 +194,24 @@ async fn image(
     Ok(response)
 }
 
-async fn nbt(
+async fn nbt<const WORLD: bool>(
     State(app): State<Arc<Application>>, Path(id): Path<String>, Query(q): Query<fs::nbt::Query>,
 ) -> Result<Response, Error> {
     let permit = NBT.try_acquire().map_err(|_| Error(429, "NBT 读取繁忙，请稍后重试"))?;
-    let (root, _) = context(&app, &id).await?;
+    let (root, stopped) = context(&app, &id).await?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(Arc::clone(&cancel));
     // Cancellation never releases capacity while a blocking read is still running.
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        root.nbt(&q, &cancel, Instant::now())
+        if WORLD { root.authorize_editor(&q.path, true)?; }
+        let mut result = root.nbt(&q, &cancel, Instant::now())?;
+        let editable = stopped && result["kind"] == "nbt"
+            && result["metadata"]["chunk"]["external"] != true
+            && result["size"].as_u64().is_some_and(|s| s <= fs::NBT_BACKUP_LIMIT)
+            && root.editor_source(&q.path, WORLD).is_ok();
+        result["editable"] = json!(editable);
+        Ok::<_, Error>(result)
     });
     let result = tokio::time::timeout(Duration::from_secs(4), worker).await
         .map_err(|_| Error(408, "NBT 读取超时，请稍后手动重试"))?
@@ -283,8 +293,10 @@ async fn download(
         .insert(header::CONTENT_LENGTH, size.into());
     Ok(reply(response))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Change {
+    #[serde(skip)]
+    nbt: Option<fs::nbt::Edit>,
     path: String,
     #[serde(default)]
     expected_revision: String,
@@ -329,12 +341,12 @@ async fn mutate(
             let id = id_ref;
             let pin = pin_ref;
             let operation_kind = match kind {
-                "edit" => "file_edit", "create" => "file_create", "upload" => "file_upload",
+                "edit" | "world_text" | "files_nbt" | "world_nbt" => "file_edit", "create" => "file_create", "upload" => "file_upload",
                 "delete" => "file_delete", "move" => "file_move", _ => return Err(Error(400, "未知操作")),
             };
             let short = crate::short_operation::ShortOperation::begin(app, id, operation_kind).await?;
             let mut summary = history::summary(kind, Some(&c.path), (kind == "move").then_some(c.destination.as_str()), 1);
-            summary["bytes"] = json!(if matches!(kind, "edit" | "upload") {
+            summary["bytes"] = json!(if matches!(kind, "edit" | "world_text" | "upload") {
                 Some(stage.as_ref().and_then(|f| f.metadata().ok()).map_or(c.content.len() as u64, |m| m.len()))
             } else { None });
             let mut committed_outcome = None;
@@ -346,13 +358,23 @@ async fn mutate(
             if matches!(kind, "delete" | "move") && !c.confirmed {
                 return Err(Error(400, "需要明确确认"));
             }
-            if kind == "edit" {
-                app.check_file_backup_budget().await?;
+            let root = Root::new(pin.try_clone()?)?.scoped(id, &instance.metadata.created_at);
+            if matches!(kind, "edit" | "world_text" | "world_nbt" | "files_nbt") {
+                if c.expected_revision.len() > 128 { return Err(Error(400, "revision无效")); }
+                if instance.metadata.state != InstanceState::Stopped { return Err(Error(409, "编辑前请先停止实例")); }
+                let reserve = if c.nbt.is_some() {
+                    root.authorize_editor(&c.path, kind == "world_nbt")?;
+                    let size = root.check(&c.path, &c.expected_revision, false)?.metadata()?.len();
+                    if size > fs::NBT_BACKUP_LIMIT { return Err(Error(413, "NBT 文件超过编辑备份限额")); }
+                    size
+                } else { fs::TEXT_LIMIT };
+                app.check_file_backup_budget(reserve).await?;
             }
-            let operation = crate::mod_operations::operation_id("files");
+            let operation = crate::operation_id("files");
             let bytes = match &stage {
-                Some(file) => file.metadata()?.len(),
-                None => c.content.len() as u64,
+                Some(file) => Some(file.metadata()?.len()),
+                None if c.nbt.is_some() => None, // encoded replacement size not known before commit
+                None => Some(c.content.len() as u64),
             };
             let detail = json!({
                 "unified_operation_id": short.id(),
@@ -361,10 +383,14 @@ async fn mutate(
                 "operation": kind, "old_revision": c.expected_revision, "bytes": bytes,
             });
             app.record_mod_event(id, "file_intent", &history::message(kind, "started"), None, detail.clone()).await?;
-            let root = Root::new(pin.try_clone()?)?.scoped(id, &instance.metadata.created_at);
             let result = tokio::task::spawn_blocking(move || {
                 let mut stage = stage;
                 match kind {
+                    "files_nbt" | "world_nbt" => {
+                        let _permit = NBT.try_acquire().map_err(|_| Error(429, "NBT 编辑繁忙"))?;
+                        root.edit_nbt(c.nbt.as_ref().ok_or(Error(400, "缺少 NBT 编辑参数"))?, kind == "world_nbt")
+                    }
+                    "world_text" => root.edit_world_text(&c.path, &c.expected_revision, &c.content),
                     "edit" => root.edit(&c.path, &c.expected_revision, &c.content),
                     "create" => {
                         if !matches!(c.kind.as_str(), "file" | "directory") {
@@ -443,6 +469,27 @@ async fn edit(
     Json(c): Json<Change>,
 ) -> Result<Response, Error> {
     mutate(a, id, actor, c, "edit", None, None).await
+}
+#[derive(Deserialize)]
+struct TextEdit {
+    path: String,
+    content: String,
+    #[serde(default)]
+    expected_revision: String,
+}
+async fn edit_world_text(
+    State(a): State<Arc<Application>>, Path(id): Path<String>, Extension(actor): Extension<Actor>,
+    Json(edit): Json<TextEdit>,
+) -> Result<Response, Error> {
+    let c = Change { path: edit.path, content: edit.content, expected_revision: edit.expected_revision, ..Default::default() };
+    mutate(a, id, actor, c, "world_text", None, None).await
+}
+async fn edit_nbt<const WORLD: bool>(
+    State(a): State<Arc<Application>>, Path(id): Path<String>, Extension(actor): Extension<Actor>,
+    Json(edit): Json<fs::nbt::Edit>,
+) -> Result<Response, Error> {
+    let c = Change { path: edit.path.clone(), expected_revision: edit.expected_revision.clone(), nbt: Some(edit), ..Default::default() };
+    mutate(a, id, actor, c, if WORLD { "world_nbt" } else { "files_nbt" }, None, None).await
 }
 async fn create(
     State(a): State<Arc<Application>>,
@@ -556,6 +603,7 @@ async fn upload(
     let stage = staging.file.take().expect("staging file present").into_std().await;
     let permit = staging.permit.take().expect("upload permit present");
     let c = Change {
+        nbt: None,
         path: q.path,
         expected_revision: commit_revision,
         content: String::new(),

@@ -116,7 +116,7 @@ fn request(
         .uri(path)
         .header("Content-Type", "application/json");
     if authenticated {
-        builder = builder.header("Cookie", "auth_session=test");
+        builder = builder.header("Cookie", "mcs_session=test");
     }
     if csrf {
         builder = builder

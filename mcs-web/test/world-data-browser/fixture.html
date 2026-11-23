@@ -1,0 +1,12 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>World data</title><div id="root"></div>
+<script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import WorldPanel from '../../src/components/workspace/world/WorldPanel.tsx';
+import '../../src/index.css';
+const root = createRoot(document.querySelector('#root'));
+const onGuard = guard => window.leaveGuard = guard;
+window.renderWorld = (instanceState = 'STOPPED', recoveryNeeded = false, version = '1.21') => root.render(React.createElement(WorldPanel,
+  { instanceId: 'fixture', version, instanceState, recoveryNeeded, onGuard }));
+window.renderWorld();
+</script><style>.world-workspace { height: 600px; }</style></html>

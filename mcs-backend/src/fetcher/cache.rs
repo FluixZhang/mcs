@@ -19,6 +19,31 @@ pub trait ArtifactCacheStore: Send + Sync {
         original_filename: &str,
     ) -> Result<PathBuf, FetcherError>;
 
+    /// Admit a verified download without evicting a file another request may be delivering.
+    /// Several fetchers can point to the same data root, so serialize admission across
+    /// cache handles. The download and final delivery stay outside the critical section.
+    async fn put_if_fits(&self, key: &str, temp: &Path, name: &str, limit: u64) -> Result<Option<PathBuf>, FetcherError> {
+        static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let size = tokio::fs::metadata(temp).await?.len();
+        if size > limit { return Ok(None); }
+        let _guard = ADMISSION.lock().await;
+        if let Some(existing) = self.get(key).await? {
+            if temp != existing { tokio::fs::remove_file(temp).await?; }
+            return Ok(Some(existing));
+        }
+        match self.current_size().await {
+            Ok(used) if used <= limit - size => {}
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                // A concurrent administrative cleanup can remove directory entries during
+                // the scan. Fail closed on cache growth, not on delivering verified bytes.
+                tracing::warn!(%error, "Cannot measure CAS usage; bypassing cache admission");
+                return Ok(None);
+            }
+        }
+        self.put(key, temp, name).await.map(Some)
+    }
+
     /// 标记刷新访问时间
     async fn touch(&self, key: &str) -> Result<(), FetcherError>;
 
@@ -185,25 +210,19 @@ impl ArtifactCacheStore for DiskCasArtifactCache {
 
     async fn current_size(&self) -> Result<u64, FetcherError> {
         let artifacts_dir = self.root_dir.join("artifacts");
-        if !artifacts_dir.exists() {
-            return Ok(0);
-        }
-
-        let mut total: u64 = 0;
-        let mut dirs = vec![artifacts_dir];
-        while let Some(current) = dirs.pop() {
-            if let Ok(mut entries) = tokio::fs::read_dir(current).await {
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    if let Ok(meta) = entry.metadata().await {
-                        if meta.is_dir() {
-                            dirs.push(entry.path());
-                        } else {
-                            total += meta.len();
-                        }
-                    }
+        tokio::task::spawn_blocking(move || -> Result<u64, FetcherError> {
+            if !artifacts_dir.try_exists()? { return Ok(0); }
+            let mut total = 0_u64;
+            let mut dirs = vec![artifacts_dir];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() { dirs.push(entry.path()); }
+                    else if kind.is_file() { total = total.saturating_add(entry.metadata()?.len()); }
                 }
             }
-        }
-        Ok(total)
+            Ok(total)
+        }).await.map_err(|error| FetcherError::CacheError(error.to_string()))?
     }
 }

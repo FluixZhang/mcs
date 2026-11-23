@@ -1,63 +1,127 @@
-import { useState } from 'react';
-import { File, X } from 'lucide-react';
-import { WorkspaceDialog } from '../WorkspaceDialog';
-import { formatBytes, NbtPreview } from '../files/NbtPreview';
+import { useContext, useState } from 'react';
+import { ImagePreview } from '../files/ImagePreview';
 import { formatMtime } from '../files/FileVisuals';
-import { parentPath, type Directory, type FileEntry } from '../files/api';
+import { formatBytes, NbtPreview } from '../files/NbtPreview';
+import { OpenWith } from '../files/OpenWith';
+import { parentPath, type Directory, type FileEntry, type ViewerMode } from '../files/api';
 import { useWorldRead } from './worldApi';
-import { hasWorldNbt } from './worldFile';
+import { WorldGuardContext } from './WorldGuard';
+import { WorldText } from './WorldText';
 
-function FileNbtDialog({ files, file, close }: { files: string; file: FileEntry; close: () => void }) {
-  const directory = useWorldRead<Directory>(
-    `${files}?${new URLSearchParams({ path: parentPath(file.path) })}`,
-  );
-  const current = directory.data?.entries.find((e) => e.path === file.path);
+function FileContents({
+  files,
+  base,
+  file,
+  stopped,
+  reload,
+  onSaved,
+  manual,
+  setManual,
+}: {
+  files: string;
+  base: string;
+  file: FileEntry;
+  stopped: boolean;
+  reload: () => void;
+  onSaved: (notice: string) => void;
+  manual: ViewerMode | null;
+  setManual: (mode: ViewerMode | null) => void;
+}) {
+  const register = useContext(WorldGuardContext);
+  const [imageError, setImageError] = useState('');
+  const mode = manual ?? file.default_viewer ?? 'info';
+  const option = file.viewers?.find((v) => v.id === mode);
+  const available =
+    option?.available ??
+    (mode === 'text' ? file.capabilities.read : mode === 'image' && file.capabilities.preview_image);
+  const select = (mode: ViewerMode | null) => {
+    setImageError('');
+    onSaved('');
+    setManual(mode);
+  };
   return (
-    <WorkspaceDialog wide title={`NBT · ${file.name}`} onClose={close}>
-      {current && hasWorldNbt(current) ? (
-        <NbtPreview base={files} path={current.path} revision={current.revision} onReload={directory.retry} />
+    <>
+      <OpenWith entry={file} currentMode={mode} onSelectMode={select} onResetDefault={() => select(null)} />
+      {mode === 'info' ? (
+        <div className="file-info">
+          <dl>
+            <dt>大小</dt>
+            <dd>{formatBytes(file.size)}</dd>
+            <dt>修改时间</dt>
+            <dd>{formatMtime(file.mtime)}</dd>
+          </dl>
+        </div>
+      ) : !available ? (
+        <p role="status">此打开方式不可用</p>
+      ) : mode === 'text' ? (
+        <WorldText base={base} path={file.path} stopped={stopped} onSaved={onSaved} />
+      ) : mode === 'image' ? (
+        imageError ? (
+          <p role="alert">
+            {imageError} <button onClick={reload}>重试</button>
+          </p>
+        ) : (
+          <ImagePreview base={files} path={file.path} revision={file.revision} onFailure={setImageError} />
+        )
       ) : (
-        <p role="status">
-          {directory.error || (directory.data ? '文件不可预览' : '读取中…')}{' '}
-          {(directory.error || directory.data) && <button onClick={directory.retry}>重试</button>}
-        </p>
+        <NbtPreview
+          base={files}
+          path={file.path}
+          revision={file.revision}
+          onGuard={register}
+          editBase={stopped ? base : undefined}
+          onReload={reload}
+          onSaved={(result) => onSaved(result.audit_pending ? '已保存 · 操作日志待核对' : '已保存')}
+        />
       )}
-    </WorkspaceDialog>
+    </>
   );
 }
 
 export function WorldFileDetails({
   files,
+  base,
   file,
-  close,
+  stopped,
 }: {
   files: string;
+  base: string;
   file: FileEntry;
-  close: () => void;
+  stopped: boolean;
 }) {
-  const [opened, setOpened] = useState(false);
+  const directory = useWorldRead<Directory>(
+    `${files}?${new URLSearchParams({ path: parentPath(file.path) })}`,
+  );
+  const current = directory.data?.entries.find((e) => e.path === file.path && e.kind === 'file');
+  const [manual, setManual] = useState<ViewerMode | null>(null);
+  const [notice, setNotice] = useState('');
   return (
-    <section className="world-detail mc-panel-sub" aria-label="文件详情">
-      <header>
-        <File size={14} />
-        <h3 className="font-pixel">文件详情</h3>
-        <button className="mc-btn mc-btn-gray ml-auto" aria-label="关闭文件详情" onClick={close}>
-          <X size={13} />
-        </button>
+    <section className="world-main world-file-preview mc-panel-sub" aria-label="文件内容">
+      <header className="world-file-header">
+        <code>{file.path}</code>
+        {!stopped && <small>只读 · 停服后可编辑</small>}
       </header>
-      <div className="world-detail-row">
-        <code className="break-all" title={file.path}>
-          {file.name}
-        </code>
-        <span>{formatBytes(file.size)}</span>
-        {file.mtime ? <time>{formatMtime(file.mtime)}</time> : null}
-        {hasWorldNbt(file) && (
-          <button className="mc-btn mc-btn-gray" onClick={() => setOpened(true)}>
-            查看 NBT
-          </button>
-        )}
-      </div>
-      {opened && <FileNbtDialog files={files} file={file} close={() => setOpened(false)} />}
+      {notice && <p role="status">{notice}</p>}
+      {directory.error ? (
+        <p role="alert">
+          {directory.error} <button onClick={directory.retry}>重试</button>
+        </p>
+      ) : !directory.data ? (
+        <p role="status">读取中…</p>
+      ) : !current ? (
+        <p role="alert">文件已不存在</p>
+      ) : (
+        <FileContents
+          manual={manual}
+          setManual={setManual}
+          files={files}
+          base={base}
+          file={current}
+          stopped={stopped}
+          reload={directory.retry}
+          onSaved={setNotice}
+        />
+      )}
     </section>
   );
 }

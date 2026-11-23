@@ -93,7 +93,7 @@ Launch revalidates managed artifacts and receipt before spawning. This MVP wires
 
 ## 4. Per-run UDS and wire protocol 1
 
-Rust listens on a new private Unix domain socket; Java connects. The manager creates a short random per-run directory beneath the absolute configured `BridgeConfig.runtime_root` (default `/data/srv/mcs/data/bridge-runtime`) and binds `ipc.sock` there, not under `/tmp` or at a fixed instance `.mcs/bridge.sock`. The directory is mode 0700 and socket 0600. Socket paths must fit Unix platform length limits. Cleanup must only unlink the socket inode owned by that run, never remove a pre-existing entry or another run's endpoint.
+Rust listens on a new private Unix domain socket; Java connects. The manager creates a short random per-run directory beneath the absolute configured `BridgeConfig.runtime_root` (`<MCS_DATA_PATH>/bridge-runtime` in the backend) and binds `ipc.sock` there, not under `/tmp` or at a fixed instance `.mcs/bridge.sock`. The directory is mode 0700 and socket 0600. Socket paths must fit Unix platform length limits. Cleanup must only unlink the socket inode owned by that run, never remove a pre-existing entry or another run's endpoint.
 
 The per-run `BridgeSession` (formerly `BridgeCredentials`) is exposed through `BridgeRuntime::session()`. It contains socket/run information, not authentication material. Only the spawned process receives:
 
@@ -145,24 +145,13 @@ Network I/O and serialization run off the game thread. World reads, command exec
 
 ## 5. Configuration and runtime constraints
 
-Runtime data belongs under **`/data/srv/mcs`**, not `/data/srv/build/mcs`. `bridge_artifacts` config schema defaults `store_dir` to `/data/srv/mcs/data/bridge-artifacts`, `max_jar_bytes` to 32 MiB, with hard valid range 1..128 MiB. Store changes require manager restart and administrative authorization. ConfigStore registration and `BridgeArtifactConfig::from_store` are service integration boundaries; propagate validation errors rather than silently falling back to an unrestricted store.
-
-Bridge IPC timing/queue limits and `runtime_root` are resolved through `BridgeConfig`/its ConfigStore schema, not child-provided values. `runtime_root` must be absolute and defaults to `/data/srv/mcs/data/bridge-runtime`; the manager respects it for private per-run UDS directories. Keep paths service-generated and private, reject invalid configuration, and account for Unix socket path-length limits. There is no `/tmp` fallback or client-controlled instance-path placement.
+The backend keeps artifacts in `<MCS_DATA_PATH>/bridge-artifacts` and per-run sockets in `<MCS_DATA_PATH>/bridge-runtime`. The store size limit defaults to 32 MiB (valid range 1..128 MiB). Bridge timing and queue limits are service-owned; children cannot select the IPC root. Keep the directories private and account for Unix socket path-length limits.
 
 Set Java path/major and heap bounds through instance governance; do not execute manifest-provided shell commands. The loader-generated `unix_args.txt` remains read-only. Do not overwrite `logs/latest.log`: Minecraft maintains it. Any separate MCS stdout capture needs its own bounded rotation and retention policy.
 
 ### Host-run tests versus container deployment
 
-**No service deployment or service restart has been performed.** Current test defaults `/data/srv/mcs/data/...` are appropriate for the host-run harness. The existing `/data/srv/mcs/docker-compose.yml` bind-mounts **host `/data/srv/mcs/data` to container `/data`**; it does not make the host's full absolute pathname available inside the container.
-
-When actually wiring these core service methods into that container, set the effective ConfigStore values using the **actual namespaces**:
-
-```text
-bridge_artifacts.store_dir = /data/bridge-artifacts
-bridge.runtime_root = /data/bridge-runtime
-```
-
-The IPC namespace is **`bridge`** (`BRIDGE_CONFIG_NAMESPACE`), not `bridge_ipc`. Alternatively, deliberately mount the host service data at the same absolute `/data/srv/mcs/data` path inside the container and retain the host defaults. Either approach must keep both locations on a service-managed mount, not the ephemeral container writable layer. Validate effective ConfigStore wiring, private ownership/permissions and UDS path lengths in the deployment environment. The CLI's invocation-local `--store` does not reconfigure a running container; no Compose or service configuration was changed by this documentation update.
+For a host directory `/data/srv/mcs/data` mounted at `/data`, use `MCS_DATA_PATH=/data` in the container, not the host path. Validate ownership, permissions and socket path lengths on that mount. A standalone CLI’s `--store` affects only that invocation.
 
 ## 6. Acceptance and evidence checklist
 

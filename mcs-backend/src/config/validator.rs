@@ -1,5 +1,20 @@
 use crate::config::types::*;
 
+/// Reject ambiguous raw URL spellings as well as non-HTTP schemes and userinfo.
+pub(crate) fn service_setting_valid(key: &str, value: &str) -> bool {
+    if key == "fabric_installer_version" {
+        return value.len() <= 255 && value.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    }
+    if !key.ends_with("_base_url") && key != "mojang_manifest_url" { return true; }
+    let Some((_, rest)) = value.split_once("://") else { return false; };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@') && !value.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        && reqwest::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https") && url.host().is_some() && url.username().is_empty()
+                && url.password().is_none() && url.fragment().is_none() && (key == "mojang_manifest_url" || url.query().is_none())
+        })
+}
+
 /// 对指定字段定义和待写入的值执行边界校验
 pub fn validate_field_value(field: &ConfigFieldDef, value: &ConfigValue) -> Result<(), ConfigError> {
     match (&field.field_type, value) {
@@ -53,6 +68,11 @@ pub fn validate_field_value(field: &ConfigFieldDef, value: &ConfigValue) -> Resu
         }
 
         (ConfigFieldType::String { min_len, max_len }, ConfigValue::String(s)) => {
+            if !service_setting_valid(&field.key, s) {
+                return Err(ConfigError::ValidationError { key: field.key.clone(), reason: if field.key == "fabric_installer_version" {
+                    "Expected a Fabric installer version, not a URL or path"
+                } else { "Expected an absolute HTTP(S) service URL without credentials or fragment" }.into() });
+            }
             if let Some(min_l) = min_len {
                 if s.len() < *min_l {
                     return Err(ConfigError::ValidationError {

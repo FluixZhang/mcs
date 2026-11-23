@@ -1,4 +1,6 @@
 // Real Chromium UI regression; does not click Confirm Install or start Minecraft.
+const {login, testOrigin} = require('./local-login.cjs');
+const base = testOrigin();
 const fs=require('node:fs');const assert=require('node:assert/strict');
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
@@ -19,8 +21,8 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
  const selected=()=>run(`(()=>{const m=${modal};return {version:m.querySelector('#detail-pack-version').selectedOptions[0].text,info:m.querySelector('[data-testid="pack-version-metadata"] dl').innerText}})()`);
  try{
   await send('Page.enable');await send('Network.enable');await send('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
-  if(process.env.MCS_TEST_SESSION)await send('Network.setCookie',{name:'auth_session',value:process.env.MCS_TEST_SESSION,domain:'.kczhang.x',path:'/',secure:true,httpOnly:true});
-  await send('Page.navigate',{url:process.env.MCS_URL||'https://mc.kczhang.x/'});await wait(`document.body.innerText.includes('新建实例')`);
+    await send('Network.setCookie', await login(base));
+  await send('Page.navigate',{url:base});await wait(`document.body.innerText.includes('新建实例')`);
   for(const provider of ['CurseForge','Modrinth']){
    await open();assert(await run(`(()=>{const r=${wizard}.getBoundingClientRect();return r.width===innerWidth&&r.height===innerHeight})()`),'Wizard not maximized');
    assert(await run(`(()=>{const h=Array.from(${wizard}.querySelectorAll('h4'));return h.find(x=>x.innerText==='本地文件导入').getBoundingClientRect().top>h.find(x=>x.innerText==='社区整合包').getBoundingClientRect().top})()`));

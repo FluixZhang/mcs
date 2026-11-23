@@ -32,7 +32,7 @@ impl Coordinator {
         let mut issues = Vec::new();
         // Exclusive creation establishes ownership; never claim an existing file
         // merely because its name looks like an installation log.
-        let log_id = crate::mod_operations::operation_id("installation");
+        let log_id = crate::operation_id("installation");
         let mut event_log = None;
         if self.app.begin_scan_log(&stored.metadata.id, &log_id, "Installation result (sanitized semantic summary)\n").await.is_ok() {
             operation.logs.push(OperationLog { kind: "scan".into(), id: log_id.clone(), owned: true });

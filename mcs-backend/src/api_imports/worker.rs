@@ -26,10 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-const MODRINTH_API: &str = "https://api.modrinth.com/v2";
-pub(super) const MOJANG_MANIFEST: &str =
-    "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
-const USER_AGENT: &str = "MCS-Backend/0.1.0";
+use crate::fetcher::sources;
 const PROGRESS_FLUSH: Duration = Duration::from_millis(200);
 
 struct SourceMatch {
@@ -258,7 +255,7 @@ impl Coordinator {
         }
         self.log(id, "java", 68.0, "Resolving the required Java major version")?;
         let (java_major, java_source) =
-            resolve_java_major(&self.http, &self.mojang_manifest_url, &parsed.mc_version, parsed.loader)
+            resolve_java_major(&self.http, &self.manifest_url().await, &parsed.mc_version, parsed.loader)
                 .await?;
         if java_source != "mojang" {
             warnings.push(format!(
@@ -286,7 +283,7 @@ impl Coordinator {
                 warnings: resolved.warnings.clone(),
             }
         } else {
-            match_source(self.fetcher.as_ref(), &self.http, &parsed, &archive_path).await
+            match_source(Some(self.config_store.as_ref()), self.fetcher.as_ref(), &self.http, &parsed, &archive_path).await
         };
         warnings.extend(matched.warnings.iter().cloned());
         let resource = if let Some(resolved) = &remote_info {
@@ -797,7 +794,7 @@ impl Coordinator {
             &format!("Preparing the base server for Minecraft {mc_version}"),
         )?;
         let (java_major, java_source) =
-            resolve_java_major(&self.http, &self.mojang_manifest_url, &mc_version, loader).await?;
+            resolve_java_major(&self.http, &self.manifest_url().await, &mc_version, loader).await?;
         let mut warnings = Vec::new();
         if java_source == "mojang" {
             self.log(
@@ -867,7 +864,7 @@ impl Coordinator {
                     let _ = coordinator.log(&install_id, stage, 85.0, message);
                 }) as Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>
             };
-            let launch_config = LoaderInstaller::ensure_loader_dependencies(
+            let launch_config = LoaderInstaller::ensure_loader_dependencies_with_config(
                 &target_dir,
                 &mc_version,
                 &raw,
@@ -875,6 +872,7 @@ impl Coordinator {
                 self.fetcher.as_ref(),
                 log,
                 None,
+                Some(self.config_store.as_ref()),
             )
             .await
             .map_err(|error| format!("Loader installation failed: {error}"))?;
@@ -1163,13 +1161,14 @@ pub fn java_major_from_json(value: &Value) -> Option<u32> {
 }
 
 async fn match_source(
+    store: Option<&dyn crate::config::ConfigStore>,
     fetcher: &dyn ArtifactFetcher,
     http: &reqwest::Client,
     parsed: &Parsed,
     archive: &Path,
 ) -> SourceMatch {
     if parsed.format == "modrinth" {
-        match_source_modrinth(http, parsed, archive).await
+        match_source_modrinth(store, http, parsed, archive).await
     } else {
         match_source_curseforge(fetcher, parsed, archive).await
     }
@@ -1184,6 +1183,7 @@ async fn whole_archive_hash(archive: &Path, algo: ShaAlgo) -> Result<String, Str
 
 /// Modrinth: hash the whole archive with SHA-512, then resolve `/version_file`.
 async fn match_source_modrinth(
+    store: Option<&dyn crate::config::ConfigStore>,
     http: &reqwest::Client,
     parsed: &Parsed,
     archive: &Path,
@@ -1199,8 +1199,10 @@ async fn match_source_modrinth(
             }
         }
     };
-    let lookup = format!("{MODRINTH_API}/version_file/{sha512}?algorithm=sha512");
-    let response = match http.get(&lookup).header("User-Agent", USER_AGENT).send().await {
+    let api = sources::MR.base(store).await;
+    let user_agent = sources::UA.read(store).await;
+    let lookup = format!("{api}/version_file/{sha512}?algorithm=sha512");
+    let response = match http.get(&lookup).header("User-Agent", &user_agent).send().await {
         Ok(response) => response,
         Err(error) => {
             return SourceMatch {
@@ -1275,8 +1277,8 @@ async fn match_source_modrinth(
     let mut slug = None;
     let mut summary = None;
     if let Ok(project) = http
-        .get(format!("{MODRINTH_API}/project/{project_id}"))
-        .header("User-Agent", USER_AGENT)
+        .get(format!("{api}/project/{project_id}"))
+        .header("User-Agent", &user_agent)
         .send()
         .await
     {
@@ -1800,7 +1802,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let matched = match_source(&fetcher, &client, &parsed_cf("A Test Pack"), &archive).await;
+        let matched = match_source(None, &fetcher, &client, &parsed_cf("A Test Pack"), &archive).await;
         let source = matched.source.expect("hash match must verify the source");
         assert_eq!(source["verified"], true);
         assert_eq!(source["match"], "sha1");
@@ -1810,7 +1812,7 @@ mod tests {
         // A different archive never verifies on name alone.
         let other = temp.path().join("other.zip");
         std::fs::write(&other, b"different-bytes").unwrap();
-        let unmatched = match_source(&fetcher, &client, &parsed_cf("A Test Pack"), &other).await;
+        let unmatched = match_source(None, &fetcher, &client, &parsed_cf("A Test Pack"), &other).await;
         assert!(unmatched.source.is_none());
         assert!(unmatched
             .warnings
@@ -1871,7 +1873,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let matched = match_source(&fetcher, &client, &parsed_cf("Create: Astral"), &archive).await;
+        let matched = match_source(None, &fetcher, &client, &parsed_cf("Create: Astral"), &archive).await;
         let source = matched.source.expect("exact hash match must verify");
         assert_eq!(source["uploaded_file_id"], "8718266");
         assert_eq!(source["selected_release_id"], "8718266");

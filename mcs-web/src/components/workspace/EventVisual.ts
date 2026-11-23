@@ -21,20 +21,23 @@ export const EVENT_KIND_LABELS: Record<string, string> = {
   bridge_uninstall: '卸载 Bridge',
   mod_sync: '同步模组信息',
   mod_diagnose: '分析模组依赖',
+  mod_upgrade: '升级模组',
   mod_disable_clients: '停用客户端模组',
   mod_enable: '启用模组',
   mod_disable: '停用模组',
   mod_delete: '删除模组',
   mod_metadata_clear: '清理同步信息',
-  mod_add_required_scan: '新增模组前置扫描',
-  mod_add_scan_link: '模组检查任务关联',
-  mod_add_prepare: '准备新增模组',
+  mod_add_metadata: '读取模组信息',
+  mod_add_acquire: '下载模组文件',
+  mod_add_required_scan: '安装前扫描',
+  mod_add_scan_link: '关联检查日志',
+  mod_add_prepare: '准备添加模组',
   mod_upload_inspect: '上传模组检验',
   mod_install: '安装模组',
   mod_install_success: '安装模组成功',
   mod_impact_disable: '联动停用模组',
   mod_impact_delete: '联动删除模组',
-  mod_recovery_accept_intent: '确认恢复意图',
+  mod_recovery_accept_intent: '请求确认恢复',
   mod_recovery_confirmed: '恢复状态已确认',
   mod_scan: '模组扫描',
   mod_refresh: '模组刷新',
@@ -69,6 +72,7 @@ export function getEventVisual(kind: string): { Icon: LucideIcon; color: string 
   if (Object.hasOwn(lifecycleEventLabels, kind)) return { Icon: Clock, color: '#6cdbf0' };
   if (['start', 'started', 'mod_enable'].includes(kind)) return { Icon: Play, color: '#8fdf76' };
   if (['stop', 'stopped', 'mod_disable', 'mod_disable_clients', 'mod_impact', 'mod_impact_disable'].includes(kind)) return { Icon: PowerOff, color: '#e5c158' };
+  if (kind === 'mod_upgrade') return { Icon: RefreshCw, color: '#6cdbf0' };
   if (kind === 'mod_diagnose' || kind === 'mod_add_required_scan') return { Icon: FileSearch, color: '#6cdbf0' };
   if (['recover', 'mod_sync', 'mod_scan', 'mod_refresh', 'mod_recovery_accept_intent', 'mod_recovery_confirmed'].includes(kind) || kind.startsWith('mod_recovery')) return { Icon: RefreshCw, color: '#8fdf76' };
   if (['mod_delete', 'mod_metadata_clear', 'mod_impact_delete', 'file_delete'].includes(kind)) return { Icon: Trash2, color: '#ff8888' };

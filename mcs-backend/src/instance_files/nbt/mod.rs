@@ -1,4 +1,7 @@
-//! Immutable, bounded preview snapshots. Metadata checks are not filesystem CAS.
+//! Immutable preview snapshots and typed, bounded copy-on-write replacements.
+//! Metadata checks are not filesystem CAS: the API owns lifecycle/commit locking.
+mod edit;
+pub use edit::Edit;
 mod parser;
 mod region;
 #[cfg(test)]
