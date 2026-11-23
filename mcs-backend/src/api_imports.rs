@@ -935,6 +935,9 @@ fn validate_base(request: &BaseInstallInput) -> Result<(Option<ModLoaderType>, O
                         .into(),
                 );
             }
+            if loader == Some(ModLoaderType::NeoForge) {
+                crate::installer::loader::validate_neoforge_release(&request.mc_version, version)?;
+            }
             Some(version.to_string())
         }
     };
@@ -1564,6 +1567,12 @@ mod tests {
             validate_base(&base("neoforge", "1.20.4", Some("20.4.237"))).unwrap();
         assert_eq!(loader, Some(ModLoaderType::NeoForge));
         assert_eq!(version.as_deref(), Some("20.4.237"));
+
+        // A stale picker or a direct client cannot register a 26.1.2 server as 26.1.
+        assert!(validate_base(&base("neoforge", "26.1", Some("26.1.2.127"))).is_err());
+        assert!(validate_base(&base("neoforge", "26.1.2", Some("26.1.2.127"))).is_ok());
+        assert!(validate_base(&base("neoforge", "26.1", Some("26.1.0.19-beta"))).is_ok());
+        assert!(validate_base(&base("neoforge", "26.1", Some("26.1.0.0-alpha.15+pre-3"))).is_err());
 
         // Unknown / unsupported kinds.
         for kind in ["paper", "", "NeoForge", "modded", "quilt"] {

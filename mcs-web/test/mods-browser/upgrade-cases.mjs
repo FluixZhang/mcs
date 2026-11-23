@@ -15,7 +15,10 @@ export function upgradeCases(fixture, mod, base) {
     }});
     await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
     await page.getByRole('button',{name:'版本升级',exact:true}).click();
-    if (!hinted) await page.getByRole('dialog',{name:'选择对应项目'}).getByRole('button',{name:'选择版本',exact:true}).click();
+    if (!hinted) {
+      await page.getByRole('dialog',{name:'选择对应项目'}).getByRole('button',{name:'查看详情',exact:true}).click();
+      await page.getByRole('button',{name:'选择版本',exact:true}).click();
+    }
     await page.getByRole('button',{name:'使用此版本升级'}).click();
     const confirm=page.getByRole('dialog',{name:'确认对应项目'});
     await confirm.getByText('example.jar',{exact:true}).waitFor();

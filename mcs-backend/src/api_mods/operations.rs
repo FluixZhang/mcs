@@ -4,6 +4,7 @@ use super::*;
 pub(super) mod mutations;
 mod unified;
 mod dependency_views;
+mod duplicates;
 mod installed_facts;
 pub(crate) mod watch;
 use crate::mod_operations::{self, Backend, Context, Kind, Status, View};
@@ -192,7 +193,10 @@ impl Native {
         let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
             let Some(dir) = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else { return Ok(None); };
             let report: Option<Value> = dir.read("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?;
-            Ok(report.filter(|report| &report["revision"] == revision.as_ref().map(|r| &r["id"]).unwrap_or(&Value::Null)))
+            Ok(report.filter(|report| &report["revision"] == revision.as_ref().map(|r| &r["id"]).unwrap_or(&Value::Null)).map(|mut report| {
+                duplicates::refresh(&mut report);
+                report
+            }))
         }).await.map_err(|e| e.to_string())??;
         // Metadata and report must also still describe the physical directory.
         if result.is_some() {
@@ -313,7 +317,7 @@ impl Backend for Native {
             let expected = record.hashes.sha512.clone();
             let (metadata, provided) = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 if hash_file(&path).map_err(|e| e.to_string())?.sha512 != expected { return Err("模组文件已变化，请重新同步".into()); }
-                let metadata = modmeta::read_mod_metadata_for_loader(&path, loader);
+                let metadata = modmeta::read_diagnostic_metadata(&path, loader);
                 let provided = metadata.server_provided.clone().unwrap_or_default();
                 Ok((metadata, provided))
             }).await.map_err(|e| e.to_string())??;
@@ -324,9 +328,7 @@ impl Backend for Native {
         }
         context.checkpoint()?;
         let result = build_entries(&ctx, &records, &load_state(&ctx.dir));
-        let duplicate_groups = duplicate_groups(&records);
         let candidates: Vec<_> = result.entries.iter().filter(|row| row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge).map(|row| row.file.clone()).collect();
-        context.report(&format!("依赖分析结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖，{} 组重复文件或模组标识", candidates.len(), result.counts.missing_deps, duplicate_groups.len()), |_| {}).await?;
         for row in &result.entries {
             if row.enabled && row.metadata_assessment.auto_disable && !row.is_bridge {
                 context.report(&format!("仅客户端：{:?}", row.file), |_| {}).await?;
@@ -354,16 +356,37 @@ impl Backend for Native {
             "archive_kind":if modmeta::is_declared_library(&row.metadata) {"loader_library"} else if row.metadata.mod_id.is_some() {"mod"} else {"unknown"},
         })).collect();
         if mutations::generation(&ctx)? != instance_generation { return Err("实例世代在分析期间变化，请重新分析".into()); }
-        let report = json!({"schema":1,"graph_schema":2,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"duplicate_groups":duplicate_groups,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
+        let mut report = json!({"schema":1,"graph_schema":2,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
             "facts_schema":1,"facts_parser_version":crate::mod_scanner::PARSER_VERSION,"facts_context":installed_facts::context_key(&ctx)});
+        duplicates::refresh(&mut report);
+        context.report(&format!("依赖分析结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖，{} 组重复文件或模组标识", candidates.len(), result.counts.missing_deps, report["duplicate_groups"].as_array().map_or(0, Vec::len)), |_| {}).await?;
         let root = ctx.dir.clone();
         let write_context = context.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             write_context.checkpoint()?;
             let _publication = write_context.publication()?;
-            Directory::instance(&root, MOD_DIAGNOSTICS, true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?
-                .write("latest.json", &report, REPORT_CAP).map_err(|e| e.to_string())
+            let dir = Directory::instance(&root, MOD_DIAGNOSTICS, true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?;
+            publish_report(&dir, report, REPORT_CAP).map_err(|e| e.to_string())
         }).await.map_err(|e| e.to_string())?
+    }
+}
+
+// Client inventory is optional display evidence. If it alone makes the report
+// too large, preserve the original server diagnosis, not a partial client index.
+fn publish_report(dir: &Directory, mut report: Value, cap: usize) -> std::io::Result<()> {
+    match dir.write("latest.json", &report, cap) {
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            let mut removed = false;
+            for row in report["local_facts"].as_array_mut().into_iter().flatten() {
+                if let Some(meta) = row.get_mut("metadata").and_then(Value::as_object_mut) {
+                    removed |= meta.remove("client_provider_inventory").is_some();
+                }
+            }
+            if !removed { return Err(error); }
+            tracing::warn!("Client file inventory omitted: diagnostic report size limit");
+            dir.write("latest.json", &report, cap)
+        }
+        result => result,
     }
 }
 
@@ -554,7 +577,8 @@ pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): P
             "compatible":diagnosis.as_ref().and_then(|value| value.get("compatible")),
         }));
     }
-    dependency_views::attach(&mut mods, &rows, diagnostic.as_ref());
+    let settings = crate::relation_settings::RelationSettings::from_store(state.app.config_store().as_ref()).await;
+    dependency_views::attach(&mut mods, &rows, diagnostic.as_ref(), settings);
     let pending = names.len().saturating_sub(mods.len());
     Ok(Json(json!({"instance_id":id,"mc_version":ctx.mc_version,"loader":ctx.loader,"loader_version":ctx.loader_version,"mods":mods,"mods_dir_exists":ctx.mods_dir().is_dir(),"counts":{"total":names.len(),"pending":pending,"synced":mods.len(),"enabled":names.iter().filter(|name| name.ends_with(".jar")).count(),"disabled_user":names.iter().filter(|name| name.ends_with(".jar.disabled")).count(),"disabled_platform":names.iter().filter(|name| name.ends_with(".jar.client-only-disabled")).count()},"diagnostic":diagnostic,"syncing_mod_info":ops.tasks.is_syncing(&id)})))
 }

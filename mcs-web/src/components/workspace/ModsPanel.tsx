@@ -3,7 +3,8 @@ import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, RefreshCw, Sea
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
 import { OperationLog } from './OperationLog';
 import { WorkspaceDialog } from './WorkspaceDialog';
-import { ModDependenciesView, type DependencyRelations } from './ModDependenciesView';
+import { ModDependenciesView, dependencyDisplayStatus, type Dependency, type DependencyRelations } from './ModDependenciesView';
+import { ArchiveIdentities, indexDuplicateGroups, type DuplicateGroup, type ArchiveFact } from './ArchiveIdentities';
 import { ModAdditionsDialog } from './ModAdditionsDialog';
 import { ModImpactDialog } from './ModImpactDialog';
 import { UpgradeVersionChooser, type UpgradeProject } from './upgrades/UpgradeVersionChooser';
@@ -41,10 +42,9 @@ function createMergedSignal(signals: (AbortSignal | undefined)[]): { signal: Abo
 
 type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; log_id?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
 type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
-type Dependency = { mod_id: string; kind: string; status: string; status_label: string; version_range?: string; provider_file?: string; provider_version?: string | null };
 type Mod = { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; is_bridge: boolean; toggleable: boolean; deletable: boolean; upgrade_projects?: UpgradeProject[]; platforms: (UpgradeProject & { url?: string })[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; archive_kind?: 'loader_library' | 'mod' | 'unknown'; dependency_relations?: DependencyRelations; diagnosis?: { compatible?: boolean; incompatible_reason?: string; dependencies: Dependency[]; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
-type DuplicateGroup = { kind: 'sha512' | 'mod_id'; key: string; files: string[]; enabled_count: number };
-type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { duplicate_groups?: DuplicateGroup[]; operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
+
+type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { local_facts?: ArchiveFact[]; duplicate_groups?: DuplicateGroup[]; operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
 type Tasks = { sync?: Task | null; diagnosis?: Task | null };
 type DisablePreview = { report_id: string; revision: unknown; candidate_count: number; cascade_count: number; total_count: number; files: { file: string; reason: 'client_candidate' | 'mandatory_dependency'; causes: { file: string; dependency: string }[] }[]; inventory_hash: string; confirmation_token: string };
 import type { TerrainTarget } from './world/TerrainAction';
@@ -142,16 +142,56 @@ const taskPhaseSummary = (
   return statuses[task.status] || '处理中';
 };
 const button = 'ui-btn';
-const environment = (value?: string) => ({ client: '客户端', client_only: '客户端', server: '服务端', server_only: '服务端', both: '通用', client_and_server: '通用', client_or_server: '通用', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
+const environment = (value?: string) => ({ client: '仅客户端', client_only: '仅客户端', server: '仅服务端', server_only: '仅服务端', both: '双端', client_and_server: '双端', client_or_server: '双端', client_only_server_optional: '客户端为主', server_only_client_optional: '服务端为主' }[value || ''] || '未声明');
+const servicePolicy = (mod: Mod) => {
+  const assessment = mod.diagnosis?.metadata_assessment;
+  if (assessment?.required_by?.length) return '服务端：依赖保留';
+  if (assessment?.filter_deferred) return '服务端：停用待确认';
+  if (assessment?.auto_disable) return mod.enabled ? '服务端不适用 · 建议停用' : '服务端不适用';
+  if (mod.diagnosis?.incompatible_reason === '仅客户端模组') return '服务端不适用';
+  return null;
+};
+function diagnosisIssues(mod: Mod): string[] {
+  const diagnosis = mod.diagnosis;
+  if (!diagnosis) return [];
+  const view = mod.dependency_relations ?? diagnosis.dependency_relations;
+  const client = view?.verification_scope === 'client_files';
+  const clientStatuses = new Set<string>(), otherStatuses = new Set<string>();
+  for (const dep of diagnosis.dependencies ?? []) {
+    const scoped = dep.verification_scope === 'client_files' || client && !!dep.display_status;
+    (scoped ? clientStatuses : otherStatuses).add(dependencyDisplayStatus(dep, scoped));
+  }
+  // Some client declarations exist only in the projected file checks, not in
+  // the original dedicated-server diagnosis. Keep these visible in the list.
+  if (client) for (const row of view?.outgoing ?? []) {
+    if (row.status === 'mixed') otherStatuses.add('mixed');
+    for (const ev of row.evidence?.length ? row.evidence : [row]) {
+      (ev.source === 'file' ? clientStatuses : otherStatuses).add(ev.status);
+    }
+  }
+  const statuses = new Set([...clientStatuses, ...otherStatuses]);
+  const abnormal = ['missing', 'disabled', 'version_mismatch', 'conflict'];
+  const labels = [];
+  if (statuses.has('mixed')) labels.push('来源检查结果不同');
+  if (abnormal.some(s => clientStatuses.has(s))) labels.push('客户端文件依赖异常');
+  if (abnormal.some(s => otherStatuses.has(s))) labels.push('依赖异常');
+  if (statuses.has('client_unverified') || client && !view?.client_inventory_complete) labels.push('客户端文件未核验');
+  if (statuses.has('ambiguous_provider')) labels.push('提供文件待核对');
+  if (statuses.has('root_matches_nested_mismatch') || statuses.has('client_candidates_mixed')) labels.push('内嵌副本版本提示');
+  if (statuses.has('alias_only_unverified')) labels.push('仅有别名证据');
+  // The server assessment includes side in its compatibility bit. A side-only
+  // rejection remains visible as policy, not as an unrelated version error.
+  const reason = diagnosis.incompatible_reason ?? diagnosis.metadata_assessment?.incompatible_reason;
+  if (diagnosis.compatible === false && reason !== '仅客户端模组') {
+    // Older reports may only have the aggregate boolean, which includes side.
+    labels.push(client && !reason ? '服务端兼容性待核对' : '服务端不兼容');
+  }
+  return labels;
+}
 const diagnosticLabel = (mod: Mod) => {
   if (!mod.diagnosis) return '未分析';
-  if (mod.diagnosis.dependencies?.some(dep => dep.status === 'ambiguous_provider')) return '依赖来源不唯一';
-  const assessment = mod.diagnosis.metadata_assessment;
-  if (assessment?.required_by?.length) return '依赖保留';
-  if (assessment?.filter_deferred) return '待确认';
-  if (assessment?.auto_disable) return '仅客户端';
-  if (mod.diagnosis.dependencies?.some(dep => ['missing', 'disabled', 'version_mismatch', 'conflict'].includes(dep.status))) return '依赖异常';
-  return mod.diagnosis.compatible === false ? '不兼容' : '已分析';
+  const view = mod.dependency_relations ?? mod.diagnosis.dependency_relations;
+  return diagnosisIssues(mod).join(' · ') || (view?.verification_scope === 'client_files' ? '已核对客户端文件' : '已分析');
 };
 const safeLink = (url?: string) => { try { const parsed = new URL(url || ''); return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : undefined; } catch { return undefined; } };
 async function request<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -187,7 +227,7 @@ const ModHeading: React.FC<{ mod: Mod; provider?: string }> = ({ mod, provider }
     </div>
     <h3 className="mt-2 break-words font-pixel text-base leading-relaxed text-[#e5c158] sm:text-xl">{mod.name || mod.file}</h3>
     <p className="mt-3 max-w-3xl whitespace-pre-wrap break-words text-sm leading-6 text-[#bdc7b7]">{mod.description || '该模组暂未提供摘要。'}</p>
-    <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-xs text-[#96a58c]"><span>版本 {mod.version || '未声明'}</span><span>{environment(mod.environment)}</span><span>{mod.enabled ? '已启用' : '已停用'}</span></div>
+    <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-xs text-[#96a58c]"><span>版本 {mod.version || '未声明'}</span><span>{environment(mod.environment)}</span>{servicePolicy(mod) && <span>{servicePolicy(mod)}</span>}<span>{mod.enabled ? '已启用' : '已停用'}</span></div>
   </div>
 </div>;
 
@@ -740,16 +780,10 @@ export const ModsPanel: React.FC<Props> = ({ terrainTrip, onBackToWorld, instanc
     }
   };
 
-  const duplicateByFile = useMemo(() => {
-    const index = new Map<string, DuplicateGroup[]>();
-    for (const group of data?.diagnostic?.duplicate_groups || []) for (const file of group.files) {
-      const groups = index.get(file); if (groups) groups.push(group); else index.set(file, [group]);
-    }
-    return index;
-  }, [data?.diagnostic]);
+  const duplicateByFile = useMemo(() => indexDuplicateGroups(data?.diagnostic?.duplicate_groups), [data?.diagnostic]);
   const rows = useMemo(() => (data?.mods || []).filter(mod => {
     const text = `${mod.name || ''} ${mod.file} ${mod.mod_id || ''}`.toLowerCase();
-    return text.includes(query.toLowerCase()) && (filter === 'all' || filter === 'enabled' && mod.enabled || filter === 'disabled' && !mod.enabled || filter === 'problems' && (duplicateByFile.get(mod.file)?.some(g => g.enabled_count > 1) || mod.diagnosis && diagnosticLabel(mod) !== '已分析' && diagnosticLabel(mod) !== '依赖保留'));
+    return text.includes(query.toLowerCase()) && (filter === 'all' || filter === 'enabled' && mod.enabled || filter === 'disabled' && !mod.enabled || filter === 'problems' && (duplicateByFile.get(mod.file)?.some(g => g.enabled_count > 1) || mod.diagnosis && (diagnosisIssues(mod).length > 0 || mod.diagnosis.metadata_assessment?.auto_disable || mod.diagnosis.metadata_assessment?.filter_deferred)));
   }).sort((a, b) => (a.name || a.file).localeCompare(b.name || b.file)), [data, query, filter, duplicateByFile]);
 
   useEffect(() => { setPage(0); }, [query, filter]);
@@ -1168,8 +1202,8 @@ export const ModsPanel: React.FC<Props> = ({ terrainTrip, onBackToWorld, instanc
                 </button>
               </td>
               <td className="p-3"><span className={mod.enabled ? 'text-[#94c77c]' : 'text-[#87917e]'}>{mod.enabled ? '已启用' : '已停用'}</span></td>
-              <td className="p-3 text-[#9cae91]">{environment(mod.environment)}</td>
-              <td className="p-3 text-[#b5bc96]">{diagnosticLabel(mod)}{duplicateByFile.has(mod.file) && <span className="mt-1 block text-[11px] text-[#d9bd87]">{duplicateByFile.get(mod.file)!.some(g => g.enabled_count > 1) ? '多份已启用' : '多份共存'}</span>}</td>
+              <td className="p-3 text-[#9cae91]">{environment(mod.environment)}{servicePolicy(mod) && <span className="mt-1 block text-[11px] text-[#d9bd87]">{servicePolicy(mod)}</span>}</td>
+              <td className="p-3 text-[#b5bc96]">{diagnosticLabel(mod)}{duplicateByFile.get(mod.file)?.map(group => <span key={`${group.kind}:${group.key}`} className="mt-1 block break-all text-[11px] text-[#d9bd87]">{group.kind === 'sha512' ? '相同文件' : `顶层 ID 重复：${group.key}`} · {group.enabled_count}/{group.files.length} 份启用</span>)}</td>
               <td className="p-3"><div className="flex justify-end gap-2">
                 <button type="button" className="ui-btn ui-btn-sm" title="详细介绍与依赖分析" aria-label={`查看 ${mod.name || mod.file} 的详情`} onClick={() => setSelected(mod.file)}><BookOpen size={14} aria-hidden="true" />详情</button>
                 <button type="button" className="ui-btn ui-btn-sm" title={toggleMutation ? '查看正在执行的模组写操作' : lockedReason || (!mod.toggleable ? '此模组不支持切换启用状态' : `${toggleLabel} ${mod.name || mod.file}`)} disabled={!toggleMutation && (working || busy || !writable || !mod.toggleable)} onClick={() => toggleMutation ? openMutation(toggleMutation.id) : openModAction(mod, mod.enabled ? 'disable' : 'enable')}>{mod.enabled ? <PowerOff size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}{toggleMutation ? `${operationKindLabel(toggleMutation.kind)} · ${operationStatusMeta(toggleMutation.status).label}` : toggleLabel}</button>
@@ -1356,7 +1390,9 @@ export const ModsPanel: React.FC<Props> = ({ terrainTrip, onBackToWorld, instanc
         mod={detail}
         allMods={data?.mods || []}
         onSelectMod={setSelected}
+        onRescan={working || busy ? undefined : () => { setSelected(null); void act('/diagnostics'); }}
         groups={duplicateByFile.get(detail.file) || []}
+        fact={data?.diagnostic?.local_facts?.find(item => item.file === detail.file)}
         onUpgrade={() => { if (!upgradeDisabled) { upgrade.clearError(); setUpgradeSource(detail); } }}
         upgradeBlocked={upgradeDisabled ? (addTitle || '请先结束当前任务') : detail.is_bridge ? '托管 Bridge 不能在此升级' : !detail.hashes.sha512 ? '请先更新模组信息' : undefined}
         base={base}
@@ -1389,9 +1425,11 @@ const ModDetails: React.FC<{
   allMods?: Mod[];
   onSelectMod?: (file: string) => void;
   groups: DuplicateGroup[];
+  fact?: ArchiveFact;
   onUpgrade: () => void;
+  onRescan?: () => void;
   upgradeBlocked?: string;
-}> = ({ mod, base, onClose, allMods = [], onSelectMod, onUpgrade, upgradeBlocked, groups }) => {
+}> = ({ mod, base, onClose, allMods = [], onSelectMod, onUpgrade, onRescan, upgradeBlocked, groups, fact }) => {
   const [detailTab, setDetailTab] = useState<'description' | 'dependencies'>('description');
   const handleSelectMod = (file: string) => {
     setProvider('');
@@ -1430,6 +1468,7 @@ const ModDetails: React.FC<{
   return <>
     <WorkspaceDialog
       title="模组详情"
+      width="90rem"
       onClose={onClose}
       footer={
         <div className="flex w-full items-center justify-between">
@@ -1455,10 +1494,11 @@ const ModDetails: React.FC<{
           </span>
         )}
       </div>
-      <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2">{[['文件', mod.file], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供'], ['大小', `${(mod.size / 1024 / 1024).toFixed(2)} MiB`]].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-1 break-all leading-6 text-[#c8d6bf]">{value}</dd></div>)}</dl>
+      <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_auto]">{[['文件', mod.file], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供'], ['大小', `${(mod.size / 1024 / 1024).toFixed(2)} MiB`]].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-1 break-all leading-6 text-[#c8d6bf]">{value}</dd></div>)}</dl>
     </section>
-    {groups.length > 0 && <section className="mt-4 space-y-3 border border-[#665638] bg-[#231f18] p-4 text-xs"><h4 className="font-bold text-[#e5c158]">重复模组</h4>
-      {groups.map(group => <details key={`${group.kind}:${group.key}`}><summary className="cursor-pointer break-all">{group.kind === 'sha512' ? '文件内容相同' : `相同模组标识 · ${group.key}`} · {group.files.length} 份{group.enabled_count > 1 ? `（${group.enabled_count} 份已启用）` : '（共存）'}</summary>
+    <ArchiveIdentities fact={fact} />
+    {groups.length > 0 && <section className="mt-4 space-y-3 border border-[#665638] bg-[#231f18] p-4 text-xs"><h4 className="font-bold text-[#e5c158]">重复安装的文件或顶层模组</h4>
+      {groups.map(group => <details key={`${group.kind}:${group.key}`}><summary className="cursor-pointer break-all">{group.kind === 'sha512' ? '文件内容相同（SHA-512）' : `顶层模组 ID 相同 · ${group.key}`} · {group.files.length} 份（{group.enabled_count} 份已启用）</summary>
         <ul className="mt-2 space-y-1">{group.files.map(file => { const member = allMods.find(m => m.file === file); return <li key={file}><button className="break-all text-left text-[#bdc7b7] underline disabled:no-underline" disabled={!member || file === mod.file} onClick={() => handleSelectMod(file)}>{file}{member && ` · ${member.version || '版本未知'} · ${member.enabled ? '已启用' : '已停用'}`}</button></li>; })}</ul>
       </details>)}
     </section>}
@@ -1474,7 +1514,7 @@ const ModDetails: React.FC<{
         <span className="border border-[#46543b] bg-[#1a1e18] px-2 py-1 text-[10px] text-[#b5bc96]">{diagnosticLabel(mod)}</span>
       </div>
       {mod.diagnosis?.incompatible_reason && <p className="mb-3 text-xs text-[#c4aa8b]">{mod.diagnosis.incompatible_reason}</p>}
-      <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
+      <ModDependenciesView onRescan={onRescan} mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
     </section>
     <details className="mt-5 border-t border-[#2b3b23] pt-3 text-xs text-[#829577]"><summary className="cursor-pointer">文件校验信息</summary><div className="mt-2 break-all font-mono-code">SHA-1: {mod.hashes.sha1}</div><div className="mt-2 break-all font-mono-code">SHA-512: {mod.hashes.sha512}</div>{mod.synced_ms && <div className="mt-2">同步时间：{new Date(mod.synced_ms).toLocaleString()}</div>}{mod.parse_error && <div className="mt-2 text-[#c5ad88]">{mod.parse_error}</div>}</details>
     </WorkspaceDialog>
@@ -1520,7 +1560,7 @@ const ModDetails: React.FC<{
           </div>
           {detailTab === 'dependencies' ? (
             <div className="border-2 border-black bg-[#1a2017] p-4">
-              <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
+              <ModDependenciesView onRescan={onRescan} mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
             </div>
           ) : (
             loading ? <div role="status" className="flex items-center gap-2 py-12 text-sm text-[#8e9988]"><Loader2 size={18} className="animate-spin" />正在读取平台详细介绍…</div> : error ? <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-sm text-[#edb49a]"><p>{error}</p><button className={`${button} mt-3`} onClick={() => setRetry(value => value + 1)}>重试</button></div> : description && (description.body.trim() ? <div className="break-words text-sm leading-7 text-[#bdc7b7] [&_h1]:my-5 [&_h1]:text-xl [&_h1]:text-white [&_h2]:my-4 [&_h2]:text-lg [&_h2]:text-[#e5c158] [&_h3]:my-3 [&_h3]:text-base [&_p]:my-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:text-[#87cf69] [&_a]:underline [&_img]:max-w-full [&_img]:h-auto [&_pre]:overflow-x-auto [&_pre]:bg-[#141812] [&_pre]:p-3 [&_code]:font-mono-code [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:border-[#35402e] [&_td]:p-2 [&_th]:border [&_th]:border-[#35402e] [&_th]:p-2" onClick={event => { const anchor = (event.target as Element).closest('a'); if (anchor) { event.preventDefault(); openLink(anchor.getAttribute('href') || ''); } }} onAuxClick={event => { if ((event.target as Element).closest('a')) event.preventDefault(); }} dangerouslySetInnerHTML={{ __html: html }} /> : <p className="py-12 text-sm text-[#8e9988]">该模组在平台上暂未提供详细介绍。</p>)

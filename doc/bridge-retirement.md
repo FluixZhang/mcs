@@ -1,5 +1,21 @@
 # Offline retirement of one bridge release
 
+## Install source versus full inventory
+
+`GET /api/bridge/artifacts` is the install picker. `?inventory=true` returns the full administrative inventory for inspection and explicit rollback. Filtering the picker does not delete a release or modify an installed JAR/receipt. Only a **strictly newer** bridge of the same loader and protocol with no higher Java requirement and demonstrably covering the old MC **and** loader ranges suppresses it. Partial overlaps and equal-version alternatives remain. Reimporting an older package therefore does not add it back to the picker while its replacement is present. Selection of a pinned inventory ID remains available for deliberate rollback.
+
+For publishing an install-only store, build a **new directory** from reviewed manifest/JAR pairs instead of copying all Gradle outputs or merging with a previous release. Exact JARs used as range-build inputs and historical test evidence need not be deleted. Example from the repository root (each manifest has its named JAR beside it):
+
+```bash
+cargo build --locked --manifest-path mcs-backend/Cargo.toml --bin bridge-artifact
+python3 tools/build-bridge-install-source.py --cli mcs-backend/target/debug/bridge-artifact \
+  /absolute/build/output/bridge-store-new "${reviewed_manifests[@]}"
+```
+
+The packager verifies imports in a private temporary store, derives the same install catalog as the API, and reimports only that catalog into the new store. Never point its output at a live data volume. Retiring historical CAS bindings in production is a separate operation with the safeguards below.
+
+## Offline maintenance procedure
+
 Prefer the authenticated admin panel. This is a fallback for the single standard production data-volume layout. **Not** a general garbage collector. Confirm `state/mcs.sqlite3`, `instances/` and `bridge-artifacts/` belong to the same supervisor. Do not use it against replicas, partial mounts or a store shared with another installation. Do not delete files manually, prune backup/verification trees, or run importers, restores, external writers or deployment jobs during the window.
 
 1. Agree the exact ID **and SHA-256** from a reviewed release inventory, not just a version threshold. Verify the kept build works for the affected MC, loader, JVM and required event families. Migrate any live receipt through the authenticated instance workflow. No admin session for a required migration? **Keep the release.** Resolve unregistered directories with their owner; do not move them aside to pass the guard.

@@ -26,6 +26,7 @@ pub(super) struct Graph {
     pub issues: Vec<IssueView>,
     pub complete: bool,
 }
+pub(super) const NO_COMPATIBLE_DEPENDENCY: &str = "没有可确认兼容的依赖版本";
 impl Node {
     fn new(project: Option<String>, version: Option<String>, role: Role) -> Self {
         Self { item: SelectionItem {
@@ -119,7 +120,7 @@ impl Graph {
                     catalog.raw_install_version(provider, project, &version).await
                 } else {
                     catalog.raw_find_compatible_file(provider, project, mc, loader).await
-                        .and_then(|v| v.ok_or_else(|| crate::catalog::Error::bad("没有可确认兼容的依赖版本")))
+                        .and_then(|v| v.ok_or_else(|| crate::catalog::Error::bad(NO_COMPATIBLE_DEPENDENCY)))
                 }
             },
             _ => return Err("依赖缺少规范项目或版本标识".into()),
@@ -170,6 +171,7 @@ impl Graph {
         self.issues.clear();
         for (index, node) in self.nodes.iter_mut().enumerate() {
             node.item.selected = false;
+            if node.candidate.is_none() { node.item.metadata_state = MetadataState::Unresolved; }
             node.optional_offered = false;
             node.item.user_selected = optional.contains(&node.item.item_id);
             node.item.locked = index == 0;
@@ -189,7 +191,10 @@ impl Graph {
             self.nodes[index].item.selected = true;
             if !expanded.insert(index) { continue; }
             if depth > 8 { return Err("必需依赖闭包超过 8 层限制".into()); }
-            self.resolve_node(index, catalog, mc, loader, records, inventory_known, &mut installed_work).await?;
+            if let Err(error) = self.resolve_node(index, catalog, mc, loader, records, inventory_known, &mut installed_work).await {
+                self.nodes[index].item.metadata_state = MetadataState::Failed;
+                return Err(error);
+            }
             self.issues.extend(self.nodes[index].source_risks.clone());
             let parent = self.nodes[index].item.item_id.clone();
             for reference in self.nodes[index].references.clone() {
@@ -322,7 +327,7 @@ impl Graph {
                 for label in &association.dependency_names {
                     work += 1; if work > 131072 { break 'records; }
                     if label.provider != association.provider || !ProjectName::valid_id(label.provider, &label.project_id)
-                        || !self.nodes.iter().any(|n| n.optional_offered && n.item.project_id.as_ref() == Some(&label.project_id))
+                        || !self.nodes.iter().any(|n| (n.optional_offered || n.item.metadata_state == MetadataState::Failed) && n.item.project_id.as_ref() == Some(&label.project_id))
                         || !facts.dependencies.as_ref().is_some_and(|deps| deps.iter().any(|d| d.project_id.as_ref() == Some(&label.project_id))) { continue; }
                     let Some(name) = label.name.as_deref().and_then(ProjectName::clean_name) else { continue; };
                     cached.entry(label.project_id.clone()).and_modify(|old| { if old.as_ref() != Some(&name) { *old = None; } }).or_insert(Some(name));
@@ -330,7 +335,7 @@ impl Graph {
             }
         }
         let mut lookups = 0usize;
-        for node in self.nodes.iter_mut().filter(|n| n.optional_offered && n.item.name.is_none()) {
+        for node in self.nodes.iter_mut().filter(|n| (n.optional_offered || n.item.metadata_state == MetadataState::Failed) && n.item.name.is_none()) {
             let Some(project) = &node.item.project_id else { continue; };
             if let Some(name) = cached.get(project) { node.item.name = name.clone(); }
             if node.item.name.is_some() || lookups >= 8 || !catalog.acquisition_names_have_headroom() { continue; }

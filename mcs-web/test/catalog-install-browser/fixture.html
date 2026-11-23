@@ -2,8 +2,9 @@
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {CatalogDetail} from '../../src/components/catalog/CatalogDetail.tsx';
+import {ModCatalogDialog} from '../../src/components/catalog/ModCatalogDialog.tsx';
 import '../../src/index.css';
-createRoot(document.getElementById('root')).render(React.createElement(CatalogDetail, {
+createRoot(document.getElementById('root')).render(location.search === '?global' ? React.createElement(ModCatalogDialog, {onClose:()=>{}}) : React.createElement(CatalogDetail, {
   provider:'modrinth', hit:{project_id:'squaremap',name:'squaremap'}, caps:{loaders:[]},
   initialGames:[], initialLoaders:[], onClose:()=>{},
   installContext:{mcVersion:'26.3',loader:'NeoForge',onSelectVersion:v=>{window.selected=v;}},

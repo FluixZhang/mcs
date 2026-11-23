@@ -31,11 +31,13 @@ export function CatalogDetail({
   onMinimize,
   installContext,
   chooser,
+  initialTab = 'description',
 }: {
   provider: CatalogProvider;
   hit: CatalogHit;
   caps?: Pick<CatalogCapabilities, 'loader_requires_game_version' | 'loaders'> | null;
   chooser?: VersionChooserOptions;
+  initialTab?: 'description' | 'versions';
   dictionaries: CatalogDictionaries | null;
   initialGames: string[];
   initialLoaders: string[];
@@ -44,7 +46,7 @@ export function CatalogDetail({
   onMinimize?: () => void;
   installContext?: CatalogInstallContext;
 }) {
-  const [tab, setTab] = useState<'description' | 'versions'>(installContext ? 'versions' : 'description');
+  const [tab, setTab] = useState<'description' | 'versions'>(initialTab);
   const [game, setGame] = useState(installContext ? installContext.mcVersion : (initialGames.length === 1 ? initialGames[0] : ''));
   const normalizedContextLoader = installContext ? normalizeLoader(installContext.loader) : '';
   const [loader, setLoader] = useState(installContext ? normalizedContextLoader : (initialLoaders.length === 1 && (!caps?.loader_requires_game_version || initialGames.length === 1) ? initialLoaders[0] : ''));
@@ -88,6 +90,7 @@ export function CatalogDetail({
                 <span className="font-mono-code text-[10px] uppercase tracking-wider text-[#8e9988]">
                   {platformLabel(provider)}
                 </span>
+                {!installContext && <span className="text-[10px] text-[#b6cbaa]">全局浏览 · 仅查看</span>}
                 {installContext && (
                   <span className="border border-[#46543c] bg-[#141b12] px-2 py-0.5 text-[10px] text-[#a2de87]">
                     MC {installContext.mcVersion} · {installContext.loader}
@@ -136,8 +139,8 @@ export function CatalogDetail({
         <main className="min-w-0">
           <div role="group" aria-label="项目详情视图" className="mb-5 flex border-b-2 border-black">
             {([
-              ['versions', chooser ? '选择版本' : installContext ? '选择安装版本' : '发布版本'],
               ['description', '模组介绍'],
+              ['versions', chooser ? '选择版本' : installContext ? '选择安装版本' : '发布版本'],
             ] as const).map(([value, label]) => (
               <button
                 key={value}

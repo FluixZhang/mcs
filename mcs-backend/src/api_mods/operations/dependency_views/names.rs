@@ -1,8 +1,6 @@
 //! Display-only canonical labels. Never adds an installed target or policy edge.
 use super::*;
 use crate::{mod_enrichment::ProviderMatch, mod_platform::PlatformDependency, platform_dependencies::Node};
-const MAX_LABEL_KEYS: usize = 2048;
-const MAX_GRAPH_NODES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Names {
@@ -22,7 +20,7 @@ fn title(value: Option<&str>) -> Option<String> {
 fn insert(map: &mut BTreeMap<(String,String),Option<String>>, key: (String,String), value: String, graph: &mut Edges) {
     if let Some(old) = map.get_mut(&key) {
         if old.as_ref() != Some(&value) { *old = None; }
-    } else if map.len() < MAX_LABEL_KEYS { map.insert(key,Some(value)); }
+    } else if map.len() < graph.settings.max_label_keys { map.insert(key,Some(value)); }
     else { graph.partial = true; }
 }
 fn node_identity(node: &Node) -> Option<(&str,Option<&str>)> {
@@ -66,15 +64,15 @@ impl Names {
             }
         }
         let Some(cached) = &matched.dependency_graph else { return; };
-        if cached.nodes.len() > MAX_GRAPH_NODES { graph.partial = true; return; }
+        if cached.nodes.len() > graph.settings.max_graph_nodes { graph.partial = true; return; }
         // A graph attached to another root/version cannot supply our display data.
         let mut rooted = false;
-        for node in cached.nodes.iter().take(MAX_GRAPH_NODES) {
+        for node in cached.nodes.iter().take(graph.settings.max_graph_nodes) {
             if !graph.step() { return; }
             if node.key.provider == provider && node_identity(node).is_some_and(|(p,v)| p == matched.project_id && v == version && v.is_some()) { rooted = true; }
         }
         if !rooted { return; }
-        for node in cached.nodes.iter().take(MAX_GRAPH_NODES) {
+        for node in cached.nodes.iter().take(graph.settings.max_graph_nodes) {
             if !graph.step() { return; }
             if node.key.provider != provider { continue; }
             if let Some((project,version)) = node_identity(node) { self.add(provider,project,version,node.title.as_deref(),graph); }
@@ -92,6 +90,10 @@ impl Names {
             "curseforge" => Some(format!("https://www.curseforge.com/projects/{id}")),
             _ => None,
         });
+        // Internal grouping input: a direct canonical project or a uniquely verified version parent.
+        if edge["target_file"].is_null() {
+            if let Some(id) = project { edge["_project_id"] = json!(id); }
+        }
         edge["dependency_name"] = json!(name);
         edge["dependency_url"] = json!(url);
         edge

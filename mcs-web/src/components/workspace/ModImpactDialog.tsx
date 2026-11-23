@@ -520,7 +520,16 @@ export const ModImpactDialog: React.FC<Props> = ({
             ) : (
               <div className="border border-[#35402e] bg-[#141812] p-3 text-xs text-[#94c77c] flex items-center gap-2">
                 <CheckCircle2 size={16} />
-                <span>未发现其他已启用的模组依赖此模组。</span>
+                <span>当前计划无需联动处理其他已启用的模组。</span>
+              </div>
+            )}
+
+            {action === 'delete' && !!plan.dormant_required_consumers?.length && (
+              <div className="border border-[#35402e] bg-[#141812] p-3 text-xs text-[#bdc7b7]">
+                <p>以下已停用模组声明的必需依赖与目标文件匹配。它们不会被联动删除；以后启用前请核对所需依赖。</p>
+                <ul className="mt-1 list-disc pl-5 font-mono-code break-all">
+                  {plan.dormant_required_consumers.map(file => <li key={file}>{file}</li>)}
+                </ul>
               </div>
             )}
 

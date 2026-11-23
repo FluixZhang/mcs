@@ -2,7 +2,7 @@
 
 状态：只读搜索浏览及扩展筛选已实现并通过回归，提供顶栏入口；没有下载或安装功能。API 详见 [实现契约](mod-catalog-api-contract.md)。下文同时保留最初调研的分期建议，实际交付以本节说明和实现契约为准。
 
-实施更新：用户已要求同时实现只读搜索浏览与扩展筛选，入口位于顶栏「任务」左侧的「浏览平台模组」，不提供下载或安装。本轮授权只读核验确认 CF class6 模组、52项分类；多分类为AND，多MC/多Loader为OR。证据见 `/data/srv/mcs/data/verification/mod-catalog/provider-search-evidence.md`。下文保留原分期调研记录；交付能力与接口以实现契约及最终验收为准。
+实施更新：用户已要求同时实现只读搜索浏览与扩展筛选，入口位于顶栏「新建实例」左侧的「浏览三方平台模组」。全局浏览默认不限 Minecraft 版本或加载器，不提供下载或安装；实例内的社区模组入口仍按实例环境筛选。点击模组先查看介绍，再按需切换到版本列表。本轮授权只读核验确认 CF class6 模组、52项分类；多分类为AND，多MC/多Loader为OR。证据见 `/data/srv/mcs/data/verification/mod-catalog/provider-search-evidence.md`。下文保留原分期调研记录；交付能力与接口以实现契约及最终验收为准。
 
 ## 1. 结论与范围
 

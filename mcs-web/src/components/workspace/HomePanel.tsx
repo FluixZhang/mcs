@@ -1,4 +1,5 @@
 import { WorkspaceDialog } from './WorkspaceDialog';
+import { groupBridgeArtifacts } from './bridgeArtifactList';
 import { LifecycleControls } from './LifecycleControls';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -418,6 +419,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const [bridgeArtifactsLoading, setBridgeArtifactsLoading] = useState(false);
   const [bridgeArtifactsError, setBridgeArtifactsError] = useState('');
   const [bridgeShowAllLoaders, setBridgeShowAllLoaders] = useState(false);
+  const [bridgeShowOtherMc, setBridgeShowOtherMc] = useState(false);
   const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
   const [bridgeActionError, setBridgeActionError] = useState('');
   const [recentNonRunOps, setRecentNonRunOps] = useState<Operation[]>([]);
@@ -597,6 +599,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const openBridgeSelector = useCallback(() => {
     setBridgeActionError('');
     setBridgeShowAllLoaders(false);
+    setBridgeShowOtherMc(false);
     setBridgeDialogOpen(true);
     void loadBridgeArtifacts();
   }, [loadBridgeArtifacts]);
@@ -1147,13 +1150,16 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               {/* Filter header */}
               {(() => {
                 const matchingArtifacts = bridgeArtifacts.filter((a) => a.loader === loaderSlug);
-                const visibleArtifacts = bridgeShowAllLoaders ? bridgeArtifacts : matchingArtifacts;
+                const { current, other } = groupBridgeArtifacts(
+                  bridgeShowAllLoaders ? bridgeArtifacts : matchingArtifacts, instance.mc_version || '',
+                );
+                const visibleArtifacts = bridgeShowOtherMc ? [...current, ...other] : current;
                 return (
                   <>
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2c3329] pb-2.5 text-[11px] font-mono-code">
                       <div className="text-[#cdd6c6]">
-                        可用桥接工件（匹配 <span className="text-[#e5c158] font-bold">{loaderSlug.toUpperCase()}</span> 加载器共{' '}
-                        <span className="text-[#8fdf76] font-bold">{matchingArtifacts.length}</span> 个）
+                        匹配 MC <span className="text-[#e5c158] font-bold">{instance.mc_version || '未知'}</span>
+                        （{bridgeShowAllLoaders ? '全部加载器' : loaderSlug.toUpperCase()}）：<span className="text-[#8fdf76] font-bold">{current.length}</span> 个
                       </div>
                       <div className="flex items-center gap-2">
                         {bridgeArtifacts.length > matchingArtifacts.length && (
@@ -1178,6 +1184,12 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                       </div>
                     </div>
 
+                    {!bridgeArtifactsLoading && !bridgeArtifactsError && other.length > 0 && (
+                      <button type="button" aria-expanded={bridgeShowOtherMc}
+                        onClick={() => setBridgeShowOtherMc(v => !v)} className="mc-btn mc-btn-gray text-[11px] py-1 px-2.5">
+                        {bridgeShowOtherMc ? '收起其他' : '显示其他'} MC 版本（{other.length}）
+                      </button>
+                    )}
                     {bridgeArtifactsLoading ? (
                       <div className="py-10 flex items-center justify-center gap-2 text-xs font-mono-code text-[#8e9988]">
                         <Loader2 size={15} className="animate-spin text-[#8fdf76]" /> 正在加载可用桥接工件…
@@ -1188,7 +1200,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                       </div>
                     ) : visibleArtifacts.length === 0 ? (
                       <div className="border border-black bg-[#151813] p-6 text-center text-xs font-mono-code text-[#8e9988]">
-                        当前没有适用于 {loaderSlug.toUpperCase()} 的桥接工件。
+                        当前筛选下没有匹配 MC {instance.mc_version || '未知版本'} 的桥接工件。
                       </div>
                     ) : (
                       <div className="space-y-2.5">

@@ -208,23 +208,6 @@ fn loader_body_error(loader: &str, error: &reqwest::Error) -> Response {
     }))).into_response()
 }
 
-/// NeoForge uses `<minor>.<patch>.<build>` for MC 1.x and
-/// `<year>.<release>.<patch>.<build>` for calendar releases (26.1 means 26.1.0).
-fn neoforge_prefix(mc_version: &str) -> Option<String> {
-    let parts = mc_version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
-    let (major, minor, patch) = match parts.as_slice() {
-        &[major, minor] => (major, minor, 0),
-        &[major, minor, patch] => (major, minor, patch),
-        _ => return None,
-    };
-    match major {
-        1 if (minor, patch) == (20, 1) => Some("1.20.1-47.1.".into()),
-        1 if minor >= 20 => Some(format!("{minor}.{patch}.")),
-        26.. => Some(format!("{major}.{minor}.{patch}.")),
-        _ => None,
-    }
-}
-
 /// 实时拉取 Forge / Fabric / NeoForge 官方适配的版本列表
 async fn get_loader_versions_handler(
     State(state): State<ModpackApiState>,
@@ -306,14 +289,17 @@ async fn get_loader_versions_handler(
                         Err(error) => return loader_body_error("neoforge", &error),
                     };
                     let mut matched = Vec::new();
-                    if let Some(prefix) = neoforge_prefix(&mc_version) {
+                    if let Some(prefix) = crate::installer::loader::neoforge_release_prefix(&mc_version) {
                         for line in text.lines() {
                             let trimmed = line.trim();
                             if trimmed.starts_with("<version>") && trimmed.ends_with("</version>") {
                                 let ver = &trimmed[9..trimmed.len() - 10];
-                                // +snapshot-N/+pre-N target a preview game build, not the requested release.
-                                if ver.starts_with(&prefix) && !ver.contains('+') {
-                                    matched.push(ver.strip_prefix("1.20.1-").unwrap_or(ver).to_string());
+                                let build = if legacy {
+                                    let Some(build) = ver.strip_prefix("1.20.1-") else { continue };
+                                    build
+                                } else { ver };
+                                if crate::installer::loader::neoforge_release_matches(&prefix, build) {
+                                    matched.push(build.to_string());
                                 }
                             }
                         }

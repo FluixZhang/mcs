@@ -216,16 +216,21 @@ impl From<BridgeArtifactManifest> for BridgeArtifactView {
     }
 }
 
-/// `GET /api/bridge/artifacts` — read-only store listing, newest/loader-sorted.
+#[derive(Default, serde::Deserialize)]
+struct CatalogQuery {
+    #[serde(default)]
+    inventory: bool,
+}
+
+/// The install picker omits completely superseded packages. Administrative
+/// inventory (including rollback packages) remains available with ?inventory=true.
 async fn list_artifacts(
     State(state): State<Arc<BridgeState>>,
+    axum::extract::Query(query): axum::extract::Query<CatalogQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let artifacts: Vec<BridgeArtifactView> = state
-        .app
-        .list_bridge_artifacts()
-        .await
-        .map_err(from_app_error)?
-        .into_iter()
+    let all = state.app.list_bridge_artifacts().await.map_err(from_app_error)?;
+    let listed = if query.inventory { all } else { crate::bridge::artifact::installation_catalog(all) };
+    let artifacts: Vec<BridgeArtifactView> = listed.into_iter()
         .map(BridgeArtifactView::from)
         .collect();
     Ok(Json(json!({"artifacts": artifacts})))
@@ -415,9 +420,11 @@ mod tests {
         assert_eq!(list.status(), reqwest::StatusCode::OK);
         let body: serde_json::Value = list.json().await.unwrap();
         let artifacts = body["artifacts"].as_array().unwrap();
-        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts.len(), 1);
         assert_eq!(artifacts[0]["artifact_id"], "bridge-2");
-        assert_eq!(artifacts[1]["artifact_id"], "bridge-1");
+        let inventory: serde_json::Value = client.get(format!("{base}/api/bridge/artifacts?inventory=true"))
+            .header("Cookie", "mcs_session=test").send().await.unwrap().json().await.unwrap();
+        assert_eq!(inventory["artifacts"][1]["artifact_id"], "bridge-1");
         assert!(artifacts[0].get("schema").is_none());
         assert_eq!(artifacts[0]["loader"], "neoforge");
 

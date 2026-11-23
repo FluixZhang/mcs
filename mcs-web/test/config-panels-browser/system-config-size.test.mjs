@@ -26,12 +26,12 @@ test('system configuration uses size metadata for editing and trusts the returne
     await route.fulfill({ json: { groups: [{ id: 'installer', entries }] } });
   });
   await page.goto(new URL('/test/config-panels-browser/system-config.html', harness.baseUrl).href);
-  const field = page.getByRole('textbox', { name: 'max_archive_file_bytes 文件大小' });
+  const field = page.getByRole('textbox', { name: 'max_archive_file_bytes', exact: true });
   const count = page.getByRole('spinbutton');
   const save = page.getByRole('button', { name: '保存', exact: true });
   assert.equal(await field.inputValue(), '512 MB');
   assert.ok(await page.getByText('默认 512 MB · 范围 1 B ~ 8 GB').first().isVisible());
-  assert.ok(await page.getByRole('textbox', { name: 'readonly_limit 文件大小' }).isDisabled());
+  assert.ok(await page.getByRole('textbox', { name: 'readonly_limit', exact: true }).isDisabled());
   await field.fill('256 MB');
   await page.getByRole('button', { name: '撤销' }).click();
   assert.equal(await field.inputValue(), '512 MB');

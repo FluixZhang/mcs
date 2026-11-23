@@ -360,6 +360,55 @@ fn test_disabled_file_deletion_has_no_runtime_impact() {
 }
 
 #[test]
+fn delete_reports_only_dormant_direct_required_matches_without_runtime_consequences() {
+    let ctx = make_context(Some(ModLoaderType::Fabric));
+    for target in ["provider.jar", "provider.jar.disabled"] {
+        let enabled = target == "provider.jar";
+        let edge = json!({"kind":"depends", "provider_file":target, "provider_enabled":enabled,
+            "status":if enabled { "satisfied" } else { "disabled" }, "provider_version":"1.0"});
+        let mut mods = vec![];
+        let mut files = vec![target];
+        for (file, kind, status, provider) in [
+            ("z.jar.disabled", "depends", edge["status"].as_str().unwrap(), target),
+            ("a.jar.client-only-disabled", "depends", edge["status"].as_str().unwrap(), target),
+            ("enabled.jar", "depends", edge["status"].as_str().unwrap(), target),
+            ("optional.jar.disabled", "recommends", edge["status"].as_str().unwrap(), target),
+            ("breaks.jar.disabled", "breaks", edge["status"].as_str().unwrap(), target),
+            ("unknown.jar.disabled", "depends", "unknown", target),
+            ("wrong.jar.disabled", "depends", "version_mismatch", target),
+            ("unrelated.jar.disabled", "depends", edge["status"].as_str().unwrap(), "elsewhere.jar"),
+        ] {
+            files.push(file);
+            let mut dep = edge.clone();
+            dep["kind"] = json!(kind); dep["status"] = json!(status); dep["provider_file"] = json!(provider);
+            mods.push(json!({"file":file, "enabled":false, "dependencies":[dep, dep]}));
+        }
+        // Self and absent inventory rows never become reverse consumers. A disabled
+        // provider is not necessarily a version-compatible provider.
+        mods.push(json!({"file":target,"enabled":false,"dependencies":[edge]}));
+        mods.push(json!({"file":"absent.jar.disabled","enabled":false,"dependencies":[edge]}));
+        if !enabled {
+            let mut wrong = edge.clone(); wrong["version_range"] = json!(">=2.0");
+            files.push("wrong-range.jar.disabled");
+            mods.push(json!({"file":"wrong-range.jar.disabled","enabled":false,"dependencies":[wrong]}));
+        }
+        let report = make_report(&files, vec![json!({"file":target,"dependencies":[]})], mods,
+            vec![json!({"file":"z.jar.disabled","complete":false,"issues":["incomplete"]})]);
+        let plan = build_impact_plan(&ctx, &report, ImpactAction::Delete, target, None).unwrap();
+        assert_eq!(plan.dormant_required_consumers, ["a.jar.client-only-disabled", "z.jar.disabled"]);
+        assert!(plan.dependents.is_empty() && plan.cascade_files.is_empty() && plan.residual_risks.is_empty());
+        assert!(!plan.requires_ack);
+        assert_eq!(plan.selected_files, [target]);
+        if enabled {
+            let disable = build_impact_plan(&ctx, &report, ImpactAction::Disable, target, None).unwrap();
+            assert!(disable.dormant_required_consumers.is_empty());
+            assert!(build_impact_plan(&ctx, &report, ImpactAction::Delete, target,
+                Some(&["z.jar.disabled".to_string()])).is_err());
+        }
+    }
+}
+
+#[test]
 fn test_user_unselection_generates_residual_risks_and_new_token() {
     let ctx = make_context(Some(ModLoaderType::Forge));
     let graph = vec![

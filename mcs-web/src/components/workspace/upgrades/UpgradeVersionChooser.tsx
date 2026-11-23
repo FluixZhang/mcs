@@ -47,7 +47,7 @@ export function UpgradeVersionChooser({ instanceId, mod, mcVersion, loader, disa
     {confirmation}
   </>;
   const hit: CatalogHit = { project_id: selected.project_id, name: mod.name || mod.file, slug: null, summary: null, authors: null, icon_url: null, categories: [], downloads: null, updated_at: null, project_environments: null, compatibility: 'unknown' };
-  return <><CatalogDetail hidden={!!mapping} key={`${provider}:${hit.project_id}`} provider={provider} hit={hit} dictionaries={null}
+  return <><CatalogDetail initialTab="versions" hidden={!!mapping} key={`${provider}:${hit.project_id}`} provider={provider} hit={hit} dictionaries={null}
     initialGames={[mcVersion]} initialLoaders={[loader]} installContext={context} onClose={onClose}
     chooser={{ ...chooser, installed: isVerified(provider, selected.project_id) ? selected.version_id || selected.file_id : null, header: <div className="space-y-2 border-b border-black bg-[#1a2017] px-4 py-3 sm:px-6">
       <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap items-center gap-2">{fileInfo}

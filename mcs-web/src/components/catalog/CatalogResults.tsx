@@ -5,12 +5,10 @@ export function CatalogResults({
   hits,
   provider,
   open,
-  installMode = false,
 }: {
   hits: CatalogHit[];
   provider: CatalogProvider;
   open: (hit: CatalogHit) => void;
-  installMode?: boolean;
 }) {
   if (!hits.length) return <div className="border-2 border-black bg-[#1a2017] p-10 text-center text-sm text-[#8e9988]">平台未返回符合当前条件的模组。可调整筛选后重新搜索。</div>;
   return (
@@ -56,14 +54,10 @@ export function CatalogResults({
           </div>
           <button
             type="button"
-            className={
-              installMode
-                ? 'mc-btn mc-btn-green mt-3 w-full gap-2 !py-2 !text-xs font-bold'
-                : `${catalogButton} mt-3 w-full`
-            }
+            className={`${catalogButton} mt-3 w-full`}
             onClick={() => open(hit)}
           >
-            {installMode ? '选择版本' : '查看详情'}
+            查看详情
           </button>
         </article>
       ))}

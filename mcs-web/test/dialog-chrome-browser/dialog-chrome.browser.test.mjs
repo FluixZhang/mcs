@@ -58,6 +58,27 @@ async function assertChrome(dialog) {
   return header.evaluate(el => el.getBoundingClientRect().height);
 }
 
+test('bridge selector folds nonmatching MC builds again on reopen', async () => {
+  const session = await openFixture('home', { width: 1280, height: 800 });
+  try {
+    const { page } = session;
+    const artifacts = [['other', '1.22', '0.1.20'], ['older', '1.21', '0.1.9'], ['latest', '>=1.20 <1.22', '0.1.10']]
+      .map(([artifact_id, spec, bridge_version]) => ({ artifact_id, mc_versions: [spec], bridge_version, loader: 'fabric' }));
+    await page.route('**/api/bridge/artifacts', route => route.fulfill({ json: { artifacts } }));
+    const open = page.getByRole('button', { name: /管理已安装桥接模组|安装桥接模组/ });
+    await open.click();
+    const toggle = page.getByRole('button', { name: /显示其他 MC 版本/ });
+    await toggle.waitFor();
+    const ids = () => page.getByTestId('bridge-artifact-option').evaluateAll(rows => rows.map(row => row.dataset.artifactId));
+    assert.deepEqual(await ids(), ['latest', 'older']);
+    await toggle.click();
+    assert.deepEqual(await ids(), ['latest', 'older', 'other']);
+    await page.getByRole('button', { name: '返回', exact: true }).click();
+    await open.click();
+    await toggle.waitFor();
+    assert.deepEqual(await ids(), ['latest', 'older']);
+  } finally { await session.close(); }
+});
 for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
   test(`Home bridge/delete dialogs use shared chrome and preserve cancel/error actions (${viewport.width}px)`, async () => {
     const session = await openFixture('home', viewport);

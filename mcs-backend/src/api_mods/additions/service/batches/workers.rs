@@ -55,6 +55,8 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
     let catalog = catalog.with_acquisition_budget(&work.batch.budget);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut audit_started = false;
+    let mut label_records = None;
+    let mut checked_mc = String::new();
     let operation = async {
         let id = &instance.metadata.id;
         community::begin_task_audit(&app, id, &work.admission.root, &work.receipt.view.task_id,
@@ -62,7 +64,7 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
         audit_started = true;
         let work_ref = &work;
         let app_ref = &app;
-        let (records, known) = app.mod_task_admission(id, &work.admission.root, |current| async move {
+        let (records, known, mc_version) = app.mod_task_admission(id, &work.admission.root, |current| async move {
             if spec(&current).map_err(AppError::Invalid)? != work_ref.batch.record.lock().unwrap().environment_spec {
                 return Err(AppError::Conflict("context_stale".into()));
             }
@@ -71,7 +73,7 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
             let records = native.records(&ctx).await.map_err(AppError::Invalid)?;
             let known = native.has_sync_revision(&ctx).await.map_err(AppError::Invalid)?
                 && records.iter().all(|r| r.hashes.is_valid() && r.missing_ms.is_none() && r.enabled == r.file.ends_with(".jar"));
-            Ok((records, known))
+            Ok((records, known, ctx.mc_version))
         }).await.map_err(|e| e.to_string())?;
         let physical: HashMap<_, _> = records.iter().map(|r| (r.file.clone(), r.hashes.sha512.clone())).collect();
         let known = known && physical.len() == records.len();
@@ -81,21 +83,37 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
             if record.preview_physical.as_ref().is_some_and(|old| binding.as_ref() != Some(old)) { return Err("context_stale".into()); }
             record.preview_physical = binding;
         }
-        graph.rebuild(&catalog, &optional, &instance.metadata.mc_version, instance.metadata.loader, &records, known,
-            &work.admission.job.cancel_rx()).await?;
-        Ok::<_, String>(records)
+        checked_mc = mc_version;
+        let result = graph.rebuild(&catalog, &optional, &checked_mc, instance.metadata.loader, &records, known,
+            &work.admission.job.cancel_rx()).await;
+        label_records = Some(records);
+        result
     };
-    let result: Result<Vec<CachedFile>, String> = tokio::select! {
+    let mut result: Result<(), String> = tokio::select! {
         _ = cancel.wait_for(|v| *v) => Err("操作已取消".into()),
         result = tokio::time::timeout_at(deadline, operation) => result.unwrap_or_else(|_| Err(METADATA_TIMEOUT.into())),
     };
-    if let Ok(records) = &result {
+    if let Some(records) = &label_records {
         let names_deadline = deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
         tokio::select! {
             _ = cancel.wait_for(|v| *v) => (),
             _ = tokio::time::timeout_at(names_deadline, graph.supplement_names(&catalog, records)) => (),
         }
     }
+    // Share a bounded diagnostic between the failed request and its audit log.
+    // Project IDs are validated catalog identifiers; never log upstream error text or titles.
+    let compatibility = result.as_ref().err().filter(|e| e.as_str() == super::planner::NO_COMPATIBLE_DEPENDENCY)
+        .and_then(|_| graph.nodes.iter().find(|n| n.item.metadata_state == MetadataState::Failed))
+        .and_then(|n| {
+            let project = n.item.project_id.as_deref()?;
+            let mc = &checked_mc;
+            let mc = if mc.len() <= 64 && mc.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) { mc.as_str() } else { "当前版本" };
+            let loader = instance.metadata.loader.map(crate::mod_platform::loader_name).unwrap_or("未指定加载器");
+            let (role, action) = if n.item.role == Role::Optional { ("可选依赖", "请取消勾选此项，或点「取消添加」后重新选择主模组版本。") }
+                else { ("必需前置", "此项不能跳过，请点「取消添加」，再选择其他主模组版本。") };
+            Some(format!("{} {role}（项目 {project}）没有可确认兼容 Minecraft {mc} / {loader} 的版本。{action}", graph.platform.name()))
+        });
+    if let Some(reason) = &compatibility { result = Err(reason.clone()); }
     if audit_started {
         let summary = if *cancel.borrow() { "检查已取消，未下载文件".into() } else { match &result {
             Ok(_) => {
@@ -105,6 +123,7 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
             }
             Err(error) if error.contains("context_stale") => SELECTION_CHANGED.into(),
             Err(error) if error == METADATA_TIMEOUT => METADATA_TIMEOUT.into(),
+            Err(_) if compatibility.is_some() => format!("{} 未下载文件。", compatibility.as_deref().unwrap_or_default()),
             Err(_) => "未能完成模组和依赖检查，未下载文件；请查看选择列表中的提示".into(),
         }};
         work.write_log(&app, &[summary], true).await;

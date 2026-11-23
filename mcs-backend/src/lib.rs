@@ -9,6 +9,7 @@ pub(crate) use operation_id::operation_id;
 pub mod mod_scanner;
 pub mod mod_enrichment;
 pub mod mod_platform;
+pub mod relation_settings;
 pub mod platform_dependencies;
 pub mod jvm;
 pub mod modpack;

@@ -316,7 +316,7 @@ export const ConfigSection: React.FC = () => {
       for (const entry of group.entries ?? []) {
         if (!showReadonly && isReadOnly(entry)) continue;
         if (query) {
-          const haystack = `${entry.key} ${entry.label ?? ''} ${entry.description ?? ''}`.toLowerCase();
+          const haystack = `${group.id} ${namespaceLabel} ${entry.group ?? ''} ${entry.key} ${entry.label ?? ''} ${entry.description ?? ''}`.toLowerCase();
           if (!haystack.includes(query)) continue;
         }
         const heading = entry.group || namespaceLabel;
@@ -396,7 +396,7 @@ export const ConfigSection: React.FC = () => {
         <div className="space-y-1">
           <input
             type="text"
-            aria-label={`${entry.label || entry.key} 文件大小`}
+            aria-label={entry.label || entry.key}
             spellCheck={false}
             className="mc-input w-full !py-1 text-[11px] text-right"
             value={textValue}
@@ -416,11 +416,16 @@ export const ConfigSection: React.FC = () => {
     if (type === 'integer' || type === 'float') {
       const min = entry.bounds?.min;
       const max = entry.bounds?.max;
+      const details = [
+        typeof entry.default === 'number' && `默认 ${entry.default}`,
+        (min != null || max != null) && `范围 ${min ?? '−∞'} ~ ${max ?? '+∞'}`,
+      ].filter(Boolean).join(' · ');
       return (
         <div className="space-y-1">
           <input
             type="number"
             inputMode="decimal"
+            aria-label={entry.label || entry.key}
             className="mc-input w-full !py-1 text-[11px] text-right"
             value={textValue}
             min={min ?? undefined}
@@ -429,9 +434,9 @@ export const ConfigSection: React.FC = () => {
             disabled={disabled}
             onChange={(event) => updateEntry(namespace, entry, event.target.value)}
           />
-          {(min != null || max != null) && (
-            <div className="text-right text-[9px] font-mono-code text-[#717d6b]">
-              范围 {min ?? '−∞'} ~ {max ?? '+∞'}
+          {details && (
+            <div className="text-right text-[10px] font-mono-code text-[#a4ad9f]">
+              {details}
             </div>
           )}
         </div>
@@ -571,7 +576,7 @@ export const ConfigSection: React.FC = () => {
               type="text"
               value={filter}
               onChange={(event) => setFilter(event.target.value)}
-              placeholder="过滤配置项（键 / 名称 / 描述）…"
+              placeholder="过滤配置项（分组 / 键 / 名称 / 描述）…"
               spellCheck={false}
               className="mc-input w-full !pl-7 !py-1 text-[11px]"
             />

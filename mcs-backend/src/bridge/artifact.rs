@@ -10,6 +10,10 @@
 //! A stale private-store operation lock after a crash requires administrator
 //! cleanup after verifying that no manager process is using the store.
 
+#[path = "install_source.rs"]
+mod install_source;
+pub use install_source::installation_catalog;
+
 use crate::config::traits::{ConfigStore, ConfigurableComponent};
 use crate::config::types::{ConfigError, ConfigFieldDef, ConfigFieldType, ConfigValue};
 use crate::instance::{InstanceMetadata, InstanceState};

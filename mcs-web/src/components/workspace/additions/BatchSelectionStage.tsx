@@ -2,6 +2,14 @@ import React, { useMemo } from 'react';
 import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
 import type { BatchView, SelectionItem, IssueView, AcquisitionFile } from './batchTypes';
 
+/** Only suppress a duplicate action alert when the selection body actually displays it. */
+export function selectionShowsIssue(batch: BatchView | null, message: string): boolean {
+  if (batch?.phase !== 'selection_ready') return false;
+  return batch.issues.some(issue => issue.message === message && (issue.item_ids.length
+    ? batch.items.some(item => issue.item_ids.includes(item.item_id))
+    : issue.severity === 'blocker'));
+}
+
 interface BatchSelectionStageProps {
   batch: BatchView;
   onToggleOptional: (optionalIds: string[]) => void;
@@ -58,11 +66,16 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
       ? `${matchedFile.filename}${matchedFile.expected_size ? ` · ${(matchedFile.expected_size / 1048576).toFixed(2)} MiB` : ''}`
       : null;
 
+    const referenceId = item.project_id || item.declared_version_id;
+    const metadataHint = item.metadata_state === 'failed'
+      ? `依赖信息解析失败${referenceId ? `（${item.project_id ? '项目' : '版本'} ${referenceId}）` : ''}`
+      : item.role === 'optional' && !item.selected && item.metadata_state === 'unresolved'
+        ? '勾选后将解析此依赖的版本和文件。' : null;
     // Priority 1: Trusted item name from backend
     if (item.name && item.name.trim().length > 0) {
       return {
         displayName: item.name.trim(),
-        subInfo: fileLabel,
+        subInfo: fileLabel ?? metadataHint,
       };
     }
 
@@ -74,25 +87,17 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
       };
     }
 
-    // Priority 3: Platform project reference if identity exists
-    if (item.identity) {
-      const p = item.identity.provider;
-      const pid = item.identity.project_id;
-      const vid = item.identity.version_id;
-      if (p === 'curseforge') {
-        const title = vid ? `CurseForge 项目 #${pid}（文件 #${vid}）` : `CurseForge 项目 #${pid}`;
-        return { displayName: title, subInfo: fileLabel || '（暂无名称）' };
-      }
-      if (p === 'modrinth') {
-        const title = vid ? `Modrinth 项目 ${pid}（版本 ${vid}）` : `Modrinth 项目 ${pid}`;
-        return { displayName: title, subInfo: fileLabel || '（暂无名称）' };
-      }
-    }
-
-    // Priority 4: Neutral fallback (never display raw internal UUID)
+    // Unselected dependencies may only have a declared reference, not a resolved identity.
+    const provider = item.identity?.provider ?? rootItem?.identity?.provider;
+    const project = item.identity?.project_id || item.project_id;
+    const version = item.identity?.version_id || item.declared_version_id;
+    const platform = provider === 'curseforge' ? 'CurseForge ' : provider === 'modrinth' ? 'Modrinth ' : '';
+    const projectLabel = project ? `项目 ${provider === 'curseforge' ? '#' : ''}${project}` : '';
+    const versionLabel = version ? (provider === 'curseforge' ? `文件 #${version}` : `版本 ${version}`) : '';
+    const reference = projectLabel && versionLabel ? `${projectLabel}（${versionLabel}）` : projectLabel || versionLabel;
     return {
-      displayName: '待解析依赖',
-      subInfo: fileLabel,
+      displayName: reference ? `${platform}${reference}` : '名称待确认',
+      subInfo: metadataHint,
     };
   };
 
@@ -220,8 +225,8 @@ export const BatchSelectionStage: React.FC<BatchSelectionStageProps> = ({
                   )}
                   {item.locked_by.length > 0 && (() => {
                     const parentNames = item.locked_by
-                      .map(id => itemsById.get(id)?.name || itemsById.get(id)?.file_id || id)
-                      .filter(Boolean);
+                      .map(id => itemsById.get(id))
+                      .map(parent => parent ? resolveItemInfo(parent).displayName : '其他模组');
                     return (
                       <div className="text-[10px] text-[#718465] pl-6">
                         {parentNames.join('、')} 需要此模组

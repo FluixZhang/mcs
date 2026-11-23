@@ -111,6 +111,8 @@ pub struct Plan {
     pub file: String,
     pub cascade_files: Vec<String>,
     pub dependents: Vec<DependentItem>,
+    /// Direct declarations by disabled consumers. Never part of the mutation plan.
+    pub dormant_required_consumers: Vec<String>,
     pub warnings: Vec<String>,
     pub unknown: Vec<String>,
     pub residual_risks: Vec<String>,
@@ -248,6 +250,32 @@ async fn load_valid_diagnostic_report(
     Ok(Some(report))
 }
 
+/// Positive evidence only, from the same inventory-verified diagnosis as the preview.
+/// A named match is not evidence that the target is the only possible provider.
+fn dormant_required_consumers(
+    report: &Value, inventory: &[(String, String)], target: &str, enabled: bool,
+) -> Vec<String> {
+    let mut consumers = BTreeSet::new();
+    for row in report["mods"].as_array().into_iter().flatten() {
+        let Some(file) = row["file"].as_str() else { continue };
+        if file == target || row["enabled"] != false
+            || !split_state(file).is_some_and(|(_, state)| !state.enabled())
+            || inventory.binary_search_by(|(name, _)| name.as_str().cmp(file)).is_err()
+        { continue; }
+        if row["dependencies"].as_array().into_iter().flatten().any(|dep| {
+            dep["kind"] == "depends" && dep["provider_file"] == target
+                && dep["provider_enabled"] == enabled
+                && if enabled { dep["status"] == "satisfied" } else {
+                    // `disabled` alone does not establish a local version match.
+                    dep["status"] == "disabled" && requirement_verdict(
+                        dep["version_range"].as_str(), dep["provider_version"].as_str(),
+                    ) == modmeta::RangeMatch::Match
+                }
+        }) { consumers.insert(file.to_owned()); }
+    }
+    consumers.into_iter().collect()
+}
+
 /// Compute the reverse impact plan according to the contract.
 pub fn build_impact_plan(
     ctx: &ModsContext,
@@ -304,6 +332,10 @@ pub fn build_impact_plan(
         }
     }
 
+    let dormant_required_consumers = if action == ImpactAction::Delete {
+        dormant_required_consumers(report, &expected_sorted, target_file, is_enabled)
+    } else { Vec::new() };
+
     // If target file is already disabled and action is delete:
     // It has no running impact on the server.
     if !is_enabled {
@@ -323,6 +355,7 @@ pub fn build_impact_plan(
             file: target_file.to_string(),
             cascade_files: Vec::new(),
             dependents: Vec::new(),
+            dormant_required_consumers,
             warnings: Vec::new(),
             unknown: Vec::new(),
             residual_risks: Vec::new(),
@@ -357,6 +390,10 @@ pub fn build_impact_plan(
         Some(local_facts) => {
             for fact in local_facts {
                 let f = fact["file"].as_str().unwrap_or("unknown");
+                // A disabled consumer cannot introduce an unknown *active* reverse edge.
+                if action == ImpactAction::Delete && split_state(f).is_some_and(|(_, state)| !state.enabled()) {
+                    continue;
+                }
                 let parse_error = fact["parse_error"].as_str();
                 let complete = fact["complete"].as_bool().unwrap_or(true);
                 let issues = fact["issues"].as_array();
@@ -609,6 +646,7 @@ pub fn build_impact_plan(
         file: target_file.to_string(),
         cascade_files: selected_cascade,
         dependents,
+        dormant_required_consumers,
         warnings,
         unknown,
         residual_risks,

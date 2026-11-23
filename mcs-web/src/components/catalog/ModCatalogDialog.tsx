@@ -159,7 +159,7 @@ export function ModCatalogDialog({
 
   const retryDictionaries = () => setDictionaryRevision(value => value + 1);
 
-  return <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={mapping ? "选择对应项目" : installContext ? "搜索模组" : "浏览平台模组"} layout="detail" fullscreen onClose={onClose} footer={installContext ? <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>
+  return <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={mapping ? "选择对应项目" : installContext ? "搜索模组" : "社区模组"} layout="detail" fullscreen onClose={onClose} footer={installContext ? <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>
     {mapping ? '返回' : installContext.initialProject ? '关闭' : '上一步'}
   </button> : undefined}>
     {mapping && <div className="break-all border-b border-black px-4 py-3 text-xs text-[#bdc7b7]">为 {mapping.file} 选择对应的平台项目</div>}
@@ -168,11 +168,12 @@ export function ModCatalogDialog({
       <div role="group" aria-label="模组平台" className="flex flex-wrap items-center gap-1 self-start border-2 border-black bg-[#151813] p-1">{(['curseforge', 'modrinth'] as const).map(source => <button type="button" key={source} className={`px-3 py-2 text-xs font-mono-code transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#87cf69] ${provider === source ? 'bg-[#31482a] text-[#b5f59d] font-bold' : 'text-[#9ea898] hover:text-white hover:bg-[#22271f]'}`} aria-pressed={provider === source} onClick={() => switchProvider(source)}>{platformLabel(source)}</button>)}</div>
       {caps?.available && <form className="flex min-w-0 flex-1 gap-2" onSubmit={event => { event.preventDefault(); setKeyword(draft.trim()); setOffset(0); setRevision(value => value + 1); }}><input type="search" aria-label="搜索平台模组" className={`${catalogInput} flex-1 !py-2`} placeholder={`搜索 ${platformLabel(provider)} 模组…`} maxLength={256} value={draft} onChange={event => setDraft(event.target.value)} /><button type="submit" className="mc-btn mc-btn-green gap-2 !px-4 !py-2 !text-xs"><Search size={14} />搜索</button></form>}
       </div>
+      {!installContext && <p className="mt-3 text-xs text-[#bdc7b7]">全局浏览 · 不限实例版本。可按需筛选；如需安装，请从目标实例的模组管理进入。</p>}
       {installContext && (
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="border border-[#46543c] bg-[#141b12] px-2.5 py-1 text-[#a2de87]">
-              Minecraft {installContext.mcVersion} · {installContext.loader}
+              实例环境：Minecraft {installContext.mcVersion} · {installContext.loader}
             </span>
           </div>
         </div>
@@ -192,7 +193,7 @@ export function ModCatalogDialog({
     </section>
     <main className="p-4 sm:p-6">
       <CatalogStatus loading={result.loading} error={result.error} retry={() => setRevision(value => value + 1)} />
-      {result.data && <><CatalogResults hits={result.data.hits} provider={provider} open={setProject} installMode={Boolean(installContext)} /><CatalogPagination page={result.data.pagination} provider={provider} offset={offset} setOffset={setOffset} /></>}
+      {result.data && <><CatalogResults hits={result.data.hits} provider={provider} open={setProject} /><CatalogPagination page={result.data.pagination} provider={provider} offset={offset} setOffset={setOffset} /></>}
     </main>
     {project && (
       <CatalogDetail

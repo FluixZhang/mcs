@@ -4,6 +4,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use std::time::Duration;
 
+#[test]
+fn client_inventory_does_not_displace_server_diagnosis_at_size_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Directory::instance(temp.path(), MOD_DIAGNOSTICS, true).unwrap().unwrap();
+    let baseline = json!({"local_facts":[{"metadata":{"mod_id":"a"}}], "candidates":["a.jar"]});
+    let cap = serde_json::to_vec(&baseline).unwrap().len();
+    let mut report = baseline.clone();
+    report["local_facts"][0]["metadata"]["client_provider_inventory"] = json!({"complete":true,"provided":[]});
+    publish_report(&dir, report.clone(), cap * 4).unwrap();
+    assert_eq!(dir.read::<Value>("latest.json", 4096).unwrap(), Some(report.clone()));
+    publish_report(&dir, report.clone(), cap).unwrap();
+    assert_eq!(dir.read::<Value>("latest.json", 4096).unwrap(), Some(baseline.clone()));
+    assert!(publish_report(&dir, report, cap - 1).is_err());
+    assert_eq!(dir.read::<Value>("latest.json", 4096).unwrap(), Some(baseline));
+}
+
 struct Transport {
     requests: AtomicUsize,
     fail_cf: AtomicBool,

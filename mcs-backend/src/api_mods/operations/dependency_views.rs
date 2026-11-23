@@ -4,32 +4,32 @@
 use crate::{mod_scanner::CachedFile, mod_platform::{verified_file_facts, DependencyKind}, modmeta};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-const MAX_WORK: usize = 131_072;
-const MAX_EDGES: usize = 8192;
-const MAX_BYTES: usize = 2 * 1024 * 1024;
-const PER_DIRECTION: usize = 100;
+use crate::relation_settings::RelationSettings;
 #[derive(Clone)]
 struct Target { file: String, version: Option<String>, enabled: bool }
 #[derive(Clone)]
 struct PlatformTarget { target: Target, project: String, version: Option<String>, file_id: Option<String> }
 #[derive(Default)]
-struct Edges { rows: Vec<Value>, keys: BTreeSet<String>, local_pairs: BTreeSet<(String,String,String)>, local_ids: BTreeSet<(String,String)>, work: usize, bytes: usize, partial: bool, issues: BTreeMap<String,BTreeSet<String>> }
+struct Edges { client_sources: BTreeSet<String>, settings: RelationSettings, rows: Vec<Value>, keys: BTreeSet<String>, local_pairs: BTreeSet<(String,String,String)>, local_ids: BTreeSet<(String,String)>, work: usize, bytes: usize, partial: bool, issues: BTreeMap<String,BTreeSet<String>> }
 impl Edges {
     fn note(&mut self, file: &str, reason: &str) {
         let issues = self.issues.entry(file.to_owned()).or_default();
         if issues.len() < 6 { issues.insert(reason.chars().take(200).collect()); }
     }
     fn step(&mut self) -> bool {
-        self.work += 1;
-        if self.work > MAX_WORK { self.partial = true; false } else { true }
+        if self.work >= self.settings.max_work { self.partial = true; false } else { self.work += 1; true }
     }
     fn add(&mut self, edge: Value) {
+        // A client-only root never inherits dedicated-server local verdicts. This
+        // guard holds even if a later projection exhausts its work budget.
+        if edge["source"] == "file" && edge["verification_scope"] != "client_files"
+            && edge["source_file"].as_str().is_some_and(|f| self.client_sources.contains(f)) { return; }
         if !self.step() { return; }
         let key = json!([edge["source_file"],edge["target_file"],edge["dependency_id"],edge["source"],edge["kind"],edge["version_range"],edge["target_version"]]).to_string();
         if self.keys.contains(&key) { return; }
         // Reserve both serialized directions before publishing either of them.
         let bytes = edge.to_string().len().saturating_mul(2);
-        if self.rows.len() >= MAX_EDGES || self.bytes + bytes > MAX_BYTES { self.partial = true; return; }
+        if self.rows.len() >= self.settings.max_edges || self.bytes.saturating_add(bytes) > self.settings.max_bytes { self.partial = true; return; }
         self.bytes += bytes;
         self.keys.insert(key);
         if edge["source"] == "file" {
@@ -75,13 +75,19 @@ fn verdict(range: Option<&str>, version: Option<&str>) -> modmeta::RangeMatch {
 fn runtime(id: &str) -> bool { matches!(id.to_ascii_lowercase().as_str(),"minecraft"|"java"|"fabricloader"|"forge"|"neoforge") }
 mod grouping;
 mod names;
+mod scopes;
+mod shared;
+mod nested;
+mod direct;
+mod client;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<&Value>) {
+pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<&Value>, settings: RelationSettings) {
     let available = report.is_some();
     let visible: BTreeSet<String> = mods.iter().filter_map(|m|m["file"].as_str().map(str::to_owned)).collect();
-    let mut graph = Edges::default();
+    let per_direction = settings.per_direction;
+    let mut graph = Edges { settings, ..Default::default() };
     let mut names = names::Names::default();
     let mut local: BTreeMap<String,Vec<Target>> = BTreeMap::new();
     let mut projects: BTreeMap<(String,String),Vec<PlatformTarget>> = BTreeMap::new();
@@ -89,6 +95,9 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
     let rows: Vec<_> = records.iter().filter(|r|visible.contains(&r.file)).collect();
     let facts: BTreeMap<&str,&Value> = report.into_iter().flat_map(|r|r["local_facts"].as_array().into_iter().flatten())
         .filter_map(|r|r["file"].as_str().map(|f|(f,r))).collect();
+    let client = client::Inventory::prepare(records, report, &facts, &visible, &mut graph);
+    let mut shared = report.and_then(|r| shared::Index::build(records, r, &facts, &visible, &mut graph)).unwrap_or_default();
+    shared.annotate(mods, &mut graph);
     if available {
         for row in &rows {
             if !graph.step() { break; }
@@ -237,28 +246,38 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
                 }
             }
         }
+        scopes::attach(&mut graph, &rows, &facts, &local);
     }
-    // A matching range for one file does not prove a dependency is satisfied
-    // when another enabled file declares the same ID. Keep both target rows.
-    let duplicate_ids: BTreeSet<_> = report.into_iter().flat_map(|r| r["duplicate_groups"].as_array().into_iter().flatten())
-        .filter(|g| g["kind"] == "mod_id" && g["enabled_count"].as_u64().unwrap_or(0) > 1)
-        .filter_map(|g| g["key"].as_str()).collect();
+    // Provider ambiguity is a dependency question, not a duplicate archive warning.
+    // Count distinct enabled physical files (not repeated cache/report evidence).
+    let ambiguous_ids: BTreeSet<_> = local.iter().filter_map(|(id, targets)| {
+        let mut active = targets.iter().filter(|t| t.enabled).map(|t| &t.file);
+        active.next().is_some_and(|first| active.any(|file| file != first)).then_some(id.as_str())
+    }).collect();
     let ambiguous_edges: BTreeSet<_> = graph.rows.iter().filter(|e| e["status"] == "ambiguous_provider")
         .map(|e| (e["source_file"].as_str().unwrap_or_default().to_string(), e["dependency_id"].as_str().unwrap_or_default().to_string())).collect();
     for edge in &mut graph.rows {
         if edge["status"] != "satisfied" { continue; }
         let id = edge["dependency_id"].as_str().unwrap_or_default();
-        if (edge["source"] == "file" && !runtime(id) && duplicate_ids.contains(id.to_ascii_lowercase().as_str()))
+        if (edge["source"] == "file" && !runtime(id) && ambiguous_ids.contains(id.to_ascii_lowercase().as_str()))
             || ambiguous_edges.contains(&(edge["source_file"].as_str().unwrap_or_default().to_string(), id.to_owned())) {
             edge["status"] = json!("ambiguous_provider"); edge["status_label"] = json!("多个文件提供此模组");
         }
     }
-    let grouped = grouping::group(&graph.rows, &mut graph.partial);
+    nested::project(mods, &mut graph, &mut shared, &rows, &facts);
+    shared.normalize(&mut graph);
+    direct::project(mods, &mut graph, &shared, &rows, &facts);
+    client.project(mods, report, &mut graph);
+    let grouped = grouping::group(&graph.rows, &mut graph.partial, graph.settings.max_bytes);
     let mut outgoing: BTreeMap<&str,Vec<&Value>> = BTreeMap::new();
-    let mut incoming: BTreeMap<&str,Vec<&Value>> = BTreeMap::new();
+    let mut incoming: BTreeMap<&str,Vec<std::borrow::Cow<'_, Value>>> = BTreeMap::new();
     for edge in &grouped {
         if let Some(from)=edge["source_file"].as_str() { outgoing.entry(from).or_default().push(edge); }
-        if let Some(to)=edge["target_file"].as_str() { incoming.entry(to).or_default().push(edge); }
+        if edge["provided_in_source"] != true {
+            if let Some(to)=edge["target_file"].as_str() {
+                if let Some(row) = shared.incoming(&mut graph, to, edge) { incoming.entry(to).or_default().push(row); }
+            }
+        }
     }
     for m in mods {
         let file=m["file"].as_str().unwrap_or_default();
@@ -267,21 +286,26 @@ pub(super) fn attach(mods: &mut [Value], records: &[CachedFile], report: Option<
         let mut out_issues: Vec<String> = graph.issues.get(file).into_iter().flatten().cloned().collect();
         let mut in_issues = Vec::new();
         if graph.partial {
-            out_issues.push("关系构建达到工作或响应预算，仅展示已读取部分".into());
-            in_issues.push("关系构建达到工作或响应预算，反向关系可能缺项".into());
+            out_issues.push("关系构建达到预算，仅展示已读取部分；展示预算见全局「配置管理 → 模组依赖关系」".into());
+            in_issues.push("关系构建达到预算，反向关系可能缺项；展示预算见全局「配置管理 → 模组依赖关系」".into());
         }
         if !graph.issues.is_empty() {
             let examples = graph.issues.keys().take(2).cloned().collect::<Vec<_>>().join("、");
             in_issues.push(format!("{} 个模组的依赖来源待确认，反向关系可能缺项（如 {examples}）",graph.issues.len()));
         }
-        if out.len()>PER_DIRECTION { out_issues.push(format!("正向共 {} 项，本次仅返回前 {PER_DIRECTION} 项",out.len())); }
-        if inc.len()>PER_DIRECTION { in_issues.push(format!("反向共 {} 项，本次仅返回前 {PER_DIRECTION} 项",inc.len())); }
+        if out.len()>per_direction { out_issues.push(format!("正向共 {} 项，本次仅返回前 {per_direction} 项",out.len())); }
+        if inc.len()>per_direction { in_issues.push(format!("反向共 {} 项，本次仅返回前 {per_direction} 项",inc.len())); }
         let fact=facts.get(file).copied();
+        let client_scoped = graph.client_sources.contains(file);
         m["dependency_relations"]=json!({"available":available,"partial":!out_issues.is_empty()||!in_issues.is_empty(),
             "outgoing_partial":!out_issues.is_empty(),"incoming_partial":!in_issues.is_empty(),
             "outgoing_issues":out_issues,"incoming_issues":in_issues,
             "outgoing_total":out.len(),"incoming_total":inc.len(),
-            "outgoing":out.iter().take(PER_DIRECTION).collect::<Vec<_>>(),"incoming":inc.iter().take(PER_DIRECTION).collect::<Vec<_>>()});
+            "outgoing":out.iter().take(per_direction).collect::<Vec<_>>(),"incoming":inc.iter().take(per_direction).collect::<Vec<_>>()});
+        if client_scoped {
+            m["dependency_relations"]["verification_scope"] = json!("client_files");
+            m["dependency_relations"]["client_inventory_complete"] = json!(client.complete);
+        }
         // A matching explicit report can have newer parser facts than sync;
         // update display only, never rewrite the cache or infer a library role.
         if let Some(fact)=fact {

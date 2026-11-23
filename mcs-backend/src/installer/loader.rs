@@ -28,6 +28,36 @@ pub struct LoaderLaunchConfig {
     pub loader_version: Option<String>,
 }
 
+/// NeoForge uses `<minor>.<patch>.<build>` for MC 1.x and
+/// `<year>.<release>.<patch>.<build>` for calendar releases (26.1 means 26.1.0).
+pub(crate) fn neoforge_release_prefix(mc_version: &str) -> Option<String> {
+    let parts = mc_version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
+    let (major, minor, patch) = match parts.as_slice() {
+        &[major, minor] => (major, minor, 0),
+        &[major, minor, patch] => (major, minor, patch),
+        _ => return None,
+    };
+    let prefix = match major {
+        1 if (minor, patch) == (20, 1) => "47.1.".into(),
+        1 if minor >= 20 => format!("{minor}.{patch}."),
+        26.. => format!("{major}.{minor}.{patch}."),
+        _ => return None,
+    };
+    Some(prefix)
+}
+
+pub(crate) fn neoforge_release_matches(prefix: &str, build: &str) -> bool {
+    // +snapshot-N/+pre-N target a preview game build, not the requested release.
+    build.starts_with(prefix) && !build.contains('+')
+}
+
+pub(crate) fn validate_neoforge_release(mc: &str, build: &str) -> Result<(), String> {
+    if neoforge_release_prefix(mc).is_some_and(|prefix| !neoforge_release_matches(&prefix, build)) {
+        return Err(format!("NeoForge {build} does not target Minecraft {mc}"));
+    }
+    Ok(())
+}
+
 pub struct LoaderInstaller;
 
 impl LoaderInstaller {
@@ -65,6 +95,9 @@ impl LoaderInstaller {
             None => LOADER_INSTALL_TIMEOUT,
         };
         let (loader_type, loader_version) = parse_loader_identity(primary_loader_raw);
+        if let (Some(ModLoaderType::NeoForge), Some(build)) = (loader_type, loader_version.as_deref()) {
+            validate_neoforge_release(mc_version, build).map_err(InstallerError::ExecutionFailed)?;
+        }
         // Set when a loader installer was actually attempted and did not complete, so a
         // half-installed loader can never be reported as a successful loader server.
         let mut installer_failure: Option<String> = None;
@@ -256,13 +289,13 @@ impl LoaderInstaller {
         }
         // A bundled NeoForge foundation can be the right family but the wrong
         // patch/channel. Do not persist a receipt for a loader we won't launch.
-        if let (Some(ModLoaderType::NeoForge), Some(expected), Some(entry)) =
-            (loader_type, loader_version.as_deref(), jvm_args_suffix.first())
+        if let (Some(ModLoaderType::NeoForge), Some(entry)) = (loader_type, jvm_args_suffix.first())
         {
             if let Some(path) = entry.strip_prefix('@') {
                 let actual = maven_args_version(path, ModLoaderType::NeoForge, mc_version)
                     .ok_or_else(|| InstallerError::ExecutionFailed("Unrecognized NeoForge launch entrypoint".into()))?;
-                if actual != expected {
+                validate_neoforge_release(mc_version, actual).map_err(InstallerError::ExecutionFailed)?;
+                if let Some(expected) = loader_version.as_deref().filter(|expected| *expected != actual) {
                     return Err(InstallerError::ExecutionFailed(format!(
                         "NeoForge launch entrypoint is for {actual}, not the declared {expected}"
                     )));
@@ -752,7 +785,7 @@ mod tests {
         std::fs::create_dir_all(args.parent().unwrap()).unwrap();
         std::fs::write(args, "fixture").unwrap();
         let fetcher = crate::fetcher::MockModpackFetcher::new();
-        for version in ["26.1.0.19-beta", "26.1.0.19-alpha", "26.1.0.19", "26.1.1.15-beta"] {
+        for version in ["26.1.0.19-beta", "26.1.0.19-alpha", "26.1.0.19"] {
             let result = LoaderInstaller::ensure_loader_dependencies(
                 dir.path(), "26.1", &format!("neoforge-{version}"), Path::new("unused"),
                 &fetcher, Arc::new(|_, _, _| {}), None,
@@ -764,6 +797,27 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(InstallerError::ExecutionFailed(ref detail))
                     if detail.contains("not the declared")), "{version}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bundled_neoforge_patch_must_match_game_even_without_a_declared_loader_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = dir.path().join("libraries/net/neoforged/neoforge/26.1.2.127/unix_args.txt");
+        std::fs::create_dir_all(args.parent().unwrap()).unwrap();
+        std::fs::write(args, "--fml.mcVersion 26.1.2").unwrap();
+        let fetcher = crate::fetcher::MockModpackFetcher::new();
+        for loader in ["neoforge", "neoforge-26.1.2.127"] {
+            for game in ["26.1", "26.1.2"] {
+                let result = LoaderInstaller::ensure_loader_dependencies(dir.path(), game, loader,
+                    Path::new("unused"), &fetcher, Arc::new(|_, _, _| {}), None).await;
+                if game == "26.1" {
+                    assert!(matches!(result, Err(InstallerError::ExecutionFailed(ref detail))
+                        if detail.contains("26.1.2.127 does not target Minecraft 26.1")));
+                } else {
+                    assert!(result.is_ok());
+                }
             }
         }
     }

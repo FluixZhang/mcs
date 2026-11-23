@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Download, ExternalLink, FileUp, Loader2, Package, ShieldAlert, Upload } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { NeoForgeVersionRisk, NEOFORGE_VERSION_MISMATCH } from './additions/NeoForgeVersionRisk';
+import { loaderRiskDetails } from './loaderRiskDetails';
 import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
 import { useAdditionBatch, type InstancePendingRequests } from './additions/useAdditionBatch';
 import type { BatchView } from './additions/batchTypes';
-import { BatchSelectionStage, BatchSelectionFooter } from './additions/BatchSelectionStage';
+import { BatchSelectionStage, BatchSelectionFooter, selectionShowsIssue } from './additions/BatchSelectionStage';
 import { BatchAcquiringStage } from './additions/BatchAcquiringStage';
 import { BatchAwaitingFilesStage } from './additions/BatchAwaitingFilesStage';
 import { BatchUnavailableState, BatchUnavailableFooter } from './additions/BatchUnavailableState';
@@ -1200,7 +1201,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
             </div>
           )}
 
-          {batchActionError && (
+          {batchActionError && !selectionShowsIssue(batch, batchActionError) && (
             <div role="alert" className="border border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]">
               {batchActionError}
             </div>
@@ -1512,6 +1513,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       if (!messages.includes(risk.message)) messages.push(risk.message);
       riskGroups.set(risk.code, messages);
     }
+    const loaderDetails = loaderRiskDetails(riskGroups.get('loader_language_version_unknown') ?? []);
     const setRiskChecked = (code: string, checked: boolean) => {
       setAcknowledgedRisks(previous => {
         const next = new Set(previous);
@@ -1939,11 +1941,15 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                       />
                     ) : code === 'loader_language_version_unknown' ? (
                       <div key={code} className="space-y-2 text-[#e8c3b5]">
-                        <p className="font-medium">无法确认服务器的模组加载器是否满足版本要求。</p>
+                        <p className="font-medium">加载器版本尚未核实，不代表缺少模组。</p>
+                        {loaderDetails.candidates.map(({label, files}) => <p key={label}>待安装模组要求 {label}（{files.length} 个文件）。</p>)}
+                        <p>面板无法确认当前环境是否满足要求。这项提示本身不会阻止安装；如果版本不符合要求，服务器可能无法启动。</p>
                         <details key={plan.confirmation_token} className="text-[#c8b6ab]">
                           <summary className="w-fit cursor-pointer">查看版本要求</summary>
                           <ul className="mt-2 list-disc space-y-2 pl-5 leading-5">
-                            {messages.map(message => <li key={message} className="break-words">{message}</li>)}
+                            {loaderDetails.candidates.map(({label, files}) => <li key={label}><strong>{label}</strong><ul className="pl-3 font-mono-code break-all">{files.map(file => <li key={file}>{file}</li>)}</ul></li>)}
+                            {loaderDetails.installed.map(message => <li key={message} className="break-words"><strong>已安装模组：</strong>{message}</li>)}
+                            {loaderDetails.other.map(message => <li key={message} className="break-words">{message}</li>)}
                           </ul>
                         </details>
                         <label className="inline-flex cursor-pointer items-center gap-2">

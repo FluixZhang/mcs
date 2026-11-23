@@ -244,6 +244,49 @@ pub(super) fn normalize_synthetic_origin(metadata: &mut InstanceMetadata) -> boo
     }
 }
 
+/// One historical base-server registration recorded the requested family (26.1)
+/// instead of the installed game (26.1.2). Never infer a game patch from the
+/// loader build alone, or from an inactive installer's files in libraries/.
+/// Only change the game field when the active, official coordinate and the
+/// generated launch flags independently agree. Missing/unsafe facts are a no-op.
+pub(super) fn repair_legacy_neoforge_game(meta: &mut InstanceMetadata, instances_root: &Path) -> bool {
+    use crate::instance::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
+    use std::io::Read;
+    const DIR: &str = "libraries/net/neoforged/neoforge/26.1.2.127";
+    const LIMIT: u64 = 128 * 1024;
+    if meta.mc_version != "26.1" || meta.loader != Some(ModLoaderType::NeoForge)
+        || meta.loader_version.as_deref().is_some_and(|s| s != "26.1.2.127")
+        || meta.instance_dir != meta.launch_spec.working_dir || !meta.launch_spec.env.is_empty() {
+        return false;
+    }
+    let expected = format!("@{DIR}/unix_args.txt");
+    // Accept the generated launch shape only. Another entrypoint, argument
+    // file, or overriding game argument makes the effective version uncertain.
+    let mut args = meta.launch_spec.jvm_args.iter().map(String::as_str)
+        .skip_while(|s| s.starts_with("-Xms") || s.starts_with("-Xmx"));
+    if args.next() != Some(expected.as_str()) || !matches!(args.next(), None | Some("nogui")) || args.next().is_some() {
+        return false;
+    }
+    if canonical_child(&meta.instance_dir, instances_root).as_ref().ok() != Some(&meta.instance_dir) { return false; }
+    let read = || -> std::io::Result<String> {
+        let dir = open_directory_nofollow(&meta.instance_dir.join(DIR))?;
+        let file = open_relative(&dir, "unix_args.txt".as_ref(), libc::O_RDONLY | libc::O_NONBLOCK)?;
+        require_single_link_regular(&file)?;
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text)?;
+        Ok(text)
+    };
+    let Ok(text) = read() else { return false; };
+    let confirms = |key, value| {
+        let mut lines = text.lines().filter(|line| line.contains(key));
+        lines.next().is_some_and(|line| line.split_ascii_whitespace().eq([key, value])) && lines.next().is_none()
+    };
+    if text.len() as u64 > LIMIT || !confirms("--fml.mcVersion", "26.1.2")
+        || !confirms("--fml.neoForgeVersion", "26.1.2.127") { return false; }
+    meta.mc_version = "26.1.2".into();
+    true
+}
+
 /// Validate using exactly the same root, release, entrypoint and Java probe
 /// policy as manual registration, then retain the installer's launch contract.
 pub(super) async fn installed_metadata(

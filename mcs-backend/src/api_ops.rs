@@ -142,6 +142,7 @@ impl OpsState {
 pub async fn register_default_schemas(store: &dyn ConfigStore) {
     use crate::api_mods::operations::watch;
     let _ = store.register_schema(watch::NAMESPACE, watch::schema()).await;
+    let _ = store.register_schema(crate::relation_settings::NAMESPACE, crate::relation_settings::schema()).await;
     let _ = store
         .register_schema(
             ArtifactFetcherConfigDef.namespace(),
@@ -274,6 +275,7 @@ fn group_label(namespace: &str) -> String {
         "bridge" => "Bridge IPC".into(),
         "bridge_artifacts" => "Bridge 制品库".into(),
         crate::api_mods::operations::watch::NAMESPACE => "模组目录监测".into(),
+        crate::relation_settings::NAMESPACE => crate::relation_settings::LABEL.into(),
         other => other.to_string(),
     }
 }
@@ -1385,7 +1387,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer", "mod_watcher"]
+            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer", "mod_relations", "mod_watcher"]
         );
 
         // A write without the CSRF pair is forbidden.

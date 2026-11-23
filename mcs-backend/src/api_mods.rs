@@ -724,25 +724,6 @@ fn platform_dependencies(assessment: &crate::mod_platform::EffectiveMetadata, in
     }).collect()
 }
 
-/// Store membership once per group, rather than an O(n²) list of peers on every row.
-fn duplicate_groups(records: &[ModRecord]) -> Vec<serde_json::Value> {
-    let mut groups = BTreeMap::new();
-    for record in records {
-        let mut add = |kind, key: String| {
-            groups.entry((kind, key)).or_insert_with(BTreeMap::new)
-                .insert(record.file.as_str(), record.state.enabled());
-        };
-        if record.hashes.is_valid() { add("sha512", record.hashes.sha512.clone()); }
-        for id in record.metadata.mod_id.iter().chain(record.provided.iter().map(|p| &p.id)) {
-            add("mod_id", id.to_ascii_lowercase());
-        }
-    }
-    groups.into_iter().filter(|(_, files)| files.len() > 1).map(|((kind, key), files)| {
-        json!({"kind":kind, "key":key, "files":files.keys().collect::<Vec<_>>(),
-            "enabled_count":files.values().filter(|enabled| **enabled).count()})
-    }).collect()
-}
-
 fn build_entries(ctx: &ModsContext, records: &[ModRecord], state: &ModsStateFile) -> BuiltEntries {
     let platform_inventory = platform_inventory(records);
     // Every id provided by every readable jar (enabled OR disabled), resolved to
@@ -1270,6 +1251,8 @@ fn resolve_dependency(
         return ResolvedDependency::plain("no_problem");
     }
 
+    // Distinct enabled dependency providers need not be duplicate archives. Depth
+    // alone does not prove which nested version the loader will actually select.
     let mut active = candidates.iter().filter(|p| p.enabled).map(|p| &p.file);
     if active.next().is_some_and(|first| active.any(|file| file != first)) {
         return ResolvedDependency::plain("ambiguous_provider");
@@ -2288,7 +2271,11 @@ mod tests {
         let dir = ctx.mods_dir();
         std::fs::copy(dir.join("plain.jar"), dir.join("copy.jar")).unwrap();
         write_jar(&dir, "old.jar.disabled", &[("fabric.mod.json", &fabric("plain", "0.2", ""))]);
-        write_jar(&dir, "consumer.jar", &[("fabric.mod.json", &fabric("consumer", "1", r#", "depends":{"plain":"*"}"#))]);
+        let nested = build_jar(&[("fabric.mod.json", &fabric("sharedlib", "1", ""))]);
+        for id in ["hosta", "hostb"] {
+            write_jar(&dir, &format!("{id}.jar"), &[("fabric.mod.json", &fabric(id, "1", r#", "provides":["sharedalias"], "jars":[{"file":"lib.jar"}]"#)), ("lib.jar", &nested)]);
+        }
+        write_jar(&dir, "consumer.jar", &[("fabric.mod.json", &fabric("consumer", "1", r#", "depends":{"plain":"*","sharedlib":"*","sharedalias":"*"}"#))]);
         app.request_mod_operation("inst", crate::mod_operations::Kind::Diagnose, "test").await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();
         let info: serde_json::Value = reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/information"))
@@ -2299,7 +2286,10 @@ mod tests {
         assert!(groups.iter().any(|g| g["kind"] == "sha512" && g["files"] == json!(["copy.jar", "plain.jar"])));
         assert!(groups.iter().any(|g| g["kind"] == "mod_id" && g["key"] == "plain" && g["enabled_count"] == 2 && g["files"] == json!(["copy.jar", "old.jar.disabled", "plain.jar"])));
         let consumer = rows.iter().find(|r| r["file"] == "consumer.jar").unwrap();
-        assert!(consumer["dependencies"].as_array().unwrap().iter().any(|d| d["mod_id"] == "plain" && d["status"] == "ambiguous_provider" && d["satisfied"] == false));
+        assert!(!groups.iter().any(|g| g["key"] == "sharedlib" || g["key"] == "sharedalias"));
+        for id in ["plain", "sharedlib", "sharedalias"] {
+            assert!(consumer["dependencies"].as_array().unwrap().iter().any(|d| d["mod_id"] == id && d["status"] == "ambiguous_provider" && d["satisfied"] == false), "{id}");
+        }
     }
 
     #[tokio::test]

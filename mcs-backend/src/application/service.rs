@@ -58,6 +58,7 @@ async fn build_config_store(config: &ApplicationConfig) -> Result<Arc<dyn Config
     })?;
     for (namespace, fields) in [
         (crate::api_mods::operations::watch::NAMESPACE, crate::api_mods::operations::watch::schema()),
+        (crate::relation_settings::NAMESPACE, crate::relation_settings::schema()),
         (
             ArtifactFetcherConfigDef.namespace(),
             ArtifactFetcherConfigDef.config_schema(),
@@ -188,7 +189,8 @@ impl Application {
             // Repair pre-existing synthetic base-server provenance before the
             // manager (and every later read) observes it. Persisting once here
             // fixes legacy records durably instead of recomputing forever.
-            let normalized = normalize_synthetic_origin(&mut instance.metadata);
+            let origin_repaired = normalize_synthetic_origin(&mut instance.metadata);
+            let game_repaired = super::registration::repair_legacy_neoforge_game(&mut instance.metadata, &config.instances_root);
             let mut runs = store.list_runs(&instance.metadata.id, 1).await?;
             let unfinished = runs.first().is_some_and(|run| run.ended_at.is_none());
             if instance.metadata.pid.is_some() || matches!(instance.metadata.state, InstanceState::Starting | InstanceState::Running | InstanceState::Stopping) || unfinished {
@@ -203,8 +205,8 @@ impl Application {
                     run.error = instance.last_error.clone();
                     store.save_state(&instance, run).await?;
                 } else { store.save_instance(instance.clone()).await?; }
-            } else if normalized {
-                // A quiet, healthy legacy record only needs its provenance fixed.
+            } else if origin_repaired || game_repaired {
+                // Publish the repaired record to storage and the manager together.
                 instance.metadata.updated_at = now();
                 store.save_instance(instance.clone()).await?;
             }
@@ -2521,6 +2523,40 @@ exit 7
             .unwrap();
         strip_persisted_disabled(&config.database_path, "legacy-vanilla");
         (config, store)
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_only_corroborated_legacy_neoforge_game() {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, store) = seed_legacy_vanilla(temp.path()).await;
+        let relative = "libraries/net/neoforged/neoforge/26.1.2.127/unix_args.txt";
+        let evidence = "--fml.neoForgeVersion 26.1.2.127\n--fml.mcVersion 26.1.2\n";
+        for id in ["verified", "wrong-mc", "wrong-loader", "ambiguous", "inactive", "symlink", "oversized", "absent"] {
+            let dir = config.instances_root.join(id);
+            let args = dir.join(relative);
+            std::fs::create_dir_all(args.parent().unwrap()).unwrap();
+            let mut meta = metadata(id, &dir, &config.java_roots[0].join("java"));
+            meta.loader = Some(ModLoaderType::NeoForge);
+            meta.loader_version = Some(if id == "wrong-loader" { "26.1.0.19-beta" } else { "26.1.2.127" }.into());
+            meta.mc_version = "26.1".into();
+            if id != "inactive" { meta.launch_spec.jvm_args = vec!["-Xmx4096M".into(), format!("@{relative}"), "nogui".into()]; }
+            match id {
+                "wrong-mc" => std::fs::write(args, evidence.replace("mcVersion 26.1.2", "mcVersion 26.1")),
+                "ambiguous" => std::fs::write(args, format!("{evidence}--fml.mcVersion 26.1\n")),
+                "oversized" => std::fs::write(args, format!("{evidence}{}", " ".repeat(128 * 1024))),
+                "symlink" => std::os::unix::fs::symlink(config.instances_root.join("verified").join(relative), args),
+                "absent" => Ok(()), _ => std::fs::write(args, evidence),
+            }.unwrap();
+            store.insert_instance(StoredInstance { metadata: meta, recovery_required: false, last_error: None }).await.unwrap();
+        }
+        let app = Application::initialize_with_inspector(config, store.clone(), Arc::new(NoopInspector)).await.unwrap();
+        for id in ["verified", "wrong-mc", "wrong-loader", "ambiguous", "inactive", "symlink", "oversized", "absent"] {
+            let expected = if id == "verified" { "26.1.2" } else { "26.1" };
+            assert_eq!(store.get_instance(id).await.unwrap().metadata.mc_version, expected, "{id}");
+            assert_eq!(app.manager.get_instance(id).await.unwrap().mc_version, expected, "{id}");
+            assert_eq!(app.get(id).await.unwrap().metadata.mc_version, expected, "{id}");
+        }
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@ import { useTaskStream } from './components/tasks/useTaskStream';
 import type { PackUpgrade } from './components/installer/PackUpgrade';
 
 const SystemAdminPage = lazy(() => import('./components/admin/SystemAdminPage').then(module => ({ default: module.SystemAdminPage })));
+const ModCatalogDialog = lazy(() => import('./components/catalog/ModCatalogDialog').then(module => ({ default: module.ModCatalogDialog })));
 const ModpackDetailModal = lazy(() => import('./components/installer/ModpackDetailModal').then(module => ({ default: module.ModpackDetailModal })));
 const ModpackInstallerModal = lazy(() => import('./components/installer/ModpackInstallerModal').then(module => ({ default: module.ModpackInstallerModal })));
 const ConsolePanel = lazy(() => import('./components/workspace/ConsolePanel').then(module => ({ default: module.ConsolePanel })));
@@ -78,6 +79,7 @@ function toServerState(state: string | null | undefined): ServerState {
 
 export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const [showAdmin, setShowAdmin] = useState(false);
+  const [showCommunityCatalog, setShowCommunityCatalog] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const fileLeaveGuard = useRef<LeaveGuard | null>(null);
   const missingInstancePrompted = useRef<string | null>(null);
@@ -478,7 +480,10 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           <button type="button" onClick={() => leaveFiles(() => setShowAdmin(true))} className="ui-btn" aria-label="系统管理" title="系统管理">
             <Settings size={16} /><span className="workspace-action-label">系统管理</span>
           </button>
-          <button type="button" onClick={() => setInstallerVisibility('open')} className="ui-btn mc-btn mc-btn-green">
+          <button type="button" onClick={() => setShowCommunityCatalog(true)} className="ui-btn" title="浏览三方平台模组" aria-label="浏览三方平台模组">
+            <Package size={16} /><span className="workspace-action-label">浏览三方平台模组</span>
+          </button>
+          <button type="button" onClick={() => setInstallerVisibility('open')} title="新建实例" className="ui-btn mc-btn mc-btn-green">
             <PlusSquare size={16} />新建实例
           </button>
         </div>
@@ -657,7 +662,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           <div className="space-y-1">
             <h3 className="font-pixel text-sm text-[#e5c158]">尚未选中任何 Minecraft 实例</h3>
             <p className="text-xs text-[#8e9988] font-mono-code max-w-sm mx-auto leading-relaxed">
-              请在顶部下拉选单中选择已有运行实例，或点击 “新建实例” 部署全新的官方原版或模组服。
+              选择已有实例或点击“新建实例”开始管理服务器。无需选择实例也可以浏览三方平台模组。
             </p>
           </div>
           <button
@@ -680,6 +685,9 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
         />
       </div>
       </div>
+      {showCommunityCatalog && <Suspense fallback={null}>
+        <ModCatalogDialog onClose={() => setShowCommunityCatalog(false)} />
+      </Suspense>}
       </DialogVisibility>
 
 

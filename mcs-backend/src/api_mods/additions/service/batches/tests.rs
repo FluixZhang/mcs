@@ -112,6 +112,27 @@ async fn failed_metadata_check_finishes_log_without_echoing_platform_input() {
 }
 
 #[tokio::test]
+async fn missing_compatible_dependency_is_named_and_explained_in_the_log() {
+    let (app, _temp) = additions::tests::application_fixture(ModLoaderType::Fabric).await;
+    let fixture = Catalog::acquisition_fixture(&[
+        ("/project/Root", json!({"id":"Root","project_type":"mod"})),
+        ("/version/RootV", version("Root", b"fixture", json!([{ "dependency_type":"required", "project_id":"Req" }]))),
+        ("/project/Req", json!({"id":"Req","project_type":"mod","title":"Required Library"})),
+        ("/project/Req/version?game_versions=%5B%221.20.1%22%5D&loaders=%5B%22fabric%22%5D", json!([])),
+    ]);
+    let (_, op, view) = preview(&app, fixture).await;
+    assert!(!view.capabilities.can_acquire && view.selection_token.is_none());
+    let req = view.items.iter().find(|i| i.role == Role::Required).unwrap();
+    assert_eq!(req.metadata_state, MetadataState::Failed);
+    assert_eq!(req.name.as_deref(), Some("Required Library"));
+    let reason = &view.issues.iter().find(|i| i.code == "metadata_unavailable").unwrap().message;
+    assert!(reason.contains("项目 Req") && reason.contains("Minecraft 1.20.1 / fabric") && reason.contains("不能跳过"), "{reason}");
+    let root = app.get("instance").await.unwrap().metadata.instance_dir;
+    let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{}.log", op.request.task_id))).unwrap();
+    assert!(log.contains(reason) && log.contains("未下载文件"));
+    app.shutdown().await.unwrap();
+}
+#[tokio::test]
 async fn preview_replay_passive_get_and_history_reopening_do_not_create_artifacts_or_scan() {
     let (app,_temp)=additions::tests::application_fixture(ModLoaderType::Fabric).await;
     let bytes=jar("selection_root",json!({})); let fixture=catalog(&[("Root",&bytes,json!([]))]);

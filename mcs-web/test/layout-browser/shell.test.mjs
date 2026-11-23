@@ -18,12 +18,15 @@ test('instance context, actions and task drawer at desktop and phone widths', as
       const header = page.locator('.workspace-header');
       const selector = header.getByRole('button', { name: '切换实例：测试实例' });
       const create = header.getByRole('button', { name: '新建实例' });
+      const browse = header.getByRole('button', { name: '浏览三方平台模组' });
       await selector.waitFor();
       const a = await selector.boundingBox(), b = await create.boundingBox();
       assert.ok(a.x < b.x && b.x + b.width <= width && Math.abs(a.y - b.y) < 8);
       const manage = header.getByRole('button', { name: '系统管理', exact: true });
       await manage.focus(); await page.keyboard.press('Tab');
-      assert.ok(await create.evaluate(el => el === document.activeElement), '系统管理 immediately precedes 新建实例 in tab order');
+      assert.ok(await browse.evaluate(el => el === document.activeElement));
+      await page.keyboard.press('Tab');
+      assert.ok(await create.evaluate(el => el === document.activeElement), '浏览三方平台模组 immediately precedes 新建实例 in tab order');
       await manage.click();
       const menu = page.getByRole('navigation', { name: '系统管理子菜单' });
       for (const [name, heading] of [['系统配置', '系统配置'], ['Bridge 文件', 'Bridge 文件管理'], ['数据管理', '数据管理'], ['功能兼容矩阵', '功能兼容矩阵']]) {
@@ -34,7 +37,7 @@ test('instance context, actions and task drawer at desktop and phone widths', as
       await page.getByRole('button', { name: /返回/ }).click();
       await selector.waitFor();
       assert.equal(await menu.count(), 0);
-      assert.equal(await header.getByText('浏览平台模组').count(), 0);
+      assert.ok(await browse.isVisible());
       assert.equal(await page.locator('#instance-overview, [aria-controls="instance-overview"]').count(), 0);
       await header.getByText('MC 1.21').waitFor();
       await header.getByTitle('查看整合包信息').click();

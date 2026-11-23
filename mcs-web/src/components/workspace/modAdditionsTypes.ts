@@ -168,6 +168,7 @@ export interface ImpactPlan {
   file: string;
   cascade_files: string[];
   dependents: ImpactDependent[];
+  dormant_required_consumers?: string[];
   warnings: string[];
   unknown?: string[];
   residual_risks?: string[];

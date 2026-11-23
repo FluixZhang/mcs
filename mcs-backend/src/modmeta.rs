@@ -53,6 +53,23 @@ pub struct ModDependencyRef {
     pub version_range: Option<String>,
 }
 
+/// Explicit diagnostic evidence of a nested descriptor's own required edge.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NestedDependencyDeclarer {
+    pub mod_id: String,
+    pub version_range: Option<String>,
+    pub declarer_mod_id: String,
+}
+
+/// Root descriptor evidence for relationship displays only. Never a server-policy input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDependency {
+    pub mod_id: String,
+    pub version_range: Option<String>,
+    pub kind: String,
+    pub side: Option<ModEnvironment>,
+}
+
 /// One id a jar makes available, together with the mod that declares it and how
 /// deep the declaration sits.
 ///
@@ -88,9 +105,18 @@ pub struct ModMetadata {
     pub authors: Vec<String>,
     pub description: Option<String>,
     pub environment: Option<ModEnvironment>,
+    /// Root Forge-family declarations before dedicated-server filtering. Old rows have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_dependencies: Option<Vec<DisplayDependency>>,
+    /// Explicit Fabric diagnostic only. Never used for dedicated-server policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_provider_inventory: Option<ClientProviderInventory>,
     /// Server-visible declarations, including bounded declared jar-in-jar mods.
     #[serde(default)]
     pub server_dependencies: Option<Vec<ModDependencyRef>>,
+    /// None for legacy reports, descriptor-only reads, incomplete traversal or attribution budget overflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_dependency_declarers: Option<Vec<NestedDependencyDeclarer>>,
     #[serde(default)]
     pub server_provided: Option<Vec<ProvidedId>>,
     /// Root language declarations; None is legacy/unreadable, Some([]) is known empty.
@@ -139,6 +165,8 @@ pub(crate) fn module_declares_language_provider<R: Read + Seek>(archive: &mut zi
     }
     false
 }
+mod client_inventory;
+pub use client_inventory::ClientProviderInventory;
 mod server_facts;
 /// Read metadata from a jar on disk. Never panics and never returns an error:
 /// an unreadable jar yields a defaulted value with `parse_error` set.
@@ -160,6 +188,21 @@ pub fn read_mod_info_for_loader(jar_path: &Path, loader: Option<crate::modpack::
 }
 
 pub fn read_mod_metadata_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
+    read_archive_facts(jar_path, loader, false)
+}
+
+/// Explicit diagnostic operation only. Cache refresh, GET and policy readers do
+/// not traverse client-side archives or require this display evidence.
+pub fn read_diagnostic_metadata(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
+    let mut metadata = read_archive_facts(jar_path, loader, true);
+    // An unreadable root archive is an attempted but incomplete inventory.
+    if loader == Some(crate::modpack::ModLoaderType::Fabric) && metadata.client_provider_inventory.is_none() {
+        metadata.client_provider_inventory = Some(ClientProviderInventory { complete: false, provided: Vec::new() });
+    }
+    metadata
+}
+
+fn read_archive_facts(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>, diagnostic: bool) -> ModMetadata {
     let file = match std::fs::File::open(jar_path) {
         Ok(file) => file,
         Err(error) => return fallback(jar_path, format!("无法打开模组文件: {error}")),
@@ -167,9 +210,13 @@ pub fn read_mod_metadata_for_loader(jar_path: &Path, loader: Option<crate::modpa
     match zip::ZipArchive::new(file) {
         Ok(mut archive) => {
             let mut metadata = parse_archive(&mut archive, jar_path, loader);
+            if diagnostic && loader == Some(crate::modpack::ModLoaderType::Fabric) {
+                metadata.client_provider_inventory = Some(client_inventory::collect(&mut archive));
+            }
             if loader.is_some() {
                 let facts = server_facts::collect(&mut archive, &metadata, loader);
                 metadata.server_dependencies = Some(facts.dependencies);
+                metadata.nested_dependency_declarers = facts.nested_declarers;
                 metadata.server_provided = Some(facts.provided);
                 metadata.server_language_requirements = Some(facts.languages);
                 metadata.server_has_language_providers = facts.has_language_providers;
@@ -317,12 +364,15 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
 
     ModMetadata {
         descriptor: Some("fabric.mod.json".into()),
+        display_dependencies: None,
         mod_id,
         name,
         version,
         authors,
         description,
         environment,
+        client_provider_inventory: None,
+        nested_dependency_declarers: None,
         server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
         language_requirements: Some(Vec::new()), server_language_requirements: None,
         server_has_language_providers: false,
@@ -484,7 +534,7 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
     provides.sort();
     provides.dedup();
 
-    let (depends, recommends, breaks, mc_range, loader_range) = forge_dependencies(value);
+    let (depends, recommends, breaks, mc_range, loader_range, display_dependencies) = forge_dependencies(value);
 
     let mut nested_jars = Vec::new();
     if let Some(bytes) = read_bounded_entry(archive, "META-INF/jarjar/metadata.json") {
@@ -501,12 +551,15 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
 
     ModMetadata {
         descriptor: None, // The archive reader records Forge vs NeoForge.
+        display_dependencies: Some(display_dependencies),
         mod_id,
         name,
         version,
         authors,
         description,
         environment: Some(environment),
+        client_provider_inventory: None,
+        nested_dependency_declarers: None,
         server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
         language_requirements: forge_language_requirements(value).ok(), server_language_requirements: None,
         server_has_language_providers: false,
@@ -572,6 +625,7 @@ type ForgeDeps = (
     Vec<ModDependencyRef>,
     Option<String>,
     Option<String>,
+    Vec<DisplayDependency>,
 );
 
 fn forge_dependencies(value: &toml::Value) -> ForgeDeps {
@@ -580,25 +634,58 @@ fn forge_dependencies(value: &toml::Value) -> ForgeDeps {
     let mut breaks = Vec::new();
     let mut mc_range = None;
     let mut loader_range = None;
+    let mut display = Vec::new();
 
+    visit_forge_dependencies(value, |_, mod_id, range, kind, side, server_visible| {
+        let version_range = range.map(str::to_owned);
+        display.push(DisplayDependency {
+            mod_id: mod_id.into(), version_range: version_range.clone(), kind: kind.into(), side,
+        });
+        if !server_visible { return; }
+        let policy_list = match kind { "required" => &mut depends, "incompatible" => &mut breaks, _ => &mut recommends };
+        policy_list.push(ModDependencyRef { mod_id: mod_id.into(), version_range: version_range.clone() });
+        if mod_id.eq_ignore_ascii_case("minecraft") && mc_range.is_none() {
+            mc_range = version_range.clone();
+        }
+        if (mod_id.eq_ignore_ascii_case("forge") || mod_id.eq_ignore_ascii_case("neoforge")) && loader_range.is_none() {
+            loader_range = version_range;
+        }
+    });
+    for list in [&mut depends, &mut recommends, &mut breaks] {
+        list.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
+    }
+    (depends, recommends, breaks, mc_range, loader_range, display)
+}
+
+// ---------------------------------------------------------------------------
+// Iterate the same side/kind-filtered declarations for policy and diagnostic attribution.
+fn visit_forge_dependencies(value: &toml::Value, mut visit: impl FnMut(&str, &str, Option<&str>, &str, Option<ModEnvironment>, bool)) {
     let Some(table) = value.get("dependencies").and_then(toml::Value::as_table) else {
-        return (depends, recommends, breaks, mc_range, loader_range);
+        return;
     };
     for (owner, entries) in table {
-        if value.get("mods").and_then(toml::Value::as_array).is_some_and(|mods| mods.iter().any(|m| forge_environment(std::slice::from_ref(m)) != ModEnvironment::Client) && mods.iter().any(|m| m.get("modId").and_then(toml::Value::as_str) == Some(owner.as_str()) && forge_environment(std::slice::from_ref(m)) == ModEnvironment::Client)) { continue }
+        let mods = value.get("mods").and_then(toml::Value::as_array);
+        let skip_server_owner = mods.is_some_and(|mods| {
+            mods.iter().any(|m| forge_environment(std::slice::from_ref(m)) != ModEnvironment::Client)
+                && mods.iter().any(|m| m.get("modId").and_then(toml::Value::as_str) == Some(owner.as_str())
+                    && forge_environment(std::slice::from_ref(m)) == ModEnvironment::Client)
+        });
         let Some(entries) = entries.as_array() else {
             continue;
         };
         for dep in entries {
-            // This manager diagnoses dedicated servers, not client-only deps.
-            if dep.get("side").and_then(toml::Value::as_str).is_some_and(|side| side.eq_ignore_ascii_case("CLIENT")) { continue }
+            let side = dep.get("side").and_then(toml::Value::as_str).and_then(|side| {
+                if side.eq_ignore_ascii_case("client") { Some(ModEnvironment::Client) }
+                else if side.eq_ignore_ascii_case("server") { Some(ModEnvironment::Server) }
+                else if side.eq_ignore_ascii_case("both") { Some(ModEnvironment::Both) }
+                else { None }
+            });
             let Some(mod_id) = dep.get("modId").and_then(toml::Value::as_str) else {
                 continue;
             };
             let version_range = dep
                 .get("versionRange")
-                .and_then(toml::Value::as_str)
-                .map(str::to_string);
+                .and_then(toml::Value::as_str);
             let mandatory = dep
                 .get("mandatory")
                 .and_then(toml::Value::as_bool)
@@ -607,32 +694,15 @@ fn forge_dependencies(value: &toml::Value) -> ForgeDeps {
                 .get("type")
                 .and_then(toml::Value::as_str)
                 .map(str::to_ascii_lowercase);
-            let reference = ModDependencyRef {
-                mod_id: mod_id.to_string(),
-                version_range: version_range.clone(),
+            let kind = match kind.as_deref() {
+                Some("required") => "required",
+                None if mandatory => "required",
+                Some("incompatible" | "discouraged") => "incompatible",
+                _ => "optional",
             };
-            match kind.as_deref() {
-                Some("required") | None if mandatory => depends.push(reference),
-                Some("required") => depends.push(reference),
-                Some("optional") => recommends.push(reference),
-                Some("incompatible") | Some("discouraged") => breaks.push(reference),
-                Some(_) => recommends.push(reference),
-                None => recommends.push(reference),
-            }
-            if mod_id.eq_ignore_ascii_case("minecraft") && mc_range.is_none() {
-                mc_range = version_range.clone();
-            }
-            if (mod_id.eq_ignore_ascii_case("forge") || mod_id.eq_ignore_ascii_case("neoforge"))
-                && loader_range.is_none()
-            {
-                loader_range = version_range.clone();
-            }
+            visit(owner, mod_id, version_range, kind, side, !skip_server_owner && side != Some(ModEnvironment::Client));
         }
     }
-    for list in [&mut depends, &mut recommends, &mut breaks] {
-        list.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
-    }
-    (depends, recommends, breaks, mc_range, loader_range)
 }
 
 // ---------------------------------------------------------------------------
@@ -697,12 +767,15 @@ fn parse_mcmod_info(value: &serde_json::Value) -> ModMetadata {
 
     ModMetadata {
         descriptor: Some("mcmod.info".into()),
+        display_dependencies: None,
         mod_id,
         name,
         version,
         authors,
         description,
         environment: None,
+        client_provider_inventory: None,
+        nested_dependency_declarers: None,
         server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
         language_requirements: Some(Vec::new()), server_language_requirements: None,
         server_has_language_providers: false,
@@ -1495,6 +1568,61 @@ mod tests {
         assert_eq!(meta.environment, Some(ModEnvironment::Client));
         assert_eq!(meta.loader_range.as_deref(), Some("[20.4,)"));
         assert!(meta.depends.iter().any(|dep| dep.mod_id == "neoforge"));
+    }
+
+    #[test]
+    fn neoforge_dependency_scope_is_display_only_and_legacy_absence_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let descriptor = br#"
+            modLoader="javafml"
+            loaderVersion="[1,)"
+            [[mods]]
+            modId="jei"
+            [[dependencies.jei]]
+            modId="mezz_config_gui"
+            type="optional"
+            side="CLIENT"
+            versionRange="[1,2)"
+            [[dependencies.jei]]
+            modId="mezz_config"
+            type="required"
+            side="BOTH"
+            [[dependencies.jei]]
+            modId="dedicated"
+            type="required"
+            side="server"
+            [[dependencies.jei]]
+            modId="unspecified"
+            [[dependencies.jei]]
+            modId="unsupported"
+            side="other"
+            [[dependencies.jei]]
+            modId="client_required"
+            type="required"
+            side="client"
+        "#;
+        let path = write_jar(dir.path(), "jei.jar", &[("META-INF/neoforge.mods.toml", descriptor)]);
+        let loader = Some(crate::modpack::ModLoaderType::NeoForge);
+        let sync = read_mod_info_for_loader(&path, loader);
+        let diagnosed = read_mod_metadata_for_loader(&path, loader);
+        assert_eq!(sync.display_dependencies, diagnosed.display_dependencies);
+        let deps = sync.display_dependencies.as_ref().unwrap();
+        let get = |id: &str| deps.iter().find(|d| d.mod_id == id).unwrap();
+        assert_eq!(get("mezz_config_gui").kind, "optional");
+        assert_eq!(get("mezz_config_gui").side, Some(ModEnvironment::Client));
+        assert_eq!(get("mezz_config_gui").version_range.as_deref(), Some("[1,2)"));
+        assert_eq!(get("mezz_config").side, Some(ModEnvironment::Both));
+        assert_eq!(get("dedicated").side, Some(ModEnvironment::Server));
+        assert_eq!(get("unspecified").side, None);
+        assert_eq!(get("unsupported").side, None);
+        assert!(sync.recommends.iter().all(|d| d.mod_id != "mezz_config_gui"));
+        let server = diagnosed.server_dependencies.as_ref().unwrap();
+        assert!(server.iter().any(|d| d.mod_id == "mezz_config"));
+        assert!(server.iter().all(|d| d.mod_id != "client_required"));
+        let mut legacy = serde_json::to_value(&sync).unwrap();
+        assert_eq!(legacy["display_dependencies"][0]["side"], "client");
+        legacy.as_object_mut().unwrap().remove("display_dependencies");
+        assert_eq!(serde_json::from_value::<ModMetadata>(legacy).unwrap().display_dependencies, None);
     }
 
     #[test]

@@ -119,7 +119,7 @@ export function BridgeFilesSection() {
     setLoadState('loading');
     setLoadError('');
     try {
-      const response = await fetch(ENDPOINT, { credentials: 'include' });
+      const response = await fetch(`${ENDPOINT}?inventory=true`, { credentials: 'include' });
       if (!response.ok) {
         setLoadState('error');
         setLoadError(`HTTP ${response.status}`);

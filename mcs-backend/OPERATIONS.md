@@ -112,6 +112,18 @@ and one-row v2 community batches including blocked continuation and exact stagin
 cleanup. Generic restart handling interrupts known ephemeral run/native executors;
 other kinds remain blocked for their owning executor to establish resumability.
 
+Native mod diagnosis distinguishes duplicate archives from ambiguous dependency providers.
+`duplicate_groups` compares full SHA-512 hashes and actual root mod declarations (including
+multiple root IDs in one Forge descriptor), never a shared alias or bundled library.
+Counts distinguish enabled copies from disabled alternatives. A current saved report from an
+older backend is projected on read without writing it or scanning jars. Without `local_facts`,
+only primary IDs and recorded file hashes can establish a duplicate.
+
+An `ambiguous_provider` verdict is not an archive-duplicate warning: more than one enabled
+file can supply a dependency via an alias or embedded mod. Descriptor depth alone does not
+establish which version the loader selected. The diagnostic therefore keeps the alternatives
+instead of assuming the standalone jar wins or claiming the constraint is satisfied.
+
 Other adapter work is documented in its own sections below. Instance installation
 history after successful registration is covered by `src/api_imports/OPERATIONS.md`;
 pre-registration work remains on the actor-owned TaskDrawer.

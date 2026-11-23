@@ -57,6 +57,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         managed_config(ApplicationConfig::from_env()?.data_root()).await?
     };
     let manager = BridgeArtifactManager::new(config)?;
+    if args.as_slice() == ["install-source"] {
+        let manifests = mcs_backend::bridge::artifact::installation_catalog(manager.list()?);
+        println!("{}", serde_json::to_string_pretty(&manifests)?);
+        return Ok(());
+    }
     let manifest = match args.first().map(String::as_str) {
         Some("import") if args.len() == 3 => manager.import(&args[1], &args[2])?,
         Some("select") if args.len() == 4 => manager.select(&BridgeCompatibility {
@@ -76,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if args[0] == "select-preferred" { manager.select_preferred(&target)? } else { manager.select(&target)? }
         },
-        _ => return Err("usage: bridge-artifact [--store ABSOLUTE_DIR] import MANIFEST JAR | {select-loader|select-preferred} LOADER MC_VERSION LOADER_VERSION JAVA_MAJOR; or bridge-artifact retire-offline {check|apply} ABSOLUTE_DATA_ROOT ARTIFACT_ID EXPECTED_SHA256".into()),
+        _ => return Err("usage: bridge-artifact [--store ABSOLUTE_DIR] install-source | import MANIFEST JAR | {select-loader|select-preferred} LOADER MC_VERSION LOADER_VERSION JAVA_MAJOR; or bridge-artifact retire-offline {check|apply} ABSOLUTE_DATA_ROOT ARTIFACT_ID EXPECTED_SHA256".into()),
     };
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())

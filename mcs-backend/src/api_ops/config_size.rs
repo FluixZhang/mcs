@@ -18,6 +18,7 @@ pub(super) fn base_unit(namespace: &str, key: &str) -> Option<usize> {
         ) => Some(2),
         ("installer", "max_archive_file_bytes" | "max_archive_total_bytes")
         | ("bridge_artifacts", "max_jar_bytes")
+        | (crate::relation_settings::NAMESPACE, "max_bytes")
         | ("bridge", "max_frame_bytes") => Some(0),
         _ => None,
     }
@@ -155,6 +156,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relation_bytes_use_size_metadata_and_round_trip_in_bytes() {
+        use crate::relation_settings::{RelationSettings, NAMESPACE};
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileConfigStore::open(temp.path()).unwrap();
+        register_default_schemas(&store).await;
+        let fields = store.get_schema(NAMESPACE).await.unwrap();
+        assert_eq!(fields.len(), 6);
+        for field in fields {
+            let entry = build_entry(NAMESPACE, &field, &field.default_value, &Default::default());
+            assert!(entry.mutable && !entry.requires_restart);
+            if field.key == "max_bytes" {
+                assert_eq!(serde_json::to_value(entry.size).unwrap(), json!({
+                    "unit": "B", "value": "8 MB", "default": "8 MB", "min": "1 KB", "max": "64 MB"
+                }));
+            } else {
+                assert!(entry.size.is_none());
+            }
+        }
+        let update = ConfigUpdate { namespace: NAMESPACE.into(), key: "max_bytes".into(), value: json!("2 MiB") };
+        let bytes = prepare_update(&store, &update).await.unwrap();
+        assert_eq!(bytes, ConfigValue::Integer(2 << 20));
+        store.set(NAMESPACE, &update.key, bytes).await.unwrap();
+        let reopened = FileConfigStore::open(temp.path()).unwrap();
+        register_default_schemas(&reopened).await;
+        assert_eq!(RelationSettings::from_store(&reopened).await.max_bytes, 2 << 20);
+    }
+
+    #[tokio::test]
     async fn old_integer_overrides_and_friendly_updates_share_the_same_store() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("config");
@@ -218,6 +247,7 @@ mod tests {
             ("installer", "max_archive_file_bytes", 0),
             ("installer", "max_archive_total_bytes", 0),
             ("bridge_artifacts", "max_jar_bytes", 0),
+            (crate::relation_settings::NAMESPACE, "max_bytes", 0),
             ("fetcher", "cache_max_size_gb", 3),
             ("installer", "manual_mod_file_limit_mb", 2),
             ("installer", "manual_mod_task_limit_mb", 2),

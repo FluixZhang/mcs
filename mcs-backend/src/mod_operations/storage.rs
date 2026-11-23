@@ -58,7 +58,7 @@ impl Directory {
     pub fn write<T: Serialize>(&self, name: &str, value: &T, cap: usize) -> io::Result<()> {
         validate_name(name)?;
         let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-        if bytes.len() > cap { return Err(io::Error::other("metadata file exceeds limit")); }
+        if bytes.len() > cap { return Err(io::Error::new(io::ErrorKind::FileTooLarge, "metadata file exceeds limit")); }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let temp = format!(".pending-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let mut file = open_relative(&self.file, temp.as_ref(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW)?;
