@@ -125,34 +125,10 @@ fn verified_metadata(
     if !result.blockers.is_empty() {
         return Err(result.blockers.join("；"));
     }
-    // The upgrade graph resolves ordinary mod dependencies against the entire
-    // replacement set. Don't convert a single-file preview's missing providers
-    // into failures, but don't silently accept other runtime/inspection risks.
-    if let Some(risk) = result
-        .risks
-        .iter()
-        .find(|r| !r.code.starts_with("missing_dependency_"))
-    {
+    if let Some(risk) = result.risks.first() {
         return Err(risk.message.clone());
     }
-    let mut meta = result.metadata;
-    // Inspection also walks nested descriptors; preserve effective server-side
-    // declarations (including loader aliases) for subsequent graph analysis.
-    let deps = meta
-        .server_dependencies
-        .as_mut()
-        .ok_or("缺少服务端依赖声明")?;
-    for dep in result.declared_dependencies {
-        if !deps.contains(&dep) {
-            deps.push(dep);
-        }
-    }
-    for item in result.breaks {
-        if !meta.breaks.contains(&item) {
-            meta.breaks.push(item);
-        }
-    }
-    Ok(meta)
+    Ok(result.metadata)
 }
 
 fn retain(download: &Path, destination: &Path) -> Result<(), String> {
@@ -328,7 +304,7 @@ mod tests {
         assert!(!dir.path().join("missing").exists());
     }
     #[test]
-    fn inspected_fabric_metadata_keeps_dependencies_and_rejects_wrong_mc() {
+    fn inspected_fabric_metadata_keeps_identity_without_local_dependency_analysis() {
         use crate::api_mods::additions::validation::{
             validate_jar_batch, JarArtifact, ValidationEnvironment,
         };
@@ -351,10 +327,6 @@ mod tests {
             let env = ValidationEnvironment {
                 mc_version: mc,
                 loader: Some(ModLoaderType::Fabric),
-                loader_version: Some("0.15.11"),
-                java_version: Some("17"),
-                language_versions: &[],
-                language_providers_ambiguous: false,
             };
             verified_metadata(
                 &pin,
@@ -373,11 +345,6 @@ mod tests {
         };
         let meta = inspect("1.20.1").unwrap();
         assert!(meta.server_facts_complete);
-        assert!(meta
-            .server_dependencies
-            .unwrap()
-            .iter()
-            .any(|d| d.mod_id == "support"));
-        assert!(inspect("1.21.1").is_err());
+        assert_eq!(meta.mod_id.as_deref(), Some("upgrade"));
     }
 }

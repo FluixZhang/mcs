@@ -66,7 +66,8 @@ export function FileContextMenu({
   useEffect(() => {
     if (!open) return;
     const menu = menuRef.current;
-    menu?.focus();
+    menu?.focus({ preventScroll: true });
+    const initialX = window.scrollX, initialY = window.scrollY;
 
     const handlePointerDown = (event: PointerEvent) => {
       if (menuRef.current && event.target instanceof Node && !menuRef.current.contains(event.target)) {
@@ -177,6 +178,9 @@ export function FileContextMenu({
     };
     const handleBlur = () => onClose(false);
     const handleScroll = (event: Event) => {
+      // A pending scroll event from bringing the trigger into view can arrive
+      // after the menu opens. Its anchor has not moved since measurement.
+      if (event.target === document && window.scrollX === initialX && window.scrollY === initialY) return;
       if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) {
         return;
       }

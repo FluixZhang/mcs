@@ -8,14 +8,14 @@
 //!    - Enforces loader and MC version compatibility (clear mismatch is blocked).
 //!    - Checks client-only environment (requires explicit risk acknowledgment).
 //!    - Rejects logical filename collisions (including disabled variants), not duplicate content or IDs.
-//!    - Inherent dependencies (minecraft, java, loader) resolved against actual environment.
+//!    - Platform dependency declarations are unavailable for an unassociated upload.
 //! 4. Full plan & confirmation cycle: upload requires explicit plan confirmation before
 //!    publishing to `mods/`.
 
 use super::staging::StagingDir;
 use super::storage;
 use super::types::{
-    secure_random_token, DependencyView, InternalArtifact,
+    secure_random_token, RiskView, InternalArtifact,
     InternalPlan, Plan, TargetModView, Task, TaskStatus, MAX_SINGLE_FILE_BYTES,
 };
 use crate::application::Application;
@@ -145,16 +145,12 @@ pub async fn run_upload_inspect(
         let environment_fingerprint = super::community::environment_fingerprint(&instance, pinned_root)?;
         let results = super::community::validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging_dir.descriptor().map_err(|e| e.to_string())?, vec![artifact.clone()], instance.clone(), records, environment_fingerprint.clone(), ()).await?;
         let validated = results.first().ok_or("缺少上传校验结果")?;
-        let deps = validated.missing_server_dependencies.iter().map(|id| DependencyView {
-            id: id.clone(), name: Some(id.clone()), icon_url: None, version_range: None, relation: "required".into(), required: true,
-            state: "missing".into(), satisfied_by: None, file: None, reason: Some("未找到可信平台制品来源，需人工补齐；不会按模组 ID 猜测下载来源".into()), will_install: false,
-        }).collect();
         let plan_id = format!("plan-{}", secure_random_token());
         use std::os::unix::fs::MetadataExt;
         let metadata = pinned_root.metadata().map_err(|e| e.to_string())?;
         let mut internal = InternalPlan {
-            source_batch_id: None, source_task_id:Some(task_id.clone()),
-            plan: Plan {
+            squaremap_config_revision: None, source_batch_id: None, source_task_id:Some(task_id.clone()),
+            plan: Plan { squaremap_config: None,
                 plan_id: plan_id.clone(), confirmation_token: secure_random_token(), expires_at_ms: now_ms() + 600_000,
                 include_dependencies: false,
                 target_mod: TargetModView {
@@ -163,10 +159,10 @@ pub async fn run_upload_inspect(
                     sha512: Some(sha512.clone()), loader: instance.metadata.loader.map(|l| super::validation::loader_str(l).into()),
                     game_versions: vec![instance.metadata.mc_version.clone()],
                 },
-                install_items: Vec::new(), dependencies: deps, risks: Vec::new(), warnings: Vec::new(), blockers: Vec::new(),
+                install_items: Vec::new(), dependencies: vec![], risks: Vec::new(), warnings: Vec::new(), blockers: Vec::new(),
             },
             artifacts: vec![artifact], instance_id: instance_id.clone(), instance_dev: metadata.dev(), instance_ino: metadata.ino(),
-            instance_created_at: instance.metadata.created_at.clone(), actor_sub, preparation_blockers: Vec::new(), preparation_risks: Vec::new(),
+            instance_created_at: instance.metadata.created_at.clone(), actor_sub, preparation_blockers: Vec::new(), preparation_risks: vec![RiskView { code: "platform_declarations_unknown".into(), message: "本地上传没有经过核验的平台依赖声明，请手动核对所需模组".into() }],
             physical_hashes, created_at_ms: now_ms(), committed: false, execution_task_id: None,
             environment_fingerprint,
         };

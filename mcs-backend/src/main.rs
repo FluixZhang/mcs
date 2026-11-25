@@ -35,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let restart_scheduler = application.spawn_restart_scheduler();
     let reconciler = application.spawn_reconciler();
     let mod_watcher = application.spawn_mod_watcher();
+    let metadata_scheduler = application.spawn_server_metadata_scheduler();
     info!("MCS Backend & Web listening on http://{}", listener.local_addr()?);
     let shutdown_app = application.clone();
     let result = axum::serve(listener, web::router(application.clone(), authenticator, origin))
@@ -48,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     restart_scheduler.abort();
     reconciler.abort();
     mod_watcher.abort();
+    metadata_scheduler.abort();
     application.shutdown().await?;
     result?;
     Ok(())

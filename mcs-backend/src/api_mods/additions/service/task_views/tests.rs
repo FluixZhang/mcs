@@ -39,7 +39,7 @@ async fn prepare_upload(with_copy: bool) -> (Arc<Application>, tempfile::TempDir
     assert_eq!(done.status, TaskStatus::Succeeded, "{:?}", done.error);
     assert_eq!(done.phase, "plan_ready");
     let plan = done.plan.unwrap();
-    assert!(plan.blockers.is_empty() && plan.risks.is_empty());
+    assert!(plan.blockers.is_empty() && plan.risks.iter().any(|r| r.code == "platform_declarations_unknown"));
     (app, temp, instance, task.id, plan)
 }
 
@@ -74,8 +74,8 @@ async fn plan_views_real_upload_select_and_commit_consume_immediately_and_never_
     let detail = assert_projection(svc, &instance, &task_id, "plan_ready");
     assert_eq!(serde_json::to_value(detail.plan.unwrap()).unwrap(), serde_json::to_value(&selected).unwrap());
     assert!(svc.commit_plan("instance", CommitRequest { plan_id: plan.plan_id.clone(), confirmation_token: plan.confirmation_token,
-        acknowledge_risks: vec![] }, Some("owner".into())).await.is_err());
-    let request = CommitRequest { plan_id: selected.plan_id.clone(), confirmation_token: selected.confirmation_token.clone(), acknowledge_risks: vec![] };
+        acknowledge_risks: vec!["platform_declarations_unknown".into()] }, Some("owner".into())).await.is_err());
+    let request = CommitRequest { plan_id: selected.plan_id.clone(), confirmation_token: selected.confirmation_token.clone(), acknowledge_risks: vec!["platform_declarations_unknown".into()] };
     let execution = svc.commit_plan("instance", request.clone(), Some("owner".into())).await.unwrap();
     // Current-thread runtime: commit's worker cannot poll before these reads.
     assert!(execution.status.active());
@@ -185,7 +185,7 @@ async fn plan_views_scope_actor_generation_and_finalizing_remain_fail_closed() {
     assert!(svc.get_task_for_actor(&instance, &task, "other").is_none());
     assert!(svc.list_tasks_for_actor(&instance, "other").is_empty());
     assert!(svc.select_plan("instance", &plan.plan_id, false, Some("other".into())).await.is_err());
-    assert!(svc.commit_plan("instance", CommitRequest { plan_id: plan.plan_id.clone(), confirmation_token: plan.confirmation_token.clone(), acknowledge_risks: vec![] }, Some("other".into())).await.is_err());
+    assert!(svc.commit_plan("instance", CommitRequest { plan_id: plan.plan_id.clone(), confirmation_token: plan.confirmation_token.clone(), acknowledge_risks: vec!["platform_declarations_unknown".into()] }, Some("other".into())).await.is_err());
     assert!(svc.get_task("other-instance", &task, root).is_none());
     assert!(svc.list_tasks("other-instance", root).is_empty());
     let mut replacement = instance.clone(); replacement.metadata.created_at = "new-incarnation".into();
@@ -255,7 +255,7 @@ async fn plan_views_http_gets_are_read_only_owner_scoped_and_use_selected_author
     let mut bytes = std::fs::read(&staged).unwrap(); bytes[0] ^= 1; std::fs::write(&staged, bytes).unwrap();
     assert_projection(svc, &instance, &task, "plan_ready");
     let execution = svc.commit_plan("instance", CommitRequest { plan_id: selected.plan_id, confirmation_token: selected.confirmation_token,
-        acknowledge_risks: vec![] }, Some("owner".into())).await.unwrap();
+        acknowledge_risks: vec!["platform_declarations_unknown".into()] }, Some("owner".into())).await.unwrap();
     let done = terminal(svc, &instance.metadata.instance_dir, &execution.id).await;
     assert_eq!(done.status, TaskStatus::Failed);
     assert_projection(svc, &instance, &task, "plan_submitted");

@@ -71,6 +71,10 @@ async fn build_config_store(config: &ApplicationConfig) -> Result<Arc<dyn Config
             BridgeArtifactConfig::NAMESPACE,
             BridgeArtifactConfig::schema(),
         ),
+        (
+            crate::server_metadata::CONFIG_NAMESPACE,
+            crate::server_metadata::config::schema(),
+        ),
     ] {
         store
             .register_schema(namespace, fields)
@@ -97,6 +101,7 @@ fn bridge_artifact_error(error: BridgeArtifactError) -> AppError {
 
 fn bridge_instance_error(error: InstanceError) -> AppError {
     match &error {
+        InstanceError::BridgeIncompatible => AppError::Invalid(error.to_string()),
         InstanceError::NotFound(_) => AppError::NotFound,
         InstanceError::NotStopped(_, _) => {
             AppError::Conflict("Instance must be stopped to manage the bridge".into())
@@ -137,6 +142,9 @@ pub struct Application {
     config: ApplicationConfig,
     store: Arc<dyn ApplicationStore>,
     config_store: Arc<dyn ConfigStore>,
+    server_metadata: Arc<crate::server_metadata::ServerMetadataService>,
+    server_versions: Arc<crate::server_versions::ServerVersionCatalogService>,
+    server_metadata_tasks: Arc<crate::api_server_metadata::ServerMetadataTaskHub>,
     manager: Arc<ModpackInstanceManager>,
     bridge_artifacts: Arc<BridgeArtifactManager>,
     inspector: Arc<dyn ProcessInspector>,
@@ -144,6 +152,7 @@ pub struct Application {
     active: Mutex<HashMap<String, RunRecord>>,
     pending: Mutex<HashMap<String, PendingCommit>>,
     mod_interlock: mod_interlock::Interlock,
+    pub(crate) mod_status: crate::api_mods::status_stream::Hub,
     mod_operations: std::sync::OnceLock<Arc<crate::api_mods::operations::Operations>>,
     patch_jobs: Mutex<HashMap<String, Arc<patches::Job>>>,
     archive_slot: Arc<Mutex<()>>,
@@ -180,6 +189,21 @@ impl Application {
         // The durable configuration store is created once and shared by the
         // config API, the fetcher and the installer for the whole process.
         let config_store = build_config_store(&config).await?;
+        let server_metadata = crate::server_metadata::ServerMetadataService::open(
+            config.data_root(),
+            Some(config_store.clone()),
+            None,
+        )
+        .map_err(|error| {
+            tracing::error!(%error, "Server metadata catalog initialization failed");
+            AppError::Unavailable
+        })?;
+        let server_versions =
+            crate::server_versions::ServerVersionCatalogService::new(server_metadata.clone());
+        let server_metadata_tasks = crate::api_server_metadata::ServerMetadataTaskHub::open(
+            config.data_root(),
+            server_metadata.clone(),
+        );
         // The artifact manager snapshots its validated size limit on startup.
         let bridge_artifacts = Arc::new(build_bridge_artifacts(&config, config_store.as_ref()).await?);
         store.recover_operations().await?;
@@ -212,7 +236,7 @@ impl Application {
             }
             manager.restore_instance(instance.metadata).await?;
         }
-        let app=Arc::new(Self { config, store, config_store, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_interlock: Default::default(), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
+        let app=Arc::new(Self { config, store, config_store, server_metadata, server_versions, server_metadata_tasks, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_status: Default::default(), mod_interlock: Default::default(), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
         app.mod_operations(); // Revalidate already-persisted executor-owned operations.
         Ok(app)
     }
@@ -250,6 +274,24 @@ impl Application {
     /// here and the fetcher/installer read from the very same instance, so an
     /// accepted edit is observed at runtime without a restart.
     pub fn config_store(&self) -> Arc<dyn ConfigStore> { self.config_store.clone() }
+
+    pub fn server_metadata(&self) -> Arc<crate::server_metadata::ServerMetadataService> {
+        self.server_metadata.clone()
+    }
+
+    pub fn server_versions(&self) -> Arc<crate::server_versions::ServerVersionCatalogService> {
+        self.server_versions.clone()
+    }
+
+    pub fn server_metadata_tasks(
+        &self,
+    ) -> Arc<crate::api_server_metadata::ServerMetadataTaskHub> {
+        self.server_metadata_tasks.clone()
+    }
+
+    pub fn spawn_server_metadata_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        crate::api_server_metadata::spawn_scheduler(self.clone())
+    }
 
     pub(crate) fn mod_operations(self: &Arc<Self>) -> Arc<crate::api_mods::operations::Operations> {
         self.mod_operations.get_or_init(|| crate::api_mods::operations::Operations::new(Arc::downgrade(self))).clone()
@@ -548,6 +590,10 @@ impl Application {
         }
         Ok(instances)
     }
+    /// Passive read for status subscribers: do not drive lifecycle reconciliation.
+    pub(crate) async fn mod_status_instance(&self, id: &str, actor: &str) -> Result<(StoredInstance,u64), AppError> {
+        Ok(self.store.mod_status_instance(id,actor).await?)
+    }
     pub async fn get(&self, id: &str) -> Result<StoredInstance, AppError> {
         let _guard = self.gate.lock().await;
         self.reconcile().await?;
@@ -626,6 +672,19 @@ impl Application {
                 Err(AppError::Unavailable)
             }
         }
+    }
+
+    /// Structured response only: unlike console input, never fall back to stdin.
+    pub(crate) async fn run_bridge_command(&self, id: &str, command: &str) -> Result<crate::bridge::CommandResult, AppError> {
+        self.writable()?;
+        self.manager.bridge_command(id, command).await.map_err(|error| match error {
+            InstanceError::NotFound(_) => AppError::NotFound,
+            error if bridge_completion_unavailable(&error) => AppError::Conflict("Bridge unavailable".into()),
+            error => {
+                tracing::warn!(%error, "Bridge command dispatch failed");
+                AppError::Unavailable
+            }
+        })
     }
 
     /// Tab-complete a console buffer through the connected mc-bridge runtime.
@@ -909,6 +968,17 @@ impl Application {
             compatible,
             reason,
         })
+    }
+
+    pub(crate) fn bridge_store(&self) -> Arc<BridgeArtifactManager> {
+        self.bridge_artifacts.clone()
+    }
+
+    pub(crate) async fn bridge_recommendations(&self, id: &str) -> Result<Vec<crate::bridge::artifact::RankedArtifact>, AppError> {
+        let target = self.manager.resolve_bridge_target(id).await.map_err(bridge_instance_error)?;
+        let store = self.bridge_store();
+        tokio::task::spawn_blocking(move || store.ranked_files(&target)).await
+            .map_err(|_| AppError::Unavailable)?.map_err(bridge_artifact_error)
     }
 
     /// List every valid bridge artifact in the private store, newest first.

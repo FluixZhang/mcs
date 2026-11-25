@@ -23,6 +23,8 @@ impl LeaseOwner {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_intent: Option<InstallIntent>,
     pub schema_version: u32,
     pub batch_id: String,
     pub instance_id: String,
@@ -65,7 +67,7 @@ impl Record {
     }
     pub fn view(&self) -> BatchView {
         let mut issues = self.graph.issues.clone(); issues.extend(self.issues.clone());
-        BatchView { batch_id: self.batch_id.clone(), instance_id: self.instance_id.clone(), revision: self.revision,
+        BatchView { install_intent: self.install_intent, batch_id: self.batch_id.clone(), instance_id: self.instance_id.clone(), revision: self.revision,
             phase: self.phase, created_at_ms: self.created_at_ms, expires_at_ms: self.expires_at_ms,
             current_task_id: self.current_task_id.clone(), cancel_requested: self.cancel_requested,
             selection_complete: self.graph.complete, selection_token: None,
@@ -73,8 +75,7 @@ impl Record {
             environment_checks: vec![CheckView { kind: CheckKind::Minecraft, state: CheckState::MetadataOnly,
                 message: "平台游戏版本声明；实际文件及约束将在获取后检查".into() },
                 CheckView { kind: CheckKind::Loader, state: CheckState::MetadataOnly, message: "平台 Loader 声明；实际文件及运行环境尚未验证".into() },
-                CheckView { kind: CheckKind::Java, state: CheckState::Unknown, message: "将在实际 JAR 检查时核对 Java 约束".into() },
-                CheckView { kind: CheckKind::LanguageLoader, state: CheckState::Unknown, message: "实际语言加载器证明待检查".into() }],
+                CheckView { kind: CheckKind::Java, state: CheckState::Unknown, message: "将在实际 JAR 检查时核对 Java 约束".into() }],
             issues, progress: Progress::default(), capabilities: Capabilities::default(), plan: None,
             execution_task_id: self.execution_task_id.clone(), changed_files: vec![], refresh_error: None }
     }
@@ -158,6 +159,27 @@ pub(super) fn phase_name(phase: BatchPhase) -> String {
 }
 
 impl super::super::Service {
+    /// Lightweight live-only inputs not represented by durable batch JSON:
+    /// byte offsets, lease expiry and staging loss. No graph/plan is cloned.
+    pub(crate) fn batch_status_stamp(&self, instance: &StoredInstance, actor: &str) -> Option<(serde_json::Value,Vec<String>)> {
+        // Never wait for a worker performing storage I/O under a record lock,
+        // nor clone Batch/StagingDir owners into a GET. Contention just defers
+        // this sample; the stream keeps the previous batch revision.
+        let mut rows = std::collections::BTreeMap::new();
+        let mut stages=vec![];
+        let live=self.batches.live.try_lock().ok()?;
+        for batch in live.values() {
+            let record = batch.record.try_lock().ok()?;
+            if record.instance_id != instance.metadata.id || record.instance_created_at != instance.metadata.created_at || record.actor_sub != actor { continue; }
+            let row=serde_json::json!([record.revision, record.phase, record.cancel_requested, record.worker_active, record.current_task_id,record.expires_at_ms <= super::super::now_ms(),batch.transfer.counters()]);
+            rows.insert(record.batch_id.clone(),row);
+            drop(record);
+            if let Some(s)=batch.staging.try_lock().ok()?.as_ref() {stages.push(s.task_id().to_owned());}
+        }
+        drop(live);
+        stages.sort_unstable();
+        Some((serde_json::json!(rows),stages))
+    }
     pub(in crate::api_mods::additions::service) fn reopen_batch_tasks(&self, instance_id: &str, root: &File,
         identity: Option<(&str, &str)>) -> Vec<(String, String)> {
         let Ok(meta) = root.metadata() else { return vec![]; };
@@ -178,10 +200,11 @@ impl super::super::Service {
         let root = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).map_err(|e| e.to_string())?;
         let live = self.batches.live.lock().unwrap();
         let owned = live.get(id);
-        let record = if let Some(batch) = owned { batch.record.lock().unwrap().clone() }
+        let mut record = if let Some(batch) = owned { batch.record.lock().unwrap().clone() }
         else { StorageDir::open_with_root(&root, false).map_err(|e| e.to_string())?.ok_or("批次不存在")?
             .read_json::<Record>(&format!("batch-{id}.json"), RECORD_CAP as u64).map_err(|e| e.to_string())?.ok_or("批次不存在")? };
         if record.batch_id != id || !record.matches(instance, &root, actor) { return Err("批次不存在".into()); }
+        record.graph.fill_publisher_names(); // response-only for legacy records
         let mut view = record.view();
         let acquisition_blocked = acquisition_precondition(instance);
         let environment_changed = spec(instance)? != record.environment_spec;
@@ -245,7 +268,14 @@ impl super::super::Service {
                             if let Some((code, message)) = acquisition_blocked { view.issues.push(issue(code, message, Scope::Commit)); }
                             view.capabilities.can_commit = acquisition_blocked.is_none() && active.is_none() && plan.plan.blockers.is_empty();
                             view.capabilities.can_cancel = true;
-                            view.plan = Some(plan.plan);
+                            let mut review = plan.plan;
+                            // Old plans copied a nullable name into a separate JSON snapshot.
+                            // Join only on this batch's declared project; never rewrite a reviewed plan.
+                            for dep in review.dependencies.iter_mut().filter(|d| d.name.is_none()) {
+                                dep.name = view.items.iter().find(|i| i.role != Role::Root && i.project_id.as_deref() == Some(dep.id.as_str()))
+                                    .and_then(|i| i.name.clone());
+                            }
+                            view.plan = Some(review);
                             return Ok(view);
                         }
                     }

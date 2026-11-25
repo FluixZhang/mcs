@@ -5,8 +5,13 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
+#[path = "api_workspace.rs"]
+mod workspace;
+
 pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
+    let foundation = foundation_routes(app.clone(), authenticator.clone(), origin.clone());
     let routes = Router::new()
+        .merge(workspace::routes(authenticator.clone()))
         .route("/api/instances", get(list).post(register))
         .route("/api/instances/:id", get(detail).patch(rename_instance).delete(delete_instance))
         .route("/api/instances/:id/icon", get(pack_icon).put(replace_icon).layer(DefaultBodyLimit::max(crate::instance::pack_icon::LIMIT as usize)))
@@ -25,7 +30,16 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
         .merge(crate::api_patches::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(app);
-    auth::protected_router(routes, authenticator, origin)
+    auth::protected_router(routes, authenticator, origin).merge(foundation)
+}
+
+/// Start one global migration/scan. Validation is a consumer of its readiness,
+/// not the owner of system maintenance or the installation artifact store.
+pub(crate) fn foundation_routes(app: Arc<Application>, auth: Arc<dyn Authenticator>, origin: String) -> Router {
+    let data_root = app.config().data_root().to_owned();
+    let ready = crate::foundation_cache::startup::start(data_root.clone());
+    auth::protected_router(crate::api_foundation_cache::routes(data_root, ready.clone()),auth.clone(),origin.clone())
+        .merge(crate::api_bridge_validation::with_cache(app,auth,origin,ready))
 }
 
 pub(crate) struct ApiError(pub(crate) AppError);

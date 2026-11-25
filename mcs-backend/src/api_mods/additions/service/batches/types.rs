@@ -19,6 +19,7 @@ impl Platform {
 wire_enum!(BatchPhase { ResolvingMetadata, SelectionReady, Acquiring, AwaitingFiles, Inspecting,
     FinalReview, Submitted, Completed, Failed, Cancelled, Expired, Stale, Unavailable, RecoveryRequired });
 wire_enum!(RequestStatus { Accepted, Succeeded, Failed, Cancelled, Unavailable });
+wire_enum!(InstallIntent { WorldSquaremap });
 wire_enum!(Role { Root, Required, Optional });
 wire_enum!(MetadataState { Resolved, Unresolved, Failed });
 wire_enum!(InstalledState { VerifiedCachedMatch, NotMatched, Unknown });
@@ -27,12 +28,14 @@ wire_enum!(FileState { Pending, Acquiring, AwaitingFile, Verified, Invalid });
 wire_enum!(AcquiredVia { OfficialDownload, ManualUpload, ModrinthExact });
 wire_enum!(Severity { Info, Warning, Blocker });
 wire_enum!(Scope { Selection, Acquisition, Commit });
-wire_enum!(CheckKind { Minecraft, Java, Loader, LanguageLoader });
+wire_enum!(CheckKind { Minecraft, Java, Loader });
 wire_enum!(CheckState { MetadataOnly, Unknown, Compatible, Incompatible });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBatchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_intent: Option<InstallIntent>,
     pub provider: Platform, pub project_id: String, pub version_id: String, pub client_request_id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +110,8 @@ pub struct Capabilities {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_intent: Option<InstallIntent>,
     pub batch_id: String, pub instance_id: String, pub revision: u64, pub phase: BatchPhase,
     pub created_at_ms: u64, pub expires_at_ms: u64, pub current_task_id: Option<String>,
     pub cancel_requested: bool, pub selection_complete: bool, pub selection_token: Option<String>,

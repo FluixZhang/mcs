@@ -90,6 +90,41 @@ impl LoaderInstaller {
         progress_tx: Option<ProgressSender>,
         config_store: Option<&dyn ConfigStore>,
     ) -> Result<LoaderLaunchConfig, InstallerError> {
+        Self::ensure_loader_dependencies_with_catalog(
+            staging_dir,
+            mc_version,
+            primary_loader_raw,
+            java_path,
+            fetcher,
+            log,
+            progress_tx,
+            config_store,
+            None,
+        )
+        .await
+    }
+
+    /// Manifest/catalog-aware loader installation entrypoint.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_loader_dependencies_with_catalog(
+        staging_dir: &Path,
+        mc_version: &str,
+        primary_loader_raw: &str,
+        java_path: &Path,
+        fetcher: &dyn ArtifactFetcher,
+        log: Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>,
+        progress_tx: Option<ProgressSender>,
+        config_store: Option<&dyn ConfigStore>,
+        catalog: Option<Arc<crate::server_versions::ServerVersionCatalogService>>,
+    ) -> Result<LoaderLaunchConfig, InstallerError> {
+        let use_manifest = match &catalog {
+            Some(c) => {
+                c.feature_flags().await.use_manifest_installer
+                    && c.metadata().active_generation().is_ok()
+            }
+            None => false,
+        };
+        let active_catalog = use_manifest.then(|| catalog.as_deref()).flatten();
         let install_timeout = match config_store {
             Some(store) => loader_install_timeout(store).await,
             None => LOADER_INSTALL_TIMEOUT,
@@ -106,11 +141,20 @@ impl LoaderInstaller {
         let libraries_dir = staging_dir.join("libraries");
         let has_libraries = libraries_dir.exists() && has_files(&libraries_dir).await;
 
-        if has_libraries {
+        let is_bundled = if loader_type == Some(ModLoaderType::Fabric) {
+            // A pack may include unrelated libraries; that does not install a Fabric launcher.
+            match tokio::fs::symlink_metadata(staging_dir.join("fabric-server-launch.jar")).await {
+                Ok(m) if m.is_file() && m.len() != 0 => true,
+                Ok(_) => return Err(InstallerError::ExecutionFailed("Invalid bundled Fabric launcher".into())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            }
+        } else { has_libraries };
+        if is_bundled {
             log(
                 "resolve_loader",
                 LogLevel::INFO,
-                &format!("Pre-bundled libraries/ directory detected in staging for {:?}.", loader_type),
+                &format!("Pre-bundled loader foundation detected in staging for {:?}.", loader_type),
             );
         } else if let (Some(l_type), Some(l_ver)) = (loader_type, &loader_version) {
             log(
@@ -121,74 +165,62 @@ impl LoaderInstaller {
 
             // 尝试下载并无头执行 Loader Installer
             if l_type == ModLoaderType::Fabric {
-                // Fabric 官方支持直接通过 Meta 获得自包含 server launcher jar (无需再跑卡住的外挂下载)
                 let base = sources::FABRIC.base(config_store).await;
-                let installer = sources::FABRIC_INSTALLER.read(config_store).await;
-                let fabric_loader_ver = l_ver;
-                let fabric_launcher_url = format!(
-                    "{base}/versions/loader/{}/{}/{installer}/server/jar",
-                    mc_version, fabric_loader_ver
-                );
-                let launcher_name = "fabric-server-launch.jar";
-                let launcher_path = staging_dir.join(launcher_name);
-
-                log(
-                    "resolve_loader",
-                    LogLevel::INFO,
-                    &format!("Fetching pre-bundled Fabric server launcher from Meta API ({}/{})...", mc_version, fabric_loader_ver),
-                );
-
-                let start_t = std::time::Instant::now();
-                match fetcher.fetch_artifact(&fabric_launcher_url, None, launcher_name, &launcher_path).await {
-                    Ok(_) => {
-                        let elapsed = start_t.elapsed().as_secs_f64();
-                        let size_bytes = tokio::fs::metadata(&launcher_path).await.map(|m| m.len()).unwrap_or(0);
-                        if let Some(ref tx) = progress_tx {
-                            let _ = tx.send(InstallProgressEvent {
-                                stage: "resolve_loader".into(),
-                                resource_name: launcher_name.to_string(),
-                                current: 1,
-                                total: 1,
-                                size_bytes,
-                                is_cache_hit: false,
-                                elapsed_secs: elapsed,
-                                is_done: true,
-                                message: None,
-                            });
-                        }
-                        log(
-                            "resolve_loader",
-                            LogLevel::INFO,
-                            &format!("Fabric server launcher ready ({:.2} MB in {:.2}s).", size_bytes as f64 / 1024.0 / 1024.0, elapsed),
-                        );
-                    }
-                    Err(e) => {
-                        log("resolve_loader", LogLevel::WARN, &format!("Failed to fetch Fabric server launcher: {}", e));
+                let maven = sources::FABRIC_MAVEN.base(config_store).await;
+                let configured_installer = sources::FABRIC_INSTALLER.read(config_store).await;
+                for coordinate in [mc_version, l_ver.as_str()] {
+                    super::staging::validate_version(coordinate)?;
+                    if coordinate.starts_with('-') {
+                        return Err(InstallerError::ExecutionFailed("Invalid Fabric version argument".into()));
                     }
                 }
+                let _used_installer = super::fabric::install_with_catalog(
+                    staging_dir,
+                    mc_version,
+                    l_ver,
+                    &configured_installer,
+                    active_catalog,
+                    &base,
+                    &maven,
+                    java_path,
+                    fetcher,
+                    install_timeout,
+                    log.clone(),
+                    progress_tx.clone(),
+                )
+                .await?;
             } else {
-                let source = if l_type == ModLoaderType::NeoForge { sources::NEO } else { sources::FORGE };
-                let base = source.base(config_store).await;
-                let installer_url_opt = match l_type {
-                    ModLoaderType::NeoForge if mc_version == "1.20.1" => Some(format!(
-                        "{base}/net/neoforged/forge/1.20.1-{l_ver}/forge-1.20.1-{l_ver}-installer.jar"
-                    )),
-                    ModLoaderType::NeoForge => Some(format!(
-                        "{base}/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
-                        l_ver, l_ver
-                    )),
-                    ModLoaderType::Forge => {
-                        let forge_full_ver = if l_ver.starts_with(mc_version) {
-                            l_ver.clone()
-                        } else {
-                            format!("{}-{}", mc_version, l_ver)
-                        };
-                        Some(format!(
-                            "{base}/net/minecraftforge/forge/{}/forge-{}-installer.jar",
-                            forge_full_ver, forge_full_ver
-                        ))
-                    }
-                    _ => None,
+                // Prefer exact official installer URL/checksum from local metadata catalog when enabled.
+                let catalog_asset = active_catalog
+                    .and_then(|c| c.resolve_loader_installer_asset(l_type, l_ver).ok());
+                let (installer_url_opt, expected_digest) = if let Some(asset) = catalog_asset {
+                    let digest = asset.hash_algo.zip(asset.hash_value);
+                    (asset.url, digest)
+                } else {
+                    let source = if l_type == ModLoaderType::NeoForge { sources::NEO } else { sources::FORGE };
+                    let base = source.base(config_store).await;
+                    let url = match l_type {
+                        ModLoaderType::NeoForge if mc_version == "1.20.1" => Some(format!(
+                            "{base}/net/neoforged/forge/1.20.1-{l_ver}/forge-1.20.1-{l_ver}-installer.jar"
+                        )),
+                        ModLoaderType::NeoForge => Some(format!(
+                            "{base}/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                            l_ver, l_ver
+                        )),
+                        ModLoaderType::Forge => {
+                            let forge_full_ver = if l_ver.starts_with(mc_version) {
+                                l_ver.clone()
+                            } else {
+                                format!("{}-{}", mc_version, l_ver)
+                            };
+                            Some(format!(
+                                "{base}/net/minecraftforge/forge/{}/forge-{}-installer.jar",
+                                forge_full_ver, forge_full_ver
+                            ))
+                        }
+                        _ => None,
+                    };
+                    (url, None)
                 };
 
             if let Some(installer_url) = installer_url_opt {
@@ -198,13 +230,15 @@ impl LoaderInstaller {
                 log(
                     "resolve_loader",
                     LogLevel::INFO,
-                    &format!("Fetching {} from Maven...", installer_filename),
+                    &format!("Fetching {} from official source...", installer_filename),
                 );
 
-                // No expected digest is available, so this download cannot use the CAS cache.
+                let checksum_ref = expected_digest
+                    .as_ref()
+                    .map(|(algo, val)| (algo.as_str(), val.as_str()));
                 let start_t = std::time::Instant::now();
                 let dl_res = fetcher
-                    .fetch_artifact(&installer_url, None, &installer_filename, &installer_path)
+                    .fetch_artifact(&installer_url, checksum_ref, &installer_filename, &installer_path)
                     .await;
                 let elapsed = start_t.elapsed().as_secs_f64();
 
@@ -287,18 +321,32 @@ impl LoaderInstaller {
                 "Loader installation did not produce a matching loader launch entrypoint (vanilla fallback rejected)".into(),
             ));
         }
-        // A bundled NeoForge foundation can be the right family but the wrong
-        // patch/channel. Do not persist a receipt for a loader we won't launch.
-        if let (Some(ModLoaderType::NeoForge), Some(entry)) = (loader_type, jvm_args_suffix.first())
+        // Verify exact coordinate match for NeoForge (always) and Forge (when installed by us).
+        if let (Some(l_kind @ (ModLoaderType::NeoForge | ModLoaderType::Forge)), Some(entry)) =
+            (loader_type, jvm_args_suffix.first())
         {
-            if let Some(path) = entry.strip_prefix('@') {
-                let actual = maven_args_version(path, ModLoaderType::NeoForge, mc_version)
-                    .ok_or_else(|| InstallerError::ExecutionFailed("Unrecognized NeoForge launch entrypoint".into()))?;
-                validate_neoforge_release(mc_version, actual).map_err(InstallerError::ExecutionFailed)?;
-                if let Some(expected) = loader_version.as_deref().filter(|expected| *expected != actual) {
-                    return Err(InstallerError::ExecutionFailed(format!(
-                        "NeoForge launch entrypoint is for {actual}, not the declared {expected}"
-                    )));
+            if l_kind == ModLoaderType::NeoForge || !is_bundled {
+                if let Some(path) = entry.strip_prefix('@') {
+                    let actual = maven_args_version(path, l_kind, mc_version)
+                        .ok_or_else(|| InstallerError::ExecutionFailed(format!("Unrecognized {l_kind:?} launch entrypoint")))?;
+                    if l_kind == ModLoaderType::NeoForge {
+                        validate_neoforge_release(mc_version, actual).map_err(InstallerError::ExecutionFailed)?;
+                    }
+                    if let Some(expected) = loader_version.as_deref() {
+                        let norm_expected = if l_kind == ModLoaderType::Forge {
+                            expected
+                                .strip_prefix(mc_version)
+                                .and_then(|s| s.strip_prefix('-'))
+                                .unwrap_or(expected)
+                        } else {
+                            expected
+                        };
+                        if norm_expected != actual {
+                            return Err(InstallerError::ExecutionFailed(format!(
+                                "{l_kind:?} launch entrypoint is for {actual}, not the declared {expected}"
+                            )));
+                        }
+                    }
                 }
             }
         }

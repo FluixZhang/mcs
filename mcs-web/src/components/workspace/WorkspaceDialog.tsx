@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
-import { Minus, X } from 'lucide-react';
+import { X } from 'lucide-react';
+import { TaskMinimizeButton } from '../ui/TaskMinimizeButton';
 
 // Native dialogs occupy the top layer in showModal() order. Restore an outer
 // wizard before its nested detail dialogs, even when React runs child effects first.
@@ -27,6 +28,7 @@ export const WorkspaceDialog: React.FC<{
   onMinimize?: () => void;
   minimizeOnly?: boolean;
   children: React.ReactNode;
+  headerActions?: React.ReactNode;
   footer?: React.ReactNode;
 }> = ({
   title,
@@ -42,6 +44,7 @@ export const WorkspaceDialog: React.FC<{
   onMinimize,
   minimizeOnly = false,
   children,
+  headerActions,
   footer,
 }) => {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -99,7 +102,8 @@ export const WorkspaceDialog: React.FC<{
             {title}
           </h2>
           <div className="flex shrink-0 items-center gap-2">
-            {onMinimize && <button type="button" className="ui-btn ui-btn-icon" title="最小化" aria-label={`最小化${title}`} onClick={onMinimize}><Minus size={16} /></button>}
+            {headerActions}
+            {onMinimize && <TaskMinimizeButton label={`最小化${title}`} onClick={onMinimize} />}
             {!(minimizeOnly && onMinimize) && <button type="button" className="ui-btn ui-btn-icon" title={`关闭${title}`} aria-label={`关闭${title}`} onClick={onClose}><X size={16} /></button>}
           </div>
         </header>
@@ -110,7 +114,7 @@ export const WorkspaceDialog: React.FC<{
         >
           <ParentDialogPresented.Provider value={presented && visible}>{children}</ParentDialogPresented.Provider>
         </div>
-        <footer className="mc-dialog-footer">{footer || <button type="button" className="ui-btn" onClick={onClose}>关闭</button>}</footer>
+        {(footer || !(minimizeOnly && onMinimize)) && <footer className="mc-dialog-footer">{footer || <button type="button" className="ui-btn" onClick={onClose}>关闭</button>}</footer>}
       </div>
     </dialog>
   );

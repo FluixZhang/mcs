@@ -179,18 +179,20 @@ interface BadgeProps {
 const Badge: React.FC<BadgeProps> = ({ tone, title, children }) => (
   <span
     title={title}
-    className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[9px] font-mono-code leading-none ${tone}`}
+    className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-xs font-mono-code leading-snug break-all ${tone}`}
   >
     {children}
   </span>
 );
 
-export const ConfigSection: React.FC = () => {
+export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFilter = '' }) => {
   const [state, setState] = useState<LoadState>('loading');
   const [groups, setGroups] = useState<ConfigGroup[]>([]);
   const [error, setError] = useState('');
-  const [filter, setFilter] = useState('');
+  const [filter, setFilter] = useState(initialFilter);
+  const [selectedNamespace, setSelectedNamespace] = useState<string>('all');
   const [showReadonly, setShowReadonly] = useState(true);
+  const [onlyModified, setOnlyModified] = useState(false);
   const [dirty, setDirty] = useState<Map<string, DirtyValue>>(new Map());
   const [entryErrors, setEntryErrors] = useState<Map<string, string>>(new Map());
   const [saving, setSaving] = useState(false);
@@ -311,10 +313,15 @@ export const ConfigSection: React.FC = () => {
     const query = filter.trim().toLowerCase();
     const result: RenderNamespace[] = [];
     for (const group of groups) {
+      if (selectedNamespace !== 'all' && group.id !== selectedNamespace) continue;
       const namespaceLabel = group.label || group.id;
       const byHeading = new Map<string, ConfigEntry[]>();
       for (const entry of group.entries ?? []) {
         if (!showReadonly && isReadOnly(entry)) continue;
+        if (onlyModified) {
+          const isDirty = dirty.has(dirtyKey(group.id, entry.key));
+          if (!isDirty && entry.source !== 'override') continue;
+        }
         if (query) {
           const haystack = `${group.id} ${namespaceLabel} ${entry.group ?? ''} ${entry.key} ${entry.label ?? ''} ${entry.description ?? ''}`.toLowerCase();
           if (!haystack.includes(query)) continue;
@@ -333,7 +340,7 @@ export const ConfigSection: React.FC = () => {
       }
     }
     return result;
-  }, [groups, filter, showReadonly]);
+  }, [groups, filter, showReadonly, selectedNamespace, onlyModified, dirty]);
 
   const restartPending = useMemo(
     () =>
@@ -357,7 +364,7 @@ export const ConfigSection: React.FC = () => {
     if (type === 'secret') {
       const configured = isSecretConfigured(entry);
       return (
-        <div className="mc-input w-full !py-1 flex items-center gap-2 text-[11px] text-[#e5c158]">
+        <div className="mc-input w-full !py-1 flex items-center gap-2 text-[#e5c158]">
           <EyeOff size={12} className="shrink-0" />
           <span className="font-mono-code tracking-widest">{configured ? '••••••••••' : '（未设置）'}</span>
         </div>
@@ -368,7 +375,7 @@ export const ConfigSection: React.FC = () => {
       const checked = current === true || current === 'true';
       return (
         <div className="flex items-center justify-end gap-2">
-          <span className="text-[10px] font-mono-code text-[#a4ad9f]">{checked ? '已启用' : '已禁用'}</span>
+          <span className="text-xs font-mono-code text-[#a4ad9f]">{checked ? '已启用' : '已禁用'}</span>
           <button
             type="button"
             role="switch"
@@ -398,15 +405,15 @@ export const ConfigSection: React.FC = () => {
             type="text"
             aria-label={entry.label || entry.key}
             spellCheck={false}
-            className="mc-input w-full !py-1 text-[11px] text-right"
+            className="mc-input w-full !py-1 text-right"
             value={textValue}
             disabled={disabled}
             onChange={(event) => updateEntry(namespace, entry, event.target.value)}
           />
-          <div className="text-right text-[10px] font-mono-code text-[#a4ad9f]">
+          <div className="text-right text-xs font-mono-code text-[#a4ad9f]">
             默认 {defaultSize}{(min != null || max != null) && ` · 范围 ${min ?? '−∞'} ~ ${max ?? '+∞'}`}
           </div>
-          {!disabled && <div className="text-right text-[10px] text-[#a4ad9f]">
+          {!disabled && <div className="text-right text-xs text-[#a4ad9f]">
             可输入 512 KB、128 MB 或 1.5 GB；按 1024 换算，无单位时按 {unit}。
           </div>}
         </div>
@@ -426,7 +433,7 @@ export const ConfigSection: React.FC = () => {
             type="number"
             inputMode="decimal"
             aria-label={entry.label || entry.key}
-            className="mc-input w-full !py-1 text-[11px] text-right"
+            className="mc-input w-full !py-1 text-right"
             value={textValue}
             min={min ?? undefined}
             max={max ?? undefined}
@@ -435,7 +442,7 @@ export const ConfigSection: React.FC = () => {
             onChange={(event) => updateEntry(namespace, entry, event.target.value)}
           />
           {details && (
-            <div className="text-right text-[10px] font-mono-code text-[#a4ad9f]">
+            <div className="text-right text-xs font-mono-code text-[#a4ad9f]">
               {details}
             </div>
           )}
@@ -447,7 +454,7 @@ export const ConfigSection: React.FC = () => {
       const options = entry.options ?? [];
       return (
         <select
-          className="mc-select w-full !py-1 text-[11px]"
+          className="mc-select w-full !py-1"
           value={textValue}
           disabled={disabled}
           onChange={(event) => updateEntry(namespace, entry, event.target.value)}
@@ -467,7 +474,7 @@ export const ConfigSection: React.FC = () => {
       <input
         type="text"
         spellCheck={false}
-        className="mc-input w-full !py-1 text-[11px] font-mono-code"
+        className="mc-input w-full !py-1 font-mono-code"
         value={textValue}
         disabled={disabled}
         onChange={(event) => updateEntry(namespace, entry, event.target.value)}
@@ -488,11 +495,11 @@ export const ConfigSection: React.FC = () => {
         <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
           <div className="min-w-0 md:flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[12px] text-[#e8ece1]">{entry.label || entry.key}</span>
-              <span className="font-mono-code text-[10px] text-[#8fdf76] break-all">{entry.key}</span>
+              <span className="text-[13px] text-[#e8ece1]">{entry.label || entry.key}</span>
+              <span className="font-mono-code text-xs text-[#8fdf76] break-all">{entry.key}</span>
             </div>
             {entry.description && (
-              <div className="mt-0.5 text-[10px] leading-relaxed text-[#8e9988]">{entry.description}</div>
+              <div className="mt-0.5 text-xs leading-relaxed text-[#8e9988]">{entry.description}</div>
             )}
             <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
               {readOnly && (
@@ -533,13 +540,13 @@ export const ConfigSection: React.FC = () => {
               )}
             </div>
             {readOnly && entry.readonly_reason && (
-              <div className="mt-1 text-[9px] text-[#e5c158]">只读原因：{entry.readonly_reason}</div>
+              <div className="mt-1 text-xs text-[#e5c158]">只读原因：{entry.readonly_reason}</div>
             )}
           </div>
           <div className="md:w-[45%] md:shrink-0">{renderControl(namespace, entry)}</div>
         </div>
         {entryError && (
-          <div className="text-[10px] text-[#f0b0b0] border border-[#6b2b2b] bg-[#241717] px-2 py-1">
+          <div className="text-xs text-[#f0b0b0] border border-[#6b2b2b] bg-[#241717] px-2 py-1">
             {entryError}
           </div>
         )}
@@ -553,7 +560,7 @@ export const ConfigSection: React.FC = () => {
           <div className="flex items-center gap-2 min-w-0">
             <div className="min-w-0">
               <h2 className="ui-panel-title"><Settings />系统配置</h2>
-              <div className="mt-0.5 text-[10px] font-mono-code text-[#8e9988]">
+              <div className="mt-0.5 text-xs font-mono-code text-[#8e9988]">
                 系统 / 全局配置（服务端配置中心）· 非实例级 服务配置
               </div>
             </div>
@@ -569,7 +576,7 @@ export const ConfigSection: React.FC = () => {
           </button>
         </div>
 
-        <div className="mc-toolbar border-t-0 border-x-0 border-b-2 border-black">
+        <div className="mc-toolbar border-t-0 border-x-0 border-b-2 border-black flex-wrap gap-2">
           <div className="relative flex-1 min-w-[200px]">
             <Filter size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-[#717d6b]" />
             <input
@@ -578,10 +585,10 @@ export const ConfigSection: React.FC = () => {
               onChange={(event) => setFilter(event.target.value)}
               placeholder="过滤配置项（分组 / 键 / 名称 / 描述）…"
               spellCheck={false}
-              className="mc-input w-full !pl-7 !py-1 text-[11px]"
+              className="mc-input w-full !pl-7 !py-1"
             />
           </div>
-          <label className="flex items-center gap-1.5 text-[10px] font-mono-code text-[#a4ad9f] cursor-pointer select-none">
+          <label className="flex items-center gap-1.5 text-xs font-mono-code text-[#a4ad9f] cursor-pointer select-none">
             <input
               type="checkbox"
               checked={showReadonly}
@@ -590,11 +597,51 @@ export const ConfigSection: React.FC = () => {
             />
             显示只读项
           </label>
+          <label className="flex items-center gap-1.5 text-xs font-mono-code text-[#a4ad9f] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={onlyModified}
+              onChange={(event) => setOnlyModified(event.target.checked)}
+              className="accent-[#55ff55]"
+            />
+            仅看已修改
+          </label>
         </div>
+
+        {/* Namespace Quick Jump Bar */}
+        {state === 'ready' && groups.length > 1 && (
+          <div className="px-4 py-2 bg-[#1b1f19] border-b-2 border-black flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedNamespace('all')}
+              className={`px-2.5 py-1 border text-xs font-mono-code transition-colors ${
+                selectedNamespace === 'all'
+                  ? 'border-[#55ff55] bg-[#1e3119] text-[#55ff55]'
+                  : 'border-black bg-[#14170f] text-[#a4ad9f] hover:text-white'
+              }`}
+            >
+              全部分组（{groups.length}）
+            </button>
+            {groups.map((g) => (
+              <button
+                key={g.id}
+                type="button"
+                onClick={() => setSelectedNamespace(g.id)}
+                className={`px-2.5 py-1 border text-xs font-mono-code transition-colors ${
+                  selectedNamespace === g.id
+                    ? 'border-[#55ff55] bg-[#1e3119] text-[#55ff55]'
+                    : 'border-black bg-[#14170f] text-[#a4ad9f] hover:text-white'
+                }`}
+              >
+                {g.label || g.id}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="p-4 space-y-4">
           {state === 'loading' && (
-            <div className="flex items-center justify-center gap-2 py-12 text-[11px] font-mono-code text-[#a4ad9f]">
+            <div className="flex items-center justify-center gap-2 py-12 text-[13px] font-mono-code text-[#a4ad9f]">
               <RefreshCw size={16} className="animate-spin" /> 正在读取系统配置…
             </div>
           )}
@@ -604,7 +651,7 @@ export const ConfigSection: React.FC = () => {
               <AlertCircle size={16} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
               <div>
                 <div>无法读取系统配置：{error}</div>
-                <div className="mt-1 text-[10px] text-[#c79090]">配置接口不可用或尚未接入，未展示任何推测值。</div>
+                <div className="mt-1 text-xs text-[#c79090]">配置接口不可用或尚未接入，未展示任何推测值。</div>
               </div>
             </div>
           )}
@@ -626,12 +673,12 @@ export const ConfigSection: React.FC = () => {
               <section key={namespace.id} className="border-2 border-black bg-[#1b1f19]">
                 <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
                   <span className="w-2 h-2 bg-[#55ff55] inline-block shrink-0" />
-                  <span className="font-pixel text-[11px] text-[#f0f4ea]">{namespace.label}</span>
-                  <span className="text-[9px] font-mono-code text-[#717d6b]">{namespace.id}</span>
+                  <span className="font-semibold text-[13px] text-[#f0f4ea]">{namespace.label}</span>
+                  <span className="text-xs font-mono-code text-[#717d6b]">{namespace.id}</span>
                 </div>
                 {namespace.sections.map((section) => (
                   <div key={section.heading}>
-                    <div className="bg-[#14170f] px-3 py-1 border-b border-[#2a3124] font-pixel text-[10px] text-[#e5c158]">
+                    <div className="bg-[#14170f] px-3 py-1 border-b border-[#2a3124] font-semibold text-[13px] text-[#e5c158]">
                       {section.heading}
                     </div>
                     <div className="divide-y divide-[#2a3124]">
@@ -643,30 +690,30 @@ export const ConfigSection: React.FC = () => {
             ))}
         </div>
 
-        <div className="border-t-2 border-black bg-[#171a15] px-3 py-2 space-y-2">
+        <div className="sticky bottom-0 z-10 border-t-2 border-black bg-[#171a15] px-4 py-2.5 space-y-2 shadow-[0_-4px_12px_rgba(0,0,0,0.45)]">
           {restartPending && (
-            <div className="flex items-center gap-2 border border-[#5a4a1e] bg-[#241f10] px-2 py-1.5 text-[10px] text-[#e5c158]">
+            <div className="flex items-center gap-2 border border-[#5a4a1e] bg-[#241f10] px-2 py-1.5 text-xs text-[#e5c158]">
               <Info size={12} className="shrink-0" />
               部分配置需要重启服务后生效。
             </div>
           )}
 
           {saveError && (
-            <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-[10px] text-[#f0b0b0]">
+            <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-xs text-[#f0b0b0]">
               <AlertCircle size={12} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
               <span>{saveError}</span>
             </div>
           )}
 
           {saveNotice && !saveError && (
-            <div className="flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-[10px] text-[#55ff55]">
+            <div className="flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-xs text-[#55ff55]">
               <CheckCircle2 size={12} className="shrink-0" />
               {saveNotice}
             </div>
           )}
 
           <div className="flex items-center justify-between gap-2">
-            <div className="text-[10px] font-mono-code text-[#8e9988]">
+            <div className="text-xs font-mono-code text-[#8e9988]">
               {dirtyCount > 0 ? `已修改 ${dirtyCount} 项（未保存）` : '没有未保存的修改'}
             </div>
             <div className="flex items-center gap-2">
@@ -678,7 +725,7 @@ export const ConfigSection: React.FC = () => {
                   setSaveError('');
                 }}
                 disabled={dirtyCount === 0 || saving}
-                className="mc-btn mc-btn-gray !text-[10px] !px-3 !py-1.5"
+                className="mc-btn mc-btn-gray ui-btn"
               >
                 撤销
               </button>
@@ -686,7 +733,7 @@ export const ConfigSection: React.FC = () => {
                 type="button"
                 onClick={() => void save()}
                 disabled={dirtyCount === 0 || saving}
-                className="mc-btn mc-btn-green !text-[10px] !px-3 !py-1.5"
+                className="mc-btn mc-btn-green ui-btn"
               >
                 {saving ? <RefreshCw size={12} className="animate-spin" /> : <Save size={12} />}
                 {saving ? '保存中…' : '保存'}

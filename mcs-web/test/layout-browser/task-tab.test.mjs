@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import {startHarness} from '../file-manager-browser/harness.mjs';
 
@@ -6,13 +7,12 @@ test('a refresh returns to the selected instance and operation page without resu
   const harness = await startHarness(); t.after(() => harness.close());
   const session = await harness.openSession(); t.after(() => session.close());
   const {page} = session, mutations = [];
-  await page.route(/^https:\/\/fonts\.googleapis\.com\//, route => route.fulfill({contentType:'text/css',body:''}));
   await page.routeWebSocket('**/api/**', () => {});
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (route.request().method() !== 'GET') mutations.push(path);
     if (path.endsWith('/mods/upgrades')) return route.fulfill({body:'null',contentType:'application/json'});
-    const json = path === '/api/instances' ? [{metadata:{id:'sample',name:'示例',state:'stopped',loader:'fabric',mc_version:'1.21'}}]
+    const json = path === '/api/workspace/snapshot' ? workspaceSnapshot([{metadata:{id:'sample',name:'示例',state:'stopped',loader:'fabric',mc_version:'1.21'}}])
       : path.endsWith('/mods') ? {mods:[],loader:'fabric',mc_version:'1.21',counts:{total:0,pending:0,synced:0}}
       : path.endsWith('/mods/sync') ? {} : {items:[],tasks:[],total_bytes:0};
     return route.fulfill({json});

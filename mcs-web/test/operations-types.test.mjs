@@ -113,6 +113,7 @@ test('prioritizeNonRunSummaries puts blocked before running before cleanup_faile
     fakeOp({ id: 'batch-blocked-old', kind: 'mod_batch', status: 'blocked', sequence: 10 }),
     fakeOp({ id: 'batch-blocked-new', kind: 'mod_batch', status: 'blocked', sequence: 20 }),
     fakeOp({ id: 'cleanup-failed', kind: 'mod_install', status: 'finished', cleanup: 'failed', sequence: 60 }),
+    fakeOp({ id: 'cleanup-pending', kind: 'mod_install', status: 'finished', cleanup: 'pending', sequence: 62 }),
     fakeOp({ id: 'finished-ok', kind: 'mod_install', status: 'finished', cleanup: 'retained', sequence: 70 }),
     // Duplicate id with newer sequence should deduplicate cleanly
     fakeOp({ id: 'batch-blocked-old', kind: 'mod_batch', status: 'blocked', sequence: 10 }),
@@ -127,7 +128,7 @@ test('prioritizeNonRunSummaries puts blocked before running before cleanup_faile
   const topAll = prioritizeNonRunSummaries(items, 10);
   assert.deepEqual(
     topAll.map((item) => item.id),
-    ['batch-blocked-new', 'batch-blocked-old', 'sync-running-new', 'diag-running-old', 'cleanup-failed'],
+    ['batch-blocked-new', 'batch-blocked-old', 'sync-running-new', 'diag-running-old', 'cleanup-failed', 'cleanup-pending'],
   );
 });
 

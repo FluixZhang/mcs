@@ -3,9 +3,12 @@ use crate::config::types::*;
 /// Reject ambiguous raw URL spellings as well as non-HTTP schemes and userinfo.
 pub(crate) fn service_setting_valid(key: &str, value: &str) -> bool {
     if key == "fabric_installer_version" {
+        if value.eq_ignore_ascii_case("auto") {
+            return true;
+        }
         return value.len() <= 255 && value.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     }
-    if !key.ends_with("_base_url") && key != "mojang_manifest_url" { return true; }
+    if !key.ends_with("_base_url") && key != "mojang_manifest_url" && key != "prism_commits_url" { return true; }
     let Some((_, rest)) = value.split_once("://") else { return false; };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     !authority.is_empty() && !authority.contains('@') && !value.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')

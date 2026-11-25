@@ -18,6 +18,7 @@ pub mod query;
 mod settings;
 mod validation;
 mod squaremap;
+pub(crate) use squaremap::SQUAREMAP_PROJECT;
 #[cfg(test)]
 mod tests;
 

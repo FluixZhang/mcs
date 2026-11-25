@@ -1,4 +1,5 @@
 import { WorkspaceDialog } from './WorkspaceDialog';
+import { BridgeRecommendationList } from './BridgeRecommendationList';
 import { groupBridgeArtifacts } from './bridgeArtifactList';
 import { LifecycleControls } from './LifecycleControls';
 import React, { useCallback, useEffect, useState } from 'react';
@@ -27,8 +28,6 @@ import {
 import { instanceLastError, stateVisual } from '../layout/InstanceSelector';
 import {
   cleanupLabel,
-  fetchInstanceOperations,
-  OperationApiError,
   prioritizeNonRunSummaries,
   operationKindLabel,
   operationPhaseLabel,
@@ -52,7 +51,10 @@ interface HomePanelProps {
   /** Notifies App that an instance was deleted so it can refresh and reselect. */
   onInstanceDeleted?: (id: string) => void;
   activity?: ActivitySummary | null;
-  activityNonce?: number;
+  metricsVisible?: boolean;
+  actionsUnavailable?: boolean;
+  recentOperations?: Operation[];
+  lifecycleOperation?: Operation | null;
   onOpenOperations?: () => void;
   onOpenOperation?: (operationId: string) => void;
 }
@@ -402,7 +404,8 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   showToast,
   onInstanceDeleted,
   activity,
-  activityNonce = 0,
+  metricsVisible = true, actionsUnavailable = false, recentOperations = [],
+  lifecycleOperation,
   onOpenOperations,
   onOpenOperation,
 }) => {
@@ -422,7 +425,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const [bridgeShowOtherMc, setBridgeShowOtherMc] = useState(false);
   const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
   const [bridgeActionError, setBridgeActionError] = useState('');
-  const [recentNonRunOps, setRecentNonRunOps] = useState<Operation[]>([]);
+  const recentNonRunOps = prioritizeNonRunSummaries(recentOperations, 4);
   const info = instance.modpack_info ?? null;
   const isModpack = isRealModpack(info);
   const running = serverState === 'RUNNING';
@@ -437,97 +440,33 @@ export const HomePanel: React.FC<HomePanelProps> = ({
 
   // A running / transitioning instance must be stopped before it can be deleted.
   const deleteBlocked =
-    serverState === 'RUNNING' || serverState === 'STARTING' || serverState === 'STOPPING';
+    actionsUnavailable || !!lifecycleOperation || serverState === 'RUNNING' || serverState === 'STARTING' || serverState === 'STOPPING';
 
 
-  // Recent non-run operations summary preview (counts still come strictly from `/api/operations/activity`).
+  // Metrics are not part of the workspace snapshot. Only sample visible, running modded servers.
   useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    setRecentNonRunOps([]);
-
-    const loadRecent = async () => {
-      let stopPolling = false;
-      try {
-        const [blockedPage, runningPage, finishedPage] = await Promise.all([
-          fetchInstanceOperations(instance.id, { status: 'blocked', limit: 10 }, controller.signal),
-          fetchInstanceOperations(instance.id, { status: 'running', limit: 10 }, controller.signal),
-          fetchInstanceOperations(instance.id, { status: 'finished', limit: 15 }, controller.signal).catch(() => ({ items: [], next_before: null })),
-        ]);
-        if (controller.signal.aborted) return;
-        setRecentNonRunOps(
-          prioritizeNonRunSummaries(
-            [...blockedPage.items, ...runningPage.items, ...finishedPage.items],
-            4,
-          ),
-        );
-      } catch (err) {
-        if (!controller.signal.aborted && err instanceof OperationApiError && (err.status === 404 || err.status === 403)) {
-          stopPolling = true;
-          setRecentNonRunOps([]);
-        }
-        // Silent otherwise: authoritative activity statistics remain independently displayed.
-      } finally {
-        if (!stopPolling && !controller.signal.aborted) {
-          timer = setTimeout(() => {
-            if (!document.hidden) void loadRecent();
-            else timer = setTimeout(() => void loadRecent(), 5000);
-          }, 5000);
-        }
-      }
-    };
-
-    void loadRecent();
-    return () => {
-      controller.abort();
-      if (timer) clearTimeout(timer);
-    };
-  }, [instance.id, serverState, activityNonce]);
-
-  // Runtime metrics: fetch once per instance, then poll every 5s while running.
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
-
+    setMetrics(null); setMetricsError(false);
+    if (!running || isVanilla || !metricsVisible) return;
+    let timer: number | undefined;
+    let controller: AbortController | null = null;
+    const stop = () => { clearTimeout(timer); controller?.abort(); };
     const load = async () => {
+      if (document.hidden) return;
+      controller = new AbortController();
+      const { signal } = controller;
       try {
-        const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/metrics`, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          credentials: 'include',
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json().catch(() => null);
-        if (cancelled) return;
-        if (!data || typeof data !== 'object') {
-          setMetrics(null);
-          setMetricsError(true);
-          return;
-        }
-        setMetrics(data as MetricsResponse);
-        setMetricsError(false);
-      } catch {
-        if (cancelled) return;
-        setMetrics(null);
-        setMetricsError(true);
-      }
+        const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/metrics`, { signal, credentials: 'include' });
+        if (!response.ok) throw Error();
+        const data = await response.json();
+        if (!data || typeof data !== 'object') throw Error();
+        if (!signal.aborted) { setMetrics(data); setMetricsError(false); }
+      } catch { if (!signal.aborted) { setMetrics(null); setMetricsError(true); } }
+      finally { if (!signal.aborted && !document.hidden) timer = window.setTimeout(load, 5000); }
     };
-
-    setMetrics(null);
-    setMetricsError(false);
-    void load();
-
-    if (running) {
-      timer = setInterval(() => {
-        void load();
-      }, 5000);
-    }
-
-    return () => {
-      cancelled = true;
-      if (timer) clearInterval(timer);
-    };
-  }, [instance.id, running]);
+    const visibility = () => { stop(); if (!document.hidden) void load(); };
+    visibility(); document.addEventListener('visibilitychange', visibility);
+    return () => { stop(); document.removeEventListener('visibilitychange', visibility); };
+  }, [instance.id, running, isVanilla, metricsVisible]);
 
   // GET the authoritative bridge status for the current instance.
   const fetchBridgeStatus = useCallback(async (): Promise<BridgeStatus> => {
@@ -575,7 +514,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
     setBridgeArtifactsLoading(true);
     setBridgeArtifactsError('');
     try {
-      const response = await fetch('/api/bridge/artifacts', {
+      const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/bridge/recommendations`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
         credentials: 'include',
@@ -587,14 +526,18 @@ export const HomePanel: React.FC<HomePanelProps> = ({
           ? ((body as { artifacts: unknown[] }).artifacts)
           : [];
       setBridgeArtifacts(
-        rawList.map(normalizeBridgeArtifact).filter((x): x is BridgeArtifactItem => x !== null),
+        rawList.filter(row => {
+          if (!row || typeof row !== 'object') return false;
+          const item = row as { verified?: boolean; basis?: string };
+          return item.verified === true || item.basis === 'declared' || item.basis === 'optimistic';
+        }).map(normalizeBridgeArtifact).filter((x): x is BridgeArtifactItem => x !== null),
       );
     } catch (err) {
       setBridgeArtifactsError(err instanceof Error ? err.message : '加载桥接工件列表失败');
     } finally {
       setBridgeArtifactsLoading(false);
     }
-  }, []);
+  }, [instance.id]);
 
   const openBridgeSelector = useCallback(() => {
     setBridgeActionError('');
@@ -809,6 +752,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 <button
                   type="button"
                   onClick={onStart}
+                  disabled={actionsUnavailable || !!lifecycleOperation}
                   className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5"
                   title="先确认崩溃进程已停止，再重新启动实例"
                 >
@@ -818,14 +762,14 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 <button
                   type="button"
                   onClick={onStart}
-                  disabled={serverState === 'STARTING' || serverState === 'STOPPING'}
+                  disabled={actionsUnavailable || !!lifecycleOperation || serverState === 'STARTING' || serverState === 'STOPPING'}
                   className="mc-btn mc-btn-green text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <Play size={12} /> 启动
                 </button>
               ))}
               <LifecycleControls key={`${instance.id}:${running}`} instanceId={instance.id} name={instance.name}
-                running={running} onAccepted={onLifecycleAccepted} showToast={showToast} />
+                operation={lifecycleOperation} snapshotToken={recentOperations} running={running} onAccepted={onLifecycleAccepted} showToast={showToast} />
 
               {/* 删除实例（危险操作）：运行/过渡中的实例需先停止。置于操作行最右侧。 */}
               <div className="ml-auto flex items-center gap-2 flex-wrap">
@@ -873,7 +817,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
 
       </div>
 
-      {/* Instance non-run operation activity alert (counts strictly from /api/operations/activity, excluding run) */}
+      {/* Instance non-run operation activity alert (counts from the selected workspace snapshot, excluding run) */}
       {((activity && (activity.running > 0 || activity.blocked > 0 || activity.cleanup_pending > 0)) ||
         recentNonRunOps.length > 0) && (
         <section
@@ -936,7 +880,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                         {operationKindLabel(op.kind)}
                       </span>
                       <span className="text-[11px] text-[#9cae91] truncate">
-                        · {op.cleanup === 'failed' ? cleanupMeta.label : operationPhaseLabel(op.phase)}
+                        · {op.cleanup === 'failed' || op.cleanup === 'pending' ? cleanupMeta.label : operationPhaseLabel(op.phase)}
                       </span>
                     </div>
                     <div className="shrink-0 flex items-center gap-2 text-[10px] font-mono-code">
@@ -957,7 +901,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
         </section>
       )}
       {/* Runtime metrics — modded instances only, and only while running. */}
-      {!isVanilla && (
+      {!isVanilla && running && (
         <section className="mc-panel p-4 sm:p-5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
@@ -965,9 +909,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
             </div>
 
           </div>
-          {!running ? (
-            <div className="mt-4 text-sm text-[#8e9988]">实例未运行，运行后显示实时指标</div>
-          ) : metricsError ? (
+          {metricsError ? (
             <div className="mt-4 flex items-center gap-2 text-sm text-[#f0b0b0]">
               <AlertCircle size={14} className="text-[#ff6b6b]" /> 指标不可用
             </div>
@@ -1147,6 +1089,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 </div>
               )}
 
+              {!bridgeArtifactsLoading && <BridgeRecommendationList instanceId={instance.id}/>}
               {/* Filter header */}
               {(() => {
                 const matchingArtifacts = bridgeArtifacts.filter((a) => a.loader === loaderSlug);
@@ -1200,7 +1143,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                       </div>
                     ) : visibleArtifacts.length === 0 ? (
                       <div className="border border-black bg-[#151813] p-6 text-center text-xs font-mono-code text-[#8e9988]">
-                        当前筛选下没有匹配 MC {instance.mc_version || '未知版本'} 的桥接工件。
+                        此实例当前没有可安装的桥接工件。请在「Bridge 兼容性验证」里验证 MC {instance.mc_version || '未知版本'} 与此加载器的确切组合。
                       </div>
                     ) : (
                       <div className="space-y-2.5">
@@ -1361,7 +1304,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               <button
                 type="button"
                 onClick={() => void deleteInstance()}
-                disabled={deleting}
+                disabled={deleting || deleteBlocked}
                 className="ui-btn mc-btn mc-btn-red"
               >
                 {deleting ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}

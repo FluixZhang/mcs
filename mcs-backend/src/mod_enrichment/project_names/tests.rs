@@ -3,7 +3,7 @@ use std::sync::{Mutex as StdMutex,atomic::{AtomicUsize,Ordering}};
 #[derive(Default)]
 struct Transport {
     calls:StdMutex<Vec<(String,Value)>>,
-    response:Option<Value>, status:u16, slow_cf:bool,
+    response:Option<Value>, status:u16, slow_cf_from:usize,
     active:AtomicUsize, peak:AtomicUsize,
 }
 struct Active<'a>(&'a AtomicUsize);
@@ -13,7 +13,7 @@ impl Transport {
         self.calls.lock().unwrap().push((url.into(),ids.clone()));
         let active=self.active.fetch_add(1,Ordering::SeqCst)+1;
         self.peak.fetch_max(active,Ordering::SeqCst); let _active=Active(&self.active);
-        if cf && self.slow_cf {tokio::time::sleep(Duration::from_secs(60)).await;}
+        if cf && self.slow_cf_from != 0 && self.calls.lock().unwrap().len() >= self.slow_cf_from {tokio::time::sleep(Duration::from_secs(60)).await;}
         let rows:Vec<_>=ids.as_array().unwrap().iter().map(|id|json!({"id":id,"title":format!("Title {id}"),"name":format!("Title {id}"),"dependencies":[{"modId":999999}],"icon_url":"https://unrequested.invalid/icon"})).collect();
         let body=self.response.clone().unwrap_or_else(||if cf {json!({"data":rows})} else {json!(rows)});
         Ok(HttpResponse{status:if self.status==0 {200} else {self.status},headers:if self.status==503 {vec![("retry-after".into(),"0".into())]}else{Vec::new()},body:serde_json::to_vec(&body).unwrap()})
@@ -43,15 +43,14 @@ fn request(provider:Provider,id:&str)->ProjectName {ProjectName{provider,project
 #[tokio::test]
 async fn project_names_batch_budget_dedup_cache_and_progress_without_recursion(){
     let root=tempfile::tempdir().unwrap();let transport=Arc::new(Transport::default());let svc=service(root.path(),transport.clone(),true,true,true);
-    let mut requests:Vec<_>=(1..=256).map(|n|request(Provider::CurseForge,&n.to_string())).collect();
+    let mut requests:Vec<_>=(1..=2101).map(|n|request(Provider::CurseForge,&n.to_string())).collect();
     requests.extend(requests.clone());
-    let names=svc.direct_project_names(requests.clone()).await;assert_eq!(names.len(),64);assert!(names.iter().all(|n|n.name.is_some()));
-    assert_eq!(transport.calls.lock().unwrap().len(),1);assert_eq!(transport.calls.lock().unwrap()[0].1.as_array().unwrap().len(),64);
-    let fresh=svc.direct_project_names(names.clone()).await;assert_eq!(fresh,names);assert_eq!(transport.calls.lock().unwrap().len(),1);
-    requests.truncate(256);for old in &mut requests {if let Some(new)=names.iter().find(|n|n.project_id==old.project_id){*old=new.clone();}}
-    assert_eq!(svc.direct_project_names(requests).await.len(),128);
-    let calls=transport.calls.lock().unwrap();assert_eq!(calls.len(),2);
-    assert!(calls[0].1.as_array().unwrap().iter().all(|id|!calls[1].1.as_array().unwrap().contains(id)));
+    let names=svc.direct_project_names(requests).await;
+    assert_eq!(names.len(),2101);assert!(names.iter().all(|n|n.name.is_some()));
+    assert_eq!(svc.direct_project_names(names.clone()).await,names);
+    let calls=transport.calls.lock().unwrap();assert_eq!(calls.len(),33);
+    assert!(calls.iter().all(|(_,ids)|ids.as_array().unwrap().len()<=64));
+    assert_eq!(calls.iter().map(|(_,ids)|ids.as_array().unwrap().len()).sum::<usize>(),2101);
 }
 #[tokio::test]
 async fn project_names_provider_switches_and_canonical_ids_precede_secrets_and_http(){
@@ -82,10 +81,15 @@ async fn project_names_wrong_ids_conflicts_failures_and_negative_backoff_keep_kn
 }
 #[tokio::test]
 async fn project_names_deadline_retains_other_provider_success_and_drains_owned_futures(){
-    let root=tempfile::tempdir().unwrap();let transport=Arc::new(Transport{slow_cf:true,..Default::default()});let svc=service(root.path(),transport.clone(),true,true,true);
-    let names=tokio::time::timeout(Duration::from_secs(2),svc.direct_project_names_until(vec![request(Provider::Modrinth,"AbCd1234"),request(Provider::CurseForge,"938917")],tokio::time::Instant::now()+Duration::from_millis(50))).await.unwrap();
+    let root=tempfile::tempdir().unwrap();let transport=Arc::new(Transport{slow_cf_from:3,..Default::default()});let svc=service(root.path(),transport.clone(),true,true,true);
+    let mut inputs=vec![request(Provider::Modrinth,"AbCd1234")];
+    inputs.extend((1..=400).map(|n|request(Provider::CurseForge,&n.to_string())));
+    let names=tokio::time::timeout(Duration::from_secs(2),svc.direct_project_names_with_timeout(inputs,Duration::from_millis(50))).await.unwrap();
     assert!(names.iter().find(|n|n.provider==Provider::Modrinth).unwrap().name.is_some());
-    assert!(names.iter().find(|n|n.provider==Provider::CurseForge).unwrap().name.is_none());
+    assert_eq!(names.iter().filter(|n|n.provider==Provider::CurseForge && n.name.is_some()).count(),64);
+    assert_eq!(names.iter().filter(|n|n.checked_ms==0 && n.retry_after_ms>0).count(),400-128);
+    assert_eq!(svc.direct_project_names(names.clone()).await,names);
+    assert_eq!(transport.calls.lock().unwrap().len(),3);
     assert_eq!(transport.active.load(Ordering::SeqCst),0);assert_eq!(transport.peak.load(Ordering::SeqCst),1);assert_eq!(svc.request_slots.available_permits(),1);
 }
 #[tokio::test]
@@ -105,11 +109,11 @@ async fn project_names_production_post_stream_enforces_cap(){
 }
 
 #[tokio::test]
-async fn project_names_budget_is_shared_across_providers_and_mr_ids_are_case_sensitive() {
+async fn project_names_batches_are_separate_across_providers_and_mr_ids_are_case_sensitive() {
     let root=tempfile::tempdir().unwrap();let transport=Arc::new(Transport::default());let svc=service(root.path(),transport.clone(),true,true,true);
     let requests:Vec<_>=(1..=40).flat_map(|n|[request(Provider::CurseForge,&n.to_string()),request(Provider::Modrinth,&format!("Test{n}"))]).collect();
-    assert_eq!(svc.direct_project_names(requests).await.len(),64);
-    let calls=transport.calls.lock().unwrap();assert_eq!(calls.len(),2);assert_eq!(calls.iter().map(|(_,ids)|ids.as_array().unwrap().len()).sum::<usize>(),64);drop(calls);
+    assert_eq!(svc.direct_project_names(requests).await.len(),80);
+    let calls=transport.calls.lock().unwrap();assert_eq!(calls.len(),2);assert_eq!(calls.iter().map(|(_,ids)|ids.as_array().unwrap().len()).sum::<usize>(),80);drop(calls);
     let wrong=Arc::new(Transport{response:Some(json!([{"id":"abcd1234","title":"Wrong case"}])),..Default::default()});
     let svc=service(root.path(),wrong,true,true,true);
     let result=svc.direct_project_names(vec![request(Provider::Modrinth,"AbCd1234")]).await;assert!(result[0].name.is_none());

@@ -5,6 +5,7 @@ import { ArrowLeft, Box, Earth, FolderOpen, RefreshCw } from 'lucide-react';
 import { runtimeLabel, statusInterval } from './runtime';
 import { WorldMap } from './WorldMap';
 import { ChunkDetails } from './ChunkDetails';
+import { ChunkRenderAction } from './ChunkRenderAction';
 import { coords, type Point } from './geometry';
 import {
   useWorldRead,
@@ -15,7 +16,7 @@ import {
 } from './worldApi';
 import { WorldTree } from './WorldTree';
 import { WorldFileDetails } from './WorldFileDetails';
-import { WorldGuardContext, type WorldGuardProps } from './WorldGuard';
+import { WorldGuardContext, useGuardRelay, type WorldGuardProps } from './WorldGuard';
 import type { FileEntry } from '../files/api';
 import '../files/files.css';
 import './world.css';
@@ -44,6 +45,7 @@ function DimensionView({
   toolsHost,
   tileEpoch,
   stopped,
+  renderInstanceId,
 }: {
   base: string;
   files: string;
@@ -55,6 +57,7 @@ function DimensionView({
   toolsHost: HTMLDivElement | null;
   tileEpoch: number;
   stopped: boolean;
+  renderInstanceId?: string;
 }) {
   const mapBase = `${base}/map`,
     map = dim.map_name;
@@ -108,8 +111,11 @@ function DimensionView({
         {c ? (
           <ChunkDetails
             stopped={stopped}
+            renderAction={renderInstanceId && (dim.disk_path
+              ? <ChunkRenderAction instanceId={renderInstanceId} dimension={dim.id} cx={c.cx} cz={c.cz} />
+              : <button type="button" className="mc-btn mc-btn-gray" disabled title="此地图未关联到已知存档维度">重新渲染区块</button>)}
             base={base}
-            key={`${c.rx}:${c.rz}`}
+            key={`${c.cx}:${c.cz}`}
             files={files}
             dim={dim}
             selection={c}
@@ -133,17 +139,18 @@ function Workspace({
   instanceState,
   recoveryNeeded,
   mapProblem,
-  version, loader, onTerrainOpen, onManageMods, initialDimension, resumeAddition,
+  version, loader, onTerrainOpen, onManageMods, initialDimension, resumeAddition, onGuard,
 }: {
   instanceId: string;
   instanceState?: string;
   recoveryNeeded?: boolean;
   mapProblem: string;
   version: string;
-} & TerrainProps) {
+} & TerrainProps & WorldGuardProps) {
   const instance = `/api/instances/${encodeURIComponent(instanceId)}`,
     base = `${instance}/world`,
     files = `${instance}/files`;
+  const { register, leave } = useGuardRelay(onGuard);
   const [page, setPage] = useState<'map' | 'files'>('map');
   const status = useWorldRead<Overview>(
       mapProblem && page === 'map' ? null : `${base}/status`,
@@ -175,6 +182,7 @@ function Workspace({
   };
   const runtime = data && runtimeLabel(data, instanceState);
   return (
+    <WorldGuardContext.Provider value={register}>
     <section className="world-workspace mc-panel">
       <header className="ui-page-header world-header">
         <h2 className="ui-panel-title">
@@ -189,8 +197,8 @@ function Workspace({
               className="mc-input"
               value={dim.id}
               onChange={(e) => {
-                select(null);
-                setWanted(e.target.value);
+                const id = e.target.value;
+                leave(() => { select(null); setWanted(id); });
               }}
             >
               {dims.map((d) => (
@@ -199,7 +207,7 @@ function Workspace({
                 </option>
               ))}
             </select>
-            <code>{dim.id}</code>
+            <code title={dim.id}>{dim.id}</code>
           </label>
         )}
         <div className="world-actions">
@@ -214,18 +222,18 @@ function Workspace({
             className="mc-btn mc-btn-gray ui-btn ui-btn-icon"
             aria-label={page === 'map' ? '刷新世界和地图' : '刷新世界文件'}
             title={page === 'map' ? '刷新世界和地图' : '刷新世界文件'}
-            onClick={() => {
+            onClick={() => leave(() => {
               status.retry();
               refreshTiles(Date.now());
               if (page === 'files') setFile(undefined);
-            }}
+            })}
           >
             <RefreshCw size={15} />
           </button>
           <button
             type="button"
             className="ui-btn world-page-switch"
-            onClick={() => setPage(page === 'map' ? 'files' : 'map')}
+            onClick={() => leave(() => setPage(page === 'map' ? 'files' : 'map'))}
           >
             {page === 'map' ? (
               <>
@@ -256,7 +264,7 @@ function Workspace({
         ) : page === 'files' ? (
           data.world_root === 'world' ? (
             <div className="world-layout world-files-layout">
-              <WorldTree key={tileEpoch} base={files} root="world" selected={file?.path} onSelect={setFile} />
+              <WorldTree key={tileEpoch} base={files} root="world" selected={file?.path} onSelect={next => leave(() => setFile(next))} />
               {file ? (
                 <WorldFileDetails key={file.path} files={files} base={base} file={file} stopped={stopped} />
               ) : (
@@ -275,11 +283,12 @@ function Workspace({
             files={files}
             dim={dim}
             selected={selection?.dimension === dim.id ? selection.point : null}
-            onSelect={(point) => select({ dimension: dim.id, point })}
+            onSelect={(point) => leave(() => select({ dimension: dim.id, point }))}
             onClose={() => select(null)}
             toolsHost={toolsHost}
             tileEpoch={tileEpoch}
             stopped={stopped}
+            renderInstanceId={!recoveryNeeded && !status.error && runtime === '运行中' ? instanceId : undefined}
             live={runtime === '运行中' || runtime === '本次已发布'}
           />
         ) : (
@@ -288,6 +297,7 @@ function Workspace({
         {data?.incomplete && <small>发现结果不完整</small>}
       </div>
     </section>
+    </WorldGuardContext.Provider>
   );
 }
 export default function WorldPanel({
@@ -310,15 +320,14 @@ export default function WorldPanel({
       ? `地图需要 Minecraft Java 1.20 或以上（当前 ${version}）`
       : '';
   return (
-    <WorldGuardContext.Provider value={onGuard}>
-      <Workspace
+    <Workspace
+        onGuard={onGuard}
         {...terrain} version={version}
         mapProblem={mapProblem}
         key={instanceId}
         instanceId={instanceId}
         instanceState={instanceState}
         recoveryNeeded={recoveryNeeded}
-      />
-    </WorldGuardContext.Provider>
+    />
   );
 }

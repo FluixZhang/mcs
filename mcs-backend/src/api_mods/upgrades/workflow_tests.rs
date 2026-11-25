@@ -221,6 +221,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(root_name: &str) -> Self {
+        Self::with_root(root_name, jar("rootmod", "1.0.0", json!({}))).await
+    }
+    async fn with_root(root_name: &str, old: Vec<u8>) -> Self {
         static FIXTURES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let quota = FIXTURES.lock().await;
         let (app, temp) = application_fixture(ModLoaderType::Fabric).await;
@@ -238,7 +241,6 @@ impl Fixture {
             .instance_dir
             .join("mods");
         fs::create_dir_all(&mods).unwrap();
-        let old = jar("rootmod", "1.0.0", json!({}));
         let lib = jar("support", "1.0.0", json!({}));
         fs::write(mods.join(root_name), &old).unwrap();
         fs::write(mods.join(LIB), &lib).unwrap();
@@ -348,7 +350,7 @@ async fn conflict_requires_decision_linked_plan_replaces_only_chosen_files_and_i
             let issues = &v.analysis.as_ref().unwrap().issues;
             assert!(issues
                 .iter()
-                .any(|i| i.file == ROOT_NEW && i.dependency == "support"));
+                .any(|i| i.file == LIB && i.code == "platform_declarations_unknown"));
             assert!(matches!(
                 f.act(&v, Action::Confirm(vec![])).await,
                 Err(AppError::Conflict(_))
@@ -490,7 +492,7 @@ async fn platform_only_requirement_stops_upgrade_before_any_file_is_written() {
                 async {
                     let v = f.create().await;
                     assert_eq!(v.phase, "review", "{:?}", v.message);
-                    let i = &v.analysis.as_ref().unwrap().issues[0];
+                    let i = v.analysis.as_ref().unwrap().issues.iter().find(|i| i.dependency == "modrinth:SupportProject").unwrap();
                     assert_eq!(i.dependency, "modrinth:SupportProject");
                     assert_eq!(i.range, "ExactFile");
                     assert!(f.act(&v, Action::Confirm(vec![])).await.is_err());

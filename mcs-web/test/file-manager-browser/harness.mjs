@@ -115,6 +115,8 @@ export async function startHarness() {
       viewport: options.viewport || { width: 1280, height: 800 },
     });
     const page = await context.newPage();
+    // A full App navigation must not depend on an external stylesheet to complete.
+    await page.route(/^https:\/\/fonts\.googleapis\.com\//, route => route.fulfill({ contentType: 'text/css', body: '' }));
     const pageErrors = [];
     const consoleErrors = [];
 

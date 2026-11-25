@@ -125,6 +125,13 @@ impl OpsState {
             CURSEFORGE_SECRET_KEY.to_string(),
             EnvSecretStore::new().get_secret(CURSEFORGE_SECRET_KEY).is_ok(),
         );
+        env_secrets.insert(
+            "github_api_token".to_string(),
+            EnvSecretStore::new()
+                .get_secret("mcs_github_token")
+                .or_else(|_| EnvSecretStore::new().get_secret("github_token"))
+                .is_ok(),
+        );
         let fetcher = build_fetcher(&app, config_store.clone());
         Self {
             app,
@@ -159,6 +166,12 @@ pub async fn register_default_schemas(store: &dyn ConfigStore) {
         .register_schema(
             BridgeArtifactConfig::NAMESPACE,
             BridgeArtifactConfig::schema(),
+        )
+        .await;
+    let _ = store
+        .register_schema(
+            crate::server_metadata::CONFIG_NAMESPACE,
+            crate::server_metadata::config::schema(),
         )
         .await;
 }
@@ -261,6 +274,7 @@ fn config_policy(namespace: &str, key: &str, field_type: Option<&ConfigFieldType
 fn secret_env_var(namespace: &str, key: &str) -> Option<&'static str> {
     match (namespace, key) {
         ("fetcher", "curseforge_api_key") => Some("CURSEFORGE_API_KEY"),
+        ("server_metadata", "github_api_token") => Some("MCS_GITHUB_TOKEN"),
         _ => None,
     }
 }
@@ -274,6 +288,7 @@ fn group_label(namespace: &str) -> String {
         "installer" => "服务端安装引擎".into(),
         "bridge" => "Bridge IPC".into(),
         "bridge_artifacts" => "Bridge 制品库".into(),
+        "server_metadata" => "服务端版本元数据".into(),
         crate::api_mods::operations::watch::NAMESPACE => "模组目录监测".into(),
         crate::relation_settings::NAMESPACE => crate::relation_settings::LABEL.into(),
         other => other.to_string(),
@@ -1061,6 +1076,7 @@ mod tests {
                 "download_idle_timeout_secs",
                 "download_retry_count",
                 "fabric_installer_version",
+                "fabric_maven_base_url",
                 "fabric_meta_base_url",
                 "forge_maven_base_url",
                 "modrinth_base_url",
@@ -1387,7 +1403,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer", "mod_relations", "mod_watcher"]
+            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer", "mod_relations", "mod_watcher", "server_metadata"]
         );
 
         // A write without the CSRF pair is forbidden.

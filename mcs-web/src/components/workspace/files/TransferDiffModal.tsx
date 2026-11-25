@@ -112,7 +112,7 @@ export function TransferDiffModal({
             <div className="font-mono-code text-[11px] text-[#8a9981]">
               {metaNotice}
             </div>
-            <div className="flex flex-wrap items-center gap-2 font-mono-code">
+            <div className="ml-auto flex flex-wrap justify-end items-center gap-2 font-mono-code">
               {item.status === 'conflict' && (
                 <>
                   <button

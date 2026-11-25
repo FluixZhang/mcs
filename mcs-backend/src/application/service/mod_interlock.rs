@@ -99,6 +99,12 @@ impl Application {
             .map_err(|_| AppError::Unavailable)?
     }
 
+    /// Observe the interlock without briefly acquiring the exclusive lock. A status
+    /// reader must never cause an executor's try-lock admission to fail.
+    pub(crate) fn mod_guard_active(&self, id: &str) -> bool {
+        self.mod_interlock.0.lock().unwrap().get(id).is_some_and(|gate| gate.strong_count() != 0)
+    }
+
     /// Reserve before reading/creating the upgrade workflow; guard its worker,
     /// not just the HTTP request. Upgrade handlers check the durable marker for
     /// ownership/revision themselves, since resuming a pending review is valid.

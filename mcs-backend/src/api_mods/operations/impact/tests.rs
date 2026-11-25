@@ -2,7 +2,6 @@ use super::*;
 use crate::instance::InstanceState;
 use crate::modmeta::ModMetadata;
 use crate::modpack::ModLoaderType;
-use crate::api_mods::operations::mutations::descriptor_matches_loader_or_library;
 
 #[tokio::test]
 async fn impact_capacity_rejects_idle_fixture_without_mutation_and_recovers_after_release() {
@@ -99,7 +98,7 @@ fn make_report(
         .collect();
     json!({
         "schema": 1,
-        "graph_schema": 2,
+        "graph_schema": REQUIRED_GRAPH_SCHEMA, "platform_dependencies_complete":true,
         "operation_id": "op_test_123",
         "revision": "rev_test_456",
         "files": files_json,
@@ -108,43 +107,6 @@ fn make_report(
         "local_facts": local_facts,
         "instance_generation": { "device": 1, "inode": 1 },
     })
-}
-
-#[test]
-fn test_library_loader_matching_and_facts_preservation() {
-    // 1. Forge root manifest library with mod_id None
-    let mut lib_meta = ModMetadata {
-        descriptor: Some("META-INF/MANIFEST.MF".into()),
-        mod_id: None,
-        parse_error: None,
-        ..Default::default()
-    };
-    assert!(descriptor_matches_loader_or_library(&lib_meta, Some(ModLoaderType::Forge)));
-    assert!(descriptor_matches_loader_or_library(&lib_meta, Some(ModLoaderType::NeoForge)));
-    // Real loader error preserved: Forge library on Fabric is false!
-    assert!(!descriptor_matches_loader_or_library(&lib_meta, Some(ModLoaderType::Fabric)));
-
-    // 2. Corrupted library with parse error
-    lib_meta.parse_error = Some("corrupted jar".into());
-    assert!(!descriptor_matches_loader_or_library(&lib_meta, Some(ModLoaderType::Forge)));
-
-    // 3. Regular Forge mod
-    let forge_mod = ModMetadata {
-        descriptor: Some("META-INF/mods.toml".into()),
-        mod_id: Some("forge_mod".into()),
-        ..Default::default()
-    };
-    assert!(descriptor_matches_loader_or_library(&forge_mod, Some(ModLoaderType::Forge)));
-    assert!(!descriptor_matches_loader_or_library(&forge_mod, Some(ModLoaderType::Fabric)));
-
-    // 4. Regular Fabric mod
-    let fabric_mod = ModMetadata {
-        descriptor: Some("fabric.mod.json".into()),
-        mod_id: Some("fabric_mod".into()),
-        ..Default::default()
-    };
-    assert!(descriptor_matches_loader_or_library(&fabric_mod, Some(ModLoaderType::Fabric)));
-    assert!(!descriptor_matches_loader_or_library(&fabric_mod, Some(ModLoaderType::Forge)));
 }
 
 #[test]
@@ -514,7 +476,7 @@ fn test_uncertain_provider_generates_unknown_and_requires_ack() {
 }
 
 #[test]
-fn test_target_parse_error_generates_warning_and_requires_ack() {
+fn test_target_parse_error_does_not_change_platform_impact() {
     let ctx = make_context(Some(ModLoaderType::Forge));
     let graph = vec![
         json!({
@@ -543,9 +505,9 @@ fn test_target_parse_error_generates_warning_and_requires_ack() {
     )
     .unwrap();
 
-    assert_eq!(plan.warnings.len(), 1);
-    assert!(plan.warnings[0].contains("corrupted"));
-    assert!(plan.requires_ack);
+    assert!(plan.warnings.is_empty());
+    assert!(plan.unknown.is_empty());
+    assert!(!plan.requires_ack);
 }
 
 #[test]
@@ -584,7 +546,7 @@ fn test_token_sensitivity_to_options_and_report() {
 }
 
 #[test]
-fn test_diagnostic_graph_with_root_manifest_library() {
+fn test_diagnostic_graph_does_not_infer_edges_from_root_manifest_library() {
     use crate::api_mods::operations::ModRecord;
     use crate::api_mods::{FileState, Hashes};
     use crate::modmeta::{ModDependencyRef, ProvidedId};
@@ -640,14 +602,12 @@ fn test_diagnostic_graph_with_root_manifest_library() {
 
     let records = vec![lib_record, dep_record];
 
-    // On Forge: kotlin.jar is recognized as provider!
+    // Neither a local manifest provider nor a legacy cached dependency is
+    // platform evidence. Both loader contexts must keep this graph empty.
     let graph_forge = mutations::diagnostic_graph(&ctx_forge, &records).unwrap();
-    let consumer_row = graph_forge.as_array().unwrap().iter().find(|r| r["file"] == "consumer.jar").unwrap();
-    let dep = &consumer_row["dependencies"][0];
-    assert_eq!(dep["dependency"], "kotlinforforge");
-    assert_eq!(dep["providers"], json!(["kotlin.jar"]));
-
-    // On Fabric: kotlin.jar is NOT recognized as provider (loader mismatch)!
+    for row in graph_forge.as_array().unwrap() {
+        assert!(row["dependencies"].as_array().unwrap().is_empty());
+    }
     let graph_fabric = mutations::diagnostic_graph(&ctx_fabric, &records).unwrap();
     for row in graph_fabric.as_array().unwrap() {
         assert!(row["dependencies"].as_array().unwrap().is_empty());
@@ -680,7 +640,7 @@ fn test_sanitize_icon_url_rewrites_legacy_route() {
 fn test_graph_schema_version_mismatch_rejected() {
     let ctx = make_context(Some(ModLoaderType::Forge));
     let mut report = make_report(&["a.jar"], vec![], vec![], vec![]);
-    report["graph_schema"] = json!(1); // old schema
+    report["graph_schema"] = json!(2); // old schema
 
     let err = build_impact_plan(&ctx, &report, ImpactAction::Disable, "a.jar", None).unwrap_err();
     assert!(matches!(err, ApiError::App(AppError::Conflict(msg)) if msg.contains("graph_schema")));
@@ -782,7 +742,7 @@ fn test_accurate_residual_risk_reasons_distinguish_retained_vs_removed() {
 }
 
 #[test]
-fn test_global_incomplete_local_facts_surfaced_in_unknown() {
+fn test_incomplete_local_facts_do_not_change_platform_impact() {
     let ctx = make_context(Some(ModLoaderType::Forge));
     let graph = vec![
         json!({ "file": "a.jar", "is_bridge": false, "dependencies": [] }),
@@ -809,7 +769,35 @@ fn test_global_incomplete_local_facts_surfaced_in_unknown() {
     )
     .unwrap();
 
-    assert!(!plan.unknown.is_empty());
-    assert!(plan.unknown.iter().any(|u| u.contains("other.jar") && u.contains("nested jar unreadable")));
-    assert!(plan.requires_ack);
+    assert!(plan.unknown.is_empty());
+    assert!(plan.warnings.is_empty());
+    assert!(!plan.requires_ack);
+}
+
+#[test]
+fn incomplete_platform_metadata_alone_is_advisory_for_deletion() {
+    let ctx = make_context(Some(ModLoaderType::Fabric));
+    for (file, action) in [("a.jar", ImpactAction::Disable), ("a.jar", ImpactAction::Delete), ("a.jar.disabled", ImpactAction::Delete)] {
+        let mut report = make_report(&[file], vec![json!({"file":file,"dependencies":[]})], vec![], vec![]);
+        report.as_object_mut().unwrap().remove("local_facts");
+        let complete = build_impact_plan(&ctx, &report, action, file, None).unwrap();
+        assert!(!complete.requires_ack);
+        report["platform_dependencies_complete"] = json!(false);
+        let incomplete = build_impact_plan(&ctx, &report, action, file, None).unwrap();
+        assert_eq!(incomplete.requires_ack, action == ImpactAction::Disable);
+        assert_eq!(incomplete.unknown.len(), 1);
+        assert!(incomplete.unknown[0].contains("平台依赖信息不完整"));
+        assert_ne!(complete.confirmation_token, incomplete.confirmation_token);
+    }
+}
+
+#[test]
+fn legacy_platform_looking_graph_cannot_authorize_disabled_file_deletion() {
+    let ctx = make_context(Some(ModLoaderType::Fabric));
+    for schema in [Value::Null, json!(1), json!(2), json!(3)] {
+        let mut report = make_report(&["a.jar.disabled"], vec![], vec![], vec![]);
+        report["graph_schema"] = schema;
+        assert!(matches!(build_impact_plan(&ctx, &report, ImpactAction::Delete, "a.jar.disabled", None),
+            Err(ApiError::App(AppError::Conflict(_)))));
+    }
 }

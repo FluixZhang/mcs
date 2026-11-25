@@ -33,7 +33,8 @@ impl ModEnrichment for Adapter {
             PlatformDependency{project_id:None,version_id:Some("777777".into()),kind:DependencyKind::Required},
             PlatformDependency{project_id:Some("01315611".into()),version_id:None,kind:DependencyKind::Unknown},
         ];
-        deps.extend((1000..1000+self.extra_deps).map(|id|PlatformDependency{project_id:Some(id.to_string()),version_id:None,kind:DependencyKind::Optional}));
+        let start=1000+input.file.trim_end_matches(".jar").parse::<usize>().unwrap_or(0)*self.extra_deps;
+        deps.extend((start..start+self.extra_deps).map(|id|PlatformDependency{project_id:Some(id.to_string()),version_id:None,kind:DependencyKind::Optional}));
         let matched=ProviderMatch{provider:Provider::CurseForge,project_id:"333396".into(),version_id:Some("6891800".into()),file_id:Some("6891800".into()),title:Some("Root fixture".into()),
             exact_file:Some(ExactFileMetadata{sha1:Some(if self.invalid {"0".repeat(40)}else{input.sha1}),size:Some(std::fs::metadata(self.mods.join(&input.file)).unwrap().len()),dependencies:Some(deps),..Default::default()}),..Default::default()};
         Ok(EnrichmentOutput{enrichment:Enrichment{file_metadata:vec![matched],checked_ms:Some(now_ms()),provider_policy:Some(2),..Default::default()},icon:None})
@@ -91,17 +92,19 @@ async fn sync_dependency_names_http_failure_keeps_exact_facts_and_is_cached_as_u
 }
 
 #[tokio::test]
-async fn sync_dependency_names_budget_is_per_sync_and_deferred_names_progress() {
+async fn sync_dependency_names_fetches_all_batches_in_one_sync() {
     let mut h=Harness::new();let transport=Arc::new(Transport::default());let mut provider=adapter(&h.root,transport.clone(),false);Arc::get_mut(&mut provider).unwrap().extra_deps=128;
     h.scanner=h.scanner.with_enrichment(provider);
-    write_jar(&h.mods,"test.jar",&[("fabric.mod.json",&fabric("test","1"))]);
-    for expected in [64,128,130,130] {
+    for i in 0..17 { write_jar(&h.mods,&format!("{i}.jar"),&[("fabric.mod.json",&fabric(&format!("root{i}"),"1"))]); }
+    for _ in 0..2 {
         h.scanner.scan_now(h.request(ScanMode::Sync)).await.unwrap();
-        let rows=h.scanner.list_files("inst").await.unwrap();assert_eq!(rows[0].enrichment.file_metadata[0].dependency_names.len(),expected);
+        let rows=h.scanner.list_files("inst").await.unwrap();assert_eq!(rows.len(),17);
+        assert!(rows.iter().all(|r|r.enrichment.file_metadata[0].dependency_names.len()==130));
     }
-    assert_eq!(transport.calls.load(Ordering::SeqCst),3);
+    let count=17*128+2;
+    assert_eq!(transport.calls.load(Ordering::SeqCst),(count+63)/64);
     let requests=transport.requests.lock().unwrap();let ids:Vec<_>=requests.iter().flat_map(|r|r.as_array().unwrap().iter().map(|v|v.as_u64().unwrap())).collect();
-    assert_eq!(ids.len(),130);assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(),130);
+    assert_eq!(ids.len(),count);assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(),count);
 }
 #[tokio::test]
 async fn sync_dependency_names_remain_inside_final_restat_and_atomic_publication() {

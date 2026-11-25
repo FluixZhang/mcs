@@ -278,3 +278,24 @@ async fn dependency_time_budget_cancels_bounded_work_and_preserves_partial_succe
     assert_eq!(catalog.active.load(Ordering::SeqCst), 0);
     server.abort();
 }
+
+#[tokio::test]
+async fn unassociated_expanded_delight_can_browse_selected_curseforge_project() {
+    let app = axum::Router::new()
+        .route("/mods/620770", get(|| async {
+            Json(json!({"data":{"id":620770,"classId":6,"gameId":432,"name":"Expanded Delight"}}))
+        }))
+        .route("/mods/620770/description", get(|| async { Json(json!({"data":"CF description"})) }))
+        .route("/mods/620770/files", get(|| async {
+            Json(json!({"data":[{"id":5708081,"modId":620770,"gameVersions":["1.20.1","Fabric"]}],"pagination":{"totalCount":1}}))
+        }));
+    let (catalog, server) = mock_catalog(app).await;
+    let detail = catalog.detail(Provider::Cf, "620770").await.unwrap();
+    assert_eq!(detail["description"], "CF description");
+    assert_eq!(detail["provider"], "curseforge");
+    let params = [("game_version".into(), "1.20.1".into()), ("loader".into(), "fabric".into())].into_iter().collect();
+    let releases = catalog.versions(Provider::Cf, "620770", params).await.unwrap();
+    assert_eq!(releases["project_id"], "620770");
+    assert_eq!(releases["versions"].as_array().unwrap().len(), 1);
+    server.abort();
+}

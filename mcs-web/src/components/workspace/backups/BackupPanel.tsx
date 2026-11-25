@@ -40,6 +40,7 @@ export default function BackupPanel({instanceId,state,recoveryRequired,origin,in
   const canRestore = !blocked && stopped;
   const creating = activity.activeKind==='backup_create';
   const restoring = activity.activeKind==='backup_restore';
+  const canMinimize = !!tracked && activity.inspectionId === tracked;
   const inspectionFailure = operationFailure(inspectedOp);
   const log = inspectedOp?.logs.find(l=>l.kind==='scan');
   const refresh = () => {setRevision(v=>v+1);activity.refresh();};
@@ -110,7 +111,7 @@ export default function BackupPanel({instanceId,state,recoveryRequired,origin,in
       <p>{action.kind==='restore'?'回滚会覆盖当前世界存档，原存档将丢失。':action.kind==='delete'?'此备份将被永久删除。':'将当前世界存档压缩为新备份。'}</p>
       {error && <p role="alert">{error}</p>}
     </WorkspaceDialog>}
-    {activity.inspecting && <WorkspaceDialog title={inspectedOp ? operationKindLabel(inspectedOp.kind) : '操作进度'} wide onMinimize={inspectedOp?.status==='finished'?undefined:activity.minimize} onClose={activity.close} footer={<button className="mc-btn mc-btn-gray" onClick={inspectedOp?.status==='finished'?activity.close:activity.minimize}>{inspectedOp?.status==='finished'?'确定并关闭':'最小化'}</button>}>
+    {activity.inspecting && <WorkspaceDialog title={inspectedOp ? operationKindLabel(inspectedOp.kind) : '操作进度'} wide minimizeOnly={canMinimize} onMinimize={canMinimize ? activity.minimize : undefined} onClose={activity.close} footer={inspectedOp?.status==='finished' && <button className="mc-btn mc-btn-gray" onClick={activity.close}>确定并关闭</button>}>
       <p className="mb-2" role="status">{inspectedOp ? (inspectedOp.status==='finished'?operationResultLabel(inspectedOp.result?.code || inspectedOp.phase):operationPhaseLabel(inspectedOp.phase)) : '正在读取…'}</p>
       {inspectedOp?.progress && <div className="mb-3"><progress aria-label="操作进度" className="w-full accent-green-500" max={inspectedOp.progress.total || 1} value={inspectedOp.progress.total?inspectedOp.progress.completed:undefined}/><span>{inspectedOp.progress.completed}{inspectedOp.progress.total!==null && ` / ${inspectedOp.progress.total}`} {inspectedOp.progress.unit==='steps'?'步':inspectedOp.progress.unit}</span></div>}
       {inspectionFailure && <p role="alert">{inspectionFailure}</p>}

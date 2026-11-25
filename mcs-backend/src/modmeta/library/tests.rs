@@ -15,7 +15,7 @@ fn explicit_library_roles_are_not_missing_mod_descriptors() {
     for role in ["LIBRARY","GAMELIBRARY","LANGPROVIDER","LIBRA\r\n RY"] {
         let m=parse(&[(MANIFEST,format!("Manifest-Version: 1.0\r\nFMLModType: {role}\r\n\r\n").into_bytes())]);
         assert!(is_declared_library(&m)); assert!(m.parse_error.is_none()); assert!(m.mod_id.is_none());
-        assert!(m.server_facts_complete); assert!(m.server_dependencies.unwrap().is_empty());
+        assert!(m.server_facts_complete); assert!(m.server_dependencies.is_none());
     }
 }
 #[test]
@@ -25,7 +25,7 @@ fn library_jarjar_is_traversed_and_provider_facts_retained() {
         (JARJAR,br#"{"jars":[{"path":"META-INF/jars/child.jar"}]}"#.to_vec()),("META-INF/jars/child.jar",child)]);
     assert!(m.server_facts_complete,"{:?}",m.server_fact_issues);
     assert!(m.server_provided.unwrap().iter().any(|p|p.id=="nested"&&p.depth==2));
-    assert!(m.server_dependencies.unwrap().iter().any(|p|p.mod_id=="needed"));
+    assert!(m.server_dependencies.is_none());
 }
 #[test]
 fn names_nonmain_attributes_and_invalid_descriptors_never_prove_a_library() {

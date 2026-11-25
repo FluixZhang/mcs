@@ -12,6 +12,9 @@
 
 #[path = "install_source.rs"]
 mod install_source;
+#[path = "relations.rs"]
+mod relations;
+pub(crate) use relations::{RankedArtifact, VerifiedTarget};
 pub use install_source::installation_catalog;
 
 use crate::config::traits::{ConfigStore, ConfigurableComponent};
@@ -171,15 +174,73 @@ pub struct BridgeArtifactManager {
     config: BridgeArtifactConfig,
     lock: Mutex<()>,
 }
+// Schema 2 carries the same bounded declarations as schema 1, but they are
+// validation hints only. Older managers reject schema 2 instead of installing it.
 impl BridgeArtifactManifest {
+    pub fn validation_only(&self) -> bool { matches!(self.schema, 2 | 4) }
+
+    /// Schema 4 permits trials on any concrete build in the adapter's exact
+    /// runtime profile. It is never itself proof of install compatibility.
+    pub(crate) fn wildcard_trial(&self) -> bool { self.schema == 4 }
+
+    pub(crate) fn trial_target(&self, mc: &str, build: &str) -> bool {
+        self.mc_versions.iter().any(|v| v == mc) && safe_token(build)
+    }
+
+    /// Schema 3 is an installable declaration, not a validation result. Its
+    /// exact MC list and bounded loader intervals are the packager's family
+    /// envelope. Use disjoint intervals for holes (e.g. known-bad builds).
+    fn optimistic(&self) -> bool {
+        self.schema == 3
+    }
+
     pub fn is_compatible(&self, target: &BridgeCompatibility) -> bool {
+        if !self.runtime_compatible(target) {
+            return false;
+        }
+        if self.wildcard_trial() {
+            return self.trial_target(&target.mc_version, &target.loader_version);
+        }
+        if self.optimistic() {
+            // Never select the known Forge shutdown failure, even if a future
+            // range accidentally spans it. The MC list is exact, not numeric equality.
+            return self.mc_versions.contains(&target.mc_version)
+                && !(self.loader == "forge"
+                    && target.mc_version == "1.21.9"
+                    && target.loader_version == "59.0.5")
+                && self.matches_optimistic_build(&target.loader_version);
+        }
+        matches_version(&self.mc_versions, &target.mc_version, compare_releases)
+            && matches_version(
+                &self.loader_versions,
+                &target.loader_version,
+                loader_comparison(&self.loader),
+            )
+    }
+    fn matches_optimistic_build(&self, build: &str) -> bool {
+        // A qualified coordinate is an opaque pin, never an ordered range
+        // point. In particular Maven's beta/beta.0 equivalence does not apply.
+        if !canonical_build(build) {
+            return self.loader == "neoforge"
+                && qualified_neo_pin(build)
+                && self.loader_versions.iter().any(|spec| spec == build);
+        }
+        self.loader_versions.iter().any(|spec| {
+            let Some(first) = spec.split_whitespace().next() else {
+                return false;
+            };
+            split_comparator(first).1.split('.').count() == build.split('.').count()
+                && matches_version(std::slice::from_ref(spec), build, compare_releases)
+        })
+    }
+    fn runtime_compatible(&self, target: &BridgeCompatibility) -> bool {
         let target_loader_str = match target.loader {
             ModLoaderType::NeoForge => "neoforge",
             ModLoaderType::Forge => "forge",
             ModLoaderType::Fabric => "fabric",
             _ => return false,
         };
-        self.schema == 1
+        matches!(self.schema, 1..=4)
             && self.loader == target_loader_str
             && self.protocol == 1
             && target.protocol == self.protocol
@@ -187,8 +248,8 @@ impl BridgeArtifactManifest {
             // bytecode runs on that JVM and any newer one, so a Java 17 bridge is valid on a
             // Java 21/25 instance; a Java-8-only server still rejects a newer artifact.
             && self.java_major <= target.java_major
-            && matches_version(&self.mc_versions, &target.mc_version, compare_releases)
-            && matches_version(&self.loader_versions, &target.loader_version, loader_comparison(&self.loader))
+            // Candidate evidence and optimistic declarations are profile-specific.
+            && (self.schema == 1 || self.java_major == target.java_major)
     }
     /// Read-only release verification used by import and offline rollback preparation.
     pub fn verify_release(&self, bytes: &[u8]) -> Result<()> {
@@ -198,7 +259,12 @@ impl BridgeArtifactManifest {
         Ok(())
     }
     pub fn validate(&self, max: u64) -> Result<()> {
-        if self.schema != 1
+        if !matches!(self.schema, 1..=4)
+            || (self.wildcard_trial() && (!self.mc_versions.iter().all(|v| canonical_build(v))
+                || self.loader_versions != ["*"]))
+            || (self.optimistic() && (!self.mc_versions.iter().all(|v| canonical_build(v))
+                || !self.loader_versions.iter().all(|v| bounded_family(v)
+                    || (self.loader == "neoforge" && qualified_neo_pin(v)))))
             || self.protocol != 1
             || !matches!(self.loader.as_str(), "neoforge" | "forge" | "fabric")
             || !matches!(self.java_major, 8 | 17 | 21 | 25)
@@ -210,7 +276,7 @@ impl BridgeArtifactManifest {
             || self.size == 0
             || self.size > max
             || !version_specs(&self.mc_versions, compare_releases)
-            || !version_specs(&self.loader_versions, loader_comparison(&self.loader))
+            || (!self.wildcard_trial() && !version_specs(&self.loader_versions, loader_comparison(&self.loader)))
         {
             return Err(invalid(
                 "unsupported manifest or invalid bounded version fields",
@@ -222,6 +288,7 @@ impl BridgeArtifactManifest {
 /// A start during upgrade review may verify a bridge, but must not repair it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeWritePolicy { Allow, VerifyOnly }
+pub(crate) enum SelectionCheck<'a> { Automatic(&'a BridgeCompatibility), Manual(&'a BridgeCompatibility) }
 
 impl BridgeArtifactManager {
     pub fn new(mut config: BridgeArtifactConfig) -> Result<Self> {
@@ -240,6 +307,27 @@ impl BridgeArtifactManager {
             config,
             lock: Mutex::new(()),
         })
+    }
+    /// Read an optional, already provisioned private inventory. Unlike `new`,
+    /// this never creates directories or adjusts permissions. Take the ordinary
+    /// store operation lock during listing so an external CLI import is safe.
+    pub(crate) fn list_existing(config: BridgeArtifactConfig) -> Result<Vec<BridgeArtifactManifest>> {
+        Self::existing(config)?.map(|manager| manager.list()).transpose().map(Option::unwrap_or_default)
+    }
+    pub(crate) fn existing(config: BridgeArtifactConfig) -> Result<Option<Self>> {
+        use std::os::unix::fs::PermissionsExt;
+        reject_symlink_components(&config.store_dir)?;
+        if !config.store_dir.try_exists()? { return Ok(None); }
+        if config.max_jar_bytes == 0 || config.max_jar_bytes > HARD_MAX_JAR {
+            return Err(invalid("invalid inventory size limit"));
+        }
+        for path in [config.store_dir.clone(), config.store_dir.join("objects"), config.store_dir.join("manifests")] {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
+                return Err(invalid("expected protected private store directory"));
+            }
+        }
+        Ok(Some(Self { config, lock: Mutex::new(()) }))
     }
     /// Import local files only. Digest, size and TOML identity are validated
     /// before publishing an immutable CAS object and immutable manifest binding.
@@ -272,6 +360,12 @@ impl BridgeArtifactManager {
         let object = self.object_path(&manifest.sha256);
         if let Some(existing) = optional_read(&object, self.config.max_jar_bytes)? {
             verify(&existing, &manifest)?;
+            // An alias must not turn the same quarantined bytes into a release
+            // (or create a misleading candidate for already automatic bytes).
+            if self.list_locked()?.iter().any(|m| m.sha256 == manifest.sha256
+                && (m.schema != manifest.schema || ((manifest.optimistic() || manifest.wildcard_trial()) && m.artifact_id != manifest.artifact_id))) {
+                return Err(BridgeArtifactError::Conflict("digest already bound to a different installation policy".into()));
+            }
         } else {
             publish_new(&object, &bytes, true)?;
         }
@@ -283,6 +377,18 @@ impl BridgeArtifactManager {
             )?;
         }
         Ok(manifest)
+    }
+    /// Read-only exact-id check before an offline upgrade creates its backup.
+    /// Installation repeats the gate under the same lock as the write.
+    pub fn check_installable(&self, id: &str, target: &BridgeCompatibility) -> Result<()> {
+        let _lock = self.lock.lock().map_err(|_| invalid("manager lock poisoned"))?;
+        let _guard = StoreGuard::acquire(&self.config.store_dir)?;
+        let m: BridgeArtifactManifest = json(&bounded_read(&self.manifest_path(id)?, MAX_MANIFEST)?)?;
+        m.validate(self.config.max_jar_bytes)?;
+        if m.artifact_id != id || !self.auto_compatible(&m, target)? {
+            return Err(BridgeArtifactError::Incompatible);
+        }
+        Ok(())
     }
     /// Reject ambiguity instead of guessing among overlapping ranges.
     pub fn select(&self, target: &BridgeCompatibility) -> Result<BridgeArtifactManifest> {
@@ -302,7 +408,7 @@ impl BridgeArtifactManager {
             let manifest: BridgeArtifactManifest =
                 json(&bounded_read(&entry.path(), MAX_MANIFEST)?)?;
             manifest.validate(self.config.max_jar_bytes)?;
-            if manifest.is_compatible(target) {
+            if self.auto_compatible(&manifest, target)? {
                 if found.is_some() {
                     return Err(BridgeArtifactError::Conflict(
                         "multiple compatible artifacts; select artifact_id explicitly".into(),
@@ -313,54 +419,17 @@ impl BridgeArtifactManager {
         }
         found.ok_or(BridgeArtifactError::Incompatible)
     }
-    /// Deterministic selection: keep every compatible manifest and return the
-    /// strictly highest `bridge_version`. Dotted numeric segments are compared
-    /// (a single leading `v` is optional). Two compatible manifests sharing the
-    /// same highest version is an ambiguity and is rejected exactly like
-    /// [`Self::select`], never resolved by directory order.
+    /// Prefer exact validation evidence over manifest declarations. A merely
+    /// optimistic manual/lab suggestion is never automatically installed.
     pub fn select_preferred(&self, target: &BridgeCompatibility) -> Result<BridgeArtifactManifest> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| invalid("manager lock poisoned"))?;
-        let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
-        let mut best: Option<(Vec<u64>, BridgeArtifactManifest)> = None;
-        let mut tied = false;
-        let mut count = 0;
-        for entry in fs::read_dir(self.config.store_dir.join("manifests"))? {
-            count += 1;
-            if count > 4096 {
-                return Err(invalid("too many artifact manifests"));
-            }
-            let entry = entry?;
-            let manifest: BridgeArtifactManifest =
-                json(&bounded_read(&entry.path(), MAX_MANIFEST)?)?;
-            manifest.validate(self.config.max_jar_bytes)?;
-            if !manifest.is_compatible(target) {
-                continue;
-            }
-            let version = parse_bridge_version(&manifest.bridge_version)
-                .ok_or_else(|| invalid("bridge_version must be dotted numeric segments"))?;
-            match &best {
-                None => {
-                    best = Some((version, manifest));
-                    tied = false;
-                }
-                Some((current, _)) if version > *current => {
-                    best = Some((version, manifest));
-                    tied = false;
-                }
-                Some((current, _)) if version == *current => tied = true,
-                Some(_) => (),
-            }
+        let ranked = self.recommendations(target)?;
+        let mut eligible = ranked.into_iter().filter(|r| r.automatic());
+        let first = eligible.next().ok_or(BridgeArtifactError::Incompatible)?;
+        if !first.verified && eligible.next().is_some_and(|r| !r.verified && compare_bridge_versions(
+            &r.manifest.bridge_version, &first.manifest.bridge_version).is_eq()) {
+            return Err(BridgeArtifactError::Conflict("multiple compatible artifacts; select artifact_id explicitly".into()));
         }
-        match best {
-            None => Err(BridgeArtifactError::Incompatible),
-            Some(_) if tied => Err(BridgeArtifactError::Conflict(
-                "multiple compatible artifacts; select artifact_id explicitly".into(),
-            )),
-            Some((_, manifest)) => Ok(manifest),
-        }
+        Ok(first.manifest)
     }
     pub fn install(
         &self,
@@ -385,7 +454,7 @@ impl BridgeArtifactManager {
             MAX_MANIFEST,
         )?)?;
         manifest.validate(self.config.max_jar_bytes)?;
-        if manifest.artifact_id != artifact_id || !manifest.is_compatible(target) {
+        if manifest.artifact_id != artifact_id || !self.auto_compatible(&manifest, target)? {
             return Err(BridgeArtifactError::Incompatible);
         }
         let bytes = bounded_read(
@@ -450,7 +519,7 @@ impl BridgeArtifactManager {
 
     pub(crate) fn selected_with_policy(
         &self, instance: &InstanceMetadata, artifact_id: &str, java_major: u32, policy: BridgeWritePolicy,
-        exact_target: Option<&BridgeCompatibility>,
+        check: Option<SelectionCheck<'_>>,
     ) -> Result<BridgeInstallReceipt> {
         let _guard = self
             .lock
@@ -472,7 +541,12 @@ impl BridgeArtifactManager {
         if manifest.artifact_id != artifact_id
             || manifest.loader != expected_loader
             || manifest.java_major > java_major
-            || exact_target.is_some_and(|target| !manifest.is_compatible(target))
+            || match check {
+                Some(SelectionCheck::Automatic(t)) => !self.auto_compatible(&manifest, t)?,
+                Some(SelectionCheck::Manual(t)) if manifest.schema != 1 => !self.auto_compatible(&manifest, t)?,
+                None => manifest.schema != 1,
+                _ => false,
+            }
         {
             return Err(BridgeArtifactError::Incompatible);
         }
@@ -588,6 +662,9 @@ impl BridgeArtifactManager {
             .lock()
             .map_err(|_| invalid("manager lock poisoned"))?;
         let _store_guard = StoreGuard::acquire(&self.config.store_dir)?;
+        self.list_locked()
+    }
+    fn list_locked(&self) -> Result<Vec<BridgeArtifactManifest>> {
         let mut manifests = Vec::new();
         let mut count = 0;
         for entry in fs::read_dir(self.config.store_dir.join("manifests"))? {
@@ -640,6 +717,8 @@ impl BridgeArtifactManager {
         let Some(bytes) = optional_read(&path, MAX_MANIFEST)? else {
             return Ok(false);
         };
+        // Fail closed: detach every edge before the id can ever be reused.
+        self.forget_relations(artifact_id)?;
         // Drop the manifest first: a crash can then only leave an unreferenced
         // CAS object, never a manifest whose object is already gone.
         fs::remove_file(&path)?;
@@ -838,6 +917,43 @@ fn loader_comparison(loader: &str) -> VersionComparison {
     }
 }
 
+// Optimistic declarations concern stable, concrete loader builds, never
+// snapshots, qualification guesses, missing facts, or an open-ended range.
+fn canonical_build(s: &str) -> bool {
+    s.len() <= 64
+        && s.split('.').all(|p| {
+            !p.is_empty()
+                && (p == "0" || !p.starts_with('0'))
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u64>().is_ok()
+        })
+}
+/// Bare descriptor pin only: no comparator, whitespace, snapshot metadata or
+/// range expression; the optional milestone must be a single canonical number.
+fn qualified_neo_pin(pin: &str) -> bool {
+    let Some((core, qualifier)) = pin.split_once('-') else {
+        return false;
+    };
+    let (stage, milestone) = qualifier.split_once('.').unwrap_or((qualifier, "0"));
+    pin.len() <= 64
+        && canonical_build(core)
+        && matches!(stage, "alpha" | "beta" | "rc")
+        && !milestone.contains('.')
+        && canonical_build(milestone)
+}
+fn bounded_family(spec: &str) -> bool {
+    let mut terms = spec.split_whitespace().map(split_comparator);
+    match (terms.next(), terms.next(), terms.next()) {
+        (Some((Comparator::Eq, pin)), None, None) => canonical_build(pin),
+        (Some((Comparator::Ge, low)), Some((Comparator::Lt | Comparator::Le, high)), None) => {
+            canonical_build(low)
+                && canonical_build(high)
+                && low.split('.').count() == high.split('.').count()
+                && compare_releases(low, high).is_some_and(|ord| ord.is_lt())
+        }
+        _ => false,
+    }
+}
 /// A version spec is a non-empty whitespace-separated conjunction of valid
 /// comparators. Empty input, trailing/leading operators, non-numeric segments,
 /// unknown operators, `||`, `*` and spaces inside a version are rejected.
@@ -1177,33 +1293,37 @@ fn check_owned(
         )),
     }
 }
-// Cross-manager/process exclusion protects immutable publication. After an
-// unclean process exit, an administrator must remove .artifact-operation-lock
-// after ensuring no manager is active; never automatically steal a live lock.
-struct StoreGuard(PathBuf);
+// Keep a stable inode: unlinking a locked file lets another process lock a
+// replacement while the original owner is still publishing. The OS releases the
+// advisory lock on exit (including SIGKILL), so resumed jobs need no cleanup.
+struct StoreGuard { file: fs::File }
 impl StoreGuard {
     fn acquire(root: &Path) -> Result<Self> {
-        reject_symlink_components(root)?;
         let path = root.join(".artifact-operation-lock");
-        let mut builder = fs::DirBuilder::new();
+        reject_symlink_components(&path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        builder.create(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                BridgeArtifactError::Conflict("artifact store operation lock exists".into())
-            } else {
-                e.into()
-            }
+        let file = options.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("invalid artifact store lock file"));
+        }
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => BridgeArtifactError::Conflict("artifact store is busy".into()),
+            std::fs::TryLockError::Error(err) => err.into(),
         })?;
-        Ok(Self(path))
+        Ok(Self { file })
     }
 }
 impl Drop for StoreGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        // A concurrent fork can briefly inherit the open file description before
+        // exec closes its descriptor. Unlock explicitly at the end of our scope.
+        let _ = self.file.unlock();
     }
 }
 struct Staged(PathBuf);

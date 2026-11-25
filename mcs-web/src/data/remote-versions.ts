@@ -1,54 +1,182 @@
-// 官方源实时获取版本与元数据
+// 服务端版本元数据接口客户端（后端是唯一口径，不再进行浏览器直连上游降级）
 
 export interface RemoteGameVersion {
   id: string;
-  type: 'release' | 'snapshot';
+  type: 'release' | 'snapshot' | string;
   url: string;
   recommendedJava?: number;
 }
 
+export type VersionChannel = 'release' | 'preview' | 'unknown';
+
+export interface ServerMcItem {
+  version: string;
+  release_time?: string | null;
+  release_time_utc?: number | null;
+  raw_type?: string | null;
+  channel: VersionChannel;
+  nonstandard: boolean;
+  reason: string;
+  java_major?: number | null;
+  java_source: 'mojang' | 'rule_fallback' | 'unknown' | string;
+  has_server_download: boolean;
+  detail_status: string;
+  mojang_detail_url?: string | null;
+}
+
+export interface ServerMcPage {
+  generation: number;
+  total: number;
+  items: ServerMcItem[];
+  next_cursor?: string | null;
+}
+
+export interface ServerLoaderItem {
+  loader: 'forge' | 'neoforge' | 'fabric' | string;
+  version: string;
+  release_time?: string | null;
+  release_time_utc?: number | null;
+  raw_type?: string | null;
+  official_stable?: boolean | null;
+  recommended?: boolean | null;
+  channel: VersionChannel;
+  nonstandard: boolean;
+  reason: string;
+  installable: boolean;
+  uninstallable_reason?: string | null;
+}
+
+export interface ServerLoadersMeta {
+  mc_version: string;
+  mc_release_time?: string | null;
+  fabric_cutoff_utc?: string | null;
+  fabric_delay_hours: number;
+  excluded_missing_time_count: number;
+  excluded_before_cutoff_count: number;
+  fabric_answer_status?: string | null;
+}
+
+export interface ServerLoadersPage {
+  generation: number;
+  answer_rev?: number | null;
+  total: number;
+  items: ServerLoaderItem[];
+  next_cursor?: string | null;
+  meta: ServerLoadersMeta;
+}
+
+export class ServerVersionApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ServerVersionApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function parseError(res: Response, fallback: string): Promise<ServerVersionApiError> {
+  const body = await res.json().catch(() => null);
+  const code = typeof body?.error === 'string' ? body.error : `http_${res.status}`;
+  const msg = typeof body?.message === 'string' && body.message.trim() ? body.message.trim() : fallback;
+  return new ServerVersionApiError(res.status, code, msg);
+}
+
+/**
+ * 新版 Minecraft 列表查询（后端过滤、排序与游标分页）。
+ */
+export async function fetchServerMcVersions(options: {
+  releaseOnly?: boolean;
+  limit?: number;
+  cursor?: string | null;
+  signal?: AbortSignal;
+} = {}): Promise<ServerMcPage> {
+  const params = new URLSearchParams();
+  params.set('release_only', String(options.releaseOnly ?? true));
+  if (options.limit != null) params.set('limit', String(options.limit));
+  if (options.cursor) params.set('cursor', options.cursor);
+
+  const res = await fetch(`/api/server-versions/minecraft?${params.toString()}`, {
+    credentials: 'include',
+    cache: 'no-store',
+    signal: options.signal,
+  });
+  if (!res.ok) {
+    throw await parseError(res, `读取 Minecraft 版本目录失败（HTTP ${res.status}）`);
+  }
+  const data = (await res.json()) as ServerMcPage;
+  if (!data || !Array.isArray(data.items)) {
+    throw new ServerVersionApiError(502, 'invalid_payload', '后端返回的 Minecraft 版本目录格式无效');
+  }
+  return data;
+}
+
+/**
+ * 新版 Loader 候选查询（必须提供 mc；后端执行精确依赖、Fabric 120h 截止与正式版过滤）。
+ */
+export async function fetchServerLoaderVersions(options: {
+  mc: string;
+  loader?: 'forge' | 'neoforge' | 'fabric';
+  releaseOnly?: boolean;
+  limit?: number;
+  cursor?: string | null;
+  signal?: AbortSignal;
+}): Promise<ServerLoadersPage> {
+  const mc = options.mc.trim();
+  if (!mc) {
+    throw new ServerVersionApiError(400, 'invalid_request', '请先选择 Minecraft 版本');
+  }
+  const params = new URLSearchParams();
+  params.set('mc', mc);
+  if (options.loader) params.set('loader', options.loader);
+  params.set('release_only', String(options.releaseOnly ?? true));
+  if (options.limit != null) params.set('limit', String(options.limit));
+  if (options.cursor) params.set('cursor', options.cursor);
+
+  const res = await fetch(`/api/server-versions/loaders?${params.toString()}`, {
+    credentials: 'include',
+    cache: 'no-store',
+    signal: options.signal,
+  });
+  if (!res.ok) {
+    throw await parseError(res, `读取 Loader 版本列表失败（HTTP ${res.status}）`);
+  }
+  const data = (await res.json()) as ServerLoadersPage;
+  if (!data || !Array.isArray(data.items)) {
+    throw new ServerVersionApiError(502, 'invalid_payload', '后端返回的 Loader 列表格式无效');
+  }
+  return data;
+}
+
 const recommendedJavaCache: Record<string, number> = {};
 
-// 1. 从 Mojang 官方 LauncherMeta 实时拉取所有 Minecraft 正式发行版列表
-export async function fetchOfficialMcVersions(): Promise<RemoteGameVersion[]> {
+// 兼容 ModpackPicker 等旧调用方：仅调用后端 `/api/mc/versions`，不再直连 Mojang。
+export async function fetchOfficialMcVersions(signal?: AbortSignal): Promise<RemoteGameVersion[]> {
   try {
-    // 优先调用后端实时代理接口 /api/mc/versions，避免前端直接外网跨域或网络差异
-    try {
-      const res = await fetch('/api/mc/versions');
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data) && data.length > 0) return data;
-      }
-    } catch (_) {}
-
-    // 降级前端直连
-    const fallbackRes = await fetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json');
-    if (fallbackRes.ok) {
-      const data = await fallbackRes.json();
-      return (data.versions || [])
-        .filter((v: any) => v.type === 'release')
-        .map((v: any) => ({ id: v.id, type: v.type, url: v.url }));
-    }
-    throw new Error('All manifest endpoints failed');
-  } catch (e) {
-    console.error('Failed to fetch official Minecraft versions from backend /api/mc/versions:', e);
-    // 严禁写死伪数据，抛出异常或返回空数组由调用方提示加载失败
+    const res = await fetch('/api/mc/versions', { credentials: 'include', signal });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  } catch {
     return [];
   }
 }
 
-// 2. 从后端接口 GET /api/mc/versions/:id/java 获取该 MC 版本对应的 Java 主版本。
-// 后端是唯一来源：接口返回 { mc_version, java_major, source }；
-// 失败或 404 时返回 undefined，绝不使用本地规则猜测或保底。
-export async function fetchRecommendedJava(versionId: string): Promise<number | undefined> {
+// 从后端接口 GET /api/mc/versions/:id/java 获取该 MC 版本对应的 Java 主版本。
+export async function fetchRecommendedJava(versionId: string, signal?: AbortSignal): Promise<number | undefined> {
   if (!versionId) return undefined;
   if (recommendedJavaCache[versionId] !== undefined) {
     return recommendedJavaCache[versionId];
   }
 
   try {
-    const res = await fetch(`/api/mc/versions/${encodeURIComponent(versionId)}/java`);
-    if (!res.ok) return undefined; // 404 / 5xx：后端无此版本信息，前端不得推断
+    const res = await fetch(`/api/mc/versions/${encodeURIComponent(versionId)}/java`, {
+      credentials: 'include',
+      signal,
+    });
+    if (!res.ok) return undefined;
     const data = await res.json();
     const javaMajor = data?.java_major;
     if (typeof javaMajor === 'number' && Number.isFinite(javaMajor)) {
@@ -56,64 +184,28 @@ export async function fetchRecommendedJava(versionId: string): Promise<number | 
       return javaMajor;
     }
     return undefined;
-  } catch (e) {
-    console.warn(`Failed to fetch recommended Java for MC ${versionId} from backend:`, e);
+  } catch {
     return undefined;
   }
 }
 
-// 3. 统一拉取特定 Loader 在指定 MC 版本下的官方适配版本列表
-// 优先调用后端代理接口 /api/loaders/:loader/:mcVersion（避开跨域与请求头限制）
-export async function fetchLoaderVersions(loader: 'neoforge' | 'forge' | 'fabric', mcVersion: string): Promise<string[]> {
+// 兼容调用方：仅走后端 `/api/loaders/:loader/:mcVersion`，不再直连上游。
+export async function fetchLoaderVersions(
+  loader: 'neoforge' | 'forge' | 'fabric',
+  mcVersion: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
   if (!mcVersion) return [];
-
-  try {
-    const res = await fetch(`/api/loaders/${loader}/${encodeURIComponent(mcVersion)}`);
-    if (res.ok) {
-      const list = await res.json();
-      if (Array.isArray(list)) return list;
-    }
-  } catch (e) {
-    console.warn(`Backend loader API failed for ${loader}/${mcVersion}, fallback to direct endpoints:`, e);
+  const res = await fetch(`/api/loaders/${loader}/${encodeURIComponent(mcVersion)}`, {
+    credentials: 'include',
+    signal,
+  });
+  if (!res.ok) {
+    throw await parseError(res, `读取 ${loader} 版本列表失败（HTTP ${res.status}）`);
   }
-
-  // 前端直接网络降级路径
-  if (loader === 'fabric') {
-    try {
-      const res = await fetch(`https://meta.fabricmc.net/v2/versions/loader/${mcVersion}`);
-      if (res.ok) {
-        const items = await res.json();
-        return (items || []).map((it: any) => it.loader?.version).filter(Boolean);
-      }
-    } catch (e) {
-      console.warn('Direct Fabric meta fetch failed:', e);
-    }
-  } else if (loader === 'neoforge') {
-    try {
-      const res = await fetch('https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml');
-      if (res.ok) {
-        const text = await res.text();
-        const parser = new DOMParser();
-        const xmlDoc = parser.parseFromString(text, 'text/xml');
-        const nodes = xmlDoc.getElementsByTagName('version');
-        const all: string[] = [];
-        for (let i = 0; i < nodes.length; i++) {
-          const v = nodes[i].textContent;
-          if (v) all.push(v);
-        }
-        const parts = mcVersion.split('.').map(p => parseInt(p, 10) || 0);
-        const minor = parts[1] || 0;
-        const patch = parts[2] || 0;
-        if (minor === 20 && patch === 1) {
-          return all.filter(v => v.startsWith('20.1.') || v.startsWith('47.1.')).reverse();
-        } else if (minor >= 20) {
-          return all.filter(v => v.startsWith(`${minor}.${patch}.`)).reverse();
-        }
-      }
-    } catch (e) {
-      console.warn('Direct NeoForge maven fetch failed:', e);
-    }
+  const list = await res.json();
+  if (!Array.isArray(list)) {
+    throw new ServerVersionApiError(502, 'invalid_payload', 'Loader 列表格式无效');
   }
-
-  return [];
+  return list;
 }

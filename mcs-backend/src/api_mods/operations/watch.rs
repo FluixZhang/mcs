@@ -118,6 +118,9 @@ pub(crate) fn spawn(app: Weak<Application>) -> tokio::task::JoinHandle<()> {
                         continue;
                     }
                 };
+                if observed.get(&ctx.id).is_none_or(|entry| entry.last != sample.digest) {
+                    app.mod_status.inventory(&ctx.id);
+                }
                 if !observed.contains_key(&ctx.id) {
                     // Startup catches changes made while offline, but doesn't
                     // re-run analysis just because a previous analysis failed.

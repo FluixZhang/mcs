@@ -32,12 +32,22 @@ fn covers(new: &[String], old: &[String], cmp: VersionComparison) -> bool {
 /// Never use the finite list of known upstream versions as a proof of containment.
 pub fn installation_catalog(manifests: Vec<BridgeArtifactManifest>) -> Vec<BridgeArtifactManifest> {
     let mut kept: Vec<BridgeArtifactManifest> = Vec::new();
-    for old in manifests {
+    // A portable install source has no target-bound evidence. Never export
+    // validation-only bytes or let their hints hide an older eligible release.
+    for old in manifests.into_iter().filter(|m| !m.validation_only()) {
         let covered = kept.iter().rev().take_while(|n| n.loader == old.loader).any(|n| {
-            n.protocol == old.protocol && n.java_major <= old.java_major
+            n.schema == old.schema && n.protocol == old.protocol && n.java_major <= old.java_major
+                && (!n.optimistic() || n.java_major == old.java_major)
                 && compare_releases(&n.bridge_version, &old.bridge_version) == Some(Greater)
-                && covers(&n.mc_versions, &old.mc_versions, compare_releases)
-                && covers(&n.loader_versions, &old.loader_versions, loader_comparison(&old.loader))
+                && if n.optimistic() {
+                    // Exact MC strings and coordinate shapes are part of schema 3.
+                    // If coverage isn't obvious, keep both install sources.
+                    old.mc_versions.iter().all(|v| n.mc_versions.contains(v))
+                        && old.loader_versions.iter().all(|v| n.loader_versions.contains(v))
+                } else {
+                    covers(&n.mc_versions, &old.mc_versions, compare_releases)
+                        && covers(&n.loader_versions, &old.loader_versions, loader_comparison(&old.loader))
+                }
         });
         if !covered { kept.push(old); }
     }

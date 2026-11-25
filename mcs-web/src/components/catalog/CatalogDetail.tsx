@@ -32,6 +32,7 @@ export function CatalogDetail({
   installContext,
   chooser,
   initialTab = 'description',
+  backLabel = '返回模组列表',
 }: {
   provider: CatalogProvider;
   hit: CatalogHit;
@@ -42,6 +43,7 @@ export function CatalogDetail({
   initialGames: string[];
   initialLoaders: string[];
   onClose: () => void;
+  backLabel?: string;
   hidden?: boolean;
   onMinimize?: () => void;
   installContext?: CatalogInstallContext;
@@ -79,7 +81,7 @@ export function CatalogDetail({
   const gameOptions = [...new Set([...(dictionaries?.game_versions.map(option => option.id) || []), ...initialGames])];
   const loaderOptions = dictionaries?.loaders || caps?.loaders || [];
   return (
-    <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={chooser?.title || "模组详情"} layout="detail" fullscreen onClose={onClose} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>{chooser?.back || '返回模组列表'}</button>}>
+    <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={chooser?.title || "模组详情"} layout="detail" fullscreen onClose={onClose} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>{chooser?.back || backLabel}</button>}>
       {chooser?.header}
       <section className="border-b-2 border-black bg-[#1d231b] px-4 py-5 sm:px-6">
         <div className="flex flex-wrap items-start justify-between gap-4">

@@ -1,5 +1,6 @@
 // Run with PLAYWRIGHT_PATH and CHROMIUM_EXECUTABLE_PATH, like the other browser suites.
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +25,7 @@ test('home edits instance identity, keeps lifecycle and JVM access, and retries 
       else hasIcon=true;
       return route.fulfill({status:204});
     }
-    if (path==='/api/instances') return route.fulfill({json:[{metadata:{id:'fixture',name,state,mc_version:'1.21'},icon_url:hasIcon?`${base}/icon`:null}]});
+    if (path==='/api/workspace/snapshot') return route.fulfill({json:workspaceSnapshot([{metadata:{id:'fixture',name,state,mc_version:'1.21'},icon_url:hasIcon?`${base}/icon`:null}])});
     if (path===`${base}/icon`) return route.fulfill({body:png,contentType:'image/png'});
     return route.fulfill({json:{items:[],running:0,blocked:0,cleanup_pending:0}});
   });

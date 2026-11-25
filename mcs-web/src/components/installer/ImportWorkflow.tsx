@@ -6,7 +6,7 @@ import { ManualModsPanel, type ManualMod } from '../tasks/ManualModsPanel';
 // ---------------------------------------------------------------------------
 // Backend import / installation contract (see /import-api-v2).
 // The frontend never parses archives: it uploads raw bytes (or asks the backend
-// to preview a remote pack), then polls durable job snapshots for progress,
+// to preview a remote pack), then consumes shared task snapshots for progress,
 // logs and the identified pack metadata.
 // ---------------------------------------------------------------------------
 
@@ -211,17 +211,6 @@ export async function startRemoteImport(
   return String(data.id);
 }
 
-export async function fetchImport(id: string, signal?: AbortSignal): Promise<ImportSnapshot> {
-  const response = await fetch(`/api/imports/${encodeURIComponent(id)}`, {
-    credentials: 'same-origin',
-    headers: CSRF_HEADERS,
-    signal,
-  });
-  const data = await readJson(response);
-  if (!response.ok) throw new Error(errorMessage(data, '无法获取整合包分析进度'));
-  return data as ImportSnapshot;
-}
-
 /** Best-effort cancellation + cleanup of an abandoned analysis job. */
 export async function cancelImport(id: string, signal?: AbortSignal): Promise<void> {
   try {
@@ -255,7 +244,7 @@ export async function startInstallation(
 /**
  * Start a base-server installation (vanilla / NeoForge / Forge / Fabric) from
  * an explicit MC + loader version choice. Returns the durable job id that is
- * then polled through fetchInstallation, exactly like a pack installation.
+ * then tracked through the global task stream, exactly like a pack installation.
  */
 export async function startBaseInstallation(body: BaseInstallInput, signal?: AbortSignal): Promise<string> {
   const response = await fetch('/api/installations/base', {
@@ -268,17 +257,6 @@ export async function startBaseInstallation(body: BaseInstallInput, signal?: Abo
   const data = await readJson(response);
   if (!response.ok || !data?.id) throw new Error(errorMessage(data, '无法启动基础服务端安装'));
   return String(data.id);
-}
-
-export async function fetchInstallation(id: string, signal?: AbortSignal): Promise<InstallationSnapshot> {
-  const response = await fetch(`/api/installations/${encodeURIComponent(id)}`, {
-    credentials: 'same-origin',
-    headers: CSRF_HEADERS,
-    signal,
-  });
-  const data = await readJson(response);
-  if (!response.ok) throw new Error(errorMessage(data, '无法获取安装进度'));
-  return data as InstallationSnapshot;
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +326,6 @@ export interface ImportJobPanelProps {
   cancelLabel?: string;
   onRetry?: () => void;
   retryLabel?: string;
-  onSnapshotUpdate?: (snapshot: InstallationSnapshot) => void;
 }
 
 /**
@@ -365,27 +342,26 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
   cancelLabel = '取消',
   onRetry,
   retryLabel = '重试',
-  onSnapshotUpdate,
 }) => {
   const phase = normalizeJobPhase(snapshot?.status);
   const logs = snapshot?.logs;
   const progress = snapshot?.progress;
-  // A bare error (no snapshot yet, e.g. upload/start rejected) is terminal;
-  // a transient polling error on an existing job must not flip it to failed.
-  const failed = phase === 'failed' || (!snapshot && !!error);
-  const ready = phase === 'ready';
+  // A terminal frame without a usable result is not a successful delivery.
+  const failed = phase === 'failed' || !!error;
+  const ready = phase === 'ready' && !failed;
   const percent =
     typeof progress === 'number'
       ? Math.max(0, Math.min(100, Math.round(progress)))
       : uploadProgress && uploadProgress.total > 0
       ? Math.max(1, Math.min(99, Math.round((uploadProgress.loaded / uploadProgress.total) * 100)))
       : null;
-  const indeterminate = percent === null && !failed && !ready;
+  const indeterminate = percent === null && !failed && !ready && phase !== 'cancelled';
   // Short right-aligned `current/total unit` when the backend provides it;
   // absent detail simply leaves the `progress` bar untouched.
   const detailText = formatProgressDetail(snapshot?.progress_detail);
 
   const stageText = (() => {
+    if (phase === 'ready' && error) return '任务结果待核实';
     if (failed) return '任务失败';
     if (ready) return '任务完成';
     if (phase === 'blocked') return '需要人工介入：请补齐受限模组，上传进度会自动保存';
@@ -416,7 +392,7 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
         </div>
       </div>
 
-      {snapshot && <ManualModsPanel key={snapshot.id} task={snapshot as InstallationSnapshot} onUpdate={onSnapshotUpdate} />}
+      {snapshot && <ManualModsPanel key={snapshot.id} task={snapshot as InstallationSnapshot} />}
       <div className="bg-[#171a15] border-2 border-black p-4 space-y-3">
         <div className="flex items-center justify-between gap-2 text-xs font-mono-code">
           <span className="min-w-0 truncate text-[#a4ad9f]">{snapshot?.stage ? `阶段：${snapshot.stage}` : '阶段：排队中'}</span>

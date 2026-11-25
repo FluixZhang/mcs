@@ -17,6 +17,9 @@
 //!   (`fabric.mod.json` `jars[].file`, Forge `META-INF/jarjar/metadata.json`),
 //!   never to extract anything to disk.
 //!
+//! Mod-to-mod dependency declarations are deliberately ignored, including in
+//! nested archives. Installed-file dependencies come from exact platform releases.
+//!
 //! Every read is bounded by [`MAX_MOD_METADATA_BYTES`]; a missing or oversized
 //! entry is treated as absent, never guessed at. A jar with no recognisable
 //! metadata still returns a [`ModMetadata`] with `parse_error` set: callers must
@@ -45,15 +48,15 @@ pub enum ModEnvironment {
     Both,
 }
 
-/// One named dependency (a `depends`/`recommends`/`breaks` entry) with its
-/// optional version requirement.
+/// Legacy in-process dependency shape retained for caller compatibility only.
+/// The JAR parser never populates it or persists it in [`ModMetadata`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModDependencyRef {
     pub mod_id: String,
     pub version_range: Option<String>,
 }
 
-/// Explicit diagnostic evidence of a nested descriptor's own required edge.
+/// Legacy nested-edge shape; local descriptors no longer supply these edges.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NestedDependencyDeclarer {
     pub mod_id: String,
@@ -61,7 +64,7 @@ pub struct NestedDependencyDeclarer {
     pub declarer_mod_id: String,
 }
 
-/// Root descriptor evidence for relationship displays only. Never a server-policy input.
+/// Legacy display-edge shape; relationship displays use exact platform releases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayDependency {
     pub mod_id: String,
@@ -103,38 +106,32 @@ pub struct ModMetadata {
     pub name: Option<String>,
     pub version: Option<String>,
     pub authors: Vec<String>,
+    /// Primary descriptor website/repository links. Never fetched as URLs.
+    #[serde(default)]
+    pub project_links: Vec<String>,
+    #[serde(default)]
+    pub declared_title: Option<String>,
     pub description: Option<String>,
     pub environment: Option<ModEnvironment>,
-    /// Root Forge-family declarations before dedicated-server filtering. Old rows have none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy in-process fields are not persisted: a pre-v8 cache or report
+    /// must not reintroduce relationships from a local descriptor.
+    #[serde(skip)]
     pub display_dependencies: Option<Vec<DisplayDependency>>,
-    /// Explicit Fabric diagnostic only. Never used for dedicated-server policy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_provider_inventory: Option<ClientProviderInventory>,
-    /// Server-visible declarations, including bounded declared jar-in-jar mods.
-    #[serde(default)]
+    #[serde(skip)]
     pub server_dependencies: Option<Vec<ModDependencyRef>>,
-    /// None for legacy reports, descriptor-only reads, incomplete traversal or attribution budget overflow.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub nested_dependency_declarers: Option<Vec<NestedDependencyDeclarer>>,
     #[serde(default)]
     pub server_provided: Option<Vec<ProvidedId>>,
-    /// Root language declarations; None is legacy/unreadable, Some([]) is known empty.
-    #[serde(default)]
-    pub language_requirements: Option<Vec<(String, String)>>,
-    /// Complete server-visible root and declared nested language requirements.
-    #[serde(default)]
-    pub server_language_requirements: Option<Vec<(String, String)>>,
-    /// A custom/duplicate language provider exists in this root or declared nested jars.
-    /// Its executable name()/version() contract is not inferred from the filename.
-    #[serde(default)]
-    pub server_has_language_providers: bool,
     #[serde(default)]
     pub server_facts_complete: bool,
     #[serde(default)]
     pub server_fact_issues: Vec<String>,
+    #[serde(skip)]
     pub depends: Vec<ModDependencyRef>,
+    #[serde(skip)]
     pub recommends: Vec<ModDependencyRef>,
+    #[serde(skip)]
     pub breaks: Vec<ModDependencyRef>,
     pub provides: Vec<String>,
     pub nested_jars: Vec<String>,
@@ -150,23 +147,6 @@ mod library;
 pub fn is_declared_library(meta: &ModMetadata) -> bool {
     meta.descriptor.as_deref()==Some("META-INF/MANIFEST.MF") && meta.mod_id.is_none()
 }
-mod module_services;
-/// Inspect actual Module.provides declarations, not ordinary module/API references.
-/// Malformed or unsupported module descriptors remain conservatively unknown.
-pub(crate) fn module_declares_language_provider<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> bool {
-    let modules: Vec<_> = archive.file_names().filter(|name| *name == "module-info.class" || name.starts_with("META-INF/versions/") && name.ends_with("/module-info.class")).map(str::to_owned).collect();
-    if modules.len() > 16 { return true; }
-    for name in modules {
-        let Ok(file) = archive.by_name(&name) else { return true };
-        if file.size() > 64 * 1024 { return true; }
-        let mut bytes = Vec::new();
-        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 { return true; }
-        if module_services::language_provider(&bytes).unwrap_or(true) { return true; }
-    }
-    false
-}
-mod client_inventory;
-pub use client_inventory::ClientProviderInventory;
 mod server_facts;
 /// Read metadata from a jar on disk. Never panics and never returns an error:
 /// an unreadable jar yields a defaulted value with `parse_error` set.
@@ -174,8 +154,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> ModMetadata {
     read_mod_metadata_for_loader(jar_path, None)
 }
 
-/// Read only the selected descriptor. Server dependency traversal belongs to
-/// explicit diagnostics, not metadata synchronisation.
+/// Read only the selected descriptor, without traversing nested identities.
 pub fn read_mod_info_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
     let file = match std::fs::File::open(jar_path) {
         Ok(file) => file,
@@ -188,21 +167,16 @@ pub fn read_mod_info_for_loader(jar_path: &Path, loader: Option<crate::modpack::
 }
 
 pub fn read_mod_metadata_for_loader(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
-    read_archive_facts(jar_path, loader, false)
+    read_archive_facts(jar_path, loader)
 }
 
-/// Explicit diagnostic operation only. Cache refresh, GET and policy readers do
-/// not traverse client-side archives or require this display evidence.
+/// Diagnostic callers receive the same nondependency facts as ordinary readers.
+/// No client dependency/provider inventory is collected from local descriptors.
 pub fn read_diagnostic_metadata(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
-    let mut metadata = read_archive_facts(jar_path, loader, true);
-    // An unreadable root archive is an attempted but incomplete inventory.
-    if loader == Some(crate::modpack::ModLoaderType::Fabric) && metadata.client_provider_inventory.is_none() {
-        metadata.client_provider_inventory = Some(ClientProviderInventory { complete: false, provided: Vec::new() });
-    }
-    metadata
+    read_mod_metadata_for_loader(jar_path, loader)
 }
 
-fn read_archive_facts(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>, diagnostic: bool) -> ModMetadata {
+fn read_archive_facts(jar_path: &Path, loader: Option<crate::modpack::ModLoaderType>) -> ModMetadata {
     let file = match std::fs::File::open(jar_path) {
         Ok(file) => file,
         Err(error) => return fallback(jar_path, format!("无法打开模组文件: {error}")),
@@ -210,16 +184,9 @@ fn read_archive_facts(jar_path: &Path, loader: Option<crate::modpack::ModLoaderT
     match zip::ZipArchive::new(file) {
         Ok(mut archive) => {
             let mut metadata = parse_archive(&mut archive, jar_path, loader);
-            if diagnostic && loader == Some(crate::modpack::ModLoaderType::Fabric) {
-                metadata.client_provider_inventory = Some(client_inventory::collect(&mut archive));
-            }
             if loader.is_some() {
                 let facts = server_facts::collect(&mut archive, &metadata, loader);
-                metadata.server_dependencies = Some(facts.dependencies);
-                metadata.nested_dependency_declarers = facts.nested_declarers;
                 metadata.server_provided = Some(facts.provided);
-                metadata.server_language_requirements = Some(facts.languages);
-                metadata.server_has_language_providers = facts.has_language_providers;
                 metadata.server_facts_complete = facts.complete;
                 metadata.server_fact_issues = facts.issues;
             }
@@ -255,7 +222,7 @@ fn parse_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, jar_path: &Pa
         if meta == "fabric.mod.json" {
             if let Some(bytes) = read_bounded_entry(archive, meta) {
                 return match parse_fabric_mod_json(&bytes) {
-                    Some(value) => parse_fabric(&value, archive),
+                    Some(value) => parse_fabric(&value),
                     None => fallback(jar_path, "fabric.mod.json 无法解析".into()),
                 };
             }
@@ -319,7 +286,7 @@ pub fn jar_stem(path: &Path) -> Option<String> {
 // Fabric
 // ---------------------------------------------------------------------------
 
-fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::ZipArchive<R>) -> ModMetadata {
+fn parse_fabric(value: &serde_json::Value) -> ModMetadata {
     let mod_id = string_field(value, "id");
     let name = string_field(value, "name").or_else(|| mod_id.clone());
     let version = string_field(value, "version");
@@ -335,12 +302,6 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
             _ => None,
         });
 
-    let depends = fabric_dependency_map(value.get("depends"));
-    let recommends = fabric_dependency_map(value.get("recommends"));
-    let breaks = fabric_dependency_map(value.get("breaks"))
-        .into_iter()
-        .chain(fabric_dependency_map(value.get("conflicts")))
-        .collect();
     let provides = string_array(value.get("provides"));
 
     let mut nested_jars = Vec::new();
@@ -351,70 +312,23 @@ fn parse_fabric<R: Read + Seek>(value: &serde_json::Value, archive: &mut zip::Zi
             }
         }
     }
-    let _ = archive; // Fabric nested metadata is read on demand by `read_mod_provided_ids`.
-
-    let mc_range = depends
-        .iter()
-        .find(|dep| dep.mod_id.eq_ignore_ascii_case("minecraft"))
-        .and_then(|dep| dep.version_range.clone());
-    let loader_range = depends
-        .iter()
-        .find(|dep| dep.mod_id.eq_ignore_ascii_case("fabricloader"))
-        .and_then(|dep| dep.version_range.clone());
 
     ModMetadata {
+        declared_title: string_field(value, "name"),
+        project_links: ["homepage", "sources", "issues"].iter().filter_map(|k| value.get("contact")?.get(k)?.as_str())
+            .filter(|s| s.len() <= 1024).map(str::to_owned).collect(),
         descriptor: Some("fabric.mod.json".into()),
-        display_dependencies: None,
         mod_id,
         name,
         version,
         authors,
         description,
         environment,
-        client_provider_inventory: None,
-        nested_dependency_declarers: None,
-        server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
-        language_requirements: Some(Vec::new()), server_language_requirements: None,
-        server_has_language_providers: false,
-        depends,
-        recommends,
-        breaks,
         provides,
         nested_jars,
-        mc_range,
-        loader_range,
         parse_error: (value.get("environment").is_some() && environment.is_none()).then(|| "fabric.mod.json 的 environment 无效".into()),
+        ..Default::default()
     }
-}
-
-fn fabric_dependency_map(value: Option<&serde_json::Value>) -> Vec<ModDependencyRef> {
-    let Some(map) = value.and_then(serde_json::Value::as_object) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (mod_id, requirement) in map {
-        let version_range = match requirement {
-            serde_json::Value::String(text) => Some(text.clone()),
-            serde_json::Value::Array(parts) => {
-                let joined: Vec<String> = parts
-                    .iter()
-                    .filter_map(|part| part.as_str().map(str::to_string))
-                    .collect();
-                if joined.is_empty() {
-                    None
-                } else {
-                    Some(joined.join(" || "))
-                }
-            }
-            _ => None,
-        };
-        out.push(ModDependencyRef {
-            mod_id: mod_id.clone(),
-            version_range,
-        });
-    }
-    out.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
-    out
 }
 
 fn fabric_authors(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -479,19 +393,6 @@ fn non_empty(text: &str) -> Option<String> {
 // Forge / NeoForge
 // ---------------------------------------------------------------------------
 
-fn forge_language_requirements(value: &toml::Value) -> Result<Vec<(String, String)>, String> {
-    match (value.get("modLoader"), value.get("loaderVersion")) {
-        (None, None) => Ok(Vec::new()),
-        (Some(language), Some(range)) => {
-            let language = language.as_str().filter(|s| !s.trim().is_empty()).ok_or("modLoader 格式无效")?;
-            if language.len() > 128 { return Err("modLoader 声明超过长度预算".into()); }
-            let range = range.as_str().filter(|s| !s.trim().is_empty()).ok_or("loaderVersion 格式无效")?;
-            if range.len() > 1024 { return Err("loaderVersion 声明超过长度预算".into()); }
-            Ok(vec![(language.to_owned(), range.to_owned())])
-        }
-        _ => Err("modLoader/loaderVersion 声明不完整".into()),
-    }
-}
 fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchive<R>) -> ModMetadata {
     let mods = value
         .get("mods")
@@ -534,8 +435,6 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
     provides.sort();
     provides.dedup();
 
-    let (depends, recommends, breaks, mc_range, loader_range, display_dependencies) = forge_dependencies(value);
-
     let mut nested_jars = Vec::new();
     if let Some(bytes) = read_bounded_entry(archive, "META-INF/jarjar/metadata.json") {
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -550,27 +449,19 @@ fn parse_forge<R: Read + Seek>(value: &toml::Value, archive: &mut zip::ZipArchiv
     }
 
     ModMetadata {
+        declared_title: mods.first().and_then(|m| m.get("displayName")).and_then(toml::Value::as_str).map(str::to_owned),
+        project_links: [mods.first().and_then(|m| m.get("displayURL")), value.get("issueTrackerURL")].into_iter()
+            .flatten().filter_map(toml::Value::as_str).filter(|s| s.len() <= 1024).map(str::to_owned).collect(),
         descriptor: None, // The archive reader records Forge vs NeoForge.
-        display_dependencies: Some(display_dependencies),
         mod_id,
         name,
         version,
         authors,
         description,
         environment: Some(environment),
-        client_provider_inventory: None,
-        nested_dependency_declarers: None,
-        server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
-        language_requirements: forge_language_requirements(value).ok(), server_language_requirements: None,
-        server_has_language_providers: false,
-        depends,
-        recommends,
-        breaks,
         provides,
         nested_jars,
-        mc_range,
-        loader_range,
-        parse_error: forge_language_requirements(value).err(),
+        ..Default::default()
     }
 }
 
@@ -619,93 +510,6 @@ fn forge_environment(mods: &[toml::Value]) -> ModEnvironment {
     }
 }
 
-type ForgeDeps = (
-    Vec<ModDependencyRef>,
-    Vec<ModDependencyRef>,
-    Vec<ModDependencyRef>,
-    Option<String>,
-    Option<String>,
-    Vec<DisplayDependency>,
-);
-
-fn forge_dependencies(value: &toml::Value) -> ForgeDeps {
-    let mut depends = Vec::new();
-    let mut recommends = Vec::new();
-    let mut breaks = Vec::new();
-    let mut mc_range = None;
-    let mut loader_range = None;
-    let mut display = Vec::new();
-
-    visit_forge_dependencies(value, |_, mod_id, range, kind, side, server_visible| {
-        let version_range = range.map(str::to_owned);
-        display.push(DisplayDependency {
-            mod_id: mod_id.into(), version_range: version_range.clone(), kind: kind.into(), side,
-        });
-        if !server_visible { return; }
-        let policy_list = match kind { "required" => &mut depends, "incompatible" => &mut breaks, _ => &mut recommends };
-        policy_list.push(ModDependencyRef { mod_id: mod_id.into(), version_range: version_range.clone() });
-        if mod_id.eq_ignore_ascii_case("minecraft") && mc_range.is_none() {
-            mc_range = version_range.clone();
-        }
-        if (mod_id.eq_ignore_ascii_case("forge") || mod_id.eq_ignore_ascii_case("neoforge")) && loader_range.is_none() {
-            loader_range = version_range;
-        }
-    });
-    for list in [&mut depends, &mut recommends, &mut breaks] {
-        list.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
-    }
-    (depends, recommends, breaks, mc_range, loader_range, display)
-}
-
-// ---------------------------------------------------------------------------
-// Iterate the same side/kind-filtered declarations for policy and diagnostic attribution.
-fn visit_forge_dependencies(value: &toml::Value, mut visit: impl FnMut(&str, &str, Option<&str>, &str, Option<ModEnvironment>, bool)) {
-    let Some(table) = value.get("dependencies").and_then(toml::Value::as_table) else {
-        return;
-    };
-    for (owner, entries) in table {
-        let mods = value.get("mods").and_then(toml::Value::as_array);
-        let skip_server_owner = mods.is_some_and(|mods| {
-            mods.iter().any(|m| forge_environment(std::slice::from_ref(m)) != ModEnvironment::Client)
-                && mods.iter().any(|m| m.get("modId").and_then(toml::Value::as_str) == Some(owner.as_str())
-                    && forge_environment(std::slice::from_ref(m)) == ModEnvironment::Client)
-        });
-        let Some(entries) = entries.as_array() else {
-            continue;
-        };
-        for dep in entries {
-            let side = dep.get("side").and_then(toml::Value::as_str).and_then(|side| {
-                if side.eq_ignore_ascii_case("client") { Some(ModEnvironment::Client) }
-                else if side.eq_ignore_ascii_case("server") { Some(ModEnvironment::Server) }
-                else if side.eq_ignore_ascii_case("both") { Some(ModEnvironment::Both) }
-                else { None }
-            });
-            let Some(mod_id) = dep.get("modId").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            let version_range = dep
-                .get("versionRange")
-                .and_then(toml::Value::as_str);
-            let mandatory = dep
-                .get("mandatory")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-            let kind = dep
-                .get("type")
-                .and_then(toml::Value::as_str)
-                .map(str::to_ascii_lowercase);
-            let kind = match kind.as_deref() {
-                Some("required") => "required",
-                None if mandatory => "required",
-                Some("incompatible" | "discouraged") => "incompatible",
-                _ => "optional",
-            };
-            visit(owner, mod_id, version_range, kind, side, !skip_server_owner && side != Some(ModEnvironment::Client));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Legacy mcmod.info
 // ---------------------------------------------------------------------------
 
@@ -750,43 +554,18 @@ fn parse_mcmod_info(value: &serde_json::Value) -> ModMetadata {
         .get("mcversion")
         .and_then(serde_json::Value::as_str)
         .and_then(non_empty);
-    let depends = entry
-        .get("dependencies")
-        .and_then(serde_json::Value::as_array)
-        .map(|array| {
-            array
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(|mod_id| ModDependencyRef {
-                    mod_id: mod_id.to_string(),
-                    version_range: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     ModMetadata {
+        declared_title: string_field(entry, "name"),
+        project_links: entry.get("url").and_then(serde_json::Value::as_str).filter(|s| s.len() <= 1024).map(str::to_owned).into_iter().collect(),
         descriptor: Some("mcmod.info".into()),
-        display_dependencies: None,
         mod_id,
         name,
         version,
         authors,
         description,
         environment: None,
-        client_provider_inventory: None,
-        nested_dependency_declarers: None,
-        server_dependencies: None, server_provided: None, server_facts_complete: false, server_fact_issues: Vec::new(),
-        language_requirements: Some(Vec::new()), server_language_requirements: None,
-        server_has_language_providers: false,
-        depends,
-        recommends: Vec::new(),
-        breaks: Vec::new(),
-        provides: Vec::new(),
-        nested_jars: Vec::new(),
         mc_range,
-        loader_range: None,
-        parse_error: None,
+        ..Default::default()
     }
 }
 
@@ -796,15 +575,10 @@ fn parse_mcmod_info(value: &serde_json::Value) -> ModMetadata {
 
 /// Every mod id a jar provides: its own id, its declared `provides`, and the
 /// ids declared by nested (jar-in-jar) bundles, each carrying the *declaring*
-/// mod's id and version. Used to satisfy dependencies without inventing a
-/// provider.
-///
-/// Explicit diagnostics must include nested provider ids: Fabric API
-/// ships 50+ API modules as nested jars and `provides` `fabric`, so following
-/// them is what stops ordinary mods from looking dependency-less. Crucially,
-/// the identity of a nested provider is the nested mod's own id (e.g. the
-/// `coroutil` bundle ships `fabric-api`, so `fabric` is served by `fabric-api`,
-/// never by `coroutil`).
+/// mod's id and version. These are identity facts only, not dependency edges.
+/// A nested provider keeps its own identity rather than borrowing the carrying
+/// archive's id (for example, a bundle shipping `fabric-api` does not itself
+/// become `fabric-api`).
 pub fn read_mod_provided_ids_detailed(jar_path: &Path) -> Vec<ProvidedId> {
     read_mod_provided_ids_for_loader(jar_path, None)
 }
@@ -1451,6 +1225,9 @@ pub fn version_in_range(range: &str, target: &str) -> bool {
 }
 
 #[cfg(test)]
+mod dependency_ignored_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
@@ -1477,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn fabric_metadata_is_parsed_including_dependencies_and_environment() {
+    fn fabric_identity_and_environment_are_parsed_without_dependency_edges() {
         let dir = tempfile::tempdir().unwrap();
         let json = br#"{
             "schemaVersion": 1,
@@ -1489,6 +1266,7 @@ mod tests {
             "authors": ["Jelly", {"name": "Other"}],
             "depends": {"minecraft": ">=1.20.1", "fabricloader": ">=0.15.0", "fabric-api": "*"},
             "recommends": {"modmenu": "*"},
+            "breaks": {"conflicting": "*"},
             "provides": ["sodium-api"],
             "jars": [{"file": "META-INF/jars/nested.jar"}]
         }"#;
@@ -1501,10 +1279,8 @@ mod tests {
         assert_eq!(meta.authors, vec!["Jelly".to_string(), "Other".to_string()]);
         assert_eq!(meta.provides, vec!["sodium-api".to_string()]);
         assert_eq!(meta.nested_jars, vec!["META-INF/jars/nested.jar".to_string()]);
-        assert_eq!(meta.mc_range.as_deref(), Some(">=1.20.1"));
-        assert_eq!(meta.loader_range.as_deref(), Some(">=0.15.0"));
-        assert!(meta.depends.iter().any(|dep| dep.mod_id == "fabric-api"));
-        assert!(meta.recommends.iter().any(|dep| dep.mod_id == "modmenu"));
+        assert!(meta.depends.is_empty() && meta.recommends.is_empty() && meta.breaks.is_empty());
+        assert!(meta.mc_range.is_none() && meta.loader_range.is_none());
         assert!(meta.parse_error.is_none());
     }
 
@@ -1525,6 +1301,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let forge = br#"
             modLoader="javafml"
+            loaderVersion="[47,)"
             [[mods]]
             modId="create"
             displayName="Create"
@@ -1549,9 +1326,10 @@ mod tests {
         assert_eq!(meta.mod_id.as_deref(), Some("create"));
         assert_eq!(meta.version.as_deref(), Some("0.5.1"));
         assert_eq!(meta.authors, vec!["simibubi".to_string()]);
-        assert_eq!(meta.mc_range.as_deref(), Some("[1.20.1,1.21)"));
-        assert!(meta.depends.iter().any(|dep| dep.mod_id == "flywheel" && dep.version_range.as_deref() == Some(">=0.6")));
-        assert!(meta.recommends.iter().any(|dep| dep.mod_id == "jei"));
+        assert_eq!(meta.name.as_deref(), Some("Create"));
+        assert_eq!(meta.description.as_deref(), Some("Kinetics"));
+        assert!(meta.parse_error.is_none());
+        assert!(meta.depends.is_empty() && meta.recommends.is_empty());
 
         let neo = br#"
             [[mods]]
@@ -1566,74 +1344,31 @@ mod tests {
         let meta = read_mod_metadata(&path);
         assert_eq!(meta.mod_id.as_deref(), Some("neomod"));
         assert_eq!(meta.environment, Some(ModEnvironment::Client));
-        assert_eq!(meta.loader_range.as_deref(), Some("[20.4,)"));
-        assert!(meta.depends.iter().any(|dep| dep.mod_id == "neoforge"));
+        assert!(meta.depends.is_empty() && meta.display_dependencies.is_none());
     }
 
     #[test]
-    fn neoforge_dependency_scope_is_display_only_and_legacy_absence_is_unknown() {
-        let dir = tempfile::tempdir().unwrap();
-        let descriptor = br#"
-            modLoader="javafml"
-            loaderVersion="[1,)"
-            [[mods]]
-            modId="jei"
-            [[dependencies.jei]]
-            modId="mezz_config_gui"
-            type="optional"
-            side="CLIENT"
-            versionRange="[1,2)"
-            [[dependencies.jei]]
-            modId="mezz_config"
-            type="required"
-            side="BOTH"
-            [[dependencies.jei]]
-            modId="dedicated"
-            type="required"
-            side="server"
-            [[dependencies.jei]]
-            modId="unspecified"
-            [[dependencies.jei]]
-            modId="unsupported"
-            side="other"
-            [[dependencies.jei]]
-            modId="client_required"
-            type="required"
-            side="client"
-        "#;
-        let path = write_jar(dir.path(), "jei.jar", &[("META-INF/neoforge.mods.toml", descriptor)]);
-        let loader = Some(crate::modpack::ModLoaderType::NeoForge);
-        let sync = read_mod_info_for_loader(&path, loader);
-        let diagnosed = read_mod_metadata_for_loader(&path, loader);
-        assert_eq!(sync.display_dependencies, diagnosed.display_dependencies);
-        let deps = sync.display_dependencies.as_ref().unwrap();
-        let get = |id: &str| deps.iter().find(|d| d.mod_id == id).unwrap();
-        assert_eq!(get("mezz_config_gui").kind, "optional");
-        assert_eq!(get("mezz_config_gui").side, Some(ModEnvironment::Client));
-        assert_eq!(get("mezz_config_gui").version_range.as_deref(), Some("[1,2)"));
-        assert_eq!(get("mezz_config").side, Some(ModEnvironment::Both));
-        assert_eq!(get("dedicated").side, Some(ModEnvironment::Server));
-        assert_eq!(get("unspecified").side, None);
-        assert_eq!(get("unsupported").side, None);
-        assert!(sync.recommends.iter().all(|d| d.mod_id != "mezz_config_gui"));
-        let server = diagnosed.server_dependencies.as_ref().unwrap();
-        assert!(server.iter().any(|d| d.mod_id == "mezz_config"));
-        assert!(server.iter().all(|d| d.mod_id != "client_required"));
-        let mut legacy = serde_json::to_value(&sync).unwrap();
-        assert_eq!(legacy["display_dependencies"][0]["side"], "client");
-        legacy.as_object_mut().unwrap().remove("display_dependencies");
-        assert_eq!(serde_json::from_value::<ModMetadata>(legacy).unwrap().display_dependencies, None);
+    fn cached_descriptor_edges_are_ignored_even_before_rescan() {
+        let mut legacy = serde_json::to_value(ModMetadata::default()).unwrap();
+        let edge = serde_json::json!([{"mod_id":"stale", "version_range":"*"}]);
+        for key in ["depends", "recommends", "breaks", "display_dependencies", "server_dependencies", "nested_dependency_declarers"] {
+            legacy[key] = edge.clone();
+        }
+        legacy["client_provider_inventory"] = serde_json::json!({"complete": true, "provided": [{"id": "stale"}]});
+        let meta: ModMetadata = serde_json::from_value(legacy).unwrap();
+        assert_eq!(meta, ModMetadata::default());
     }
 
     #[test]
     fn legacy_mcmod_info_is_parsed() {
         let dir = tempfile::tempdir().unwrap();
-        let info = br#"[{"modid":"oldmod","name":"Old Mod","version":"1.0.0","mcversion":"1.7.10","description":"legacy","authorList":["Someone"]}]"#;
+        let info = br#"[{"modid":"oldmod","name":"Old Mod","version":"1.0.0","mcversion":"1.7.10","dependencies":["stale"],"description":"legacy","authorList":["Someone"]}]"#;
         let path = write_jar(dir.path(), "oldmod.jar", &[("mcmod.info", info)]);
         let meta = read_mod_metadata(&path);
         assert_eq!(meta.mod_id.as_deref(), Some("oldmod"));
         assert_eq!(meta.version.as_deref(), Some("1.0.0"));
         assert_eq!(meta.mc_range.as_deref(), Some("1.7.10"));
+        assert!(meta.depends.is_empty());
         assert_eq!(meta.authors, vec!["Someone".to_string()]);
         assert!(meta.parse_error.is_none());
     }

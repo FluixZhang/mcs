@@ -1,4 +1,4 @@
-//! Bounded, non-executing JAR inspection and batch dependency validation.
+//! Bounded, non-executing JAR inspection and archive compatibility validation.
 //! This checks declared metadata and ZIP CRCs, not bytecode safety or malware.
 mod inspection;
 pub(crate) use inspection::preflight_directory;
@@ -48,12 +48,6 @@ pub struct JarArtifact<'a> {
 pub struct ValidationEnvironment<'a> {
     pub mc_version: &'a str,
     pub loader: Option<ModLoaderType>,
-    pub loader_version: Option<&'a str>,
-    /// Actual selected runtime version, not an MC-version-derived guess.
-    pub java_version: Option<&'a str>,
-    /// Independently established language runtime versions, never NeoForge's release version.
-    pub language_versions: &'a [(String, String)],
-    pub language_providers_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,11 +67,6 @@ pub struct ArtifactValidation {
     pub risks: Vec<ValidationRisk>,
     pub blockers: Vec<String>,
     pub needed_risk_codes: Vec<String>,
-    pub missing_server_dependencies: Vec<String>,
-    // Includes nested declarations; ModMetadata currently only exposes root breaks.
-    pub(crate) breaks: Vec<crate::modmeta::ModDependencyRef>,
-    pub(crate) declared_dependencies: Vec<crate::modmeta::ModDependencyRef>,
-    pub(crate) language_requirements: Vec<(String, String)>,
 }
 
 impl ArtifactValidation {
@@ -136,9 +125,9 @@ pub fn validate_jar_batch(
     Ok(results)
 }
 
-/// Legacy upload adapter. This input type lacks descriptor provenance and nested
-/// provider versions: it may detect collisions, but cannot prove dependencies.
-/// Migrate callers to validate_jar_batch for authoritative installed resolution.
+/// Legacy upload adapter. Only logical filename collisions and archive/environment
+/// compatibility are checked. Local mod IDs and descriptor dependency sections
+/// never establish platform release relationships.
 #[cfg(test)]
 pub struct ValidatedJar {
     pub file_name: String,
@@ -148,7 +137,6 @@ pub struct ValidatedJar {
     pub sha1: String,
     pub sha512: String,
     pub is_client_only: bool,
-    pub missing_server_dependencies: Vec<String>,
     pub conflicts: Vec<String>,
     pub issues: Vec<String>,
     pub risks: Vec<ValidationRisk>,
@@ -161,11 +149,10 @@ pub fn validate_jar_file(
     file_name: &str,
     mc_version: &str,
     loader: Option<ModLoaderType>,
-    loader_version: Option<&str>,
     installed_inventory: &[InstalledModRecord],
     _plan_artifacts_mod_ids: &[String],
 ) -> Result<ValidatedJar, String> {
-    let environment = ValidationEnvironment { mc_version, loader, loader_version, java_version: None, language_versions: &[], language_providers_ambiguous: false };
+    let environment = ValidationEnvironment { mc_version, loader };
     let mut result = validate_jar_batch(&[JarArtifact { path: jar_path, file_name }], environment, &[])?
         .pop().ok_or("缺少校验结果")?;
     for installed in installed_inventory {
@@ -174,10 +161,10 @@ pub fn validate_jar_file(
             result.blockers.push(format!("与已安装文件冲突: {}", installed.file_name));
         }
     }
-    // Old upload consumers only forward client/missing-dependency risks. Fail
-    // closed for other unknown facts rather than silently losing their risk codes.
+    // Old upload consumers only forward client-environment risks. Fail closed
+    // for other unknown facts rather than silently losing their risk codes.
     for risk in &result.risks {
-        if risk.code != "client_only_environment" && !risk.code.starts_with("missing_dependency_") {
+        if risk.code != "client_only_environment" {
             result.blockers.push(format!("旧上传接口无法确认此风险: {}", risk.message));
         }
     }
@@ -187,7 +174,6 @@ pub fn validate_jar_file(
         name: result.metadata.name.clone().unwrap_or(id), version: result.metadata.version.clone(),
         sha1: result.sha1, sha512: result.sha512,
         is_client_only: result.metadata.environment == Some(crate::modmeta::ModEnvironment::Client),
-        missing_server_dependencies: result.missing_server_dependencies,
         conflicts: result.blockers, issues: result.risks.iter().map(|r| r.message.clone()).collect(),
         risks: result.risks, needed_risk_codes: result.needed_risk_codes,
     })

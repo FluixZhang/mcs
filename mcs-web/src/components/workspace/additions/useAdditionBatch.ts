@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useAdditionReadGate } from './useAdditionReadGate';
 import {
   type BatchView,
   type OperationResponse,
@@ -92,13 +93,17 @@ export interface InstancePendingRequests {
 
 interface UseAdditionBatchOptions {
   instanceId: string;
+  streamPaused?: boolean;
+  batchChangeKey?: string | number;
   initialPendingLocks?: InstancePendingRequests;
   onPendingLocksChange?: (locks: InstancePendingRequests) => void;
-  onBatchUpdated?: (batch: BatchView) => void;
+  onBatchUpdated?: (batch: BatchView | null) => void;
 }
 
 export function useAdditionBatch({
   instanceId,
+  streamPaused,
+  batchChangeKey,
   initialPendingLocks,
   onPendingLocksChange,
   onBatchUpdated,
@@ -121,7 +126,7 @@ export function useAdditionBatch({
   const batchRevisionRef = useRef<number>(0);
   const batchRef = useRef<BatchView | null>(null);
   const activePollAbortRef = useRef<AbortController | null>(null);
-  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const batchReads = useAdditionReadGate(batchChangeKey, streamPaused);
   const pollInFlightRef = useRef(false);
 
   // Mutation and cancellation concurrency refs (Fix G)
@@ -183,10 +188,12 @@ export function useAdditionBatch({
     (newBatch: BatchView | null, expectedEpoch: number, forceRevision = false): boolean => {
       if (!mountedRef.current || epoch.current !== expectedEpoch) return false;
       if (!newBatch) {
+        const hadSnapshot = batchRef.current !== null;
         batchRef.current = null;
         currentBatchIdRef.current = null;
         batchRevisionRef.current = 0;
         setBatch(null);
+        if (hadSnapshot) onBatchUpdatedRef.current?.(null);
         return true;
       }
 
@@ -219,14 +226,26 @@ export function useAdditionBatch({
   );
 
   const stopPolling = useCallback(() => {
-    if (pollTimerRef.current) {
-      clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+    batchReads.cancel();
     activePollAbortRef.current?.abort();
     activePollAbortRef.current = null;
     pollInFlightRef.current = false;
-  }, []);
+  }, [batchReads]);
+
+  // Manual checkpoints can remain open indefinitely. Wait for invalidation or
+  // the server deadline, not repeated full downloads of the selection/plan.
+  const waitForBatchChange = useCallback((view: BatchView, observed: number, read: () => void) => {
+    const dynamic = ['resolving_metadata', 'acquiring', 'inspecting', 'submitted'].includes(view.phase);
+    const manual = ['selection_ready', 'awaiting_files', 'final_review', 'recovery_required'].includes(view.phase);
+    // Failed/unavailable publication can still be reconciled (e.g. recovery).
+    // Follow explicit changes without turning a historical record into a timer.
+    if (!dynamic && !manual) {
+      if (!['completed', 'expired', 'cancelled'].includes(view.phase)) batchReads.wait(observed, read, undefined);
+      return;
+    }
+    const deadline = view.expires_at_ms > Date.now() ? view.expires_at_ms - Date.now() + 25 : undefined;
+    batchReads.wait(observed, read, dynamic ? 1500 : 3000, deadline);
+  }, [batchReads]);
 
   // 2. Read-only polling loop for batch state (Fix A)
   const pollBatchOnce = useCallback(
@@ -235,6 +254,8 @@ export function useAdditionBatch({
         return;
       }
 
+      if (batchReads.deferIfPaused(() => void pollBatchOnce(batchId, currentEpoch))) return;
+      const observed = batchReads.revision;
       pollInFlightRef.current = true;
       const controller = new AbortController();
       activePollAbortRef.current = controller;
@@ -251,24 +272,16 @@ export function useAdditionBatch({
         if (!mountedRef.current || epoch.current !== currentEpoch || controller.signal.aborted) return;
         applyBatchUpdate(latestBatch, currentEpoch);
 
-        // Schedule next poll based on phase
-        const isDynamic = ['resolving_metadata', 'acquiring', 'inspecting'].includes(latestBatch.phase);
-        const isIntermediate = ['selection_ready', 'awaiting_files', 'final_review'].includes(latestBatch.phase);
-
-        if (isDynamic) {
-          pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), 1500);
-        } else if (isIntermediate) {
-          pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), 3000);
-        }
+        waitForBatchChange(batchRef.current ?? latestBatch, observed, () => void pollBatchOnce(batchId, currentEpoch));
       } catch (err) {
         if (!mountedRef.current || epoch.current !== currentEpoch || controller.signal.aborted) return;
-        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+        if (err instanceof ApiError && [401, 403, 404].includes(err.status ?? 0)) {
           // Stop polling immediately on owner-private / missing 404/403 and drop any cached snapshot
           applyBatchUpdate(null, currentEpoch, true);
           setActionError('找不到这次添加记录，或当前账号无权查看');
           return;
         }
-        pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), 4000);
+        batchReads.wait(observed, () => void pollBatchOnce(batchId, currentEpoch), 4000, 4000);
       } finally {
         if (activePollAbortRef.current === controller) {
           activePollAbortRef.current = null;
@@ -276,21 +289,13 @@ export function useAdditionBatch({
         }
       }
     },
-    [base, applyBatchUpdate]
+    [base, applyBatchUpdate, waitForBatchChange, batchReads]
   );
 
-  const scheduleBatchPoll = useCallback(
-    (batchId: string, currentEpoch: number, delayMs = 0) => {
-      stopPolling();
-      if (!mountedRef.current || epoch.current !== currentEpoch) return;
-      if (delayMs <= 0) {
-        void pollBatchOnce(batchId, currentEpoch);
-      } else {
-        pollTimerRef.current = setTimeout(() => void pollBatchOnce(batchId, currentEpoch), delayMs);
-      }
-    },
-    [pollBatchOnce, stopPolling]
-  );
+  const resumeBatchReads = useCallback((view: BatchView, currentEpoch: number, observed: number) => {
+    stopPolling();
+    waitForBatchChange(view, observed, () => void pollBatchOnce(view.batch_id, currentEpoch));
+  }, [stopPolling, waitForBatchChange, pollBatchOnce]);
 
   // 3. Poll receipt GET /requests/:client_request_id until terminal with actual deadline & live batch application (Fix B, F)
   const pollReceiptUntilTerminal = useCallback(
@@ -507,6 +512,8 @@ export function useAdditionBatch({
       }
 
       const currentEpoch = epoch.current;
+      stopPolling();
+      let observed = batchReads.revision;
       mutationInFlightRef.current = true;
       setInFlightAction(actionName);
       setActionError('');
@@ -653,6 +660,7 @@ export function useAdditionBatch({
           return { success: false, request: terminalRequest, batch: opResp.batch, error: errMsg };
         }
         // Retrieve fresh authoritative batch after success (Fix D)
+        observed = batchReads.revision;
         let finalBatch: BatchView | null = null;
         if (targetBatchId) {
           try {
@@ -713,26 +721,19 @@ export function useAdditionBatch({
             }
             // Schedule poll after mutation lock is released (Fix A)
             const b = batchRef.current;
-            if (
-              b &&
-              !cancelInFlightRef.current &&
-              ['resolving_metadata', 'acquiring', 'inspecting', 'selection_ready', 'awaiting_files', 'final_review'].includes(
-                b.phase
-              )
-            ) {
-              scheduleBatchPoll(b.batch_id, currentEpoch, 500);
-            }
+            if (b && !cancelInFlightRef.current) resumeBatchReads(b, currentEpoch, observed);
           }
         }
       }
     },
-    [base, applyBatchUpdate, pollReceiptUntilTerminal, tryRecoverReceipt, scheduleBatchPoll, updatePendingSlot]
+    [base, applyBatchUpdate, pollReceiptUntilTerminal, tryRecoverReceipt, batchReads, resumeBatchReads, stopPolling, updatePendingSlot]
   );
 
   // Safe manual resolution of locked unknown POST / cancel with single-flight & epoch guard (Fix E, Item 4)
   const resolveUnknownPost = useCallback(async () => {
     const targetRequestId = unknownCancelLockRef.current || unknownPostLockRef.current;
     if (!targetRequestId || recoveryInFlightRef.current) return;
+    const observed = batchReads.revision;
     recoveryInFlightRef.current = true;
     const currentEpoch = epoch.current;
     setActionError('正在查询处理状态…');
@@ -779,14 +780,7 @@ export function useAdditionBatch({
           setActionError('');
           // Re-arm background polling if the recovered batch is in an active phase! (Item 4 fix)
           const b = res.batch || batchRef.current;
-          if (
-            b &&
-            ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(
-              b.phase
-            )
-          ) {
-            scheduleBatchPoll(b.batch_id, currentEpoch, 500);
-          }
+          if (b) resumeBatchReads(b, currentEpoch, observed);
         } else {
           setActionError(res.error || '操作处理未通过');
         }
@@ -802,11 +796,11 @@ export function useAdditionBatch({
         recoveryInFlightRef.current = false;
       }
     }
-  }, [tryRecoverReceipt, scheduleBatchPoll, updatePendingSlot]);
+  }, [tryRecoverReceipt, batchReads, resumeBatchReads, updatePendingSlot]);
 
   // Specific Action Wrappers
   const createBatch = useCallback(
-    async (provider: 'modrinth' | 'curseforge', project_id: string, version_id: string) => {
+    async (provider: 'modrinth' | 'curseforge', project_id: string, version_id: string, installIntent?: 'world_squaremap') => {
       stopPolling();
       epoch.current += 1;
       const currentEpoch = epoch.current;
@@ -817,7 +811,7 @@ export function useAdditionBatch({
       const res = await executeBatchOperation(
         'create',
         `${base}/batches`,
-        { provider, project_id, version_id, client_request_id: clientRequestId },
+        { provider, project_id, version_id, ...(installIntent && { install_intent: installIntent }), client_request_id: clientRequestId },
         clientRequestId,
         null
       );
@@ -936,6 +930,8 @@ export function useAdditionBatch({
     }
 
     const currentEpoch = epoch.current;
+    stopPolling();
+    let observed = batchReads.revision;
     cancelInFlightRef.current = true;
     setInFlightAction('cancel');
     setActionError('');
@@ -1045,6 +1041,7 @@ export function useAdditionBatch({
       }
 
       // Fetch fresh authoritative batch after cancel reached terminal
+      observed = batchReads.revision;
       let fresh: BatchView | null = null;
       try {
         fresh = await requestJson<BatchView>(
@@ -1088,16 +1085,19 @@ export function useAdditionBatch({
         cancelInFlightRef.current = false;
         if (mountedRef.current && !mutationInFlightRef.current) {
           setInFlightAction(null);
+          if (batchRef.current) resumeBatchReads(batchRef.current, currentEpoch, observed);
         }
       }
     }
-  }, [base, applyBatchUpdate, pollReceiptUntilTerminal, tryRecoverReceipt, updatePendingSlot]);
+  }, [base, applyBatchUpdate, pollReceiptUntilTerminal, tryRecoverReceipt, updatePendingSlot, batchReads, resumeBatchReads, stopPolling]);
 
   const loadBatchById = useCallback(
     async (batchId: string) => {
       stopPolling();
+      if (batchReads.deferIfPaused(() => void loadBatchById(batchId))) return;
       epoch.current += 1;
       const currentEpoch = epoch.current;
+      const observed = batchReads.revision;
       setLoading(true);
       setActionError('');
 
@@ -1109,25 +1109,26 @@ export function useAdditionBatch({
         if (!mountedRef.current || epoch.current !== currentEpoch) return;
         const applied = applyBatchUpdate(loaded, currentEpoch, true);
         if (applied) {
-          scheduleBatchPoll(batchId, currentEpoch, 0);
+          waitForBatchChange(loaded, observed, () => void pollBatchOnce(batchId, currentEpoch));
         } else {
           setActionError('本次添加已失效，请核实状态');
         }
       } catch (err) {
         if (!mountedRef.current || epoch.current !== currentEpoch) return;
-        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+        if (err instanceof ApiError && [401, 403, 404].includes(err.status ?? 0)) {
           applyBatchUpdate(null, currentEpoch, true);
           setActionError('找不到这次添加记录，或当前账号无权查看');
           return;
         }
         setActionError(err instanceof Error ? err.message : '无法读取添加记录');
+        batchReads.wait(observed, () => void pollBatchOnce(batchId, currentEpoch), 4000, 4000);
       } finally {
         if (mountedRef.current && epoch.current === currentEpoch) {
           setLoading(false);
         }
       }
     },
-    [base, scheduleBatchPoll, stopPolling, applyBatchUpdate]
+    [base, waitForBatchChange, batchReads, pollBatchOnce, stopPolling, applyBatchUpdate]
   );
 
   // Instance change effect: clean abort, increment epoch, reset all states, restore initialPendingLocks if present (Issue 1, 4 fix)

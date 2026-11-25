@@ -56,7 +56,7 @@ export function useBackupOperation(instanceId: string) {
   // Selection is independent of discovery: a newer job cannot replace an open result.
   const inspectedOp = op?.id===inspectionId ? op : lastResult?.id===inspectionId ? lastResult : null;
   const hide = () => {setInspectionId(null);setLastResult(null);};
-  return {tracked, inspecting:inspectionId !== null, inspectedOp, checked, error, change,
+  return {tracked, inspectionId, inspecting:inspectionId !== null, inspectedOp, checked, error, change,
     activeKind:tracked ? op?.kind ?? acceptedKind : null,
     open:()=>setInspectionId(tracked),
     minimize:hide,

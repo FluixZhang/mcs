@@ -90,7 +90,7 @@ impl Registry<'_> {
             ("minecraft:the_nether", "world/DIM-1"),
             ("minecraft:the_end", "world/DIM1"),
         ] {
-            if self.is_dir(&format!("{path}/region")) {
+            if ["region", "entities", "poi"].iter().any(|s| self.is_dir(&format!("{path}/{s}"))) {
                 self.disk.entry(key.into()).or_insert(path.into());
             }
         }

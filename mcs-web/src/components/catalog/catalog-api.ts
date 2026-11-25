@@ -1,5 +1,6 @@
 // Catalog-only DTOs. No installer or instance write models cross this boundary.
 export type CatalogProvider = 'curseforge' | 'modrinth';
+export type CatalogProjectRef = { provider: CatalogProvider; project_id: string };
 export type CatalogPage = { offset: number; limit: number; returned: number; total: number | null; has_more: boolean; max_reachable: number | null };
 export type CatalogHit = {
   project_id: string; slug: string | null; name: string | null; summary: string | null;
@@ -7,6 +8,11 @@ export type CatalogHit = {
   categories: { id: string; name: string }[]; downloads: number | null; updated_at: string | null;
   project_environments: string[] | null; compatibility: string;
 };
+// A direct project lookup has no search hit; CatalogDetail fetches the full record by ID.
+export const directCatalogHit = (project_id: string, name: string): CatalogHit => ({
+  project_id, name, slug: null, summary: null, authors: null, icon_url: null, categories: [],
+  downloads: null, updated_at: null, project_environments: null, compatibility: 'unknown',
+});
 export type CatalogSearch = { provider: CatalogProvider; applied_filters: Record<string, string>; pagination: CatalogPage; hits: CatalogHit[] };
 export type CatalogVersion = {
   version_id: string; name: string | null; version_number: string | null; game_versions: string[]; loaders: string[];

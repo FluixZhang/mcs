@@ -1,13 +1,32 @@
 //! Non-recursive display metadata, invoked once by explicit Sync only.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-// Inventory-sized candidate/cache scope; the network budget stays only 64.
-pub(crate) const MAX_PROJECT_NAMES: usize = 2048;
 pub(crate) const MAX_NAMES_PER_FILE: usize = 256;
-const REQUEST_BUDGET: usize = 64;
+const BATCH_SIZE: usize = 64;
 const RESPONSE_CAP: usize = 4 * 1024 * 1024;
 const SUCCESS_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const FAILURE_BACKOFF_MS: u64 = 5 * 60 * 1000;
+
+// Publisher-declared Modrinth and CurseForge project IDs (not local loader aliases, titles or slugs).
+// This only groups display evidence; it never supplies a declaration or installed target.
+// https://github.com/mezz/MezzConfig/blob/65e3d81fb3581d39fe895e50b467fe4e716bd34f/gradle.properties
+// https://github.com/mezz/MezzConfigGui/blob/87b2978377f67f8ca686fccdade15920c6702da0/gradle.properties
+const PUBLISHER_PROJECTS: &[(&str, &str, &str)] = &[
+    ("7tEfOcA7", "1689768", "MezzConfig"),
+    ("BOHUKqOz", "1700987", "MezzConfig GUI"),
+    // Tuinity/Moonrise @ dc27e877315df4b59e4dcb0d0680ddbd9094538c:
+    // neoforge/src/main/resources/META-INF/neoforge.mods.toml and build.gradle.kts.
+    ("KOHu7RCS", "1096335", "Moonrise"),
+];
+
+/// Display evidence only: never use the shared key to satisfy a dependency.
+pub(crate) fn publisher_project(provider: &str, project: &str) -> Option<(&'static str, &'static str)> {
+    PUBLISHER_PROJECTS.iter().find_map(|&(mr, cf, title)| match provider {
+        "modrinth" if project == mr => Some((mr, title)),
+        "curseforge" if project == cf => Some((mr, title)),
+        _ => None,
+    })
+}
 
 /// A project label cache, not a file/version association or a dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +45,8 @@ impl ProjectName {
         if other.checked_ms > self.checked_ms {
             self.checked_ms = other.checked_ms;
             self.retry_after_ms = other.retry_after_ms;
+        } else if other.checked_ms == self.checked_ms {
+            self.retry_after_ms = self.retry_after_ms.max(other.retry_after_ms);
         }
         if *conflict { self.name = None; self.retry_after_ms = 0; }
     }
@@ -49,45 +70,51 @@ impl ProjectName {
 }
 impl EnrichmentService {
     pub(crate) async fn direct_project_names(&self, projects: Vec<ProjectName>) -> Vec<ProjectName> {
-        self.direct_project_names_until(projects,tokio::time::Instant::now()+Duration::from_secs(15)).await
+        self.direct_project_names_with_timeout(projects,Duration::from_secs(15)).await
     }
-    async fn direct_project_names_until(&self, projects: Vec<ProjectName>, deadline: tokio::time::Instant) -> Vec<ProjectName> {
+    async fn direct_project_names_with_timeout(&self, projects: Vec<ProjectName>, batch_timeout: Duration) -> Vec<ProjectName> {
         let now=now_ms();
         let mut unique=BTreeMap::new();
         let mut conflicts = BTreeSet::new();
-        for mut entry in projects.into_iter().take(MAX_PROJECT_NAMES * 2) {
+        for mut entry in projects {
             if !self.config.provider_enabled(entry.provider) || !ProjectName::valid_id(entry.provider,&entry.project_id) { continue; }
             entry.name=entry.name.as_deref().and_then(ProjectName::clean_name);
             let key=(entry.provider,entry.project_id.clone());
-            if unique.len() < MAX_PROJECT_NAMES || unique.contains_key(&key) {
-                unique.entry(key.clone()).and_modify(|old:&mut ProjectName| {
-                    let mut conflict = conflicts.contains(&key);
-                    old.merge_cache(&entry, &mut conflict);
-                    if conflict { conflicts.insert(key.clone()); }
-                }).or_insert(entry);
+            unique.entry(key.clone()).and_modify(|old:&mut ProjectName| {
+                let mut conflict = conflicts.contains(&key);
+                old.merge_cache(&entry, &mut conflict);
+                if conflict { conflicts.insert(key.clone()); }
+            }).or_insert(entry);
+        }
+        // A sequential lane does not queue one future per project/batch, or let
+        // a slow provider occupy another lane's entire timeout at the semaphore.
+        for provider in [Provider::Modrinth, Provider::CurseForge] {
+            let mut pending: Vec<_> = unique.values_mut().filter(|v| v.provider == provider &&
+                (v.retry_after_ms <= now || v.checked_ms > now || v.retry_after_ms > now.saturating_add(SUCCESS_TTL_MS))).collect();
+            let mut deferred_until = None;
+            for entries in pending.chunks_mut(BATCH_SIZE) {
+                if let Some(until) = deferred_until {
+                    for entry in entries { entry.retry_after_ms = until; }
+                    continue;
+                }
+                let ids: Vec<_> = entries.iter().map(|v| v.project_id.clone()).collect();
+                let names = tokio::time::timeout(batch_timeout, self.project_name_batch(provider, &ids)).await.ok().flatten();
+                let checked = now_ms();
+                if names.is_none() {
+                    // Batch-wide failure: retain completed work, stop sending to
+                    // this provider, and defer its tail without claiming a lookup.
+                    deferred_until = Some(checked.saturating_add(FAILURE_BACKOFF_MS));
+                }
+                for entry in entries {
+                    let found = names.as_ref().and_then(|rows| rows.get(&entry.project_id));
+                    entry.checked_ms = checked;
+                    entry.retry_after_ms = checked.saturating_add(if found.is_some() { SUCCESS_TTL_MS } else { FAILURE_BACKOFF_MS });
+                    if let Some(name) = found { entry.name = Some(name.clone()); }
+                }
+                tokio::task::yield_now().await;
             }
         }
-        // Unknown names first, so stale-but-useful installed titles do not exhaust
-        // the budget before absent optional projects get their first lookup.
-        let mut pending:Vec<_>=unique.iter().filter(|(_,v)| v.retry_after_ms <= now || v.checked_ms > now || v.retry_after_ms > now.saturating_add(SUCCESS_TTL_MS))
-            .map(|(k,v)|(v.name.is_some(),k.clone())).collect();
-        pending.sort(); pending.truncate(REQUEST_BUDGET);
-        let mr:Vec<_>=pending.iter().filter(|(_,k)| k.0==Provider::Modrinth).map(|(_,k)|k.1.clone()).collect();
-        let cf:Vec<_>=pending.iter().filter(|(_,k)| k.0==Provider::CurseForge).map(|(_,k)|k.1.clone()).collect();
-        let (mr_result,cf_result)=tokio::join!(
-            tokio::time::timeout_at(deadline,self.project_name_batch(Provider::Modrinth,&mr)),
-            tokio::time::timeout_at(deadline,self.project_name_batch(Provider::CurseForge,&cf)));
-        let results=[(Provider::Modrinth,mr_result.ok().flatten()),(Provider::CurseForge,cf_result.ok().flatten())];
-        for (_,key) in pending {
-            let entry=unique.get_mut(&key).unwrap();
-            let found=results.iter().find(|(p,_)| *p==key.0).and_then(|(_,r)|r.as_ref()).and_then(|r|r.get(&key.1));
-            entry.checked_ms=now;
-            entry.retry_after_ms=now.saturating_add(if found.is_some() { SUCCESS_TTL_MS } else { FAILURE_BACKOFF_MS });
-            // Timeout/missing/malformed/wrong-ID response is NOT project absence.
-            // Keep any previously verified name and every exact-file fact.
-            if let Some(name)=found { entry.name=Some(name.clone()); }
-        }
-        unique.into_values().filter(|v| v.checked_ms != 0 || v.name.is_some()).collect()
+        unique.into_values().collect()
     }
     async fn project_name_batch(&self, provider: Provider, ids: &[String]) -> Option<BTreeMap<String,String>> {
         if ids.is_empty() || !self.config.provider_enabled(provider) { return None; }
@@ -105,7 +132,7 @@ impl EnrichmentService {
             }
         };
         // Existing retry/cooldown and semaphore behavior, with a stricter display
-        // attempt budget as well as the shared deadline (including ready retries).
+        // per-batch attempt budget and deadline (including ready retries).
         let attempts=std::sync::atomic::AtomicUsize::new(0);
         let response=self.request_with_retry(&url,||async {
             if attempts.fetch_add(1,std::sync::atomic::Ordering::Relaxed) >= 3 {
@@ -117,11 +144,12 @@ impl EnrichmentService {
         if !(200..300).contains(&response.status) || response.body.len() > RESPONSE_CAP { return None; }
         let value:Value=serde_json::from_slice(&response.body).ok()?;
         let rows=if provider==Provider::Modrinth {value.as_array()?} else {value["data"].as_array()?};
-        if rows.len() > REQUEST_BUDGET { return None; }
+        if rows.len() > BATCH_SIZE { return None; }
         let wanted:BTreeSet<_>=ids.iter().map(String::as_str).collect();
         let mut names=BTreeMap::new(); let mut conflicts=BTreeSet::new();
         for row in rows {
-            let id=if provider==Provider::Modrinth {row["id"].as_str()?.to_owned()} else {row["id"].as_u64()?.to_string()};
+            let id=if provider==Provider::Modrinth {row["id"].as_str().map(str::to_owned)} else {row["id"].as_u64().map(|n|n.to_string())};
+            let Some(id)=id else {continue};
             if !wanted.contains(id.as_str()) { continue; }
             let Some(name)=row[if provider==Provider::Modrinth {"title"} else {"name"}].as_str().and_then(ProjectName::clean_name) else { continue; };
             if names.get(&id).is_some_and(|old|old != &name) { conflicts.insert(id.clone()); }

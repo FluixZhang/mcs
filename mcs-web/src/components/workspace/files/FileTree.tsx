@@ -598,7 +598,7 @@ export function FileTree({
     if (key === 'Delete') {
       event.preventDefault();
       if (resolvedSelectedEntries.length !== 1) {
-        triggerErrorDialog('操作限制', '为防止误删，删除仅支持单个文件或空目录');
+        triggerErrorDialog('操作限制', '为防止误删，每次只能删除一个文件或目录');
         return;
       }
       const target = resolvedSelectedEntries[0];

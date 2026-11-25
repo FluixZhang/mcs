@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -311,7 +311,7 @@ interface BadgeProps {
 const Badge: React.FC<BadgeProps> = ({ tone, title, children }) => (
   <span
     title={title}
-    className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[9px] font-mono-code leading-none ${tone}`}
+    className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[11px] font-mono-code leading-none ${tone}`}
   >
     {children}
   </span>
@@ -320,6 +320,7 @@ const Badge: React.FC<BadgeProps> = ({ tone, title, children }) => (
 type LoadState = 'loading' | 'ready' | 'error';
 
 export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instanceId, serverState }) => {
+  const tabId = useId();
   const [state, setState] = useState<LoadState>('loading');
   const [data, setData] = useState<PropertiesResponse | null>(null);
   const [error, setError] = useState('');
@@ -616,7 +617,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
     if (entry.sensitive) {
       return (
         <div className="space-y-1">
-          <div className="mc-input w-full !py-1 flex items-center gap-2 text-[11px] text-[#e5c158]">
+          <div className="mc-input w-full !py-1 flex items-center gap-2 text-xs text-[#e5c158]">
             <EyeOff size={12} className="shrink-0" />
             <span className="font-mono-code tracking-widest">
               {entry.has_value ? '••••••••••' : '（未设置）'}
@@ -627,7 +628,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             autoComplete="new-password"
             spellCheck={false}
             placeholder="输入新值（留空则不修改）"
-            className="mc-input w-full !py-1 text-[11px] font-mono-code"
+            className="mc-input w-full !py-1 text-xs font-mono-code"
             value={value}
             disabled={!editable}
             onChange={(event) => updateEntry(entry, event.target.value)}
@@ -640,7 +641,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       const checked = value === 'true';
       return (
         <div className="flex items-center justify-end gap-2">
-          <span className="text-[10px] font-mono-code text-[#a4ad9f]">{checked ? '已启用' : '已禁用'}</span>
+          <span className="text-xs font-mono-code text-[#a4ad9f]">{checked ? '已启用' : '已禁用'}{value && ` · ${value}`}</span>
           <button
             type="button"
             role="switch"
@@ -668,18 +669,18 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       return (
         <div className="space-y-1">
           <input
-            type="number"
+            type={editable ? 'number' : 'text'}
             inputMode="numeric"
-            className="mc-input w-full !py-1 text-[11px] text-right"
+            className="mc-input w-full !py-1 text-xs text-right"
             value={value}
             min={min}
             max={max}
             step={1}
-            disabled={!editable}
+            readOnly={!editable}
             onChange={(event) => updateEntry(entry, event.target.value)}
           />
           {(min !== undefined || max !== undefined) && (
-            <div className="text-right text-[9px] font-mono-code text-[#717d6b]">
+            <div className="text-right text-[11px] font-mono-code text-[#717d6b]">
               范围 {min ?? '−∞'} ~ {max ?? '+∞'}
             </div>
           )}
@@ -691,19 +692,22 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       const options = entry.options ?? [];
       const known = options.some((option) => option.value === value);
       return (
-        <select
-          className="mc-select w-full !py-1 text-[11px]"
-          value={value}
-          disabled={!editable}
-          onChange={(event) => updateEntry(entry, event.target.value)}
-        >
-          {!known && <option value={value}>{value || '（未设置）'}</option>}
-          {options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+        <div className="space-y-1">
+          <select
+            className="mc-select w-full !py-1 text-xs"
+            value={value}
+            disabled={!editable}
+            onChange={(event) => updateEntry(entry, event.target.value)}
+          >
+            {!known && <option value={value}>{value || '（未设置）'}</option>}
+            {options.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          {value && <div className="text-right text-xs font-mono-code text-[#a4ad9f] break-all">{value}</div>}
+        </div>
       );
     }
 
@@ -711,9 +715,9 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       <input
         type="text"
         spellCheck={false}
-        className="mc-input w-full !py-1 text-[11px] font-mono-code"
+        className="mc-input w-full !py-1 text-xs font-mono-code"
         value={value}
-        disabled={!editable}
+        readOnly={!editable}
         onChange={(event) => updateEntry(entry, event.target.value)}
       />
     );
@@ -737,10 +741,10 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
         <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
           <div className="min-w-0 md:flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className={`text-[12px] ${entry.supported ? 'text-[#e8ece1]' : 'text-[#8e9988]'}`}>
+              <span className={`text-sm ${entry.supported ? 'text-[#e8ece1]' : 'text-[#8e9988]'}`}>
                 {entry.label || entry.key}
               </span>
-              <span className="font-mono-code text-[10px] text-[#8fdf76] break-all">{entry.key}</span>
+              <span className="font-mono-code text-xs text-[#8fdf76] break-all">{entry.key}</span>
               {entry.requires_restart && !entry.read_only && (
                 <Badge tone="border-[#5a4a1e] bg-[#241f10] text-[#e5c158]" title="修改后需重启服务生效">
                   <RotateCw size={9} /> 需重启
@@ -762,19 +766,19 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               )}
             </div>
             {entry.description && (
-              <div className="mt-0.5 text-[10px] leading-relaxed text-[#8e9988]">{entry.description}</div>
+              <div className="mt-0.5 text-xs leading-relaxed text-[#8e9988]">{entry.description}</div>
             )}
             {!entry.supported && entry.unsupported_reason && (
-              <div className="mt-1 flex items-center gap-1 text-[10px] text-[#e5c158]">
+              <div className="mt-1 flex items-center gap-1 text-xs text-[#e5c158]">
                 <Lock size={10} className="shrink-0" />
                 <span>{entry.unsupported_reason}</span>
               </div>
             )}
             {!entry.present && (
-              <div className="mt-1 text-[10px] italic text-[#a4ad9f]">文件中未包含（使用默认值）</div>
+              <div className="mt-1 text-xs italic text-[#a4ad9f]">文件中未包含（使用默认值）</div>
             )}
             {entry.sensitive && (
-              <div className="mt-1 text-[10px] text-[#8e9988]">
+              <div className="mt-1 text-xs text-[#8e9988]">
                 敏感项：当前值不会明文显示，留空表示保持文件中的现有值。
               </div>
             )}
@@ -782,7 +786,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
           <div className={`md:shrink-0 ${controlWidth}`}>{renderControl(entry)}</div>
         </div>
         {entryError && (
-          <div className="text-[10px] text-[#f0b0b0] border border-[#6b2b2b] bg-[#241717] px-2 py-1">
+          <div className="text-xs text-[#f0b0b0] border border-[#6b2b2b] bg-[#241717] px-2 py-1">
             {entryError}
           </div>
         )}
@@ -801,62 +805,68 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
   const rawDirty = raw !== null && rawContent !== raw.content;
 
   return (
-    <div className="mc-panel flex flex-col w-full" data-testid="service-config-panel">
-      {/* Header */}
-      <div className="mc-section-header px-4 py-3 flex-wrap">
-        <div className="flex items-center gap-2 min-w-0">
-          <Settings size={16} className="shrink-0 text-[#e5c158]" />
-          <h2 className="ui-panel-title">服务配置</h2>
+    <div className="mc-panel flex flex-col w-full min-w-0 select-text" data-testid="service-config-panel">
+      <header className="mc-section-header px-4 py-3 sm:px-5 flex-wrap gap-3">
+        <h2 className="ui-panel-title"><Settings />服务配置</h2>
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div role="tablist" aria-label="服务配置视图" className="flex max-w-full overflow-x-auto select-none border border-black bg-[#151813] p-0.5 text-[10px] font-mono-code">
+            {subTabs.map(({ id, label, icon: Icon }, index) => {
+              const disabled = state !== 'ready' || (!widgetSupported && id !== 'raw');
+              const active = tab === id;
+              return (
+                <button
+                  key={id}
+                  id={`${tabId}-${id}`}
+                  type="button"
+                  role="tab"
+                  tabIndex={active ? 0 : -1}
+                  aria-selected={active}
+                  aria-controls={active ? `${tabId}-panel` : undefined}
+                  disabled={disabled}
+                  title={state === 'ready' && !widgetSupported && id !== 'raw' ? '当前 MC 版本不支持可视化配置' : undefined}
+                  onClick={() => setTab(id)}
+                  onKeyDown={(event) => {
+                    const last = subTabs.length - 1;
+                    const next = {
+                      ArrowLeft: (index + last) % subTabs.length,
+                      ArrowRight: (index + 1) % subTabs.length,
+                      Home: 0,
+                      End: last,
+                    }[event.key];
+                    if (next === undefined) return;
+                    event.preventDefault();
+                    if (!widgetSupported) return; // Only the raw tab is available.
+                    setTab(subTabs[next].id);
+                    document.getElementById(`${tabId}-${subTabs[next].id}`)?.focus();
+                  }}
+                  className={`px-2.5 py-1 flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                    active ? 'bg-[#31482a] text-white font-bold' : 'text-[#8e9988] enabled:hover:text-white'
+                  }`}
+                >
+                  <Icon size={12} />{label}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void load({ keepTab: true });
+              if (tab === 'raw') void loadRaw();
+            }}
+            disabled={state === 'loading' || saving || rawLoading}
+            className="ui-btn mc-btn-gray shrink-0"
+            title="重新从服务端读取"
+          >
+            <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />
+            刷新
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            void load({ keepTab: true });
-            if (tab === 'raw') void loadRaw();
-          }}
-          disabled={state === 'loading' || saving || rawLoading}
-          className="ui-btn mc-btn-gray shrink-0"
-          title="重新从服务端读取"
-        >
-          <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />
-          刷新
-        </button>
-      </div>
+      </header>
 
-      {/* Sub-tab bar */}
-      <div className="border-b-2 border-black bg-[#1b1f19] px-3 flex gap-1 overflow-x-auto mc-scrollbar shrink-0">
-        {subTabs.map((subTab) => {
-          const Icon = subTab.icon;
-          const disabled = state !== 'ready' || (!widgetSupported && subTab.id !== 'raw');
-          const isActive = tab === subTab.id;
-          return (
-            <button
-              key={subTab.id}
-              type="button"
-              disabled={disabled}
-              title={disabled && !widgetSupported && subTab.id !== 'raw' ? '当前 MC 版本不支持可视化配置' : undefined}
-              onClick={() => {
-                if (disabled) return;
-                setTab(subTab.id);
-              }}
-              className={`px-4 py-2 text-[11px] font-mono-code flex items-center gap-2 border-b-2 transition-all whitespace-nowrap ${
-                disabled
-                  ? 'border-transparent text-[#5f6958] cursor-not-allowed'
-                  : isActive
-                    ? 'border-[#55ff55] bg-[#242823] text-white font-bold cursor-pointer'
-                    : 'border-transparent text-[#8e9988] hover:text-[#d3d9ce] hover:bg-[#20241e] cursor-pointer'
-              }`}
-            >
-              <Icon size={13} className={isActive && !disabled ? 'text-[#e5c158]' : 'text-[#7d8679]'} />
-              <span>{subTab.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="p-4 space-y-4">
+      <div role="tabpanel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} className="p-4 space-y-4">
         {state === 'loading' && (
-          <div className="flex items-center justify-center gap-2 py-12 text-[11px] font-mono-code text-[#a4ad9f]">
+          <div className="flex items-center justify-center gap-2 py-12 text-xs font-mono-code text-[#a4ad9f]">
             <RefreshCw size={16} className="animate-spin" /> 正在读取实例服务配置…
           </div>
         )}
@@ -866,7 +876,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             <AlertCircle size={16} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
             <div>
               <div>无法读取实例服务配置：{error}</div>
-              <div className="mt-1 text-[10px] text-[#c79090]">
+              <div className="mt-1 text-xs text-[#c79090]">
                 配置接口不可用或尚未接入，未展示任何推测值。
               </div>
               <button
@@ -884,16 +894,16 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
           <>
             {/* Unsupported-version banner */}
             {!widgetSupported && (
-              <div className="border-2 border-black bg-[#241f10] p-3 flex items-start gap-2 text-[11px] text-[#e5c158]">
+              <div className="border-2 border-black bg-[#241f10] p-3 flex items-start gap-2 text-xs text-[#e5c158]">
                 <AlertTriangle size={15} className="shrink-0 mt-0.5" />
                 <div>
-                  <div className="font-pixel text-[10px] mb-1">当前实例不支持可视化配置</div>
-                  <div className="font-mono-code leading-relaxed text-[10px]">
+                  <div className="font-semibold text-sm mb-1">当前实例不支持可视化配置</div>
+                  <div className="font-mono-code leading-relaxed text-xs">
                     按配置项编辑仅支持 Minecraft 1.7.10 及以上版本；当前实例版本为{' '}
                     <span className="text-[#f0d27a]">{data.mc_version || '未知'}</span>。
                     {data.widget_support.reason ? ` 原因：${data.widget_support.reason}` : ''}
                   </div>
-                  <div className="mt-1 text-[10px] text-[#a4ad9f]">
+                  <div className="mt-1 text-xs text-[#a4ad9f]">
                     请在「原始文件」标签页直接编辑 server.properties。
                   </div>
                 </div>
@@ -905,15 +915,15 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               <section className="border-2 border-black bg-[#1b1f19]">
                 <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
                   <SlidersHorizontal size={13} className="text-[#55ff55]" />
-                  <span className="font-pixel text-[11px] text-[#f0f4ea]">常用配置</span>
-                  <span className="text-[9px] font-mono-code text-[#717d6b]">
+                  <span className="font-semibold text-sm text-[#f0f4ea]">常用配置</span>
+                  <span className="text-[11px] font-mono-code text-[#717d6b]">
                     共 {commonEntries.length} 项重要配置
                   </span>
                 </div>
                 {commonEntries.length > 0 ? (
                   <div className="divide-y divide-[#2a3124]">{commonEntries.map(renderEntry)}</div>
                 ) : (
-                  <div className="px-3 py-8 text-center text-[11px] font-mono-code italic text-[#717d6b]">
+                  <div className="px-3 py-8 text-center text-xs font-mono-code italic text-[#717d6b]">
                     该版本没有标记为常用的配置项，请在「全部配置」中查看。
                   </div>
                 )}
@@ -932,10 +942,10 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                       onChange={(event) => setFilter(event.target.value)}
                       placeholder="过滤配置项（键 / 名称 / 描述）…"
                       spellCheck={false}
-                      className="mc-input w-full !pl-7 !py-1 text-[11px]"
+                      className="mc-input w-full !pl-7 !py-1 text-xs"
                     />
                   </div>
-                  <span className="text-[10px] font-mono-code text-[#8e9988]">
+                  <span className="text-xs font-mono-code text-[#8e9988]">
                     共 {data.entries.length} 项 · 显示 {groups.reduce((sum, group) => sum + group.entries.length, 0)} 项
                   </span>
                 </div>
@@ -945,8 +955,8 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                     <section key={group.id} className="border-2 border-black bg-[#1b1f19]">
                       <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
                         <span className="w-2 h-2 bg-[#55ff55] inline-block shrink-0" />
-                        <span className="font-pixel text-[11px] text-[#f0f4ea]">{group.label}</span>
-                        <span className="text-[9px] font-mono-code text-[#717d6b]">
+                        <span className="font-semibold text-sm text-[#f0f4ea]">{group.label}</span>
+                        <span className="text-[11px] font-mono-code text-[#717d6b]">
                           {group.entries.length} 项
                         </span>
                       </div>
@@ -954,7 +964,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                     </section>
                   ))
                 ) : (
-                  <div className="py-12 text-center text-[11px] font-mono-code italic text-[#717d6b]">
+                  <div className="py-12 text-center text-xs font-mono-code italic text-[#717d6b]">
                     没有匹配的配置项（可能被过滤条件隐藏）。
                   </div>
                 )}
@@ -964,20 +974,20 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                   <section className="border-2 border-black bg-[#1b1f19]">
                     <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
                       <span className="w-2 h-2 bg-[#e5c158] inline-block shrink-0" />
-                      <span className="font-pixel text-[11px] text-[#e5c158]">未知配置项</span>
-                      <span className="text-[9px] font-mono-code text-[#717d6b]">
+                      <span className="font-semibold text-sm text-[#e5c158]">未知配置项</span>
+                      <span className="text-[11px] font-mono-code text-[#717d6b]">
                         {data.unknown_keys.length} 项
                       </span>
                     </div>
                     <div className="px-3 py-3">
-                      <p className="text-[10px] font-mono-code leading-relaxed text-[#8e9988] mb-2">
+                      <p className="text-xs font-mono-code leading-relaxed text-[#8e9988] mb-2">
                         这些选项暂不支持表单编辑，请切换到「原始文件」。
                       </p>
                       <div className="flex flex-wrap gap-1.5">
                         {data.unknown_keys.map((key) => (
                           <span
                             key={key}
-                            className="font-mono-code text-[10px] border border-[#3b4238] bg-[#121411] text-[#cdd6c6] px-1.5 py-0.5"
+                            className="font-mono-code text-xs border border-[#3b4238] bg-[#121411] text-[#cdd6c6] px-1.5 py-0.5"
                           >
                             {key}
                           </span>
@@ -995,11 +1005,11 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <FileText size={13} className="text-[#55ff55]" />
-                    <span className="font-pixel text-[11px] text-[#f0f4ea]">原始文件</span>
-                    <span className="text-[9px] font-mono-code text-[#717d6b]">server.properties</span>
+                    <span className="font-semibold text-sm text-[#f0f4ea]">原始文件</span>
+                    <span className="text-[11px] font-mono-code text-[#717d6b]">server.properties</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-mono-code text-[#8e9988]">
+                    <span className="text-xs font-mono-code text-[#8e9988]">
                       {rawLineCount} 行 · {formatBytes(rawByteCount)}
                       {raw && rawContent !== raw.content ? ' · 已修改' : ''}
                     </span>
@@ -1027,7 +1037,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                   </div>
                 </div>
 
-                <div className="px-3 py-2 border-b border-[#2a3124] text-[10px] font-mono-code text-[#e5c158] flex items-start gap-1.5">
+                <div className="px-3 py-2 border-b border-[#2a3124] text-xs font-mono-code text-[#e5c158] flex items-start gap-1.5">
                   <AlertTriangle size={12} className="shrink-0 mt-0.5" />
                   <span>
                     原始编辑仅检查基本格式和固定的 level-name=world；其他已知字段在启动前检查类型和范围，未收录的模组配置项允许保留。
@@ -1035,18 +1045,18 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 </div>
 
                 {rawNotice && (
-                  <div className="mx-3 mt-2 flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-[10px] text-[#55ff55]">
+                  <div className="mx-3 mt-2 flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-xs text-[#55ff55]">
                     <CheckCircle2 size={12} className="shrink-0" />
                     {rawNotice}
                   </div>
                 )}
 
                 {rawError ? (
-                  <div className="px-3 py-4 text-[11px] font-mono-code text-[#f0b0b0] flex items-center gap-2">
+                  <div className="px-3 py-4 text-xs font-mono-code text-[#f0b0b0] flex items-center gap-2">
                     <AlertCircle size={14} className="text-[#ff6b6b]" /> 读取失败：{rawError}
                   </div>
                 ) : rawLoading && raw === null ? (
-                  <div className="px-3 py-8 flex items-center justify-center gap-2 text-[11px] font-mono-code text-[#8e9988]">
+                  <div className="px-3 py-8 flex items-center justify-center gap-2 text-xs font-mono-code text-[#8e9988]">
                     <Loader2 size={14} className="animate-spin" /> 正在读取 server.properties…
                   </div>
                 ) : (
@@ -1055,7 +1065,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                     onChange={(event) => setRawContent(event.target.value)}
                     spellCheck={false}
                     wrap="off"
-                    className="mc-input mc-scrollbar w-full font-mono-code text-[12px] leading-relaxed resize-y min-h-[50vh]"
+                    className="mc-input mc-scrollbar w-full font-mono-code text-sm leading-relaxed resize-y min-h-[50vh]"
                     aria-label="server.properties 原始内容"
                   />
                 )}
@@ -1069,31 +1079,31 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
       {state === 'ready' && widgetSupported && tab !== 'raw' && (
         <div className="border-t-2 border-black bg-[#171a15] px-3 py-2 space-y-2">
           {transitioning && (
-            <div className="flex items-center gap-2 border border-[#5a4a1e] bg-[#241f10] px-2 py-1.5 text-[10px] text-[#e5c158]">
+            <div className="flex items-center gap-2 border border-[#5a4a1e] bg-[#241f10] px-2 py-1.5 text-xs text-[#e5c158]">
               <Info size={12} className="shrink-0" />
               实例正在{serverState === 'STARTING' ? '启动' : '停止'}中，配置暂不可写入。
             </div>
           )}
           {restartPending && (
-            <div className="flex items-center gap-2 border border-[#5a4a1e] bg-[#241f10] px-2 py-1.5 text-[10px] text-[#e5c158]">
+            <div className="flex items-center gap-2 border border-[#5a4a1e] bg-[#241f10] px-2 py-1.5 text-xs text-[#e5c158]">
               <Info size={12} className="shrink-0" />
               部分修改需要重启服务后生效。
             </div>
           )}
           {saveError && (
-            <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-[10px] text-[#f0b0b0]">
+            <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-xs text-[#f0b0b0]">
               <AlertCircle size={12} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
               <span>{saveError}</span>
             </div>
           )}
           {saveNotice && !saveError && (
-            <div className="flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-[10px] text-[#55ff55]">
+            <div className="flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-xs text-[#55ff55]">
               <CheckCircle2 size={12} className="shrink-0" />
               {saveNotice}
             </div>
           )}
           <div className="flex items-center justify-between gap-2">
-            <div className="text-[10px] font-mono-code text-[#8e9988]">
+            <div className="text-xs font-mono-code text-[#8e9988]">
               {dirty.size > 0 ? `已修改 ${dirty.size} 项（未保存）` : '没有未保存的修改'}
             </div>
             <div className="flex items-center gap-2">
@@ -1149,12 +1159,12 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 原始编辑不进行完整 schema 校验，但 level-name 只能缺省或为 world。其他已知配置会在启动前校验，请确认后再写入。
               </p>
               {!rawDirty && (
-                <div className="text-[10px] text-[#e5c158] border border-[#5a4a1e] bg-[#241f10] px-2 py-1">
+                <div className="text-xs text-[#e5c158] border border-[#5a4a1e] bg-[#241f10] px-2 py-1">
                   内容与当前文件相同（未修改），仍会覆盖写入。
                 </div>
               )}
               {rawSaveError && (
-                <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-[10px] text-[#f0b0b0]">
+                <div className="flex items-start gap-2 border border-[#6b2b2b] bg-[#241717] px-2 py-1.5 text-xs text-[#f0b0b0]">
                   <AlertCircle size={12} className="shrink-0 mt-0.5 text-[#ff6b6b]" />
                   <span>{rawSaveError}</span>
                 </div>

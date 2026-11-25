@@ -1,157 +1,85 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { TaskRecord, TaskStreamFrame } from './taskTypes';
 import { fetchTasks, taskStreamUrl } from './taskApi';
-import { isActivePhase, normalizePhase, sortTasksNewestFirst } from './taskStatus';
+import { sortTasksNewestFirst } from './taskStatus';
 
 export type TaskStreamMode = 'connecting' | 'live' | 'polling';
-
-const POLL_INTERVAL_MS = 2000;
-const RECONNECT_BASE_MS = 1000;
-const RECONNECT_MAX_MS = 15000;
 
 const isTaskRecord = (value: unknown): value is TaskRecord =>
   !!value && typeof value === 'object' && typeof (value as { id?: unknown }).id === 'string';
 
-/**
- * Live task feed driven by `ws(s)://<origin>/api/tasks/stream`.
- *
- * - Maintains tasks newest-first from the three socket frames
- *   (`snapshot` / `task` / `removed`).
- * - Falls back to polling `GET /api/tasks` every ~2s only when the socket
- *   cannot connect or errors. Polling stops once every known task is terminal.
- * - Reconnects the socket with exponential backoff.
- *
- * The hook is meant to stay mounted for the whole session so the drawer keeps
- * receiving frames even while collapsed.
- */
+/** One actor-scoped feed for the drawer and all installation wizards. */
 export function useTaskStream(): { tasks: TaskRecord[]; mode: TaskStreamMode } {
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [mode, setMode] = useState<TaskStreamMode>('connecting');
 
-  const socketRef = useRef<WebSocket | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const attemptRef = useRef(0);
-  const disposedRef = useRef(false);
-
   useEffect(() => {
-    disposedRef.current = false;
-
-    const upsert = (task: TaskRecord) => {
-      setTasks((prev) => {
-        const next = prev.some((item) => item.id === task.id)
-          ? prev.map((item) => (item.id === task.id ? task : item))
-          : [task, ...prev];
-        return sortTasksNewestFirst(next);
-      });
-    };
-
-    const remove = (id: string) => {
-      setTasks((prev) => prev.filter((item) => item.id !== id));
-    };
-
-    const handleFrame = (raw: string) => {
-      let frame: TaskStreamFrame | null = null;
-      try {
-        frame = JSON.parse(raw) as TaskStreamFrame;
-      } catch {
-        return;
-      }
-      if (!frame || typeof frame !== 'object') return;
-      if (frame.type === 'snapshot') {
-        const list = Array.isArray(frame.tasks) ? frame.tasks.filter(isTaskRecord) : [];
-        setTasks(sortTasksNewestFirst(list));
-      } else if (frame.type === 'task') {
-        if (isTaskRecord(frame.task)) upsert(frame.task);
-      } else if (frame.type === 'removed') {
-        if (typeof frame.id === 'string') remove(frame.id);
-      }
-    };
+    let disposed = false, live = false, attempt = 0;
+    let socket: WebSocket | null = null;
+    let request: AbortController | null = null;
+    let poll: number | undefined, retry: number | undefined, handshake: number | undefined;
 
     const stopPolling = () => {
-      if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+      clearTimeout(poll); poll = undefined;
+      request?.abort(); request = null;
     };
-
-    const startPolling = () => {
-      if (disposedRef.current || pollTimerRef.current !== null) return;
+    const startPolling = async () => {
+      if (disposed || live || request || poll !== undefined) return;
       setMode('polling');
-      const tick = async () => {
-        try {
-          const list = await fetchTasks();
-          if (disposedRef.current) return;
-          const sorted = sortTasksNewestFirst(list);
-          setTasks(sorted);
-          // Once at least one task is known and every one is terminal there is
-          // nothing left to watch, so stop polling until the socket reconnects.
-          // An empty list keeps polling so newly created tasks are still seen.
-          if (sorted.length > 0 && sorted.every((task) => !isActivePhase(normalizePhase(task.status)))) {
-            stopPolling();
-            setMode('connecting');
-          }
-        } catch {
-          /* Transient REST errors keep the poll loop alive. */
-        }
-      };
-      void tick();
-      pollTimerRef.current = window.setInterval(() => void tick(), POLL_INTERVAL_MS);
-    };
-
-    const scheduleReconnect = () => {
-      if (disposedRef.current || reconnectTimerRef.current !== null) return;
-      const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attemptRef.current);
-      attemptRef.current += 1;
-      reconnectTimerRef.current = window.setTimeout(() => {
-        reconnectTimerRef.current = null;
-        connect();
-      }, delay);
-    };
-
-    function connect() {
-      if (disposedRef.current) return;
-      let socket: WebSocket;
+      const controller = new AbortController();
+      request = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 10000);
       try {
-        socket = new WebSocket(taskStreamUrl());
-      } catch {
-        startPolling();
-        scheduleReconnect();
-        return;
+        const list = await fetchTasks(controller.signal);
+        if (!controller.signal.aborted && !disposed && !live) setTasks(sortTasksNewestFirst(list));
+      } catch { /* Keep the previous snapshot and try again. */ }
+      finally {
+        clearTimeout(timeout);
+        if (request === controller) {
+          request = null;
+          // A terminal (or empty) list does not mean no new job can be submitted.
+          if (!disposed && !live) poll = window.setTimeout(() => { poll = undefined; void startPolling(); }, 2000);
+        }
       }
-      socketRef.current = socket;
-      socket.onopen = () => {
-        if (disposedRef.current) return;
-        attemptRef.current = 0;
-        stopPolling();
-        setMode('live');
+    };
+    const reconnect = () => {
+      void startPolling();
+      retry = window.setTimeout(connect, Math.min(15000, 1000 * 2 ** attempt++));
+    };
+    function connect() {
+      if (disposed) return;
+      let ws: WebSocket;
+      try { ws = new WebSocket(taskStreamUrl()); } catch { reconnect(); return; }
+      socket = ws;
+      const disconnect = () => {
+        if (disposed || socket !== ws) return;
+        socket = null; live = false; clearTimeout(handshake);
+        ws.close(); reconnect();
       };
-      socket.onmessage = (event) => {
-        if (disposedRef.current) return;
-        if (typeof event.data === 'string') handleFrame(event.data);
-      };
-      socket.onerror = () => {
-        /* `onclose` follows and drives the fallback. */
-      };
-      socket.onclose = () => {
-        if (socketRef.current === socket) socketRef.current = null;
-        if (disposedRef.current) return;
-        startPolling();
-        scheduleReconnect();
+      // OPEN is not a usable stream until its authoritative initial snapshot.
+      handshake = window.setTimeout(disconnect, 5000);
+      ws.onerror = ws.onclose = disconnect;
+      ws.onmessage = ({ data }) => {
+        if (disposed || socket !== ws) return;
+        try {
+          const frame = JSON.parse(data) as TaskStreamFrame;
+          if (frame.type === 'snapshot' && Array.isArray(frame.tasks) && frame.tasks.every(isTaskRecord)) {
+            clearTimeout(handshake); live = true; attempt = 0; stopPolling();
+            setTasks(sortTasksNewestFirst(frame.tasks)); setMode('live');
+          } else if (!live) {
+            disconnect(); // A delta cannot fill gaps from before the reconnect.
+          } else if (frame.type === 'task' && isTaskRecord(frame.task)) {
+            const task = frame.task;
+            setTasks(prev => sortTasksNewestFirst([task, ...prev.filter(item => item.id !== task.id)]));
+          } else if (frame.type === 'removed' && typeof frame.id === 'string') {
+            setTasks(prev => prev.filter(task => task.id !== frame.id));
+          } else disconnect();
+        } catch { disconnect(); }
       };
     }
-
     connect();
-
     return () => {
-      disposedRef.current = true;
-      stopPolling();
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      socketRef.current?.close();
-      socketRef.current = null;
+      disposed = true; clearTimeout(retry); clearTimeout(handshake); stopPolling(); socket?.close();
     };
   }, []);
 

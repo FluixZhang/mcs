@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { startHarness } from '../file-manager-browser/harness.mjs';
 
@@ -25,7 +26,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       const request = route.request(), path = new URL(request.url()).pathname;
       if (request.method() !== 'GET') writes.push(path);
       const json = {
-        '/api/instances': [{ metadata: { id: 'source', name: '原实例', state: 'stopped', mc_version: '1.20.1', modpack_info: origin } }],
+        '/api/workspace/snapshot': workspaceSnapshot([{ metadata: { id: 'source', name: '原实例', state: 'stopped', mc_version: '1.20.1', modpack_info: origin } }]),
         '/api/instances/source/modpack/installations': { scope: 'project', installations },
       }[path] ?? { items: [] };
       return route.fulfill({ json });
@@ -71,8 +72,8 @@ test('已安装版本读取失败明确报错并可重试，不伪造空列表',
     if (path === '/api/instances/source/modpack/installations') return route.fulfill(failed
       ? { status: 503, json: { error: 'application_unavailable' } }
       : { json: { scope: 'project', installations } });
-    return route.fulfill({ json: path === '/api/instances'
-      ? [{ metadata: { id: 'source', name: '原实例', state: 'stopped', mc_version: '1.20.1', modpack_info: origin } }]
+    return route.fulfill({ json: path === '/api/workspace/snapshot'
+      ? workspaceSnapshot([{ metadata: { id: 'source', name: '原实例', state: 'stopped', mc_version: '1.20.1', modpack_info: origin } }])
       : { items: [] } });
   });
   await page.route('**/api/auth/me', route => route.fulfill({json:{sub:'fixture',username:'operator'}}));

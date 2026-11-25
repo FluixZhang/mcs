@@ -157,12 +157,35 @@ const EmptyResult: React.FC = () => (
   <div className="text-[11px] italic text-[#717d6b]">该任务暂未返回结果数据。</div>
 );
 
+/** `kind: "server_metadata_sync"` result. */
+export const ServerMetadataSyncResultView: React.FC<{ result: Record<string, unknown> }> = ({ result }) => {
+  if (!result || typeof result !== 'object') return <EmptyResult />;
+  const generation = typeof result.generation === 'number' ? `Generation #${result.generation}` : undefined;
+  const notModified = result.prism_not_modified === true;
+  const entriesRead = typeof result.entries_read === 'number' ? result.entries_read.toLocaleString('zh-CN') : undefined;
+  const bytesRead = typeof result.bytes_read === 'number' && result.bytes_read > 0 ? formatBytes(result.bytes_read) : undefined;
+  const supplemental = typeof result.supplemental_fetched === 'number' ? String(result.supplemental_fetched) : undefined;
+  return (
+    <div className="text-[11px] font-mono-code">
+      <Field label="目录代次" value={generation} />
+      <Field label="同步结果" value={notModified ? 'Prism 上游无变化（304 复核）' : '已下载并发布新目录'} />
+      <Field label="运行编号" value={typeof result.run_id === 'string' ? result.run_id : undefined} />
+      <Field label="读取条目" value={entriesRead} />
+      <Field label="读取字节" value={bytesRead} />
+      <Field label="补充资料请求" value={supplemental} />
+    </div>
+  );
+};
+
 /** Chooses the renderer by task kind; unknown kinds use the key/value list. */
 export const TaskResultView: React.FC<{ task: TaskRecord }> = ({ task }) => {
   const kind = (task.kind ?? '').toLowerCase();
   const result = task.result;
   if (kind === 'import') return <ImportResultView result={(result ?? {}) as ImportResult} />;
   if (kind === 'installation') return <InstallationResultView result={(result ?? {}) as InstallationResult} />;
+  if (kind === 'server_metadata_sync') {
+    return <ServerMetadataSyncResultView result={(result ?? {}) as Record<string, unknown>} />;
+  }
   if (hasOwn(result, 'instance')) return <InstallationResultView result={result as InstallationResult} />;
   return <KeyValueResultView value={result} />;
 };

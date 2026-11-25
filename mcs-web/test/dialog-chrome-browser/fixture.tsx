@@ -4,6 +4,7 @@ import { HomePanel } from '../../src/components/workspace/HomePanel';
 import { ServiceConfigPanel } from '../../src/components/workspace/ServiceConfigPanel';
 import { TaskDrawer } from '../../src/components/tasks/TaskDrawer';
 import { TransferDiffModal } from '../../src/components/workspace/files/TransferDiffModal';
+import { WorkspaceDialog } from '../../src/components/workspace/WorkspaceDialog';
 import type { TransferPreflightItem, TransferResolution } from '../../src/components/workspace/files/transferApi';
 import '../../src/index.css';
 import '../../src/workspace-shell.css';
@@ -23,6 +24,12 @@ function Fixture() {
   const view = new URLSearchParams(location.search).get('view');
   const [open, setOpen] = useState(false);
   const [resolution, setResolution] = useState<TransferResolution>('skip');
+  if (view === 'resumable') return <main>
+    <button onClick={() => setOpen(true)}>查看操作</button>
+    <WorkspaceDialog title="操作进度" hidden={!open} minimizeOnly onMinimize={() => setOpen(false)} onClose={() => { throw new Error('unexpected close'); }}>
+      <label>任务草稿<input /></label>
+    </WorkspaceDialog>
+  </main>;
   if (view === 'task') return <TaskDrawer isOpen onToggle={() => {}} mode="live"
     installerSession={null} onResumeInstaller={() => {}} tasks={[{
       id: 'fixture-task', kind: 'installation', status: 'succeeded', created: 1700000000,

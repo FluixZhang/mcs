@@ -4,11 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 
 pub(super) struct Facts {
-    pub dependencies: Vec<ModDependencyRef>,
-    pub nested_declarers: Option<Vec<NestedDependencyDeclarer>>,
     pub provided: Vec<ProvidedId>,
-    pub languages: Vec<(String, String)>,
-    pub has_language_providers: bool,
     pub complete: bool,
     pub issues: Vec<String>,
 }
@@ -19,7 +15,7 @@ struct Budget { unique_bytes: u64, read_bytes: u64, jars: usize, members: usize 
 struct Pending { bytes: Vec<u8>, depth: usize, scope: String }
 
 pub(super) fn collect<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>) -> Facts {
-    let mut out = Facts { dependencies: Vec::new(), nested_declarers: Some(Vec::new()), provided: Vec::new(), languages: Vec::new(), has_language_providers: false, complete: true, issues: Vec::new() };
+    let mut out = Facts { provided: Vec::new(), complete: true, issues: Vec::new() };
     let mut budget = Budget { unique_bytes: 64 * 1024 * 1024, read_bytes: 128 * 1024 * 1024, jars: 256, members: 512 };
     let mut seen = HashSet::new(); let mut queue = VecDeque::new();
     if declarations(archive, metadata, loader, 0, "root", &mut out) {
@@ -34,41 +30,17 @@ pub(super) fn collect<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata
             enqueue(&mut nested, &child, node.depth, &node.scope, &mut budget, &mut seen, &mut queue, &mut out);
         }
     }
-    if !out.complete { out.nested_declarers = None; }
-    if let Some(edges) = &mut out.nested_declarers { edges.sort(); edges.dedup(); }
-    out.languages.sort(); out.languages.dedup();
-    out.dependencies.sort_by(|a, b| (&a.mod_id, &a.version_range).cmp(&(&b.mod_id, &b.version_range)));
-    out.dependencies.dedup(); dedup_provided(&mut out.provided);
+    dedup_provided(&mut out.provided);
     out
-}
-// Attribution is optional display evidence; an oversized descriptor must not
-// inflate the report or change authoritative dependency/installation policy.
-fn record_declarer(out: &mut Facts, owner: &str, id: &str, range: Option<&str>) {
-    let Some(edges) = &mut out.nested_declarers else { return };
-    if edges.len() >= 256 || owner.is_empty() || owner.len() > 128 || id.len() > 128 || range.is_some_and(|v| v.len() > 256) {
-        out.nested_declarers = None;
-        return;
-    }
-    edges.push(NestedDependencyDeclarer { mod_id: id.into(), version_range: range.map(str::to_owned), declarer_mod_id: owner.into() });
 }
 fn issue(out: &mut Facts, scope: &str, message: impl AsRef<str>) {
     out.complete = false;
     if out.issues.len() < 8 { out.issues.push(format!("{scope}: {}", message.as_ref()).chars().take(768).collect()); }
 }
 fn declarations<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>, depth: usize, scope: &str, out: &mut Facts) -> bool {
-    out.has_language_providers |= module_declares_language_provider(archive);
-    out.has_language_providers |= ["META-INF/services/net.neoforged.neoforgespi.language.IModLanguageLoader", "META-INF/services/net.minecraftforge.forgespi.language.IModLanguageProvider"]
-        .iter().any(|name| archive.by_name(name).is_ok());
-    if let Some(bytes) = read_bounded_entry(archive, "META-INF/MANIFEST.MF") {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            let main = text.split("\n\n").next().unwrap_or(text).replace("\r", "").replace("\n ", "");
-            out.has_language_providers |= main.lines().take_while(|line| !line.is_empty()).filter_map(|line| line.split_once(':'))
-                .any(|(key, value)| key.eq_ignore_ascii_case("FMLModType") && value.trim() == "LANGPROVIDER");
-        }
-    }
     if is_declared_library(metadata) {
         if let Some(error)=&metadata.parse_error { issue(out,scope,error); return false; }
-        // Libraries may contain declared language/mod providers. Traverse them
+        // Libraries may contain declared nested mods. Traverse them
         // under the same budgets rather than treating missing mods.toml as failure.
         return true;
     }
@@ -79,35 +51,13 @@ fn declarations<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &Mod
         return false;
     }
     if metadata.environment == Some(ModEnvironment::Client) { return false }
-    if let Some(languages) = &metadata.language_requirements {
-        out.languages.extend(languages.iter().cloned());
-    } else { issue(out, scope, "语言 Loader 声明不可用"); }
-    if out.dependencies.len() + metadata.depends.len() > 2048 { issue(out, scope, "依赖条目超过2048"); return false }
-    out.dependencies.extend(metadata.depends.iter().cloned());
     let descriptor = metadata.descriptor.as_deref().unwrap_or_default();
-    if depth != 0 && !descriptor.ends_with(".toml") {
-        if let Some(owner) = &metadata.mod_id {
-            for dep in &metadata.depends { record_declarer(out, owner, &dep.mod_id, dep.version_range.as_deref()); }
-        }
-    }
     if descriptor == "fabric.mod.json" {
         if let Some(value) = read_bounded_entry(archive, descriptor).and_then(|bytes| parse_fabric_mod_json(&bytes)) {
             collect_fabric_provided(&value, if depth == 0 { 0 } else { 2 }, None, &mut out.provided);
         } else { issue(out, scope, "Fabric 描述文件无法完整读取"); }
     } else if descriptor.ends_with(".toml") {
         if let Some(mut value) = read_bounded_entry(archive, descriptor).and_then(|bytes| std::str::from_utf8(&bytes).ok().and_then(|text| toml::from_str::<toml::Value>(text).ok())) {
-            if depth != 0 && out.nested_declarers.is_some() {
-                // A multi-mod jar declares edges under dependencies.<owner>, not
-                // necessarily under its primary ID. An undeclared owner is not proof.
-                let owners: HashSet<_> = value.get("mods").and_then(toml::Value::as_array).into_iter().flatten()
-                    .filter_map(|m| m.get("modId").and_then(toml::Value::as_str)).collect();
-                visit_forge_dependencies(&value, |owner, id, range, kind, _, server_visible| {
-                    if server_visible && kind == "required" {
-                        if owners.contains(owner) { record_declarer(out, owner, id, range); }
-                        else { out.nested_declarers = None; }
-                    }
-                });
-            }
             if let Some(mods) = value.get_mut("mods").and_then(toml::Value::as_array_mut) { mods.retain(|entry| forge_environment(std::slice::from_ref(entry)) != ModEnvironment::Client); }
             out.provided.extend(forge_provided(&value, if depth == 0 { 0 } else { 2 }));
         } else { issue(out, scope, "Forge 描述文件无法完整读取"); }
@@ -219,7 +169,6 @@ mod tests {
             let child = padded_library(16_430_936, descriptor, 0);
             let facts = neoforge_facts(vec![("langchain4j-embeddings-all-minilm-l6-v2-q-1.0.0-beta5.jar", child)]);
             assert!(facts.complete, "{:?}", facts.issues);
-            assert_eq!(facts.dependencies.iter().any(|d| d.mod_id == "actual_dependency"), descriptor.is_some());
             assert_eq!(facts.provided.iter().any(|p| p.id == "child" && p.depth == 2), descriptor.is_some());
         }
     }
@@ -267,27 +216,15 @@ mod tests {
         assert_eq!(remaining, 80);
     }
     #[test]
-    fn nested_server_dependencies_and_aliases_are_collected_without_client_only_children() {
+    fn nested_server_aliases_are_collected_without_client_only_children() {
         let server = jar(&[("fabric.mod.json", br#"{"id":"serverchild","version":"2.0","provides":["alias"],"depends":{"athena":">=3.1.1"}}"#.to_vec())]);
         let client = jar(&[("fabric.mod.json", br#"{"id":"clientchild","version":"1","environment":"client","depends":{"skinlayers3d":"*"}}"#.to_vec())]);
         let root = jar(&[("fabric.mod.json", br#"{"id":"root","version":"1","environment":"*","depends":{"athena":">=3.1.1"},"jars":[{"file":"server.jar"},{"file":"client.jar"}]}"#.to_vec()), ("server.jar", server), ("client.jar", client)]);
         let temp = tempfile::tempdir().unwrap(); let path = temp.path().join("root.jar"); std::fs::write(&path, root).unwrap();
         let metadata = read_mod_metadata_for_loader(&path, Some(crate::modpack::ModLoaderType::Fabric));
         assert!(metadata.server_facts_complete);
-        assert!(metadata.server_dependencies.as_ref().unwrap().iter().any(|d| d.mod_id == "athena"));
-        assert!(!metadata.server_dependencies.as_ref().unwrap().iter().any(|d| d.mod_id == "skinlayers3d"));
-        // The merged policy fact alone cannot tell that the *same* dependency
-        // and version range was also declared by a nested descriptor.
-        assert_eq!(metadata.depends, metadata.server_dependencies.clone().unwrap());
-        let json = serde_json::to_value(&metadata).unwrap();
-        assert_eq!(json["nested_dependency_declarers"], serde_json::json!([
-            {"mod_id":"athena", "version_range":">=3.1.1", "declarer_mod_id":"serverchild"}
-        ]));
-        let sync = read_mod_info_for_loader(&path, Some(crate::modpack::ModLoaderType::Fabric));
-        assert!(serde_json::to_value(sync).unwrap().get("nested_dependency_declarers").is_none());
-        let mut legacy = json;
-        legacy.as_object_mut().unwrap().remove("nested_dependency_declarers");
-        assert!(serde_json::from_value::<ModMetadata>(legacy).unwrap().nested_dependency_declarers.is_none());
+        assert!(metadata.server_dependencies.is_none() && metadata.depends.is_empty());
+        assert!(metadata.nested_dependency_declarers.is_none());
         let provided = metadata.server_provided.unwrap();
         assert!(provided.iter().any(|p| p.id == "alias" && p.provider_mod_id == "serverchild" && p.depth == 2 && p.provider_version.as_deref() == Some("2.0")));
         assert!(!provided.iter().any(|p| p.id == "clientchild"));
@@ -307,10 +244,10 @@ mod tests {
         let metadata = read_mod_metadata_for_loader(&path, Some(crate::modpack::ModLoaderType::Fabric));
         assert!(metadata.server_facts_complete, "{:?}", metadata.server_fact_issues);
         assert_eq!(metadata.server_provided.as_ref().unwrap().iter().filter(|p| p.id == "shared").count(), 1);
-        assert_eq!(metadata.server_dependencies.as_ref().unwrap().iter().filter(|d| d.mod_id == "needed").count(), 1);
+        assert!(metadata.server_dependencies.is_none());
     }
     #[test]
-    fn forge_client_side_and_client_owner_dependencies_do_not_protect_server_libraries() {
+    fn forge_client_identity_is_not_a_server_identity() {
         let text = br#"
 [[mods]]
 modId="serverroot"
@@ -334,57 +271,8 @@ side="BOTH"
         std::fs::write(&path, jar(&[("META-INF/neoforge.mods.toml", text.to_vec())])).unwrap();
         let metadata = read_mod_metadata_for_loader(&path, Some(crate::modpack::ModLoaderType::NeoForge));
         assert!(metadata.server_facts_complete);
-        assert_eq!(metadata.server_dependencies.unwrap().iter().map(|d| d.mod_id.as_str()).collect::<Vec<_>>(), vec!["serverlib"]);
+        assert!(metadata.server_dependencies.is_none());
         assert!(!metadata.server_provided.unwrap().iter().any(|p| p.id == "clientpart"));
-    }
-    #[test]
-    fn forge_nested_dependency_owners_are_selected_from_each_filtered_table() {
-        let descriptor = br#"
-[[mods]]
-modId="first"
-[[mods]]
-modId="other"
-[[mods]]
-modId="client"
-side="CLIENT"
-[[dependencies.first]]
-modId="dep"
-mandatory=true
-[[dependencies.other]]
-modId="dep"
-type="required"
-versionRange="[2,)"
-[[dependencies.other]]
-modId="dep"
-type="required"
-side="CLIENT"
-[[dependencies.client]]
-modId="dep"
-type="required"
-[[dependencies.other]]
-modId="optional"
-type="optional"
-"#;
-        let child = jar(&[("META-INF/neoforge.mods.toml", descriptor.to_vec())]);
-        let facts = neoforge_facts(vec![("unrelated-filename.jar", child)]);
-        assert!(facts.complete);
-        let edges = serde_json::to_value(facts.nested_declarers).unwrap();
-        assert_eq!(edges, serde_json::json!([
-            {"mod_id":"dep", "version_range":null, "declarer_mod_id":"first"},
-            {"mod_id":"dep", "version_range":"[2,)", "declarer_mod_id":"other"}
-        ]));
-    }
-    #[test]
-    fn optional_provenance_budget_does_not_weaken_or_invalidate_policy_facts() {
-        let mut descriptor = "[[mods]]\nmodId=\"child\"\n".to_string();
-        for i in 0..257 {
-            descriptor.push_str(&format!("[[dependencies.child]]\nmodId=\"dep_{i}\"\ntype=\"required\"\n"));
-        }
-        let child = jar(&[("META-INF/neoforge.mods.toml", descriptor.into_bytes())]);
-        let facts = neoforge_facts(vec![("child.jar", child)]);
-        assert!(facts.complete && facts.issues.is_empty());
-        assert_eq!(facts.dependencies.len(), 257);
-        assert_eq!(facts.nested_declarers, None);
     }
     #[test]
     fn missing_nested_jars_and_invalid_environment_are_not_complete_server_facts() {
@@ -396,30 +284,5 @@ type="optional"
         std::fs::write(&path, jar(&[("fabric.mod.json", br#"{"id":"root","environment":"both"}"#.to_vec())])).unwrap();
         let metadata = read_mod_metadata_for_loader(&path, Some(crate::modpack::ModLoaderType::Fabric));
         assert!(metadata.parse_error.is_some()); assert!(!metadata.server_facts_complete);
-    }
-    #[test]
-    fn language_declarations_survive_info_full_nested_and_serde_without_turning_legacy_unknown_into_empty() {
-        let language = |id: &str, range: &str| format!("modLoader=\"javafml\"\nloaderVersion=\"{range}\"\n[[mods]]\nmodId=\"{id}\"\nversion=\"1\"\n").into_bytes();
-        let child = jar(&[("META-INF/neoforge.mods.toml", language("child", "[3,)"))]);
-        let root = jar(&[("META-INF/neoforge.mods.toml", language("root", "[2,)")),
-            ("META-INF/jarjar/metadata.json", br#"{"jars":[{"path":"child.jar"}]}"#.to_vec()), ("child.jar", child)]);
-        let temp = tempfile::tempdir().unwrap(); let path = temp.path().join("root.jar");
-        std::fs::write(&path, root).unwrap();
-        let loader = Some(crate::modpack::ModLoaderType::NeoForge);
-        let info = read_mod_info_for_loader(&path, loader);
-        assert_eq!(info.language_requirements, Some(vec![("javafml".into(), "[2,)".into())]));
-        assert!(info.server_language_requirements.is_none());
-        let full = read_mod_metadata_for_loader(&path, loader);
-        assert!(full.server_facts_complete);
-        assert_eq!(full.server_language_requirements, Some(vec![("javafml".into(), "[2,)".into()), ("javafml".into(), "[3,)".into())]));
-        let mut json = serde_json::to_value(&full).unwrap();
-        assert_eq!(serde_json::from_value::<ModMetadata>(json.clone()).unwrap(), full);
-        json.as_object_mut().unwrap().remove("language_requirements");
-        json.as_object_mut().unwrap().remove("server_language_requirements");
-        let legacy: ModMetadata = serde_json::from_value(json).unwrap();
-        assert!(legacy.language_requirements.is_none() && legacy.server_language_requirements.is_none());
-        std::fs::write(&path, jar(&[("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\"\n[[mods]]\nmodId=\"broken\"\n".to_vec())])).unwrap();
-        let malformed = read_mod_metadata_for_loader(&path, loader);
-        assert!(malformed.parse_error.is_some() && !malformed.server_facts_complete);
     }
 }

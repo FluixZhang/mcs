@@ -15,8 +15,25 @@ pub enum StoreError {
     Unavailable(String),
 }
 
+/// Durable portion of the workspace view, read in one transaction.
+pub struct WorkspaceRows {
+    pub instances: Vec<StoredInstance>,
+    pub selected_instance_id: Option<String>,
+    pub global_activity: super::ActivitySummary,
+    pub instance_activity: super::ActivitySummary,
+    pub recent_operations: Vec<super::Operation>,
+    pub lifecycle_operation: Option<super::Operation>,
+}
+
 #[async_trait]
 pub trait ApplicationStore: Send + Sync {
+    async fn mod_status_instance(&self, id: &str, _actor: &str) -> Result<(StoredInstance, u64), StoreError> {
+        Ok((self.get_instance(id).await?, self.workspace_revision()))
+    }
+    fn workspace_revision(&self) -> u64 { 0 }
+    async fn workspace_rows(&self, _actor: String, _requested: Option<String>) -> Result<WorkspaceRows, StoreError> {
+        Err(StoreError::Unavailable("workspace reads unsupported".into()))
+    }
     async fn backup_settings(&self, _id: &str) -> Result<super::BackupSettings, StoreError> {
         Err(StoreError::Unavailable("backup settings unsupported".into()))
     }

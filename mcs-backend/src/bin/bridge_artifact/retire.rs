@@ -299,6 +299,39 @@ mod tests {
         assert!(run(&a).is_err());
         assert_eq!(fs::read_dir(t.path().join("backups")).unwrap().count(), 0);
     }
+    #[tokio::test]
+    async fn guarded_uninstall_checks_pins_then_preserves_rollback_pair() {
+        let (temp, prior) = fixture();
+        let root = temp.path();
+        let id = "demo";
+        let sha = &prior[3];
+        let dir = root.join("instances").join(id);
+        let mcs = dir.join(".mcs");
+        fs::create_dir_all(&mcs).unwrap();
+        fs::create_dir(dir.join("mods")).unwrap();
+        let metadata = serde_json::json!({"id":id,"name":id,"state":"stopped","instance_dir":dir,
+            "mc_version":"1.20","loader":"fabric","loader_version":"0.14","created_at":"1","updated_at":"1",
+            "launch_spec":{"working_dir":dir,"jvm_args":[],"env":{},"java_path":"/must/not/execute/java"}});
+        let db = Connection::open(root.join("state/mcs.sqlite3")).unwrap();
+        db.execute_batch("ALTER TABLE instances ADD COLUMN metadata TEXT").unwrap();
+        db.execute("INSERT INTO instances VALUES(?,?,0,?)", rusqlite::params![id,dir.to_str(),metadata.to_string()]).unwrap();
+        let bytes = fs::read(root.join(format!("bridge-artifacts/objects/{sha}.jar"))).unwrap();
+        let receipt = serde_json::json!({"schema":1,"instance_id":id,"artifact_id":"bridge-test","bridge_version":"1.0","mod_id":"mcs_bridge","protocol":1,"sha256":sha,"size":bytes.len(),"file":MANAGED_JAR}).to_string();
+        fs::write(dir.join("mods").join(MANAGED_JAR), &bytes).unwrap();
+        fs::write(mcs.join("bridge-install.json"), &receipt).unwrap();
+        let mut args = [prior[1].clone(),id.into(),prior[2].clone(),"0".repeat(64)];
+        assert!(uninstall_checked(&args, |_| Ok(())).await.is_err());
+        assert!(mcs.join("bridge-install.json").exists() && !mcs.join("bridge-disabled").exists());
+        assert_eq!(fs::read_dir(root.join("backups")).unwrap().count(), 0);
+        args[3] = sha.clone();
+        assert!(uninstall_checked(&args, |_| Err("process using instance".into())).await.is_err());
+        uninstall_checked(&args, |_| Ok(())).await.unwrap();
+        let backup = root.join(format!("backups/bridge-uninstall-{id}-{sha}"));
+        assert_eq!(fs::read(backup.join("test.jar")).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(backup.join("bridge-install.json")).unwrap(), receipt);
+        assert_eq!(fs::read(mcs.join("bridge-disabled")).unwrap(), b"1\n");
+        assert!(!mcs.join("bridge-install.json").exists() && !dir.join("mods").join(MANAGED_JAR).exists());
+    }
     #[test]
     fn check_is_non_destructive_apply_is_restorable() {
         let (t, mut a) = fixture();
@@ -341,6 +374,59 @@ mod tests {
 }
 
 /// Digest-pin release admission while the same supervisor/registry guards are held.
+/// Import only immutable schema-2 hints. The out-of-band index digest pins *all*
+/// metadata, including the validation-only role. No evidence is read or written.
+/// Offline locks cover the entire batch; publication is idempotent per artifact.
+pub(super) async fn candidate_batch(args: &[String]) -> R<()> {
+    let [mode, data, index, pin] = args else {
+        return Err("candidate-batch-offline {check|apply} ABS_DATA_ROOT ABS_BATCH_JSON SHA256".into());
+    };
+    if mode != "check" && mode != "apply" { return Err("expected check or apply".into()); }
+    let data = Path::new(data);
+    let (_locks, _c) = offline(data)?;
+    let index = Path::new(index);
+    let bytes_index = bytes(index, 1 << 20)?;
+    if hash(&bytes_index) != *pin { return Err("candidate index digest mismatch".into()); }
+    let rows: Vec<BridgeArtifactManifest> = serde_json::from_slice(&bytes_index)?;
+    if rows.is_empty() || rows.len() > 256 { return Err("invalid batch size".into()); }
+    let jars = index.parent().ok_or("missing bundle directory")?.join("jars");
+    let config = super::managed_config(data).await?;
+    let existing = catalog(&config.store_dir)?;
+    let lab = data.join("bridge-validation/candidates");
+    let lab = if present(&lab)? { catalog(&lab)? } else { BTreeMap::new() };
+    let mut ids = std::collections::HashSet::new();
+    let mut hashes = std::collections::HashSet::new();
+    let tmp = tempfile::tempdir()?;
+    for m in &rows {
+        m.validate(config.max_jar_bytes)?;
+        if m.schema != 2 || !ids.insert(&m.artifact_id) || !hashes.insert(&m.sha256) {
+            return Err("not a unique validation-only batch".into());
+        }
+        if lab.contains_key(&m.artifact_id) || existing.get(&m.artifact_id).is_some_and(|old| old != m)
+            || existing.values().any(|old| old.sha256 == m.sha256 && old.artifact_id != m.artifact_id) {
+            return Err(format!("existing inventory conflict: {}", m.artifact_id).into());
+        }
+        let b = bytes(&jars.join(&m.file), config.max_jar_bytes)?;
+        m.verify_release(&b)?;
+        let object = config.store_dir.join("objects").join(format!("{}.jar", m.sha256));
+        if present(&object)? { m.verify_release(&bytes(&object, config.max_jar_bytes)?)?; }
+        let stage = tmp.path().join(&m.artifact_id);
+        fs::create_dir(&stage)?;
+        fs::write(stage.join("manifest.json"), serde_json::to_vec(m)?)?;
+        fs::write(stage.join(&m.file), b)?;
+    }
+    if mode == "apply" {
+        let manager = BridgeArtifactManager::new(config)?;
+        for m in &rows {
+            let stage = tmp.path().join(&m.artifact_id);
+            manager.import(stage.join("manifest.json"), stage.join(&m.file))?;
+            println!("Imported candidate {} {}", m.artifact_id, m.sha256);
+        }
+    }
+    println!("{} validation-only manifests: {}", rows.len(), mode);
+    Ok(())
+}
+
 pub(super) async fn import(a: &[String]) -> R<()> {
     let [data, manifest, jar, id, sha] = a else {
         return Err("import-offline DATA MANIFEST JAR ID SHA256".into());
@@ -372,25 +458,32 @@ pub(super) async fn import(a: &[String]) -> R<()> {
     Ok(())
 }
 
-/// Replace only an explicitly pinned, registered, stopped, enabled installation.
-pub(super) async fn upgrade(a: &[String]) -> R<()> {
-    use mcs_backend::instance::{InstanceMetadata, InstanceState, ModpackInstanceManager};
-    use std::sync::Arc;
-    let [data, id, from, old_sha, to, new_sha] = a else {
-        return Err("upgrade-offline DATA INSTANCE_ID OLD_ID OLD_SHA256 NEW_ID NEW_SHA256".into());
+/// Real validation only, against an exact private seed. Never start, modify
+/// or copy a registered instance, and never import an evidence report.
+pub(super) async fn verify(a: &[String]) -> R<()> {
+    let [data, id, sha, mc, loader, build] = a else {
+        return Err("verify-offline ABS_DATA_ROOT ARTIFACT_ID EXPECTED_SHA256 MC LOADER BUILD".into());
     };
-    if ![id, from, to].iter().all(|x| safe_artifact_id(x)) || from == to {
-        return Err("invalid upgrade IDs".into());
-    }
     let data = Path::new(data);
-    let (_locks, c) = offline(data)?;
+    let (_locks, _db) = offline(data)?;
+    let cfg = super::managed_config(data).await?;
+    let (passed, report) = mcs_backend::api_bridge_validation::verify_prepared_offline(
+        data, cfg, id, sha, mc, loader, build,
+    ).await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !passed { return Err("exact target did not pass all current capabilities".into()); }
+    Ok(())
+}
+
+fn stopped_instance(data: &Path, c: &Connection, id: &str) -> R<mcs_backend::instance::InstanceMetadata> {
+    use mcs_backend::instance::{InstanceMetadata, InstanceState};
     let (path, meta): (String, String) = c.query_row(
         "SELECT canonical_dir,metadata FROM instances WHERE id=?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut inst: InstanceMetadata = serde_json::from_str(&meta)?;
-    if inst.id != *id
+    if inst.id != id
         || inst.instance_dir != Path::new(&path)
         || inst.launch_spec.working_dir != inst.instance_dir
         || inst.state != InstanceState::Stopped
@@ -400,6 +493,75 @@ pub(super) async fn upgrade(a: &[String]) -> R<()> {
     }
     inst.instance_dir = data.join("instances").join(id);
     inst.launch_spec.working_dir = inst.instance_dir.clone();
+    Ok(inst)
+}
+
+/// Make a verified durable rollback pair before removing an exact installation.
+/// The disabled marker prevents best-effort startup reinstalling another artifact.
+pub(super) async fn uninstall(a: &[String]) -> R<()> {
+    use mcs_backend::application::{LinuxProcessInspector, ProcessInspector};
+    uninstall_checked(a, |dir| Ok(LinuxProcessInspector.ensure_stopped(dir)?)).await
+}
+
+async fn uninstall_checked(a: &[String], ensure_stopped: impl FnOnce(&Path) -> R<()>) -> R<()> {
+    let [data, id, from, sha] = a else {
+        return Err("uninstall-offline ABS_DATA_ROOT INSTANCE_ID EXPECTED_OLD_ID EXPECTED_OLD_SHA256".into());
+    };
+    if !safe_artifact_id(id) || !safe_artifact_id(from) { return Err("invalid ID".into()); }
+    let data = Path::new(data);
+    let (_locks, db) = offline(data)?;
+    let inst = stopped_instance(data, &db, id)?;
+    ensure_stopped(&inst.instance_dir)?;
+    let mcs = inst.instance_dir.join(".mcs");
+    let mods = inst.instance_dir.join("mods");
+    checked(&mcs, true)?; checked(&mods, true)?;
+    let marker = mcs.join("bridge-disabled");
+    if present(&marker)? || present(&mods.join(format!("{MANAGED_JAR}.disabled")))? {
+        return Err("unexpected disabled installation".into());
+    }
+    let config = super::managed_config(data).await?;
+    let manifest_bytes = bytes(&config.store_dir.join("manifests").join(format!("{from}.json")), 65536)?;
+    let m: BridgeArtifactManifest = serde_json::from_slice(&manifest_bytes)?;
+    m.validate(config.max_jar_bytes)?;
+    if m.artifact_id != *from || m.sha256 != *sha { return Err("store pin mismatch".into()); }
+    let jar = mods.join(MANAGED_JAR);
+    let installed = bytes(&jar, config.max_jar_bytes)?;
+    m.verify_release(&installed)?;
+    m.verify_release(&bytes(&config.store_dir.join("objects").join(format!("{sha}.jar")), config.max_jar_bytes)?)?;
+    let mgr = BridgeArtifactManager::new(config)?;
+    let receipt = mgr.inspect_installed(&inst)?.ok_or("no managed installation")?;
+    if receipt.artifact_id != *from || receipt.sha256 != *sha { return Err("receipt pin mismatch".into()); }
+    let receipt_path = mcs.join("bridge-install.json");
+    let backups = data.join("backups");
+    checked(&backups, true)?;
+    let dest = backups.join(format!("bridge-uninstall-{id}-{sha}"));
+    fs::DirBuilder::new().mode(0o700).create(&dest)?;
+    write_backup(&dest.join("bridge-install.json"), &bytes(&receipt_path, 65536)?)?;
+    write_backup(&dest.join("manifest.json"), &manifest_bytes)?;
+    write_backup(&dest.join(&m.file), &installed)?;
+    File::open(&dest)?.sync_all()?; File::open(&backups)?.sync_all()?;
+    if !mgr.uninstall(&inst)? || present(&jar)? || present(&receipt_path)? {
+        return Err("uninstall did not verify; retain backup and investigate".into());
+    }
+    write_backup(&marker, b"1\n")?;
+    File::open(&mcs)?.sync_all()?; File::open(&mods)?.sync_all()?;
+    println!("{id}: removed {from} {sha}; disabled automatic reinstall; backup {}", dest.display());
+    Ok(())
+}
+
+/// Replace only an explicitly pinned, registered, stopped, enabled installation.
+pub(super) async fn upgrade(a: &[String]) -> R<()> {
+    use mcs_backend::instance::ModpackInstanceManager;
+    use std::sync::Arc;
+    let [data, id, from, old_sha, to, new_sha] = a else {
+        return Err("upgrade-offline DATA INSTANCE_ID OLD_ID OLD_SHA256 NEW_ID NEW_SHA256".into());
+    };
+    if ![id, from, to].iter().all(|x| safe_artifact_id(x)) || from == to {
+        return Err("invalid upgrade IDs".into());
+    }
+    let data = Path::new(data);
+    let (_locks, c) = offline(data)?;
+    let mut inst = stopped_instance(data, &c, id)?;
     // The persisted runtime path is in the container namespace. Only permit the
     // managed runtimes tree, never an instance-supplied executable or PATH fallback.
     let container = mcs_backend::application::ApplicationConfig::from_env()?;
@@ -448,9 +610,7 @@ pub(super) async fn upgrade(a: &[String]) -> R<()> {
     let im = ModpackInstanceManager::new();
     im.restore_instance(inst.clone()).await?;
     let target = im.resolve_bridge_target(id).await?;
-    if !new.is_compatible(&target) {
-        return Err("target not compatible".into());
-    }
+    artifacts.check_installable(to, &target)?;
     let backups = data.join("backups");
     checked(&backups, true)?;
     let dest = backups.join(format!("bridge-upgrade-{id}-{new_sha}"));

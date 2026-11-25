@@ -21,6 +21,7 @@ fn test_public_plan_never_exposes_download_url() {
     assert!(!serialized.contains("url"));
 
     let plan = Plan {
+        squaremap_config: None,
         plan_id: "plan-test-1".into(),
         confirmation_token: "token-123".into(),
         expires_at_ms: 9999999999,
@@ -67,6 +68,7 @@ fn test_task_summary_strips_plan() {
         log_id: "modadd-123".into(),
         plan_id: Some("plan-1".into()),
         plan: Some(Plan {
+        squaremap_config: None,
             plan_id: "plan-1".into(),
             confirmation_token: "token".into(),
             expires_at_ms: 5000,
@@ -112,6 +114,7 @@ fn test_secure_random_token_generation() {
 #[test]
 fn test_plan_dependencies_toggle_logic() {
     let mut plan = Plan {
+        squaremap_config: None,
         plan_id: "plan-toggle".into(),
         confirmation_token: "tok-1".into(),
         expires_at_ms: 100000,
@@ -201,7 +204,7 @@ fn test_commit_journal_and_pending_commit_detection() {
     assert_eq!(pending_commit(instance_dir).unwrap(), false);
 
     // 2. Write in-progress journal
-    let journal = CommitJournal {
+    let journal = CommitJournal { includes_squaremap_config: false,
         task_id: "modinstall-1".into(),
         plan_id: "plan-1".into(),
         started_ms: 1000,
@@ -396,7 +399,7 @@ fn purge_rejects_pending_journal_and_symlink_spool() {
     std::fs::create_dir_all(&orphan).unwrap();
     let payload = orphan.join("payload.jar");
     std::fs::write(&payload, b"keep").unwrap();
-    let journal = CommitJournal {
+    let journal = CommitJournal { includes_squaremap_config: false,
         task_id: "pending".into(), plan_id: "plan".into(), started_ms: 0,
         finished_ms: None, in_progress: true, planned_files: vec![], changed_files: vec![],
         failed_files: vec![], refresh_error: None,
@@ -497,7 +500,7 @@ async fn recovery_refuses_active_job_and_requires_audit_before_clearing_journal(
     let svc = app.mod_operations().additions.clone();
     let (_task, admission) = svc.reserve_upload_slot("instance").await.unwrap();
     let dir = app.get("instance").await.unwrap().metadata.instance_dir;
-    let journal = CommitJournal { task_id: "interrupted".into(), plan_id: "old-plan".into(), started_ms: 1,
+    let journal = CommitJournal { includes_squaremap_config: false, task_id: "interrupted".into(), plan_id: "old-plan".into(), started_ms: 1,
         finished_ms: None, in_progress: true, planned_files: vec![], changed_files: vec![], failed_files: vec![], refresh_error: None };
     save_commit_journal(&dir, &journal).unwrap();
     let status = svc.get_recovery_status("instance", Some("owner")).await.unwrap();

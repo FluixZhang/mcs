@@ -1177,7 +1177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(m_flywheel.mod_id, "flywheel");
             assert!(m_flywheel.enabled);
 
-            println!("\n==> [SCENARIO 3] Installing Dependent Mod 'create' with Dependency Satisfied Verification...");
+            println!("\n==> [SCENARIO 3] Installing 'create' with a descriptor containing an ignored local dependency...");
             let create_bytes = make_neoforge_mod_jar("create", "Create Mechanical Power", Some("flywheel"));
             let m_create = mgr.install_instance_mod(
                 "test_mods_inst",
@@ -1185,10 +1185,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &create_bytes,
                 false,
             ).await?;
-            println!("  [OK] Installed '{}' ({}) with {} dependencies", m_create.name, m_create.mod_id, m_create.dependencies.len());
+            println!("  [OK] Installed '{}' ({})", m_create.name, m_create.mod_id);
             assert_eq!(m_create.mod_id, "create");
-            assert_eq!(m_create.dependencies[0].mod_id, "flywheel");
-            assert!(m_create.dependencies[0].satisfied, "Flywheel is installed, so dependency must be satisfied");
+            assert!(m_create.enabled);
 
             println!("\n==> [SCENARIO 4] Non-destructive Mod Toggle (.jar <-> .jar.disabled)...");
             println!("  Disabling 'create-1.20.4-0.5.1.f.jar'...");

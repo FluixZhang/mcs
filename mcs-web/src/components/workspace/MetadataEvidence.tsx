@@ -5,6 +5,7 @@ export function MetadataEvidence({ assessment: raw, graphs }: { assessment: unkn
   if (!Object.keys(assessment).length) return null;
   const source = (field: string) => {
     const value = assessment[`${field}_source`];
+    if (field === 'dependency' && value === 'jar_fallback') return '未提供平台依赖声明';
     if (value !== 'platform') return sourceLabel(value);
     return ({ modrinth: 'Modrinth', curseforge: 'CurseForge' } as Record<string, string>)[text(platform[`${field}_provider`])] || '平台资料';
   };

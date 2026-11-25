@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Download, ExternalLink, FileUp, Loader2, Package, ShieldAlert, Upload } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { NeoForgeVersionRisk, NEOFORGE_VERSION_MISMATCH } from './additions/NeoForgeVersionRisk';
-import { loaderRiskDetails } from './loaderRiskDetails';
 import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
 import { useAdditionBatch, type InstancePendingRequests } from './additions/useAdditionBatch';
+import { useAdditionReadGate } from './additions/useAdditionReadGate';
 import type { BatchView } from './additions/batchTypes';
 import { BatchSelectionStage, BatchSelectionFooter, selectionShowsIssue } from './additions/BatchSelectionStage';
 import { BatchAcquiringStage } from './additions/BatchAcquiringStage';
@@ -27,6 +27,11 @@ interface Props {
   initialRelease?: { provider: CatalogProvider; project_id: string; version_id: string };
   initialTaskId?: string;
   initialBatchId?: string;
+  /** Instance-scoped additions invalidation; undefined means no live signal. */
+  streamPaused?: boolean;
+  taskChangeKey?: string | number;
+  batchChangeKey?: string | number;
+  onBatchSnapshot?: (batch: BatchView | null) => void;
   initialPendingLocks?: InstancePendingRequests;
   onPendingLocksChange?: (locks: InstancePendingRequests) => void;
 }
@@ -91,6 +96,10 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   initialRelease,
   initialTaskId,
   initialBatchId,
+  streamPaused = false,
+  taskChangeKey,
+  batchChangeKey,
+  onBatchSnapshot,
   initialPendingLocks,
   onPendingLocksChange,
 }) => {
@@ -144,11 +153,12 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   const mountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
-  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const taskReads = useAdditionReadGate(taskChangeKey, streamPaused);
   const planRevisionRef = useRef(0);
   const planPollAbortRef = useRef<AbortController | null>(null);
   const planConflictAbortRef = useRef<AbortController | null>(null);
-  const planPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const planReads = useAdditionReadGate(taskChangeKey, streamPaused);
+  const planReadKey = useRef(planReads.revision);
   const planPollInFlightRef = useRef(false);
   const committingRef = useRef(false);
   const togglingDepsRef = useRef(false);
@@ -160,6 +170,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   // Prepare & Task polling state
   const [activeTask, setActiveTask] = useState<AdditionTask | null>(null);
   const [prepareError, setPrepareError] = useState('');
+  const [retryingTaskRead, setRetryingTaskRead] = useState(false);
 
   // Plan & Confirmation state
   const [plan, setPlan] = useState<AdditionPlan | null>(null);
@@ -185,10 +196,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     planPollAbortRef.current?.abort();
     planPollAbortRef.current = null;
     planPollInFlightRef.current = false;
-    if (planPollTimerRef.current) {
-      clearTimeout(planPollTimerRef.current);
-      planPollTimerRef.current = null;
-    }
+    planReads.cancel();
   };
 
   const transitionToNonReadyPlan = (lifecycle: 'submitted' | 'expired' | 'cancelled' | 'unavailable', errorMsg = '') => {
@@ -207,7 +215,17 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   const planRef = useRef<AdditionPlan | null>(null);
   const successfullyLoadedBatchIdRef = useRef<string | null>(null);
 
-  const handleBatchUpdated = useCallback((updatedBatch: BatchView) => {
+  const handleBatchUpdated = useCallback((updatedBatch: BatchView | null) => {
+    if (!updatedBatch) {
+      // A newly unauthorized/missing batch must not leave its private plan on screen.
+      if (planSourceRef.current === 'batch' && view === 'plan') {
+        planRef.current = null;
+        setPlan(null);
+        setAcknowledgedRisks(new Set());
+        setView('batch');
+      }
+      return;
+    }
     // 1. If in upload view, or preparing from upload inspect, or legacy upload plan: ignore batch updates!
     if (view === 'upload' || (view === 'preparing' && activeTask?.kind === 'upload_inspect') || planSourceRef.current === 'upload') {
       return;
@@ -237,6 +255,15 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       // Keep view in 'batch' so that the rich BatchUnavailableState and completion cards render!
       setView('batch');
       return;
+    }
+
+    if (view === 'plan' && planSourceRef.current === 'batch' &&
+        (updatedBatch.phase !== 'final_review' || !updatedBatch.plan)) {
+      planRevisionRef.current += 1;
+      planRef.current = null;
+      setPlan(null);
+      setAcknowledgedRisks(new Set());
+      setView('batch');
     }
 
     // 4. Batch reached final_review with an authoritative plan
@@ -301,10 +328,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     stopPolling: stopBatchPolling,
   } = useAdditionBatch({
     instanceId,
+    batchChangeKey,
+    streamPaused,
     initialPendingLocks,
     onPendingLocksChange,
     onBatchUpdated: handleBatchUpdated,
   });
+
+  const snapshotSink = useRef(onBatchSnapshot);
+  useEffect(() => { snapshotSink.current = onBatchSnapshot; }, [onBatchSnapshot]);
+  useEffect(() => { snapshotSink.current?.(batch); }, [batch]);
 
   const isBatchUnknownLocked = unknownPostLocked || unknownCancelLocked;
 
@@ -328,10 +361,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         xhrRef.current.abort();
         xhrRef.current = null;
       }
-      if (pollTimer.current) {
-        clearTimeout(pollTimer.current);
-        pollTimer.current = null;
-      }
+      taskReads.cancel();
       busyRef.current = false;
       committingRef.current = false;
       togglingDepsRef.current = false;
@@ -412,6 +442,9 @@ export const ModAdditionsDialog: React.FC<Props> = ({
         return;
       }
 
+      const observed = planReads.revision;
+      planReadKey.current = observed;
+      let retry = false;
       planPollInFlightRef.current = true;
       const controller = new AbortController();
       planPollAbortRef.current = controller;
@@ -503,6 +536,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           transitionToNonReadyPlan('unavailable', err.message || '当前安装计划已不存在或已失效，请重新选择。');
           return;
         }
+        retry = true;
         setPlanCheckError('状态核对暂不可用，请稍候或检查网络连接；核对恢复前已暂停提交确认。');
       } finally {
         clearTimeout(requestTimeoutId);
@@ -521,18 +555,17 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           ) {
             if (planExpiresAt != null && Date.now() >= planExpiresAt) {
               postExpiryPolls += 1;
-              if (postExpiryPolls <= 3) {
-                planPollTimerRef.current = setTimeout(() => void runPoll(), 1500);
-              }
+              const delay = postExpiryPolls <= 3 ? 1500 : undefined;
+              planReads.wait(observed, runPoll, delay, delay);
             } else {
-              planPollTimerRef.current = setTimeout(() => void runPoll(), 3000);
+              planReads.wait(observed, runPoll, 3000, retry ? 3000 : planExpiresAt == null ? undefined : planExpiresAt - Date.now() + 25);
             }
           }
         }
       }
     };
 
-    planPollTimerRef.current = setTimeout(() => void runPoll(), 3000);
+    planReads.wait(planReadKey.current, runPoll, 3000, planCheckError ? 0 : planExpiresAt == null ? undefined : planExpiresAt - Date.now() + 25);
     return () => stopPlanPolling();
   }, [view, plan?.plan_id, plan?.confirmation_token, plan?.expires_at_ms, activeTask?.id, cancellingPlan, committing, togglingDeps, commitLocked, base]);
 
@@ -540,13 +573,18 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   const pollTask = async (taskId: string, expectedEpoch: number) => {
     if (!mountedRef.current || epoch.current !== expectedEpoch) return;
 
+    if (taskReads.deferIfPaused(() => void pollTask(taskId, expectedEpoch))) return;
+    const observed = taskReads.revision;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
     try {
-      const task = await requestJson<AdditionTask>(`${base}/tasks/${encodeURIComponent(taskId)}`, 'GET', undefined, controller.signal);
+      const task = await requestJson<AdditionTask>(`${base}/tasks/${encodeURIComponent(taskId)}`, 'GET', undefined,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]));
       if (!mountedRef.current || epoch.current !== expectedEpoch) return;
+      setPrepareError('');
+      setRetryingTaskRead(false);
       setActiveTask(task);
       setNowMs(Date.now());
       if (task.kind === 'upload_inspect') {
@@ -586,6 +624,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
           planSourceRef.current = 'upload';
         }
         planRevisionRef.current += 1;
+        planReadKey.current = observed;
         setPlan(task.plan);
         planRef.current = task.plan;
         setPlanLifecycle('ready');
@@ -608,11 +647,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       }
 
       if (task.status === 'running' || task.status === 'queued') {
-        pollTimer.current = setTimeout(() => void pollTask(taskId, expectedEpoch), 1500);
+        taskReads.wait(observed, () => void pollTask(taskId, expectedEpoch), 1500);
       }
     } catch (err) {
       if (!mountedRef.current || epoch.current !== expectedEpoch || controller.signal.aborted) return;
       setPrepareError(err instanceof Error ? err.message : '无法获取任务状态');
+      const retry = !(err instanceof ApiError && [401, 403, 404, 410].includes(err.status ?? 0));
+      setRetryingTaskRead(retry);
+      if (retry) {
+        taskReads.wait(observed, () => void pollTask(taskId, expectedEpoch), 4000, 4000);
+      }
     }
   };
 
@@ -667,10 +711,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       planConflictAbortRef.current.abort();
       planConflictAbortRef.current = null;
     }
-    if (pollTimer.current) {
-      clearTimeout(pollTimer.current);
-      pollTimer.current = null;
-    }
+    taskReads.cancel();
     abortRef.current?.abort();
     abortRef.current = null;
 
@@ -696,7 +737,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     setView('upload');
   };
   // 1. Community version selected from catalog
-  const handleSelectVersion = async (target: { provider: CatalogProvider; project_id: string; version_id: string }) => {
+  const handleSelectVersion = async (target: { provider: CatalogProvider; project_id: string; version_id: string }, installIntent?: 'world_squaremap') => {
     if (
       commitLockedRef.current ||
       commitLocked ||
@@ -723,7 +764,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     setView('batch');
     stopPlanPolling();
     planSourceRef.current = 'batch';
-    void createBatch(target.provider, target.project_id, target.version_id);
+    void createBatch(target.provider, target.project_id, target.version_id, installIntent);
   };
 
   // Consume an explicit world-toolbar click once. Deferring one tick lets a
@@ -732,7 +773,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
   useEffect(() => {
     const seed = releaseSeed.current;
     if (!seed) return;
-    const timer = setTimeout(() => { releaseSeed.current = undefined; void handleSelectVersion(seed); }, 0);
+    const timer = setTimeout(() => { releaseSeed.current = undefined; void handleSelectVersion(seed, 'world_squaremap'); }, 0);
     return () => clearTimeout(timer);
   }, []);
   // 2. Upload file selected
@@ -1017,6 +1058,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       isBatchUnknownLocked ||
       isBatchCommitBlocked ||
       plan.blockers.length > 0 ||
+      plan.squaremap_config?.action === 'blocked' ||
       reverifyRequired ||
       Boolean(planCheckError)
     ) {
@@ -1129,19 +1171,21 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
     const isDynamic = Boolean(batch && ['resolving_metadata', 'acquiring', 'inspecting'].includes(batch.phase));
     const isUnavailable = Boolean(batch && ['unavailable', 'expired', 'stale', 'cancelled', 'failed', 'recovery_required'].includes(batch.phase));
+    const resumableBatch = batch ? !isUnavailable && !['submitted', 'completed'].includes(batch.phase)
+      : batchLoading || batchInFlightAction !== null || isBatchUnknownLocked;
 
     return (
       <WorkspaceDialog
         hidden={minimized}
-        onMinimize={onMinimize}
+        onMinimize={resumableBatch ? onMinimize : undefined}
         title={batchPhaseTitle()}
-        minimizeOnly={Boolean(batch && !isUnavailable && !['submitted', 'completed'].includes(batch.phase))}
+        minimizeOnly={resumableBatch}
         wide={batch?.phase === 'selection_ready' || batch?.phase === 'awaiting_files'}
         compact={!batch || isDynamic}
         onClose={onClose}
         footer={
-          <div className="flex w-full flex-wrap items-center justify-between gap-3 text-xs text-[#8e9988]">
-            <div className="flex items-center gap-2">
+          <div className="flex w-full flex-wrap items-center justify-end gap-3 text-xs text-[#8e9988]">
+            <div className="flex items-center gap-2 empty:hidden">
               {batch && batch.capabilities.can_cancel && ['selection_ready', 'resolving_metadata', 'acquiring', 'inspecting'].includes(batch.phase) && (
                 <button
                   type="button"
@@ -1153,14 +1197,10 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 </button>
               )}
             </div>
-            {!isUnavailable && <div className="flex flex-wrap items-center gap-2">
+            {!isUnavailable && <div className="flex justify-end flex-wrap items-center gap-2 empty:hidden">
               {/* Keep cancellation in the upload stage so it can stop its local sequential queue immediately. */}
-              {batch?.phase === 'awaiting_files' && <div className="flex flex-wrap gap-2" ref={setBatchFooterTarget} />}
-              {batch && !['submitted', 'completed'].includes(batch.phase) ? (
-                <button type="button" onClick={onMinimize} className="ui-btn mc-btn mc-btn-gray" title="保留进度，稍后可从模组管理继续">
-                  稍后继续
-                </button>
-              ) : (
+              {batch?.phase === 'awaiting_files' && <div className="flex justify-end flex-wrap gap-2 empty:hidden" ref={setBatchFooterTarget} />}
+              {!resumableBatch && (
                 <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">关闭</button>
               )}
             </div>}
@@ -1289,7 +1329,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   <div className="border border-[#685333] bg-[#2b251a] p-2.5 text-[#ebd29a] space-y-1">
                     <div className="font-bold text-[#f2bf79]">前置检查未完成</div>
                     <div className="text-[11px] text-[#dec38c]">{batch.refresh_error}</div>
-                    <div className="text-[10px] text-[#8e9988]">文件已就绪，但后续分析未完成。可稍后在模组管理点击“检查模组”。</div>
+                    <div className="text-[10px] text-[#8e9988]">文件已就绪，但后续分析未完成。可稍后在模组管理点击“模组信息分析”。</div>
                   </div>
                 )}
 
@@ -1363,21 +1403,25 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     const trustedProjectUrl = failure?.manual_download?.project_url
       ? isTrustedOfficialWebUrl(failure.provider, failure.manual_download.project_url)
       : null;
+    const resumableTask = !prepareError || retryingTaskRead;
 
     return (
       <WorkspaceDialog
         hidden={minimized}
-        onMinimize={onMinimize}
+        minimizeOnly={resumableTask}
+        onMinimize={resumableTask ? onMinimize : undefined}
         title={activeTask?.kind === 'recovery_accept' ? '确认模组恢复' : activeTask?.kind === 'install' ? '模组安装进度' : '检查模组'}
         compact
         onClose={onClose}
         footer={
-          prepareError ? (
-            <div className="flex w-full flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
+          !resumableTask ? (
+            <div className="flex w-full flex-wrap items-center justify-end gap-3">
+              <div className="flex justify-end flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
+                    taskReads.cancel();
+                    abortRef.current?.abort();
                     setPrepareError('');
                     if (initialProject) {
                       setCatalogOpen(true);
@@ -1404,13 +1448,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 关闭
               </button>
             </div>
-          ) : (
-            <div className="flex w-full flex-wrap items-center justify-end gap-2 text-xs text-[#8e9988]">
-              <button type="button" onClick={onMinimize} className="ui-btn mc-btn mc-btn-gray" title="后台处理不会中断">
-                稍后继续
-              </button>
-            </div>
-          )
+          ) : undefined
         }
       >
         <div className="space-y-4">
@@ -1503,7 +1541,10 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
   // Plan confirmation view (also handles invalidated/expired plan or unknown-outcome lock when plan becomes null)
   if (view === 'plan') {
-    const hasBlockers = plan ? plan.blockers.length > 0 : false;
+    const config = plan?.squaremap_config;
+    const hasBlockers = Boolean(plan?.blockers.length || config?.action === 'blocked');
+    const otherBlockers = plan?.blockers.filter(message => !config?.reason ||
+      (message !== config.reason && message !== `${config.path}：${config.reason}`)) ?? [];
     const allRisksChecked = plan ? plan.risks.every(r => acknowledgedRisks.has(r.code)) : false;
     // The API acknowledges by code. Render one control for that same scope,
     // while keeping every distinct message visible rather than hiding details.
@@ -1513,7 +1554,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       if (!messages.includes(risk.message)) messages.push(risk.message);
       riskGroups.set(risk.code, messages);
     }
-    const loaderDetails = loaderRiskDetails(riskGroups.get('loader_language_version_unknown') ?? []);
     const setRiskChecked = (code: string, checked: boolean) => {
       setAcknowledgedRisks(previous => {
         const next = new Set(previous);
@@ -1540,9 +1580,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     const unresolvableMissingDeps = plan
       ? plan.dependencies.filter(d => isRequiredDep(d) && isMissingDep(d) && !isDownloadableCandidate(d))
       : [];
-    const optionalDeps = plan
-      ? plan.dependencies.filter(d => !isRequiredDep(d) && d.relation === 'optional')
-      : [];
     const isPlanSubmitted = !commitLocked && planLifecycle === 'submitted';
     const isPlanExpired = !commitLocked && !isPlanSubmitted && planLifecycle === 'expired';
     const unavailableLabel = planLifecycle === 'cancelled' ? '计划已取消' : '计划已失效';
@@ -1568,14 +1605,14 @@ export const ModAdditionsDialog: React.FC<Props> = ({
     return (
       <WorkspaceDialog
         hidden={minimized}
-        onMinimize={onMinimize}
+        onMinimize={plan ? onMinimize : undefined}
         minimizeOnly={Boolean(plan)}
         title={isPlanSubmitted ? '安装计划已提交' : plan ? '确认安装' : '安装计划状态'}
         wide
         onClose={onClose}
         footer={
-          <div className="flex w-full flex-wrap items-center justify-between gap-3">
-            <div className="text-xs text-[#8e9988]">
+          <div className="flex w-full flex-wrap items-center justify-end gap-3">
+            <div className="mr-auto text-xs text-[#8e9988]">
               {commitLocked ? (
                 <span className="text-[#e07a5f]">⚠️ 提交结果待核实，已锁定重复提交</span>
               ) : isPlanSubmitted ? (
@@ -1591,7 +1628,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
               ) : cancellingPlan ? (
                 <span role="status">正在取消计划，请等待服务端确认。</span>
               ) : hasBlockers ? (
-                <span className="font-medium text-[#f09c9c]">⚠️ 请先解决安装冲突</span>
+                <span className="font-medium text-[#f09c9c]">⚠️ 请先处理阻止安装的问题</span>
               ) : reverifyRequired ? (
                 <span className="text-[#e5aa95]">⚠️ 计划已更新，请先勾选确认已重新核对</span>
               ) : !allRisksChecked ? (
@@ -1600,7 +1637,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 null
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex justify-end flex-wrap items-center gap-2">
               {canReselect && (
                 <button
                   type="button"
@@ -1632,9 +1669,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                   {cancellingPlan ? '正在取消…' : '取消计划'}
                 </button>
               )}
-              <button type="button" onClick={plan ? onMinimize : onClose} title={plan ? '保留安装计划，稍后可恢复确认' : undefined} className="ui-btn mc-btn mc-btn-gray">
-                {plan ? '稍后继续' : '关闭'}
-              </button>
+              {!plan && <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">关闭</button>}
               <button
                 type="button"
                 disabled={
@@ -1799,15 +1834,28 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 </div>
               </div>
 
+              {config && (
+                <section aria-label="地形底图配置" className="border border-[#46543b] bg-[#1a2017] p-3 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <strong>{{create: '将创建', update: '将更新', unchanged: '无需修改', blocked: '无法修改'}[config.action]}</strong>
+                    <code className="break-all">{config.path}</code>
+                  </div>
+                  {config.changes.map(change => <div key={change.key} className="font-mono-code break-all">
+                    {change.key}: {change.before === null ? '未设置' : String(change.before)} → {String(change.after)}
+                  </div>)}
+                  {config.reason && <p role="alert">{config.reason}</p>}
+                </section>
+              )}
+
               {/* Blockers Alert */}
-              {hasBlockers && (
+              {otherBlockers.length > 0 && (
                 <div role="alert" className="border-2 border-[#802f2f] bg-[#291414] p-3 text-xs text-[#f09c9c] space-y-2">
                   <div className="flex items-center gap-2 font-bold text-[#f7adad]">
                     <ShieldAlert size={16} className="shrink-0" />
                     <span>无法安装</span>
                   </div>
                   <ul className="list-disc pl-5 space-y-1">
-                    {plan.blockers.map((blocker, idx) => (
+                    {otherBlockers.map((blocker, idx) => (
                       <li key={idx}>{blocker}</li>
                     ))}
                   </ul>
@@ -1836,7 +1884,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 </div>
 
                 {plan.dependencies.length === 0 ? (
-                  <p className="text-xs text-[#8e9988] py-2">此模组未声明依赖或已完全就绪。</p>
+                  <p className="text-xs text-[#8e9988] py-2">当前计划没有列出依赖项。</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
@@ -1844,24 +1892,27 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                         <tr>
                           <th className="p-2">依赖名称 / 文件</th>
                           <th className="p-2">类型</th>
-                          <th className="p-2">服务器状态</th>
+                          <th className="p-2">静态核对结果</th>
                           <th className="p-2">安装时</th>
                         </tr>
                       </thead>
                       <tbody>
                         {plan.dependencies.map((dep, idx) => {
-                          const depName = dep.name || dep.id || dep.key || '未知依赖';
+                          const depName = dep.name || (isBatchPlan ? '依赖名称待确认' : dep.id || dep.key || '未知依赖');
+                          const declaredItem = isBatchPlan && !dep.name ? batch?.items.find(i => i.role !== 'root' && (i.project_id || i.item_id) === dep.id) : null;
+                          const reference = declaredItem?.project_id ? `项目 ID：${declaredItem.project_id}`
+                            : declaredItem?.declared_version_id ? `版本 ID：${declaredItem.declared_version_id}` : null;
                           const depState = dep.state || dep.status || 'unknown';
                           const isRequired = isRequiredDep(dep);
                           const isSatisfied = depState === 'satisfied';
                           const stateLabel = isSatisfied
                             ? '已安装'
                             : depState === 'missing'
-                            ? '尚未安装'
+                            ? '未匹配到安装文件'
                             : depState === 'disabled'
                             ? '已停用'
                             : depState === 'conflict'
-                            ? '版本冲突'
+                            ? '与声明不符'
                             : depState === 'unknown'
                             ? '未知状态'
                             : depState;
@@ -1874,6 +1925,7 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                                   <ModIconSmall url={dep.icon_url} />
                                   <div className="min-w-0">
                                     <span className="font-medium text-[#cad8c2] break-words">{depName}</span>
+                                    {reference && <div className="text-[10px] text-[#8e9988]">{reference}</div>}
                                     {dep.file && <div className="font-mono-code text-[10px] text-[#7b8a72]">{dep.file}</div>}
                                   </div>
                                 </div>
@@ -1916,11 +1968,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                     ⚠️ 提示：其中 {unresolvableMissingDeps.length} 项必需依赖缺少可信下载来源，需要手动上传对应模组文件补齐。
                   </p>
                 )}
-                {optionalDeps.length > 0 && (
-                  <p className="text-[11px] text-[#8e9988] border-t border-[#263121] pt-2">
-                    💡 提示：可选依赖本轮不自动安装，仅列出说明；请根据玩法需要自行决定是否单独安装。
-                  </p>
-                )}
               </div>
 
               {/* Risks acknowledgment */}
@@ -1939,26 +1986,6 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                         disabled={hasBlockers || cancellingPlan || committing || togglingDeps || isLocalTtlElapsed || isCheckUnavailable || isBatchUnknownLocked}
                         onChange={checked => setRiskChecked(code, checked)}
                       />
-                    ) : code === 'loader_language_version_unknown' ? (
-                      <div key={code} className="space-y-2 text-[#e8c3b5]">
-                        <p className="font-medium">加载器版本尚未核实，不代表缺少模组。</p>
-                        {loaderDetails.candidates.map(({label, files}) => <p key={label}>待安装模组要求 {label}（{files.length} 个文件）。</p>)}
-                        <p>面板无法确认当前环境是否满足要求。这项提示本身不会阻止安装；如果版本不符合要求，服务器可能无法启动。</p>
-                        <details key={plan.confirmation_token} className="text-[#c8b6ab]">
-                          <summary className="w-fit cursor-pointer">查看版本要求</summary>
-                          <ul className="mt-2 list-disc space-y-2 pl-5 leading-5">
-                            {loaderDetails.candidates.map(({label, files}) => <li key={label}><strong>{label}</strong><ul className="pl-3 font-mono-code break-all">{files.map(file => <li key={file}>{file}</li>)}</ul></li>)}
-                            {loaderDetails.installed.map(message => <li key={message} className="break-words"><strong>已安装模组：</strong>{message}</li>)}
-                            {loaderDetails.other.map(message => <li key={message} className="break-words">{message}</li>)}
-                          </ul>
-                        </details>
-                        <label className="inline-flex cursor-pointer items-center gap-2">
-                          <input type="checkbox" className="accent-[#e5aa95]" checked={acknowledgedRisks.has(code)}
-                            disabled={hasBlockers || cancellingPlan || committing || togglingDeps || isLocalTtlElapsed || isCheckUnavailable || isBatchUnknownLocked}
-                            onChange={e => setRiskChecked(code, e.target.checked)} />
-                          仍要安装这些模组
-                        </label>
-                      </div>
                     ) : (
                       <label key={code} className="flex items-start gap-2.5 cursor-pointer text-[#e8c3b5]">
                         <input
@@ -2013,15 +2040,16 @@ export const ModAdditionsDialog: React.FC<Props> = ({
       <WorkspaceDialog
         hidden={minimized}
         onMinimize={onMinimize}
+        minimizeOnly={uploading}
         title="上传模组"
         compact
         onClose={onClose}
         footer={
-          <div className="flex w-full flex-wrap items-center justify-between gap-3">
+          <div className="flex w-full flex-wrap items-center justify-end gap-3">
             <button type="button" onClick={() => setView('menu')} disabled={uploading} className="ui-btn mc-btn mc-btn-gray">
               返回
             </button>
-            <div className="flex items-center gap-2">
+            <div className="flex justify-end items-center gap-2">
               <button type="button" onClick={onClose} disabled={uploading} className="ui-btn mc-btn mc-btn-gray">
                 取消
               </button>

@@ -12,7 +12,9 @@
 //! * bounded, SSRF-safe icon downloads into a `sha256` content-addressed store.
 //!
 //! # Matching rules (non-negotiable)
-//! * Only exact content hashes are used. **No filename/name fuzzy matching.**
+//! * Only exact content hashes are used for file matching. **No filename/name fuzzy matching.**
+//! * Separate catalog-only project navigation can use installer provenance or corroborated primary
+//!   descriptor evidence. It is not a `ProviderMatch` and never supplies release or dependency facts.
 //! * A recorded installer platform hint (when supplied) selects the *preferred*
 //!   provider but never suppresses a verified match from the other platform.
 //! * A CurseForge `murmur2` fingerprint is a hash of a *whitespace-stripped*
@@ -98,6 +100,8 @@ use tokio::sync::Mutex;
 // Constants and public defaults
 // ---------------------------------------------------------------------------
 
+mod catalog_projects;
+pub use catalog_projects::{CatalogEvidence, CatalogProject};
 pub(crate) mod settings;
 /// Modrinth v2 API base.
 pub const DEFAULT_MODRINTH_BASE_URL: &str = crate::fetcher::sources::MR.1;
@@ -374,9 +378,12 @@ impl IconState {
     }
 }
 
+mod release_labels;
+pub use release_labels::{ReleaseCache, ReleaseLabel};
 mod project_names;
 pub use project_names::ProjectName;
-pub(crate) use project_names::{MAX_PROJECT_NAMES, MAX_NAMES_PER_FILE};
+pub(crate) use project_names::publisher_project;
+pub(crate) use project_names::MAX_NAMES_PER_FILE;
 /// A verified provider match for one physical file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderMatch {
@@ -391,6 +398,9 @@ pub struct ProviderMatch {
     /// Direct project display cache only; never graph, compatibility or identity evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_names: Vec<ProjectName>,
+    /// Modrinth display-only cache keyed by canonical release ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release_labels: ReleaseCache,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2666,6 +2676,8 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
         .map(|p| p.as_str().to_string())
         .or_else(|| matched.map(|m| m.provider.as_str().to_string()));
     crate::mod_scanner::Enrichment {
+        catalog_projects: Vec::new(),
+        catalog_retry: false,
         provider_policy: None, // The scanner stamps the adapter's effective policy.
         platforms,
         file_metadata: [enrichment.modrinth.clone(), enrichment.curseforge.clone()].into_iter().flatten().collect(),
@@ -2691,6 +2703,9 @@ fn to_scanner_enrichment(enrichment: &Enrichment) -> crate::mod_scanner::Enrichm
 impl crate::mod_scanner::ModEnrichment for EnrichmentService {
     fn file_concurrency(&self) -> usize { self.config.concurrency.clamp(2, settings::MAX_FILE_CONCURRENCY) }
     fn provider_policy(&self) -> Option<u8> { Some(self.config.policy_stamp()) }
+    async fn enrich_release_labels(&self, cache: ReleaseCache) -> ReleaseCache {
+        self.refresh_release_labels(cache).await
+    }
     async fn enrich_dependency_names(&self, projects: Vec<ProjectName>) -> Result<Vec<ProjectName>, String> {
         Ok(self.direct_project_names(projects).await)
     }
@@ -2716,8 +2731,10 @@ impl crate::mod_scanner::ModEnrichment for EnrichmentService {
             mime: icon.mime,
             source_url: icon.source_url,
         });
+        let mut enrichment = to_scanner_enrichment(&enrichment);
+        self.attach_catalog_project(&mut enrichment, &input.catalog_evidence).await;
         Ok(crate::mod_scanner::EnrichmentOutput {
-            enrichment: to_scanner_enrichment(&enrichment),
+            enrichment,
             icon,
         })
     }
@@ -2731,6 +2748,7 @@ impl crate::mod_scanner::ModEnrichment for EnrichmentService {
         }
         let count = inputs.len();
         let force = inputs.iter().any(|i| i.force);
+        let evidence: Vec<_> = inputs.iter().map(|i| i.catalog_evidence.clone()).collect();
         let requests: Vec<EnrichInput> = inputs
             .into_iter()
             .map(|input| EnrichInput {
@@ -2745,7 +2763,7 @@ impl crate::mod_scanner::ModEnrichment for EnrichmentService {
         match self.enrich_batch(&requests, EnrichOptions { force }).await {
             Ok(batch) => {
                 let mut out = Vec::with_capacity(batch.len());
-                for enrichment in batch {
+                for (enrichment, evidence) in batch.into_iter().zip(evidence) {
                     let icon = self
                         .resolve_icon_bytes(&enrichment)
                         .await
@@ -2756,8 +2774,10 @@ impl crate::mod_scanner::ModEnrichment for EnrichmentService {
                             mime: icon.mime,
                             source_url: icon.source_url,
                         });
+                    let mut enrichment = to_scanner_enrichment(&enrichment);
+                    self.attach_catalog_project(&mut enrichment, &evidence).await;
                     out.push(Ok(crate::mod_scanner::EnrichmentOutput {
-                        enrichment: to_scanner_enrichment(&enrichment),
+                        enrichment,
                         icon,
                     }));
                 }
@@ -2941,6 +2961,7 @@ fn build_modrinth_match(
         exact_file: None, // Bound to the requested content hash by the batch caller.
         dependency_graph: None,
         dependency_names: Vec::new(),
+        release_labels: Default::default(),
         environment: version.get("environment").and_then(Value::as_str).map(str::to_string),
         client_side: detail.and_then(|d| d.get("client_side")).and_then(Value::as_str).map(str::to_string),
         server_side: detail.and_then(|d| d.get("server_side")).and_then(Value::as_str).map(str::to_string),
@@ -3007,6 +3028,7 @@ fn build_curseforge_match(
         exact_file: Some(crate::mod_platform::curseforge_file_facts(file)),
         dependency_graph: None,
         dependency_names: Vec::new(),
+        release_labels: Default::default(),
         environment: None, client_side: None, server_side: None,
         project_url,
         version_id: None,
@@ -4163,6 +4185,7 @@ mod tests {
             sha512,
             murmur2: hashes.murmur2.unwrap(),
             preferred_name: Some("Adapter Mod".into()),
+            catalog_evidence: Default::default(),
             mod_id_hint: Some("adapter".into()),
             version_hint: Some("1.0".into()),
             force: false,
@@ -4206,6 +4229,7 @@ mod tests {
             sha512: hashes.sha512.clone().unwrap(),
             murmur2: hashes.murmur2.unwrap(),
             preferred_name: None,
+            catalog_evidence: Default::default(),
             mod_id_hint: None,
             version_hint: None,
             force: false,
@@ -4243,6 +4267,7 @@ mod tests {
             sha512,
             murmur2: fp,
             preferred_name: None,
+            catalog_evidence: Default::default(),
             mod_id_hint: None,
             version_hint: None,
             force: false,

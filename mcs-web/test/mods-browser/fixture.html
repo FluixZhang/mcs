@@ -4,5 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { ModsPanel } from '../../src/components/workspace/ModsPanel.tsx';
 import '../../src/index.css';
 const params = new URLSearchParams(location.search);
-createRoot(document.querySelector('#root')).render(React.createElement(ModsPanel, {instanceId:'fixture', serverState:params.get('state') || 'STOPPED', recoveryNeeded:params.has('recovery')}));
+const root = createRoot(document.querySelector('#root'));
+window.selectFixtureInstance = (instanceId,visible=true) => root.render(React.createElement(ModsPanel, {instanceId, visible, serverState:params.get('state') || 'STOPPED', recoveryNeeded:params.has('recovery')}));
+window.selectFixtureInstance('fixture');
 </script></body></html>

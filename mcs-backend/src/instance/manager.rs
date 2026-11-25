@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, RwLock};
 use crate::bridge::{BridgeConfig, BridgeRuntime, CommandResult, CompletionResult, TelemetrySnapshot};
 use tracing::info;
-use crate::bridge::artifact::{BridgeArtifactManager, BridgeCompatibility, BridgeInstallReceipt, BridgeWritePolicy};
+use crate::bridge::artifact::{BridgeArtifactManager, BridgeCompatibility, BridgeInstallReceipt, BridgeWritePolicy, SelectionCheck};
 
 /// Exit details belong to a child launched by this manager, never a restored PID.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -64,6 +64,13 @@ pub struct BridgeInstallationStatus {
 fn bridge_failure(_error: impl std::fmt::Display) -> InstanceError {
     // Do not expose protocol payloads, filesystem details or command contents.
     InstanceError::LaunchFailed("Managed bridge operation failed".into())
+}
+
+fn bridge_install_failure(error: crate::bridge::artifact::BridgeArtifactError) -> InstanceError {
+    match error {
+        crate::bridge::artifact::BridgeArtifactError::Incompatible => InstanceError::BridgeIncompatible,
+        other => bridge_failure(other),
+    }
 }
 
 /// Prefix shared by every `send_command` failure that means the instance is not
@@ -245,7 +252,7 @@ impl ModpackInstanceManager {
         let mut stopped_inst = inst.clone();
         stopped_inst.state = InstanceState::Stopped;
         self.validate_bridge_target(&stopped_inst, &target).await?;
-        let receipt = artifacts.install(&stopped_inst, artifact_id, &target).map_err(bridge_failure)?;
+        let receipt = artifacts.install(&stopped_inst, artifact_id, &target).map_err(bridge_install_failure)?;
         self.bridge_installations.write().await.insert(id.into(), ManagedBridge {
             artifacts, artifact_id: artifact_id.into(), bridge_version: receipt.bridge_version.clone(),
             target, enabled: true, manual: false,
@@ -286,14 +293,15 @@ impl ModpackInstanceManager {
         }
         let receipt_version = self.installed_loader_versions.read().await.get(&stopped_inst.id).cloned();
         let metadata_version = stopped_inst.loader_version.clone();
-        let args_version = loader_version_from_args(&stopped_inst).ok().flatten();
         let disk_version = fabric_loader_version_from_disk(&stopped_inst);
-        let loader_version = agree_loader_versions([
+        // Unknown/conflicting launch facts may support legacy manual selection,
+        // but must never be mistaken for a candidate's exact validated build.
+        let loader_version = loader_version_from_args(&stopped_inst).and_then(|args_version| agree_loader_versions([
             receipt_version.as_deref(),
             metadata_version.as_deref(),
             args_version.as_deref(),
             disk_version.as_deref(),
-        ]);
+        ]));
         let mc_version = bridge_mc_version(&stopped_inst)?;
         // The narrow MC alias requires known, agreeing loader facts even for a
         // manual selection; do not turn a disagreement into a wildcard hello.
@@ -303,9 +311,6 @@ impl ModpackInstanceManager {
             loader_version.unwrap_or_else(|_| "*".to_string())
         };
         let java_major = probe_bridge_java(&stopped_inst.launch_spec.java_path).await?;
-        let receipt = artifacts
-            .selected_with_policy(&stopped_inst, artifact_id, java_major, policy, None)
-            .map_err(bridge_failure)?;
         let target = BridgeCompatibility {
             mc_version,
             loader,
@@ -313,6 +318,8 @@ impl ModpackInstanceManager {
             java_major,
             protocol: 1,
         };
+        let receipt = artifacts.selected_with_policy(&stopped_inst, artifact_id, java_major, policy,
+            Some(SelectionCheck::Manual(&target))).map_err(bridge_install_failure)?;
         self.bridge_installations.write().await.insert(id.into(), ManagedBridge {
             artifacts,
             artifact_id: artifact_id.into(),
@@ -338,7 +345,7 @@ impl ModpackInstanceManager {
         if enabled {
             self.validate_bridge_target(&stopped_inst, &bridge.target).await?;
             let receipt = if bridge.manual {
-                bridge.artifacts.install_selected(&stopped_inst, &bridge.artifact_id, bridge.target.java_major).map_err(bridge_failure)?
+                bridge.artifacts.selected_with_policy(&stopped_inst, &bridge.artifact_id, bridge.target.java_major, BridgeWritePolicy::Allow, Some(SelectionCheck::Manual(&bridge.target))).map_err(bridge_failure)?
             } else {
                 bridge.artifacts.install(&stopped_inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?
             };
@@ -464,7 +471,7 @@ impl ModpackInstanceManager {
         self.validate_bridge_target(inst, &bridge.target).await?;
         // Re-verify CAS, receipt ownership and installed bytes at every launch.
         let receipt = if bridge.manual || policy == BridgeWritePolicy::VerifyOnly {
-            bridge.artifacts.selected_with_policy(inst, &bridge.artifact_id, bridge.target.java_major, policy, (!bridge.manual).then_some(&bridge.target)).map_err(bridge_failure)?
+            bridge.artifacts.selected_with_policy(inst, &bridge.artifact_id, bridge.target.java_major, policy, Some(if bridge.manual { SelectionCheck::Manual(&bridge.target) } else { SelectionCheck::Automatic(&bridge.target) })).map_err(bridge_failure)?
         } else {
             bridge.artifacts.install(inst, &bridge.artifact_id, &bridge.target).map_err(bridge_failure)?
         };

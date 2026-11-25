@@ -173,8 +173,13 @@
 .world-workspace { container-type: inline-size; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .world-workspace > header, .world-coords { flex: none; }
 .world-content { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0; }
-.world-workspace .world-header { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: .65rem; }
-.world-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: .4rem; }
+.world-workspace .world-header { display: flex; flex-wrap: nowrap; justify-content: flex-start; align-items: center; gap: .65rem; white-space: nowrap; overflow-x: auto; }
+.world-header > * { flex: none; }
+.world-header .world-dimension { flex-wrap: nowrap; }
+.world-dimension select { max-width: clamp(7rem, 18cqw, 18rem); }
+.world-dimension code { max-width: clamp(8rem, 18cqw, 20rem); overflow: hidden; text-overflow: ellipsis; }
+.world-actions { margin-left: auto; display: flex; align-items: center; gap: .4rem; }
+.world-header .world-map-tools { flex-wrap: nowrap; }
 .world-map-tools { flex-wrap: wrap; justify-content: flex-end; gap: .45rem; padding: 0; }
 .world-map-tools label { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; }
 .world-map-tools .mc-btn { padding: .35rem; }
@@ -183,20 +188,11 @@
 .world-map-shell .world-map { flex: 1; min-height: 0; height: auto; }
 .world-map-layout .world-detail { padding: clamp(.5rem, 1.4cqw, 1rem); overflow: auto; overflow-wrap: anywhere; }
 .world-detail-empty { color: #abb5a7; line-height: 1.6; }
-.world-detail header { justify-content: space-between; }
+.world-detail > header { flex-wrap: wrap; justify-content: space-between; }
+.world-detail-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin-left: auto; }
 .world-detail dl { margin: .8rem 0; }
 .world-detail dt { color: #abb5a7; font-size: .75rem; }
 .world-detail dd { margin: 0; }
-@container (max-width: 58rem) {
-  .world-workspace .world-header { grid-template-columns: 1fr auto; }
-  .world-actions { grid-column: 2; grid-row: 1; }
-  .world-dimension { grid-column: 1 / -1; grid-row: 2; justify-content: center; }
-}
-@container (max-width: 40rem) {
-  .world-workspace .world-header { display: flex; flex-wrap: wrap; }
-  .world-actions { margin-left: auto; }
-  .world-dimension { order: 1; width: 100%; }
-}
 
 .world-tile { position: absolute; }
 .world-tile img { inset: 0; width: 100%; height: 100%; }

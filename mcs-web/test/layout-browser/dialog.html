@@ -12,7 +12,7 @@ function Fixture() {
   return h(React.Fragment, null, h('button', { onClick: () => { setOpen(true); setMinimized(false); } }, '打开'), open && h(WorkspaceDialog, {
     title: '示例对话框', width: 640, height: 420, hidden: minimized, onMinimize: () => setMinimized(true), onClose: () => setOpen(false)
   }, h('input', {'aria-label':'草稿'}), h('button', {onClick: () => setNested(true)}, '查看详情'),
-    nested && h(WorkspaceDialog, {title:'任务详情', onMinimize: () => setMinimized(true), onClose: () => setNested(false)}, '嵌套层'),
+    nested && h(WorkspaceDialog, {title:'嵌套示例', onMinimize: () => setMinimized(true), onClose: () => setNested(false)}, '嵌套层'),
     Array.from({length: 80}, (_, i) => h('p', {key:i}, `第 ${i + 1} 行内容`))));
 }
 createRoot(document.querySelector('#root')).render(h(Fixture));

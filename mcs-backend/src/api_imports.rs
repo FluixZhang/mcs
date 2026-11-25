@@ -310,16 +310,28 @@ impl Coordinator {
             .or_insert_with(|| broadcast::channel(BROADCAST_CAPACITY).0)
             .subscribe()
     }
-    /// Sweep, then project the actor's jobs into the task-list shape (newest
-    /// first, with `kind` and `created`). Removed jobs are announced to other
-    /// connected streams of the same owner.
+    /// Sweep, then project the actor's jobs plus global system metadata sync tasks
+    /// into the task-list shape (newest first, with `kind` and `created`).
+    /// Another actor's private import/installation jobs are never included.
     fn actor_snapshot(&self, owner: &str) -> Result<Vec<Value>, String> {
-        let (tasks, removed) = {
+        let (mut tasks, removed) = {
             let mut jobs = self.jobs.lock().map_err(|_| "Job lock unavailable".to_string())?;
             let removed = sweep(&mut jobs, &self.root);
             (task_snapshots(&jobs, owner), removed)
         };
         self.publish_removed(removed);
+        tasks.extend(self.app.server_metadata_tasks().snapshot_tasks());
+        tasks.sort_by(|left, right| {
+            let l_ts = left.get("created").and_then(Value::as_u64).unwrap_or(0);
+            let r_ts = right.get("created").and_then(Value::as_u64).unwrap_or(0);
+            r_ts.cmp(&l_ts).then_with(|| {
+                right
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(left.get("id").and_then(Value::as_str).unwrap_or(""))
+            })
+        });
         Ok(tasks)
     }
     fn persist(&self, id: &str, record: &Record) -> Result<(), String> {
@@ -635,7 +647,7 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
     let fetcher: Arc<dyn ArtifactFetcher> = Arc::new(ReqwestModpackFetcher::new(
         config_store.clone(),
         Some(cache as Arc<dyn ArtifactCacheStore>),
-    ));
+    ).with_foundation_data_root(data_root.to_path_buf()));
     let jvm_store: Arc<dyn JvmStore> = Arc::new(InMemoryJvmStore::new());
     let jvm_probe: Arc<dyn JvmProbe> = Arc::new(SystemProcessProbe::new());
     let jvm_release: Arc<dyn JvmReleaseProvider> = Arc::new(AdoptiumReleaseProvider::configured(config_store.clone()));
@@ -811,6 +823,7 @@ async fn stream_tasks(mut socket: WebSocket, state: Arc<Coordinator>, owner: Str
     // Subscribe before snapshotting so no event between the two is lost; a
     // duplicate frame is harmless because every frame is a full snapshot.
     let mut receiver = state.subscribe(&owner);
+    let mut system_receiver = state.app.server_metadata_tasks().subscribe();
     let initial = match state.actor_snapshot(&owner) {
         Ok(tasks) => tasks,
         Err(_) => return,
@@ -828,9 +841,15 @@ async fn stream_tasks(mut socket: WebSocket, state: Arc<Coordinator>, owner: Str
     // Do not burst-flush missed ticks after an idle period: skip them so the
     // 5 frames/second cap is never exceeded.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // nginx closes an upstream WebSocket after 60s without upstream traffic.
+    // Keep an idle task drawer connected without a fake application-level update.
+    let period = Duration::from_secs(20);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let mut outbox: Vec<Message> = Vec::new();
         tokio::select! {
+            _ = heartbeat.tick() => outbox.push(Message::Ping(Vec::new())),
             incoming = socket.recv() => match incoming {
                 // A clean close or a dropped client ends the stream.
                 None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
@@ -868,6 +887,38 @@ async fn stream_tasks(mut socket: WebSocket, state: Arc<Coordinator>, owner: Str
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
+            },
+            sys_event = system_receiver.recv() => match sys_event {
+                Ok(value) => match value.get("type").and_then(Value::as_str) {
+                    Some("task") => {
+                        if let Some(task) = value.get("task") {
+                            if let Some(id) = task.get("id").and_then(Value::as_str) {
+                                pending.insert(id.to_string(), task.clone());
+                                dirty = true;
+                            }
+                        }
+                    }
+                    Some("removed") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_str) {
+                            pending.remove(id);
+                            removed.push(id.to_string());
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    pending.clear();
+                    removed.clear();
+                    dirty = false;
+                    match state.actor_snapshot(&owner) {
+                        Ok(tasks) => outbox.push(Message::Text(
+                            json!({"type": "snapshot", "tasks": tasks}).to_string(),
+                        )),
+                        Err(_) => break,
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {}
             },
             _ = ticker.tick(), if dirty => {
                 dirty = false;
@@ -951,6 +1002,26 @@ async fn install_base(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(request) = payload.map_err(|error| invalid(error.body_text()))?;
     let (loader, loader_version) = validate_base(&request).map_err(invalid)?;
+    // Re-check interactive selection against the active metadata catalog to prevent
+    // installing stale or unselectable combinations after a catalog update.
+    let versions_svc = state.app.server_versions();
+    if versions_svc.feature_flags().await.use_local_catalog
+        && versions_svc.metadata().active_generation().is_ok()
+    {
+        if let Err(err) = versions_svc
+            .validate_base_selection(&request.mc_version, loader, loader_version.as_deref())
+            .await
+        {
+            return match err {
+                crate::server_versions::CatalogError::SelectionStale(msg) => Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("selection_stale: {msg}"),
+                )),
+                crate::server_versions::CatalogError::BadRequest(msg) => Err(invalid(msg)),
+                other => Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, other.to_string())),
+            };
+        }
+    }
     // One installation at a time, held for the whole durable commit.
     let permit = state
         .install_gate

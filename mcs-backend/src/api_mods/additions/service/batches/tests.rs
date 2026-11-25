@@ -1,4 +1,5 @@
 //! Offline fixtures only; Catalog misses are stopped by fixture cooldown.
+mod squaremap;
 use super::{types::*, planner::Graph};
 use crate::{api_mods::additions::{self as additions, resolver::PREPARE_CATALOG_FIXTURE, service::Service},
     application::Application, catalog::{Catalog, Provider}, modpack::ModLoaderType};
@@ -12,7 +13,7 @@ pub(super) fn jar(id: &str, depends: Value) -> Vec<u8> {
     additions::tests::jar_fixture(&[("fabric.mod.json", &serde_json::to_vec(&json!({"schemaVersion":1,"id":id,"version":"1","depends":depends})).unwrap())])
 }
 fn request() -> CreateBatchRequest {
-    CreateBatchRequest { provider: Platform::Modrinth, project_id: "Root".into(), version_id: "RootV".into(), client_request_id: nonce() }
+    CreateBatchRequest { install_intent: None, provider: Platform::Modrinth, project_id: "Root".into(), version_id: "RootV".into(), client_request_id: nonce() }
 }
 fn version(project: &str, bytes: &[u8], dependencies: Value) -> Value {
     json!({"id":format!("{project}V"),"project_id":project,"game_versions":["1.20.1"],"loaders":["fabric"],"dependencies":dependencies,
@@ -219,7 +220,7 @@ async fn explicit_cf_restriction_forbids_direct_download_but_allows_explicit_exa
         ("/mods/1042/files/2042",json!({"data":{"id":2042,"modId":1042,"fileName":"root.jar","fileLength":bytes.len(),"downloadUrl":"https://edge.forgecdn.net/files/2042/root.jar",
             "hashes":[{"algo":1,"value":format!("{:x}",sha1::Sha1::digest(&bytes))}],"gameVersions":["1.20.1","Fabric"],"dependencies":[]}}))]);
     let svc=app.mod_operations().additions.clone();
-    let response=PREPARE_CATALOG_FIXTURE.scope(fixture,svc.create_batch("instance",CreateBatchRequest {provider:Platform::Curseforge,project_id:"1042".into(),version_id:"2042".into(),client_request_id:nonce()},"owner")).await.unwrap();
+    let response=PREPARE_CATALOG_FIXTURE.scope(fixture,svc.create_batch("instance",CreateBatchRequest {install_intent: None, provider:Platform::Curseforge,project_id:"1042".into(),version_id:"2042".into(),client_request_id:nonce()},"owner")).await.unwrap();
     let preview=wait(&svc,&app,&response.request.batch_id).await;
     assert_eq!(preview.files[0].allowed_methods,vec![AcquisitionMethod::UploadExact, AcquisitionMethod::ModrinthExact]);
     let waiting=start(&app,&preview).await;
@@ -685,7 +686,7 @@ async fn orphaned_install_projection_uses_only_its_matching_journal_and_never_re
     let mut record=dir.read_json::<super::runtime::Record>(&format!("batch-{}.json",view.batch_id),512*1024).unwrap().unwrap();
     record.phase=BatchPhase::Submitted;record.execution_task_id=Some(task.id.clone());record.plan_id=task.plan_id.clone();record.expires_at_ms=0;record.save(&root).unwrap();
     let replacement=Service::new(Arc::downgrade(&app));
-    let mut journal=CommitJournal {task_id:"other-task".into(),plan_id:"other-plan".into(),started_ms:0,finished_ms:None,in_progress:true,
+    let mut journal=CommitJournal { includes_squaremap_config: false,task_id:"other-task".into(),plan_id:"other-plan".into(),started_ms:0,finished_ms:None,in_progress:true,
         planned_files:vec!["other.jar".into()],changed_files:vec!["other.jar".into()],failed_files:vec![],refresh_error:None};
     additions::storage::save_commit_journal_with_root(&root,&journal).unwrap();
     let unknown=replacement.get_task_for_actor(&instance,&task.id,"owner").unwrap();
@@ -724,4 +725,23 @@ async fn known_instance_state_gates_acquisition_capabilities_without_revoking_se
     instance.metadata.state=crate::instance::InstanceState::Crashed;
     assert!(svc.batch_view(&instance,&view.batch_id,"owner").unwrap().capabilities.can_acquire);
     assert_eq!(restored.expires_at_ms,view.expires_at_ms);app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mods_status_batch_tracks_live_bytes_without_durable_record_changes() {
+    let (app, _dir)=additions::tests::application_fixture(ModLoaderType::Fabric).await;
+    let bytes=jar("sample_root",json!({}));
+    let (_,_,view)=preview(&app,catalog(&[("Root",&bytes,json!([]))])).await;
+    let instance=app.get("instance").await.unwrap();
+    let svc=app.mod_operations().additions.clone();
+    let batch=svc.batches.live.lock().unwrap().get(&view.batch_id).unwrap().clone();
+    let transfer=batch.transfer.begin("one.jar");
+    let sample=|actor|svc.batch_status_stamp(&instance,actor).unwrap();
+    let before=sample("owner");let other=sample("peer");let rev=batch.record.lock().unwrap().revision;
+    transfer.update(17,200);
+    assert_ne!(before,sample("owner"));assert_eq!(other,sample("peer"));assert_eq!(rev,batch.record.lock().unwrap().revision);
+    // A concurrent writer may hold this lock while persisting. A reader must
+    // neither block the registry nor mistake contention for a dropped batch.
+    { let _locked=batch.record.lock().unwrap();assert!(svc.batch_status_stamp(&instance,"owner").is_none()); }
+    drop(batch);app.shutdown().await.unwrap();
 }

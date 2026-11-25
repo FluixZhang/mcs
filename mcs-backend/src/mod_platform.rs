@@ -13,6 +13,9 @@ pub struct ExactFileMetadata {
     pub sha1: Option<String>,
     pub sha512: Option<String>,
     pub size: Option<u64>,
+    /// Only a complete, single-file release can prove a negative from one digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_file_count: Option<usize>,
     pub game_versions: Option<Vec<String>>,
     pub loaders: Option<Vec<String>>,
     pub environment: Option<String>,
@@ -99,6 +102,7 @@ pub fn modrinth_file_facts(version: &Value, algorithm: &str, hash: &str) -> Opti
         sha1: file.pointer("/hashes/sha1").and_then(Value::as_str).map(str::to_ascii_lowercase),
         sha512: file.pointer("/hashes/sha512").and_then(Value::as_str).map(str::to_ascii_lowercase),
         size: file.get("size").and_then(Value::as_u64),
+        release_file_count: Some(files.len()),
         game_versions: strings(version.pointer("/minecraft_mod/game_versions")).or_else(|| strings(version.get("game_versions"))), loaders: strings(version.get("loaders")),
         environment: environment.map(str::to_string), environment_scope: environment.map(|_| if file.get("environment").and_then(Value::as_str).is_some() { "file" } else { "version" }.into()),
         dependencies: dependency_rows(version.get("dependencies"), false), issues: Vec::new(),
@@ -122,9 +126,6 @@ pub fn curseforge_file_facts(file: &Value) -> ExactFileMetadata {
         dependencies: dependency_rows(file.get("dependencies"), true), ..Default::default() }
 }
 
-fn warn(out: &mut PlatformDecision, code: &str, field: &str, message: String) {
-    out.warnings.push(MetadataWarning { code: code.into(), field: field.into(), message });
-}
 fn valid_hash(value: &str, length: usize) -> bool { value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn verified(facts: &ExactFileMetadata, sha1: &str, sha512: &str, size: u64) -> bool {
     if size == 0 || facts.size != Some(size) { return false }
@@ -147,8 +148,8 @@ pub fn verified_file_facts<'a>(provider: &'a ProviderMatch, sha1: &str, sha512: 
     };
     provider.exact_file.as_ref().filter(|f| identified && verified(f, sha1, sha512, size))
 }
-/// Modrinth first, field by field; CurseForge fills gaps. Missing optional
-/// metadata is normal, not a warning or evidence that a mod is incompatible.
+/// Modrinth-first nondependency fields, with CurseForge filling gaps. Direct
+/// dependencies used in diagnosis must come from a verified Modrinth version.
 pub fn decide(matches: &[&ProviderMatch], sha1: &str, sha512: &str, size: u64, minecraft: &str, loader: Option<&str>) -> PlatformDecision {
     let mut out = PlatformDecision::default();
     let mut providers: Vec<_> = matches.iter().filter_map(|provider| verified_file_facts(provider, sha1, sha512, size).map(|facts| (*provider, facts))).collect();
@@ -172,14 +173,15 @@ pub fn decide(matches: &[&ProviderMatch], sha1: &str, sha512: &str, size: u64, m
             };
             if out.server_compatible.is_some() { out.side_provider = Some(name.into()); }
         }
-        if out.dependency_provider.is_none() {
-            if let Some(dependencies) = &facts.dependencies {
-                out.dependency_provider = Some(name.into());
-                out.dependencies_complete = dependencies.iter().all(|dep| dep.kind != DependencyKind::Unknown);
-                for dependency in dependencies {
-                    out.dependencies.push(SourcedDependency { provider: name.into(), project_id: dependency.project_id.clone(), version_id: dependency.version_id.clone(), kind: dependency.kind.clone(),
-                        source_project_id: provider.project_id.clone(), source_version_id: provider.version_id.clone(), source_file_id: provider.file_id.clone() });
-                }
+        // CurseForge relations remain in provider metadata, not in diagnosis.
+        if provider.provider != crate::mod_enrichment::Provider::Modrinth { continue }
+        if let Some(dependencies) = &facts.dependencies {
+            out.dependency_provider = Some(name.into());
+            out.dependencies_complete = dependencies.iter().all(|dep| dep.kind != DependencyKind::Unknown);
+            for dependency in dependencies {
+                let sourced = SourcedDependency { provider: name.into(), project_id: dependency.project_id.clone(), version_id: dependency.version_id.clone(), kind: dependency.kind.clone(),
+                    source_project_id: provider.project_id.clone(), source_version_id: provider.version_id.clone(), source_file_id: provider.file_id.clone() };
+                out.dependencies.push(sourced);
             }
         }
     }
@@ -223,8 +225,8 @@ pub fn loader_name(loader: crate::modpack::ModLoaderType) -> &'static str {
     use crate::modpack::ModLoaderType::*;
     match loader { Fabric => "fabric", Forge => "forge", NeoForge => "neoforge", Quilt => "quilt" }
 }
-/// Platform file facts outrank local descriptors. Conflicts never fall back to
-/// a conveniently chosen Jar field; local fallback requires matching provenance.
+/// Platform file facts outrank local descriptors for compatibility and side.
+/// Coherent descriptors may fill nondependency gaps; dependency evidence is platform-only.
 pub fn assess(matches: &[&ProviderMatch], sha1: &str, sha512: &str, size: u64, local: &crate::modmeta::ModMetadata,
     minecraft: &str, loader: Option<crate::modpack::ModLoaderType>, loader_version: Option<&str>) -> EffectiveMetadata {
     use crate::modmeta::{ModEnvironment, RangeMatch};
@@ -238,13 +240,12 @@ pub fn assess(matches: &[&ProviderMatch], sha1: &str, sha512: &str, size: u64, l
     }) } else { None };
     if platform.minecraft_compatible.is_some() && local_mc.is_some() && platform.minecraft_compatible != local_mc {
         let provider = if platform.minecraft_provider.as_deref() == Some("modrinth") { "Modrinth" } else { "CurseForge" };
-        warn(&mut platform, "jar_platform_disagreement", "minecraft", format!("版本说明不同，采用 {provider} 记录"));
+        platform.warnings.push(MetadataWarning { code: "jar_platform_disagreement".into(), field: "minecraft".into(), message: format!("版本说明不同，采用 {provider} 记录") });
     }
     let mc = platform.minecraft_compatible.or_else(|| if mc_conflict { None } else { local_mc });
     let family = platform.loader_compatible.or_else(|| if loader_conflict { None } else { coherent.then_some(true) });
     let local_side = coherent.then_some(local.environment).flatten();
-    // Modrinth version labels win; '*' and a missing Fabric environment are
-    // loader-admission rules, not evidence of server functionality.
+    // Loader admission is not evidence of server functionality.
     let server_loadable = if coherent { Some(local.environment != Some(ModEnvironment::Client)) } else { None };
     let side = platform.server_compatible.or_else(|| local_side.map(|side| side != ModEnvironment::Client));
     let environment = if let Some(server) = platform.server_compatible {
@@ -267,23 +268,17 @@ pub fn assess(matches: &[&ProviderMatch], sha1: &str, sha512: &str, size: u64, l
     }
     let non_side_compatible = if !reasons.is_empty() { Some(false) } else if mc == Some(true) && family == Some(true) && loader_range_known { Some(true) } else { None };
     if side == Some(false) { reasons.push("仅客户端模组".into()); }
-    let dependency_known = matches.iter().filter_map(|p| verified_file_facts(p, sha1, sha512, size)).any(|f| f.dependencies.is_some());
-    let mut graph_conflict = false;
-    for matched in matches.iter().filter(|m| Some(m.provider.as_str()) == platform.dependency_provider.as_deref() && verified_file_facts(m, sha1, sha512, size).is_some()) {
-        match &matched.dependency_graph {
-            Some(graph) => { platform.dependencies_complete &= graph.complete; graph_conflict |= graph.conflicts > 0; }
-            None => if matched.exact_file.as_ref().and_then(|f| f.dependencies.as_ref()).is_some_and(|deps| !deps.is_empty()) { platform.dependencies_complete = false; },
-        }
-    }
-    let dep_conflict = dep_conflict || graph_conflict;
+    // Direct-only analysis needs verified exact-file declarations, not a
+    // recursively expanded presentation graph. Missing declarations stay unknown.
+    platform.dependencies_complete &= !dep_conflict;
     let minecraft_source = source(platform.minecraft_compatible.is_some(), mc_conflict, local_mc.is_some());
     let loader_source = source(platform.loader_compatible.is_some(), loader_conflict, coherent);
     let side_source = source(platform.server_compatible.is_some(), side_conflict, local_side.is_some());
-    let dependency_source = if coherent && (!dependency_known || !platform.dependencies_complete || dep_conflict) { "jar_fallback".into() }
-        else { source(dependency_known, dep_conflict, false) };
+    let dependency_source = source(platform.dependency_provider.is_some(), dep_conflict, false);
+    let platform_client = platform.server_compatible == Some(false) && platform.dependencies_complete;
     let compatible = if !reasons.is_empty() { Some(false) } else if mc == Some(true) && family == Some(true) && side == Some(true) && loader_range_known { Some(true) } else { None };
     EffectiveMetadata { platform, compatible, minecraft_compatible: mc, loader_compatible: family, server_compatible: side, incompatible_reason: (!reasons.is_empty()).then(|| reasons.join("；")), environment,
-        minecraft_source, loader_source, side_source, dependency_source, descriptor: local.descriptor.clone(), jar_fallback_allowed: coherent, server_loadable, required_by: Vec::new(), non_side_compatible, auto_disable: environment == Some(ModEnvironment::Client), filter_deferred: false }
+        minecraft_source, loader_source, side_source, dependency_source, descriptor: local.descriptor.clone(), jar_fallback_allowed: coherent, server_loadable, required_by: Vec::new(), non_side_compatible, auto_disable: platform_client && environment == Some(ModEnvironment::Client), filter_deferred: false }
 }
 
 #[cfg(test)]
@@ -319,7 +314,8 @@ mod tests {
         assert_eq!(result.platform.server_compatible, Some(false), "preserve what the API really reported");
         assert_eq!(result.server_compatible, Some(false)); assert_eq!(result.environment, Some(ModEnvironment::Client));
         assert_eq!(result.server_loadable, Some(true)); assert!(result.auto_disable);
-        assert_eq!(result.side_source, "platform"); assert_eq!(result.dependency_source, "jar_fallback");
+        assert!(result.platform.dependencies_complete, "direct declaration does not require a recursive graph");
+        assert_eq!(result.side_source, "platform"); assert_ne!(result.dependency_source, "jar_fallback");
         assert_eq!(result.compatible, Some(false)); assert!(result.platform.warnings.is_empty());
     }
 
@@ -338,6 +334,63 @@ mod tests {
         let unconfirmed = assess(&[], &"a".repeat(40), "", 200, &local, "1.21.1", Some(ModLoaderType::Fabric), None);
         assert_eq!(unconfirmed.compatible, None); assert!(!unconfirmed.jar_fallback_allowed);
         assert_eq!(unconfirmed.dependency_source, "unknown");
+    }
+
+    #[test]
+    fn coherent_descriptors_fill_nondependency_gaps_but_never_dependencies() {
+        use crate::{modmeta::{ModMetadata, ModEnvironment}, modpack::ModLoaderType};
+        let local = ModMetadata { descriptor: Some("META-INF/neoforge.mods.toml".into()), mod_id: Some("local".into()),
+            mc_range: Some("[1.21.1]".into()), environment: Some(ModEnvironment::Client), ..Default::default() };
+        let mut matched = provider(Provider::Modrinth);
+        let facts = matched.exact_file.as_mut().unwrap();
+        facts.game_versions = None; facts.loaders = None; facts.environment = None; facts.dependencies = None;
+        for matches in [vec![], vec![&matched]] {
+            let result = assess(&matches, &"a".repeat(40), "", 200, &local, "1.21.1", Some(ModLoaderType::NeoForge), Some("1"));
+            assert_eq!(result.compatible, Some(false)); assert_eq!(result.minecraft_compatible, Some(true));
+            assert_eq!(result.loader_compatible, Some(true)); assert_eq!(result.server_compatible, Some(false));
+            assert_eq!(result.environment, Some(ModEnvironment::Client)); assert_eq!(result.server_loadable, Some(false));
+            assert_eq!(result.minecraft_source, "jar_fallback"); assert_eq!(result.loader_source, "jar_fallback");
+            assert_eq!(result.side_source, "jar_fallback"); assert_eq!(result.dependency_source, "unknown");
+            assert!(result.jar_fallback_allowed); assert_eq!(result.descriptor, local.descriptor);
+            assert!(!result.platform.dependencies_complete); assert!(result.platform.dependencies.is_empty());
+        }
+    }
+
+    #[test]
+    fn coherent_jar_loader_version_requirement_is_preserved() {
+        use crate::{modmeta::{ModMetadata, ModEnvironment}, modpack::ModLoaderType};
+        let local = ModMetadata { mod_id: Some("example".into()), descriptor: Some("META-INF/neoforge.mods.toml".into()),
+            mc_range: Some("[1.0]".into()), loader_range: Some("[99,)".into()), environment: Some(ModEnvironment::Client), ..Default::default() };
+        let matched = provider(Provider::Modrinth);
+        let result = assess(&[&matched], &"a".repeat(40), "", 200, &local, "1.21.1", Some(ModLoaderType::NeoForge), Some("1"));
+        assert_eq!(result.minecraft_compatible, Some(true)); assert_eq!(result.compatible, Some(false));
+        assert!(result.jar_fallback_allowed); assert!(result.incompatible_reason.as_ref().unwrap().contains("99"));
+        assert!(result.platform.warnings.iter().any(|w| w.code == "jar_platform_disagreement"));
+    }
+
+    #[test]
+    fn exact_modrinth_declaration_is_authoritative_even_when_empty() {
+        use crate::modmeta::ModMetadata;
+        let mr = provider(Provider::Modrinth);
+        let mut cf = provider(Provider::CurseForge);
+        cf.exact_file.as_mut().unwrap().dependencies = Some(vec![PlatformDependency {
+            project_id: Some("cf-library".into()), version_id: None, kind: DependencyKind::Required,
+        }]);
+        for graph in [None, Some(crate::platform_dependencies::Graph { complete: false, conflicts: 1, ..Default::default() })] {
+            cf.dependency_graph = graph;
+            let result = assess(&[&mr, &cf], &"a".repeat(40), "", 200, &ModMetadata::default(), "1.21.1", None, None);
+            assert!(result.platform.dependencies_complete);
+            assert!(result.platform.dependencies.is_empty());
+            assert_eq!(result.platform.dependency_provider.as_deref(), Some("modrinth"));
+        }
+        let mut mr = mr;
+        mr.exact_file.as_mut().unwrap().dependencies = Some(vec![PlatformDependency {
+            project_id: Some("mr-lib".into()), version_id: None, kind: DependencyKind::Required,
+        }]);
+        let result = evaluate(&[&cf, &mr]);
+        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(result.dependencies[0].project_id.as_deref(), Some("mr-lib"));
+        assert_eq!(result.dependencies[0].provider, "modrinth");
     }
 
     #[test]
@@ -382,8 +435,9 @@ mod tests {
         mr.exact_file.as_mut().unwrap().dependencies = None;
         mr.exact_file.as_mut().unwrap().loaders = None;
         let unknown = evaluate(&[&mr, &cf]);
-        assert!(unknown.dependencies_complete); assert_eq!(unknown.loader_compatible, Some(true));
-        assert_eq!(unknown.dependency_provider.as_deref(), Some("curseforge"));
+        assert!(!unknown.dependencies_complete); assert!(unknown.dependencies.is_empty());
+        assert!(unknown.dependency_provider.is_none());
+        assert_eq!(unknown.loader_provider.as_deref(), Some("curseforge")); assert_eq!(unknown.loader_compatible, Some(true));
         assert!(unknown.warnings.is_empty());
         mr.exact_file.as_mut().unwrap().dependencies = Some(vec![]);
         assert!(evaluate(&[&mr, &cf]).dependencies_complete);
@@ -393,18 +447,22 @@ mod tests {
         let facts = curseforge_file_facts(&json!({"fileLength":200,"hashes":[{"algo":1,"value":"a".repeat(40)}],"gameVersions":["NeoForge","1.21.1","Java 21"],
             "dependencies":[{"modId":123,"relationType":3},{"modId":456,"relationType":1},{"modId":789,"relationType":5}]}));
         assert_eq!(facts.loaders.as_ref().unwrap(), &["neoforge"]); assert_eq!(facts.game_versions.as_ref().unwrap(), &["1.21.1"]);
+        let rows = facts.dependencies.as_ref().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, DependencyKind::Required);
+        assert_eq!(rows[1].kind, DependencyKind::Embedded);
+        assert_eq!(rows[2].kind, DependencyKind::Incompatible);
+        assert!(rows.iter().all(|d| d.version_id.is_none()));
         let mut cf = provider(Provider::CurseForge); cf.exact_file = Some(facts);
-        let result = evaluate(&[&cf]); assert_eq!(result.dependencies.len(), 3);
-        assert_eq!(result.dependencies[0].kind, DependencyKind::Required);
-        assert_eq!(result.dependencies[1].kind, DependencyKind::Embedded);
-        assert_eq!(result.dependencies[2].kind, DependencyKind::Incompatible);
-        assert!(result.dependencies.iter().all(|d| d.version_id.is_none() && d.provider == "curseforge"));
+        let result = evaluate(&[&cf]);
+        assert!(result.dependencies.is_empty() && !result.dependencies_complete);
+        assert!(result.dependency_provider.is_none());
     }
     #[test]
     fn malformed_dependency_and_unknown_relation_preserve_uncertainty() {
         let malformed = json!({"dependencies":[{"modId":123,"relationType":3},{"relationType":3}]});
         assert!(curseforge_file_facts(&malformed).dependencies.is_none());
-        let mut matched = provider(Provider::CurseForge);
+        let mut matched = provider(Provider::Modrinth);
         matched.exact_file.as_mut().unwrap().dependencies = Some(vec![PlatformDependency { project_id: Some("123".into()), version_id: None, kind: DependencyKind::Unknown }]);
         assert!(!evaluate(&[&matched]).dependencies_complete);
     }

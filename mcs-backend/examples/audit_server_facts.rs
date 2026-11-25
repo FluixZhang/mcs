@@ -1,4 +1,4 @@
-//! Read-only dependency-reader audit. Usage: MODS_DIRECTORY_OR_JAR [fabric|forge|neoforge].
+//! Read-only archive identity and loader metadata audit. Usage: MODS_DIRECTORY_OR_JAR [fabric|forge|neoforge].
 use mcs_backend::{modmeta, modpack::ModLoaderType};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::path::PathBuf::from(std::env::args().nth(1).ok_or("missing mods directory or jar")?);
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::json!({"file":path.file_name().unwrap().to_string_lossy(),"complete":metadata.server_facts_complete,
             "declared_loader_library":modmeta::is_declared_library(&metadata),
             "id":metadata.mod_id,"parse_error":metadata.parse_error,"issues":metadata.server_fact_issues,
-            "nested_count":metadata.nested_jars.len(),"dependency_count":metadata.server_dependencies.as_ref().map(Vec::len)}));
+            "nested_count":metadata.nested_jars.len()}));
     }
     eprintln!("read-only audit: {total} jars, {incomplete} incomplete");
     Ok(())

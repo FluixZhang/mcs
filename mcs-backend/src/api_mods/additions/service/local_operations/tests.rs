@@ -139,7 +139,7 @@ async fn local_operation_pending_publication_stays_blocked_and_cancelled_partial
     let unknown=svc.project_local(&instance,&root,&record).unwrap();
     assert_eq!(unknown.status,OperationStatus::Blocked); assert_eq!(unknown.phase,"publication_state_unknown");
     assert!(unknown.result.is_none() && !unknown.capabilities.delete);
-    let journal=additions::types::CommitJournal{task_id:"execution-fixture".into(),plan_id:plan.plan_id,started_ms:1,finished_ms:None,in_progress:true,planned_files:vec!["fixture.jar".into()],changed_files:vec!["fixture.jar".into()],failed_files:vec![],refresh_error:None};
+    let journal=additions::types::CommitJournal { includes_squaremap_config: false,task_id:"execution-fixture".into(),plan_id:plan.plan_id,started_ms:1,finished_ms:None,in_progress:true,planned_files:vec!["fixture.jar".into()],changed_files:vec!["fixture.jar".into()],failed_files:vec![],refresh_error:None};
     storage::save_commit_journal_with_root(&root,&journal).unwrap();
     let mut projected=svc.project_local(&instance,&root,&record).unwrap();
     assert_eq!(projected.status,OperationStatus::Blocked); assert_eq!(projected.phase,"recovery_required");

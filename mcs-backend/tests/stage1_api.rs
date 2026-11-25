@@ -1242,3 +1242,6 @@ async fn avatar_requires_auth_and_live_membership_before_cache_access() {
     assert!(!fixture.config.instances_root.join(id).join(".mcs/avatars").exists());
     h.close().await;
 }
+
+#[path = "support/workspace_snapshot.rs"]
+mod workspace_snapshot;

@@ -90,6 +90,123 @@ async fn modern_disk_registry_tiles_and_revision_work_with_empty_nether() {
     assert_eq!(occ["present"].as_str().unwrap(), "00".repeat(128));
 }
 #[tokio::test]
+async fn related_regions_use_dimension_roots_not_terrain_file_presence() {
+    let f = Fixture::new().await;
+    for (id, base, storage) in [
+        ("minecraft:overworld", "world", "poi"),
+        ("minecraft:the_nether", "world/DIM-1", "entities"),
+        ("minecraft:the_end", "world/DIM1", "poi"),
+        (
+            "example:nested/caves",
+            "world/dimensions/example/nested/caves",
+            "entities",
+        ),
+    ] {
+        let dir = format!("{base}/{storage}");
+        let path = format!("{dir}/r.-2.3.mca");
+        fs::create_dir_all(f.dir.join(dir)).unwrap();
+        fs::write(f.dir.join(&path), [0; 8192]).unwrap();
+        let status = document(&f, "status").await;
+        assert!(status["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == id && d["disk_path"] == base));
+        let url = format!("region?dimension={id}&rx=-2&rz=3");
+        assert_eq!(
+            document(&f, &format!("{url}&storage={storage}")).await["path"],
+            path
+        );
+        assert_eq!(get(&f, &url).await.status(), 404);
+    }
+    let url = "region?dimension=minecraft:overworld&rx=-2&rz=3";
+    for invalid in ["", "data", "../poi", "region%2Fpoi"] {
+        assert_eq!(
+            get(&f, &format!("{url}&storage={invalid}")).await.status(),
+            400
+        );
+    }
+    let modern = f.dir.join("world/dimensions/minecraft/overworld");
+    fs::create_dir_all(modern.join("data")).unwrap();
+    assert_eq!(get(&f, &format!("{url}&storage=poi")).await.status(), 404);
+    symlink(f.dir.join("world/poi"), modern.join("poi")).unwrap();
+    assert_eq!(get(&f, &format!("{url}&storage=poi")).await.status(), 403);
+}
+
+#[tokio::test]
+async fn related_inline_chunks_can_be_edited_with_their_own_revision() {
+    let f = Fixture::new().await;
+    let base = "world/dimensions/example/caves";
+    let url = "region?dimension=example:caves&rx=-2&rz=3";
+    // Slot 37 is local (5,1); one uncompressed inline compound {v: 7b}.
+    let mut bytes = vec![0; 12288];
+    bytes[37 * 4..38 * 4].copy_from_slice(&513u32.to_be_bytes());
+    bytes[8192..8206].copy_from_slice(&[0, 0, 0, 10, 3, 10, 0, 0, 1, 0, 1, b'v', 7, 0]);
+    for storage in ["region", "poi", "entities"] {
+        let dir = f.dir.join(base).join(storage);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("r.-2.3.mca"), &bytes).unwrap();
+    }
+    assert_eq!(
+        document(&f, url).await,
+        document(&f, &format!("{url}&storage=region")).await
+    );
+    for storage in ["poi", "entities"] {
+        let meta = document(&f, &format!("{url}&storage={storage}")).await;
+        let path = meta["path"].as_str().unwrap();
+        let revision = meta["revision"].as_str().unwrap();
+        let query = format!("nbt?path={path}&expected_revision={revision}");
+        let index = document(&f, &query).await;
+        let chunk = document(
+            &f,
+            &format!(
+                "{query}&chunk=37&snapshot={}",
+                index["snapshot"].as_str().unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(chunk["editable"], true);
+        assert_eq!(chunk["metadata"]["chunk"]["world_x"], -59);
+        let field = &chunk["page"]["children"][0];
+        let edit = json!({"path":path,"expected_revision":revision,"snapshot":chunk["snapshot"],"node":field["id"],"value":"42"});
+        let mut wrong_file = edit.clone();
+        wrong_file["path"] = json!(format!("{base}/region/r.-2.3.mca"));
+        assert_eq!(
+            f.send(f.request("PUT", &format!("{WORLD}/nbt"), wrong_file))
+                .await
+                .status(),
+            409
+        );
+        f.busy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            f.send(f.request("PUT", &format!("{WORLD}/nbt"), edit.clone()))
+                .await
+                .status(),
+            409
+        );
+        f.busy.store(false, Ordering::SeqCst);
+        f.check(
+            f.request("PUT", &format!("{WORLD}/nbt"), edit.clone()),
+            200,
+            true,
+        )
+        .await;
+        assert_eq!(fs::read(f.dir.join(path)).unwrap()[8204], 42);
+        assert_eq!(get(&f, &query).await.status(), 409);
+        assert_eq!(
+            f.send(f.request("PUT", &format!("{WORLD}/nbt"), edit))
+                .await
+                .status(),
+            409
+        );
+    }
+    assert_eq!(
+        fs::read(f.dir.join(base).join("region/r.-2.3.mca")).unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test]
 async fn occupancy_distinguishes_missing_invalid_and_unreadable() {
     let f = Fixture::new().await;
     let dim = f.dir.join("world/dimensions/example/caves");
@@ -180,4 +297,17 @@ async fn world_http_does_not_proxy_arbitrary_paths_or_linked_artifacts() {
     fs::rename(f.dir.join("squaremap"), f.dir.join("old")).unwrap();
     symlink(f.dir.join("old"), f.dir.join("squaremap")).unwrap();
     assert!(!get(&f, "map/settings").await.status().is_success());
+}
+
+#[tokio::test]
+async fn render_chunk_requires_live_instance_and_rejects_command_fields() {
+    let f = Fixture::new().await;
+    let path = format!("{WORLD}/render-chunk");
+    let mut body = json!({"dimension":"minecraft:overworld", "cx":-1,"cz":2});
+    let mut cross_origin = f.request("POST", &path, body.clone());
+    cross_origin.headers_mut().remove("origin");
+    assert_eq!(f.send(cross_origin).await.status(), 403);
+    f.check(f.request("POST", &path, body.clone()), 409, true).await;
+    body["command"] = json!("list");
+    assert_eq!(f.send(f.request("POST", &path, body)).await.status(), 422);
 }

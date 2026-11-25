@@ -17,7 +17,7 @@
 | [mod-dependency-views.md](mod-dependency-views.md) | 已安装模组只读正反向关系、来源证据与 ATM10 Athena/Chipped 展示修复 |
 | [mod-upgrade.md](mod-upgrade.md) | 文件级升级、重复模组、递归依赖抉择和中断核对 |
 | [mod-dependency-labels.md](mod-dependency-labels.md) | 依赖名称、自然状态文案、Angel Ring 可选项目及展示与兼容性证据边界 |
-| [mod-language-evidence.md](mod-language-evidence.md) | 语言加载器静态版本证据、完整语言约束、重复风险合并与安装日志修复 |
+| [mod-language-evidence.md](mod-language-evidence.md) | 语言加载器检查退役后的风险确认规则与安装日志位置 |
 | [mod-community-acquisition.md](mod-community-acquisition.md) | 社区候选下载准入、分发限制与地址缺失区分、官方页面及独立手动上传 |
 | [mod-install-selection.md](mod-install-selection.md) | 社区安装 v2 合同：先选主项与依赖，再获取冻结文件、精确补齐及独立最终提交（交付状态见文首） |
 | [mod-catalog-design.md](mod-catalog-design.md) | 模组只读浏览：CF/MR 搜索条件、平台差异、扩展筛选与 API 边界 |
@@ -29,12 +29,15 @@
 | [instance-operations-acceptance.md](instance-operations-acceptance.md) | 统一操作自动验收结果、未执行范围及后端/前端验证命令 |
 | [modpack-install-design.md](modpack-install-design.md) | 整合包与服务端安装引擎详细设计 (Vanilla/Paper/NeoForge/Staging沙箱) |
 | [modpack-fetcher-cache-design.md](modpack-fetcher-cache-design.md) | ModpackFetcher 缓存层架构设计 (L1 TTL元数据 + L2 磁盘CAS内容寻址 + SingleFlight) |
+| [server-foundation-cache.md](server-foundation-cache.md) | 服务端安装与验证共用的基础缓存、Fabric 自动回退和升级回滚说明 |
+| [server-metadata-sync-design.md](server-metadata-sync-design.md) | 设计一：独立维护版本、依赖、发布时间及服务端文件资料，不决定业务筛选规则 |
+| [server-metadata-application-design.md](server-metadata-application-design.md) | 设计二：安装页如何按 MC 查询 Loader、筛选正式版、选择 Fabric installer，以及接入全局任务和实例安装 |
 | [config-store-design.md](config-store-design.md) | 组件配置中心设计 (ConfigStore 强类型校验、自描述 Schema 与 Fetcher 完整配置规约) |
 | [instance-management-design.md](instance-management-design.md) | 实例管理组件架构与功能设计规范 (启动前预飞巡检、Scoped VFS、配置可视化表单、模组生命周期、快照秒级回滚与崩溃诊断) |
 | [instance-runtime-and-monitoring-design.md](instance-runtime-and-monitoring-design.md) | 实例启动、实时运行与监控架构设计规范 (分 Loader 专有启动设计、双向流式控制台、三轨日志、3秒性能采样与看门狗) |
 | [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md) | 已验证的 Bridge MVP 制品、无认证私有 UDS 协议、版本矩阵与历史验收证据 |
 | [bridge-compatibility-matrix.md](bridge-compatibility-matrix.md) | MC 1.20 至 26.x：按官方版本目录快速检查三种 loader 的选包覆盖、识别缺口，再用真服验证功能 |
-| [instance-feature-matrix.md](instance-feature-matrix.md) | 系统管理中的实例功能兼容矩阵：三态、版本选择及更新方式 |
+| [instance-feature-matrix.md](instance-feature-matrix.md) | 系统管理中的 Bridge 兼容验证：版本树、工件验证与证据边界 |
 | [mod-scanner-design.md](mod-scanner-design.md) | 模组扫描器（scanner-core/enrichment/events/ui）实际接口、派生缓存与审计分层、安装器平台提示契约，以及设计 vs 已实现差距 |
 | [manual-mod-acquisition.md](manual-mod-acquisition.md) | 受限模组人工介入、逐项哈希校验上传、持久化等待任务与恢复安装 |
 

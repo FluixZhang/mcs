@@ -130,8 +130,8 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
       wide
       onClose={onClose}
       footer={
-        <div className="flex w-full flex-wrap items-center justify-between gap-2">
-          <div className="text-[11px] font-mono-code text-[#8e9988]">
+        <div className="flex w-full flex-wrap items-center justify-end gap-2">
+          <div className="mr-auto text-[11px] font-mono-code text-[#8e9988]">
             {outcome
               ? '恢复操作已完成'
               : !status?.has_pending
@@ -144,7 +144,7 @@ export const ModRecoveryDialog: React.FC<ModRecoveryDialogProps> = ({
                       ? '请先阅读并确认风险'
                       : '核对文件后，选择保留或回滚'}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex justify-end flex-wrap items-center gap-2">
             {!outcome && (
               <button
                 type="button"

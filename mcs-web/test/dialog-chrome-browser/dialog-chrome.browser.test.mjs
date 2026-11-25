@@ -58,25 +58,44 @@ async function assertChrome(dialog) {
   return header.evaluate(el => el.getBoundingClientRect().height);
 }
 
-test('bridge selector folds nonmatching MC builds again on reopen', async () => {
+test('任务弹窗在窄屏仅显示一个带文字的最小化按钮，点击或 Escape 均可恢复草稿', async () => {
+  const session = await openFixture('resumable', { width: 360, height: 740 });
+  try {
+    const { page } = session;
+    const reopen = page.getByRole('button', { name: '查看操作' });
+    const dialog = page.getByRole('dialog', { name: '操作进度' });
+    await reopen.click();
+    const minimize = dialog.locator('header').getByRole('button', { name: '最小化操作进度' });
+    assert.equal(await minimize.innerText(), '最小化');
+    assert.equal(await dialog.getByRole('button').count(), 1);
+    assert.equal(await dialog.locator('footer').count(), 0);
+    await dialog.getByLabel('任务草稿').fill('保留现场');
+    for (const hide of [() => minimize.click(), () => page.keyboard.press('Escape')]) {
+      await hide();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await reopen.evaluate(el => el === document.activeElement));
+      await reopen.click();
+      assert.equal(await dialog.getByLabel('任务草稿').inputValue(), '保留现场');
+    }
+    assert.deepEqual(session.pageErrors, []);
+  } finally { await session.close(); }
+});
+test('bridge picker offers a verified wildcard only for the current target', async () => {
   const session = await openFixture('home', { width: 1280, height: 800 });
   try {
     const { page } = session;
-    const artifacts = [['other', '1.22', '0.1.20'], ['older', '1.21', '0.1.9'], ['latest', '>=1.20 <1.22', '0.1.10']]
-      .map(([artifact_id, spec, bridge_version]) => ({ artifact_id, mc_versions: [spec], bridge_version, loader: 'fabric' }));
-    await page.route('**/api/bridge/artifacts', route => route.fulfill({ json: { artifacts } }));
+    const base = { mc_versions: ['1.21'], loader_versions: ['*'], bridge_version: '0.3.1', loader: 'fabric' };
+    await page.route('**/bridge/recommendations', route => route.fulfill({ json: { artifacts: [
+      { ...base, artifact_id: 'exact-pass', verified: true, basis: 'verified' },
+      { ...base, artifact_id: 'untested', verified: false, basis: 'validation_candidate' },
+    ] } }));
     const open = page.getByRole('button', { name: /管理已安装桥接模组|安装桥接模组/ });
     await open.click();
-    const toggle = page.getByRole('button', { name: /显示其他 MC 版本/ });
-    await toggle.waitFor();
-    const ids = () => page.getByTestId('bridge-artifact-option').evaluateAll(rows => rows.map(row => row.dataset.artifactId));
-    assert.deepEqual(await ids(), ['latest', 'older']);
-    await toggle.click();
-    assert.deepEqual(await ids(), ['latest', 'older', 'other']);
-    await page.getByRole('button', { name: '返回', exact: true }).click();
-    await open.click();
-    await toggle.waitFor();
-    assert.deepEqual(await ids(), ['latest', 'older']);
+    const rows = page.getByTestId('bridge-artifact-option');
+    await rows.first().waitFor();
+    assert.deepEqual(await rows.evaluateAll(items => items.map(el => el.dataset.artifactId)), ['exact-pass']);
+    const recommended = page.getByRole('region', { name: '智能推荐' });
+    await recommended.getByText('untested · 验证候选，尚未验证').waitFor();
   } finally { await session.close(); }
 });
 for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
@@ -84,13 +103,13 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
     const session = await openFixture('home', viewport);
     try {
       const { page } = session;
-      await page.getByTestId('bridge-replace-open-btn').click();
-      const bridge = page.getByTestId('bridge-selector-dialog');
+      await page.getByRole('button', { name: '管理已安装桥接模组' }).click();
+      const bridge = page.getByRole('dialog', { name: '管理已安装桥接模组' });
       const height = await assertChrome(bridge);
-      assert.doesNotMatch(await bridge.locator('.mc-dialog-header').innerText(), /mcs-bridge-companion/);
-      assert.match(await bridge.locator('.mc-dialog-body').innerText(), /mods\/mcs-bridge-companion.jar/);
-      assert.ok(await bridge.getByTestId('bridge-modal-uninstall-btn').evaluate(el => el.classList.contains('mc-btn-red')));
-      await bridge.locator('.mc-dialog-footer').getByRole('button', { name: '关闭', exact: true }).click();
+      assert.doesNotMatch(await bridge.locator('.mc-dialog-header').innerText(), /fixture-bridge/);
+      assert.match(await bridge.locator('.mc-dialog-body').innerText(), /fixture-bridge/);
+      assert.ok(await bridge.getByRole('button', { name: '卸载桥接模组' }).evaluate(el => el.classList.contains('mc-btn-red')));
+      await bridge.locator('.mc-dialog-footer').getByRole('button', { name: '返回', exact: true }).click();
       await page.getByRole('button', { name: '删除实例', exact: true }).click();
       const deletion = page.getByRole('dialog', { name: '删除实例', exact: true });
       assert.equal(await assertChrome(deletion), height);
@@ -114,14 +133,22 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       const trigger = page.getByRole('button', { name: /^查看任务详情/ });
       await trigger.click();
       const dialog = page.getByRole('dialog', { name: '任务详情', exact: true });
-      await assertChrome(dialog);
+      const minimize = dialog.getByRole('button', { name: '最小化任务详情' });
+      assert.equal(await minimize.innerText(), '最小化');
+      assert.equal(await dialog.locator('.mc-dialog-header button').count(), 1);
+      assert.equal(await dialog.locator('.mc-dialog-footer').count(), 0);
       assert.equal(await dialog.locator('.mc-dialog-header .mc-dialog-title').innerText(), '任务详情');
       assert.match(await dialog.locator('#task-detail-label').innerText(), /超长实例与任务名称/);
       assert.ok(await dialog.evaluate(el => document.activeElement === el));
       await page.keyboard.press('Shift+Tab');
-      assert.ok(await dialog.locator('.mc-dialog-footer button').evaluate(el => document.activeElement === el));
+      assert.ok(await minimize.evaluate(el => document.activeElement === el));
       await page.keyboard.press('Tab');
-      assert.ok(await dialog.locator('.mc-dialog-header button').evaluate(el => document.activeElement === el));
+      assert.ok(await minimize.evaluate(el => document.activeElement === el));
+      await minimize.click();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await trigger.evaluate(el => document.activeElement === el));
+      await trigger.click();
+      await dialog.getByText('fixture log').waitFor();
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'hidden' });
       assert.ok(await trigger.evaluate(el => document.activeElement === el));
@@ -133,7 +160,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
     const session = await openFixture('service', viewport);
     try {
       const { page } = session;
-      await page.getByRole('button', { name: '原始文件', exact: true }).click();
+      await page.getByRole('tab', { name: '原始文件', exact: true }).click();
       await page.getByRole('textbox', { name: 'server.properties 原始内容' }).fill('motd=edited\n');
       await page.getByRole('button', { name: '保存', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: '确认保存原始文件', exact: true });

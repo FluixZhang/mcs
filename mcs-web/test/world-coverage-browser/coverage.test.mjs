@@ -175,7 +175,8 @@ test('disk-only dimension needs no tiles; failed, pending and unmapped disk evid
   assert.notDeepEqual(await pixels(page, [[140, 140]]), [bg]);
   await waitForRequest(() => pending.length > 0);
   await pending[0].fulfill({ status: 404 }); // region absence would be a successful zero bitmap
-  await page.getByText('部分区块分布不可读').waitFor();
+  await page.getByText('区块分布读取中…').waitFor({ state: 'hidden' });
+  assert.equal(await page.getByText('部分区块分布不可读').count(), 0);
   assert.notDeepEqual(await pixels(page, [[140, 140]]), [bg]);
   for (let i = 0; i < 4; i++) await page.getByRole('button', { name: '缩小' }).click();
   await page.getByText('仅检查中心区域，外围分布未知').waitFor();

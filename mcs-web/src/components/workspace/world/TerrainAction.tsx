@@ -17,16 +17,18 @@ export function TerrainAction({ instanceId, loader, version, data, dimension, ha
 }) {
   const supported = ['fabric', 'neoforge'].includes(loader.toLowerCase());
   const state = data.installation_state;
-  const lookup = useWorldRead<Release>(supported && state === 'absent' && !resume && data.squaremap_running !== true
+  const undetected = state === 'unknown' && data.installed !== true && data.squaremap_running !== true;
+  const canLookUp = state === 'absent' || undetected;
+  const lookup = useWorldRead<Release>(supported && canLookUp && !resume && data.squaremap_running !== true
     ? `/api/instances/${encodeURIComponent(instanceId)}/mods/squaremap-release` : null);
   const badge = (text: string) => <small role="status" className="world-terrain-status">{text}</small>;
   if (resume) return <button className="ui-btn" onClick={() => onOpen(dimension)}>继续添加模组…</button>;
-  if (hasMap && state !== 'absent' && state !== 'disabled') return null;
+  if (hasMap && !canLookUp && state !== 'disabled') return null;
   if (!supported) return badge('当前加载器不支持地形底图安装');
   if (state === 'disabled') return <button className="ui-btn" onClick={manage}><Layers size={15} />启用 squaremap…</button>;
   if (state === 'enabled' || data.squaremap_running === true)
     return badge(hasMap ? '' : data.instance_state.toLowerCase() === 'stopped' ? '地形底图 · 待启动' : '暂无地形瓦片');
-  if (state !== 'absent') return <button className="ui-btn" onClick={manage}>检查已装模组</button>;
+  if (!canLookUp) return <button className="ui-btn" onClick={manage}>检查已装模组</button>;
   if (lookup.error) return <button className="ui-btn" onClick={lookup.retry} title={lookup.error}><RefreshCw size={14} />版本查询失败 · 重试</button>;
   const result = lookup.data;
   if (!result) return badge('检查地形底图版本…');

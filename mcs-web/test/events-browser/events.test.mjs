@@ -1,5 +1,6 @@
 // Run with PLAYWRIGHT_PATH and CHROMIUM_EXECUTABLE_PATH, as in game-messages-browser.
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +45,6 @@ test('history clear and individual log delete require confirmation and target di
       return route.fulfill({json:{cleared_operations:1,cleared_events:2,skipped_operations:0}});
     }
     if(path.endsWith('/logs')) return route.fulfill({json:{logs:logs.map((id,i)=>({id,current:id==='1700000000001',started_at_ms:Number(id),size_bytes:20}))}});
-    if(path.endsWith('/activity')) return route.fulfill({json:{running:0,blocked:0,cleanup_pending:0}});
     return route.fulfill({json:{items:[],next_before:null,events:[]}});
   });
   await page.goto(url);
@@ -75,12 +75,16 @@ test('lifecycle evidence is readable in the list, operation detail and historica
   };
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
+    assert.ok(!path.endsWith('/activity'), 'panel activity comes from the workspace');
     const json = path.endsWith('/events') ? [event] : path.endsWith('/op-example')
-      ? {operation:op, events:[event], events_truncated:false} : path.endsWith('/activity')
-      ? {running:1, blocked:0, cleanup_pending:0} : {items:[op], next_before:null};
+      ? {operation:op, events:[event], events_truncated:false} : {items:[op], next_before:null};
     return route.fulfill({json});
   });
+  await page.addInitScript(snapshot => { window.fixtureSnapshot = snapshot; }, workspaceSnapshot([{id:'fixture'}], 'fixture', {
+    instance_activity:{running:1,blocked:0,cleanup_pending:0}, recent_operations:[op],
+  }));
   await page.goto(url);
+  await page.getByTestId('events-panel').getByText('进行中 1', {exact:true}).waitFor();
   const search = page.getByRole('textbox', {name:'搜索操作记录'});
   await search.fill('每日');
   const row = page.locator('[data-operation-id="op-example"]');
@@ -109,7 +113,7 @@ test('mod history uses installer labels while retaining diagnostic identifiers o
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     return route.fulfill({json:path.endsWith('/install-example') ? {operation:op, events:[event], events_truncated:false}
-      : path.endsWith('/activity') ? {running:0,blocked:1,cleanup_pending:0} : {items:[op], next_before:null}});
+      : {items:[op], next_before:null}});
   });
   await page.goto(url);
   const detail = page.getByTestId('operation-detail-view');
@@ -120,4 +124,27 @@ test('mod history uses installer labels while retaining diagnostic identifiers o
   assert.doesNotMatch(text,/mod_add_acquire|file_ids|batch-example|批次/);
   await detail.getByText('记录信息',{exact:true}).click();
   assert.match(await detail.innerText(),/安装编号：batch-example/);
+});
+
+test('history outside the workspace preview reconciles in foreground and explicit refresh drops cached pages', async t => {
+  const {page,url} = await fixture(t); await page.clock.install();
+  const op = sequence => ({id:`history-${sequence}`, sequence, instance_id:'fixture', kind:'run', status:'finished',
+    started_at:'1000', updated_at:'1100', finished_at:'1100', phase:'completed', context:{}, progress:null, result:null,
+    blockers:[], logs:[], cleanup:'retained', capabilities:{delete:false,cancel_url:null,resolve_url:null}});
+  let latest = 9, heads = 0;
+  await page.route('**/api/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/operations')) {
+      if (url.searchParams.has('before')) return route.fulfill({json:{items:[op(1)],next_before:null}});
+      heads++; return route.fulfill({json:{items:[op(latest)],next_before:latest}});
+    }
+    return route.fulfill({json:{operation:op(Number(url.pathname.split('-').pop())),events:[],events_truncated:false}});
+  });
+  await page.goto(url); const row = seq => page.locator(`[data-operation-id="history-${seq}"]`);
+  await row(9).waitFor(); await page.getByRole('button',{name:'加载更早操作记录'}).click(); await row(1).waitFor();
+  latest = 10;
+  await page.clock.fastForward(31000); await row(10).waitFor(); assert.ok(await row(1).isVisible());
+  await page.getByLabel('刷新',{exact:true}).click(); await row(1).waitFor({state:'detached'});
+  await page.evaluate(() => { Object.defineProperty(document,'hidden',{configurable:true,value:true}); document.dispatchEvent(new Event('visibilitychange')); });
+  const baseline = heads; await page.clock.fastForward(61000); assert.equal(heads,baseline);
 });

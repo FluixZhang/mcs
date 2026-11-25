@@ -38,6 +38,17 @@ impl Node {
     }
 }
 impl Graph {
+    /// Deterministic display fallback, including for graphs saved before labels existed.
+    /// Never resolve a version, mark the dependency installed, or expand its closure here.
+    pub fn fill_publisher_names(&mut self) {
+        for node in &mut self.nodes {
+            if node.item.name.is_none() {
+                node.item.name = node.item.project_id.as_deref()
+                    .and_then(|p| crate::mod_enrichment::publisher_project(self.platform.name(), p))
+                    .map(|(_, title)| title.to_owned());
+            }
+        }
+    }
     pub fn items(&self) -> Vec<SelectionItem> {
         self.nodes.iter().filter(|n| n.item.role == Role::Root || n.item.selected || n.optional_offered || n.item.user_selected)
             .map(|n| n.item.clone()).collect()

@@ -92,3 +92,22 @@ jq -r '.rows[] | select(.published_candidates > 0 and all(.segments[]; .artifact
 最低验收包括版本身份、IPC、实际命令执行/反馈、补全、有效的 TPS/MSPT、玩家和维度；聊天/系统消息、登录退出、死亡、进度等应按事件族另测实际触发和去重，不能只看 advertised capabilities。`mc-bridge/bridge-fabric/tests/` 和 `mc-bridge/bridge-neoforge-chat/tests/` 有相应的专用探针。没有玩家客户端/事件夹具时，应把相应项目保留为未验证，不能记作全功能通过。
 
 三种 loader 共用的[真服验收命令](../mc-bridge/tests/PARITY-SMOKE.md)与[逐帧结果](../mc-bridge/tests/parity-evidence/)记录了 JAR 摘要、Java 版本和是否有真实协议客户端。先跑一个精确组合；26.x 可加 `--player` 验证有玩家时的事件和隐私过滤。
+
+## 服务中的精确验证关联
+
+受保护的 `GET /api/instances/:id/bridge/recommendations` 返回 `artifacts`，按实例的精确 MC、加载器构建及实际 JVM 排序。安装页与自动验证共用排序：完整通过当前能力目录及其修订的精确关联优先，其次为清单匹配、仅 MC 匹配、仅加载器匹配；未完整通过的实测候选排在最后。同档按 Bridge 版本降序、工件 ID 升序。自动安装只使用完整通过或清单匹配的生产工件，不把探索性候选当作已验证。没有实证时若最高声明版本并列，仍须显式选包。
+
+管理员可请求 `GET /api/admin/bridge-validation/artifacts/:artifact_id/targets` 查看该文件完整通过的精确目标；目录 `targets[].verified_artifact_ids` 列出反向关联的当前生产工件。两个方向使用制品私有库的同一份 `compatibility.sqlite3`，绑定工件 ID、SHA-256 与能力目录修订。实验室候选的证据保存在实验室库，不转为生产推荐。删除工件会删除它的全部关联，不会抹去历史运行日志，也不修改已安装的实例。
+
+**升级时需要重新验证。** 旧版日志属于隔离实验，不曾授权影响实例选包；早期记录可能没有来源，且没有完整的退役／重新导入历史。不会仅凭旧 `completed` 日志自动推广关联。对希望作为已验证安装候选的工件，在当前版本重跑手动验证或自动匹配即可。
+
+### 自动匹配的停止条件与取消
+
+`POST /api/admin/bridge-validation/auto-match` 只在已同步的版本目录中匹配工件，不拉取新的加载器版本。未指定 `loader_version` 时，按稳定构建从高到低检查，每个构建最多尝试两个候选。新任务默认 `stop_on_unmatched: true`：第一个未匹配的构建使任务进入 `stopped`，`stop_reason` 为 `unmatched`，`stopped_version` 给出该构建。传 `false` 可继续检查后续构建。升级前已经排队或运行的任务保持原有的继续策略。
+
+| 操作（管理员 POST，无请求体） | 接受取消后的行为 |
+| --- | --- |
+| `/api/admin/bridge-validation/auto-match/:id/cancel` | 200 返回任务。无在途探测时立即 `cancelled`；否则先 `cancelling`，不再启动下一个候选或构建。已开始提交的实测结果仍可保存。 |
+| `/api/admin/bridge-validation/runs/:id/cancel` | 仅用于独立的手动验证，200 返回运行记录。`cancelling` 表示等待当前准备或探测阶段安全结束，然后 `cancelled`；不会发布该次证据，也不撤销先前证据。如果结果已开始提交，或属于自动匹配，返回 409。 |
+
+取消不是强杀：进行中的种子准备（预算 20 分钟）或当前 JVM 探测可以按各自已有的超时和清理流程结束；验证槽位在清理期间不会释放。通过 `/api/admin/bridge-validation/activity` 轮询状态。重复取消已取消的同一任务返回其当前状态；其他已结束状态返回 409，未知 ID 返回 404。已确认的取消跨重启有效，不会恢复尝试。

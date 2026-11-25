@@ -128,6 +128,40 @@ function createExtendedResponder(options = {}) {
   };
 }
 
+test('deleting a populated directory warns about its contents and sends one confirmed request', async () => {
+  const session = await harness.openSession({ responder: ({ method, subroute, directories }) => {
+    if (method !== 'POST' || subroute !== '/delete') return null;
+    directories[''].entries = directories[''].entries.filter(entry => entry.path !== 'config');
+    delete directories.config;
+    delete directories['config/nested'];
+    return { body: { revision: '', operation_id: 'delete-config' } };
+  } });
+  try {
+    const { page, api } = session;
+    const folder = page.locator('.file-tree-row', { hasText: /^config$/ });
+    await folder.click();
+    await page.locator('.file-tree-row', { hasText: /^nested$/ }).waitFor();
+    const showConfirmation = async () => {
+      await folder.click({ button: 'right' });
+      await page.getByRole('menuitem', { name: /删除/ }).click();
+      const dialog = page.getByRole('dialog', { name: '删除确认' });
+      await dialog.waitFor();
+      assert.match(await dialog.innerText(), /所有文件和子目录也将被永久删除/);
+      return dialog;
+    };
+    const writes = () => api.getRequests().filter(request => request.method !== 'GET');
+    const dialog = await showConfirmation();
+    await dialog.getByRole('button', { name: '取消' }).click();
+    assert.deepEqual(writes(), []);
+    await (await showConfirmation()).getByRole('button', { name: '永久删除' }).click();
+    await folder.waitFor({ state: 'detached' });
+    assert.deepEqual(writes(), [{ method: 'POST', subroute: '/delete', query: {},
+      body: { path: 'config', expected_revision: 'rev-config', confirmed: true } }]);
+  } finally {
+    await session.close();
+  }
+});
+
 test('menu-layout: removes top create bar and shows exact menus for file, folder, and root blank area', async () => {
   const session = await harness.openSession();
   try {

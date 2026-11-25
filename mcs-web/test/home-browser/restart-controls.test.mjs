@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +34,7 @@ test('home confirms both lifecycle actions; daily restart reads and persists ins
       }
       return route.fulfill({json:settings});
     }
-    if(path==='/api/instances') return route.fulfill({json:[{metadata:{id:'fixture',name:'Test server',state,mc_version:'1.21'}}]});
+    if(path==='/api/workspace/snapshot') return route.fulfill({json:workspaceSnapshot([{metadata:{id:'fixture',name:'Test server',state,mc_version:'1.21'}}])});
     return route.fulfill({json:{items:[],running:0,blocked:0,cleanup_pending:0}});
   });
   await page.route('**/api/auth/me', route => route.fulfill({json:{sub:'fixture',username:'operator'}}));

@@ -155,7 +155,7 @@ async fn unified_batch_delete_retries_symlink_failure_and_preserves_completed_jo
     let pinned=crate::instance::manager::open_directory_nofollow(&root).unwrap();
     // A retained completed journal is not a cleanup resource. Pending ones are
     // covered by publication recovery and must block deletion entirely.
-    let journal=CommitJournal{task_id:waiting.current_task_id.clone().unwrap(),plan_id:"retained-completed-fixture".into(),started_ms:1,finished_ms:Some(2),in_progress:false,planned_files:vec![],changed_files:vec![],failed_files:vec![],refresh_error:None};
+    let journal=CommitJournal { includes_squaremap_config: false,task_id:waiting.current_task_id.clone().unwrap(),plan_id:"retained-completed-fixture".into(),started_ms:1,finished_ms:Some(2),in_progress:false,planned_files:vec![],changed_files:vec![],failed_files:vec![],refresh_error:None};
     additions::storage::save_commit_journal_with_root(&pinned,&journal).unwrap();
     let before=serde_json::to_value(&journal).unwrap();
     assert_eq!(delete_http(app.clone(),&ended.id).await,409);
@@ -209,7 +209,7 @@ async fn unified_batch_pending_publication_survives_restart_and_requires_explici
         record.phase=BatchPhase::Submitted; record.execution_task_id=Some(task.id.clone()); record.current_task_id=Some(task.id.clone()); record.worker_active=false; record.save(&root).unwrap();
     }
     std::fs::create_dir_all(instance.metadata.instance_dir.join("mods")).unwrap(); std::fs::write(instance.metadata.instance_dir.join("mods/root.jar"),&bytes).unwrap();
-    let journal=CommitJournal{task_id:task.id.clone(),plan_id,started_ms:1,finished_ms:None,in_progress:true,planned_files:vec!["root.jar".into()],changed_files:vec!["root.jar".into()],failed_files:vec![],refresh_error:None};
+    let journal=CommitJournal { includes_squaremap_config: false,task_id:task.id.clone(),plan_id,started_ms:1,finished_ms:None,in_progress:true,planned_files:vec!["root.jar".into()],changed_files:vec!["root.jar".into()],failed_files:vec![],refresh_error:None};
     additions::storage::save_commit_journal_with_root(&root,&journal).unwrap();
     let blocked=operation(&app,&view.batch_id,OperationStatus::Blocked,Some("recovery_required")).await;
     assert_eq!(blocked.blockers[0].code,"publication_recovery_required"); assert!(blocked.result.is_none());

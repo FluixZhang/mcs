@@ -13,6 +13,11 @@ assert.equal(created.status,201,await created.text());
 assert.equal((await fetch(origin+base+'/status')).status,401);
 const res=await fetch(origin+base+'/status',{headers:cookie});assert.equal(res.status,200);
 const status=await res.json();console.log('status',JSON.stringify(status));assert.equal(status.instance_state.toLowerCase(),'stopped');assert.equal(status.installed,true);assert.equal(status.data_ready,true);assert.ok(status.dimensions.some(d=>d.id==='minecraft:overworld'));
+if (process.env.WORLD_MAP_RELATED_SMOKE === '1') {
+  const { verifyRelated } = await import('./world-map-related-smoke.mjs');
+  await verifyRelated({ origin, id, cookie, session, chromium });
+  process.exit(0);
+}
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox','--disable-dev-shm-usage']});
 try{
  const ctx=await browser.newContext({viewport:{width:1920,height:1080}});await ctx.addCookies([session]);const page=await ctx.newPage();const errs=[],writePaths=[],requests=[];
@@ -105,15 +110,14 @@ try{
  }
  assert.deepEqual(on.noMca.screen,on.opaqueEmpty.screen,'no MCA must be styled as confirmed empty, not unknown');
  await coverage.check();assert.equal(await coverage.isChecked(),true);await legend.waitFor();
- const detail=page.getByRole('region',{name:'区块详情'}),inspect=btn('查看 NBT');
+ const detail=page.getByRole('region',{name:'区块详情'}),inspect=btn('查看地形 NBT');
  async function selectProbe(name){
    const probe=probes[name],[x,z,saved]=probe,{cx,cz,rx,rz,slot}=coords(probe),box=await map.boundingBox();
    await map.click({position:{x:box.width/2+x-16,y:box.height/2+z}});
    await detail.getByText(`${cx}, ${cz}`,{exact:true}).waitFor();
    await detail.getByText(`r.${rx}.${rz}.mca`,{exact:true}).waitFor();
    await detail.getByText(String(slot),{exact:true}).waitFor();
-   await detail.getByText(saved?'磁盘记录':'无磁盘记录',{exact:true}).waitFor();
-   if(!saved)await detail.getByText(name==='noMca'?'未找到该区域文件':'区域文件存在，此区块槽位为空',{exact:true}).waitFor();
+   await detail.getByText(saved?'磁盘记录':name==='noMca'?'未找到该区域文件':'区域文件存在，此区块槽位为空',{exact:true}).waitFor();
    assert.equal(await inspect.isEnabled(),saved,`${name}: NBT button vs disk record`);
  }
  // The region lookup (not the 200/empty occupancy response) proves the MCA is actually absent.

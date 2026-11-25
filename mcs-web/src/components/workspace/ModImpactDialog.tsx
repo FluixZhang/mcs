@@ -256,6 +256,7 @@ export const ModImpactDialog: React.FC<Props> = ({
   };
 
   const actionText = action === 'delete' ? '删除' : '停用';
+  const notices = [...(plan?.warnings ?? []), ...(plan?.unknown ?? [])];
   const isDanger = action === 'delete' || selectedCascades.size > 0;
 
   // View: Partial Completion Callout
@@ -344,8 +345,8 @@ export const ModImpactDialog: React.FC<Props> = ({
       danger={isDanger}
       onClose={onClose}
       footer={
-        <div className="flex w-full flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-[#8e9988]">
+        <div className="flex w-full flex-wrap items-center justify-end gap-3">
+          <div className="mr-auto text-xs text-[#8e9988]">
             {commitLocked ? (
               <span className="text-[#e07a5f]">⚠️ 操作已锁定，请查看任务日志</span>
             ) : !plan && !loading ? (
@@ -358,7 +359,7 @@ export const ModImpactDialog: React.FC<Props> = ({
               <span className="text-[#9bd983]">核对无误后可直接执行</span>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex justify-end flex-wrap items-center gap-2">
             {!plan && !loading && !commitLocked && (
               <button
                 type="button"
@@ -534,14 +535,14 @@ export const ModImpactDialog: React.FC<Props> = ({
             )}
 
             {/* Warnings */}
-            {plan.warnings.length > 0 && (
+            {notices.length > 0 && (
               <div role="status" className="border border-[#685333] bg-[#2b251a] p-3 text-xs text-[#ebd29a] space-y-1">
                 <div className="font-medium text-[#f2bf79] flex items-center gap-1.5">
                   <AlertTriangle size={14} />
                   <span>注意事项</span>
                 </div>
                 <ul className="list-disc pl-5 space-y-0.5 text-[11px] text-[#dec38c]">
-                  {plan.warnings.map((w, idx) => (
+                  {notices.map((w, idx) => (
                     <li key={idx}>{w}</li>
                   ))}
                 </ul>

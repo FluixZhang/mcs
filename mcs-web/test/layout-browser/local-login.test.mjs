@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { startHarness } from '../file-manager-browser/harness.mjs';
 
@@ -29,7 +30,7 @@ test('local login gates workspace requests; logout and expiration return to the 
       return route.fulfill({ status: 204 });
     }
     protectedRequests.push(path);
-    return signedIn ? route.fulfill({ json: path === '/api/instances' ? [] : { items: [] } }) : denied();
+    return signedIn ? route.fulfill({ json: path === '/api/workspace/snapshot' ? workspaceSnapshot([]) : { items: [] } }) : denied();
   });
   await page.goto(new URL('/', harness.baseUrl).href);
   await page.getByRole('alert').waitFor();
@@ -65,7 +66,8 @@ test('local login gates workspace requests; logout and expiration return to the 
   assert.equal(await password.inputValue(), '');
   await page.reload(); await username.fill('operator'); await password.fill('correct'); await login.click();
   await logout.waitFor(); signedIn = false;
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  // Returning to a visible tab revalidates the HTTP snapshot, even if the socket is quiet.
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await login.waitFor();
   assert.equal(await logout.count(), 0);
   assert.deepEqual(session.pageErrors, []);

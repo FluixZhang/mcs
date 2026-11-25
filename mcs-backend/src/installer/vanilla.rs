@@ -8,6 +8,95 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Deliver the vanilla base for bare and pack installations through the same
+/// foundation pool as validation. Uses digest-keyed SingleFlight so concurrent
+/// installations wait on one transfer. Cache write-back failure (e.g. ENOSPC)
+/// fails closed instead of silently proceeding into installer execution.
+pub(crate) async fn place_base(
+    fetcher: &dyn ArtifactFetcher, meta: &crate::fetcher::types::VanillaServerMeta, dest: &Path,
+) -> Result<bool, InstallerError> {
+    let Some(root) = fetcher.foundation_data_root() else {
+        let hit = fetcher.is_cached("sha1", &meta.sha1).await;
+        fetcher.fetch_artifact(&meta.download_url, Some(("sha1", &meta.sha1)), "server.jar", dest).await?;
+        return Ok(hit);
+    };
+    let try_hit = |root: &Path, dest: &Path| {
+        let root = root.to_owned();
+        let hash = meta.sha1.clone();
+        let size = meta.size_bytes;
+        let dest = dest.to_owned();
+        async move {
+            let Some(size) = size else { return Ok(false); };
+            match tokio::task::spawn_blocking(move || crate::foundation_cache::copy_sha1(&root, &hash, size, &dest)).await {
+                Ok(Ok(Some(_))) => Ok(true),
+                Ok(Ok(None)) => Ok(false),
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+                Ok(Err(e)) => Err(InstallerError::ExecutionFailed(format!("Foundation cache lookup failed: {e}"))),
+                Err(e) => Err(InstallerError::ExecutionFailed(format!("Foundation cache task failed: {e}"))),
+            }
+        }
+    };
+
+    if try_hit(root, dest).await? {
+        return Ok(true);
+    }
+
+    let sf_key = format!("sha1:{}:{}", meta.sha1.to_ascii_lowercase(), meta.size_bytes.unwrap_or(0));
+    let root_owned = root.to_owned();
+    let url = meta.download_url.clone();
+    let sha1 = meta.sha1.clone();
+    let size_opt = meta.size_bytes;
+
+    let was_leader = crate::foundation_cache::coordinate_singleflight(&sf_key, || async {
+        // Re-check cache after acquiring singleflight leadership.
+        if try_hit(&root_owned, dest).await? {
+            return Ok(());
+        }
+        let options = crate::fetcher::types::ArtifactDownloadOptions {
+            max_bytes: size_opt.unwrap_or(512 << 20), ..Default::default()
+        };
+        fetcher.fetch_foundation_artifact(&url, Some(("sha1", &sha1)), "server.jar", dest, options).await?;
+        let actual_size = tokio::fs::metadata(dest).await?.len();
+        if let Some(size) = size_opt {
+            if actual_size != size {
+                return Err(InstallerError::ExecutionFailed("Mojang server.jar size differs from manifest".into()));
+            }
+        }
+        let (r, h, d) = (root_owned.clone(), sha1.clone(), dest.to_owned());
+        match tokio::task::spawn_blocking(move || crate::foundation_cache::store_verified(&r, &d, "sha1", &h)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(InstallerError::ExecutionFailed(format!(
+                "Failed to persist verified server.jar into foundation cache (disk full or I/O error): {e}"
+            ))),
+            Err(e) => Err(InstallerError::ExecutionFailed(format!(
+                "Foundation cache write task panicked: {e}"
+            ))),
+        }
+    }).await?;
+
+    if !was_leader {
+        if try_hit(root, dest).await? {
+            return Ok(true);
+        }
+        // Leader failed or size was unknown: fetch directly once.
+        let options = crate::fetcher::types::ArtifactDownloadOptions {
+            max_bytes: meta.size_bytes.unwrap_or(512 << 20), ..Default::default()
+        };
+        fetcher.fetch_foundation_artifact(&meta.download_url, Some(("sha1", &meta.sha1)), "server.jar", dest, options).await?;
+        if let Some(size) = meta.size_bytes {
+            if tokio::fs::metadata(dest).await?.len() != size {
+                return Err(InstallerError::ExecutionFailed("Mojang server.jar size differs from manifest".into()));
+            }
+        }
+        let (r, h, d) = (root.to_owned(), meta.sha1.clone(), dest.to_owned());
+        tokio::task::spawn_blocking(move || crate::foundation_cache::store_verified(&r, &d, "sha1", &h))
+            .await
+            .map_err(|e| InstallerError::ExecutionFailed(format!("Foundation cache write task panicked: {e}")))?
+            .map_err(|e| InstallerError::ExecutionFailed(format!("Failed to persist verified server.jar into foundation cache: {e}")))?;
+    }
+    Ok(false)
+}
+
 pub struct VanillaPipeline;
 
 impl VanillaPipeline {
@@ -83,24 +172,10 @@ impl VanillaPipeline {
             fetcher.resolve_vanilla_server(mc_version).await?
         };
 
-        // 4. 下载并校验 server.jar (通过 Fetcher，可享 CAS 缓存)
-        let is_cached = fetcher.is_cached("sha1", &meta.sha1).await;
-        if is_cached {
-            log("download_server_jar", LogLevel::INFO, &format!("server.jar (SHA1: {}) cached in CAS pool (zero-network instant delivery).", meta.sha1));
-        } else {
-            log("download_server_jar", LogLevel::INFO, &format!("Fetching official server.jar from Mojang CDN (SHA1: {})...", meta.sha1));
-        }
-
+        log("download_server_jar", LogLevel::INFO, "Checking shared foundation cache for the exact Mojang server.jar...");
         let staging_server_jar = staging_dir.join("server.jar");
         let start_t = std::time::Instant::now();
-        fetcher
-            .fetch_artifact(
-                &meta.download_url,
-                Some(("sha1", &meta.sha1)),
-                "server.jar",
-                &staging_server_jar,
-            )
-            .await?;
+        let is_cached = place_base(fetcher, &meta, &staging_server_jar).await?;
         let elapsed = start_t.elapsed().as_secs_f64();
         let size_bytes = tokio::fs::metadata(&staging_server_jar).await.map(|m| m.len()).unwrap_or(0);
 
@@ -206,6 +281,40 @@ impl VanillaPipeline {
     }
 }
 
+#[cfg(test)]
+mod foundation_tests {
+    use super::*;
+    use crate::{config::InMemoryConfigStore, fetcher::{DiskCasArtifactCache, ReqwestModpackFetcher, types::VanillaServerMeta}};
+    use sha1::{Digest, Sha1};
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+
+    #[tokio::test]
+    async fn vanilla_base_download_populates_only_foundation_then_restores_offline() {
+        let data = tempfile::tempdir().unwrap();
+        let fetcher = ReqwestModpackFetcher::new(Arc::new(InMemoryConfigStore::new()),
+            Some(Arc::new(DiskCasArtifactCache::new(data.path().join("mod-cas")))))
+            .with_foundation_data_root(data.path().into());
+        let bytes = b"verified base fixture";
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/server.jar", socket.local_addr().unwrap());
+        let once = tokio::spawn(async move {
+            let (mut s, _) = socket.accept().await.unwrap();
+            let _ = s.read(&mut [0; 1024]).await.unwrap();
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+            s.write_all(bytes).await.unwrap();
+        });
+        let meta = VanillaServerMeta { mc_version: "fixture".into(), download_url: url,
+            sha1: format!("{:x}", Sha1::digest(bytes)), size_bytes: Some(bytes.len() as u64) };
+        let dest = data.path().join("server.jar");
+        assert!(!place_base(&fetcher, &meta, &dest).await.unwrap());
+        once.await.unwrap();
+        assert!(!fetcher.is_cached("sha1", &meta.sha1).await);
+        std::fs::write(&dest, b"instance-private edit").unwrap();
+        let second = data.path().join("second.jar");
+        assert!(place_base(&fetcher, &meta, &second).await.unwrap());
+        assert_eq!(std::fs::read(second).unwrap(), bytes);
+    }
+}
 fn chrono_like_now() -> String {
     let now = std::time::SystemTime::now();
     let d = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();

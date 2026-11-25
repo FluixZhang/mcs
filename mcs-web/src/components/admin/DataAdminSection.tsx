@@ -155,7 +155,11 @@ interface CleanPreview {
   truncated: boolean;
 }
 
-export function DataAdminSection() {
+export function DataAdminSection({
+  onOpenSection,
+}: {
+  onOpenSection?: (section: 'config' | 'metadata' | 'bridge' | 'foundation' | 'data') => void;
+} = {}) {
   const [summary, setSummary] = useState<DataSummary | null>(null);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [loadError, setLoadError] = useState('');
@@ -326,81 +330,226 @@ export function DataAdminSection() {
     () => (summary ? summary.areas.reduce((sum, area) => sum + area.total_bytes, 0) : 0),
     [summary],
   );
+  const cleanableBytes = useMemo(
+    () =>
+      summary
+        ? summary.areas
+            .filter((area) => area.cleanable)
+            .reduce((sum, area) => sum + area.total_bytes, 0)
+        : 0,
+    [summary],
+  );
   const truncated = useMemo(
     () => (summary ? summary.areas.some((area) => area.truncated) : false),
     [summary],
   );
   const anyBusy = busyArea !== null;
 
+  const renderInlineEntriesPanel = (areaKey: string, areaLabel: string) => (
+    <div className="border-t-2 border-black bg-[#161914]" data-testid="data-entries-panel">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#1b1e19] border-b border-[#2a3124]">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setEntriesArea(null)}
+            className="text-[#9aa495] hover:text-white"
+            aria-label="收起条目"
+          >
+            <ChevronDown size={14} />
+          </button>
+          <span className="font-pixel text-[13px] text-[#e5c158]">
+            最大条目 · {areaLabel}
+          </span>
+          {entriesView && entriesView.area === areaKey && (
+            <span className="text-xs font-mono-code text-[#717d6b]">
+              共 {entriesView.total_entries} 个顶层条目，按大小降序
+              {entriesView.truncated ? '（统计已截断）' : ''}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => setEntriesArea(null)}
+          className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+        >
+          关闭
+        </button>
+      </div>
+
+      {entriesState === 'error' ? (
+        <div className="px-3 py-3 flex items-center justify-between gap-2 flex-wrap text-[13px] font-mono-code text-[#f0b0b0]">
+          <span className="flex items-center gap-2">
+            <AlertTriangle size={14} className="text-[#ff6b6b]" /> 获取条目失败：{entriesError}
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadEntries(areaKey, entriesLimit)}
+            className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+          >
+            重试
+          </button>
+        </div>
+      ) : entriesState === 'loading' && (!entriesView || entriesView.area !== areaKey) ? (
+        <div className="flex items-center gap-2 text-[13px] font-mono-code text-[#8e9988] py-8 justify-center">
+          <Loader2 size={14} className="animate-spin" /> 正在读取最大条目…
+        </div>
+      ) : entriesView && entriesView.area === areaKey && entriesView.entries.length === 0 ? (
+        <div className="text-center text-[#5f6958] py-8 italic text-xs font-mono-code">
+          该区域暂无条目。
+        </div>
+      ) : entriesView && entriesView.area === areaKey ? (
+        <div>
+          <ul className="divide-y divide-[#10120f] max-h-72 overflow-y-auto mc-scrollbar">
+            {entriesView.entries.map((entry) => (
+              <li
+                key={entry.path}
+                className="px-3 py-1.5 flex items-center gap-2 text-xs font-mono-code hover:bg-[#1f241c]"
+              >
+                {entry.is_dir ? (
+                  <ChevronRight size={11} className="text-[#7d8679] shrink-0" />
+                ) : (
+                  <span className="w-[11px] shrink-0" />
+                )}
+                <span className="flex-1 min-w-0 truncate text-[#e2e8dd]" title={entry.path}>
+                  {entry.name}
+                  {entry.is_dir ? '/' : ''}
+                </span>
+                {entry.is_dir && entry.file_count !== undefined && (
+                  <span className="text-[#717d6b] shrink-0">{entry.file_count} 文件</span>
+                )}
+                <span className="text-[#717d6b] shrink-0 w-36 text-right">
+                  {formatTime(entry.modified_ms)}
+                </span>
+                <span className="text-[#55ff55] shrink-0 w-20 text-right">
+                  {formatSize(entry.size)}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="px-3 py-2 border-t border-[#2a3124] flex items-center justify-between gap-2">
+            <span className="text-xs font-mono-code text-[#717d6b]">
+              显示 {entriesView.entries.length} / 上限 {MAX_ENTRIES_LIMIT}
+            </span>
+            <button
+              type="button"
+              onClick={showMore}
+              disabled={entriesState === 'loading' || entriesLimit >= MAX_ENTRIES_LIMIT}
+              className="mc-btn mc-btn-gray ui-btn ui-btn-sm disabled:opacity-50"
+            >
+              {entriesState === 'loading' ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                '显示更多'
+              )}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+
   return (
-    <div data-testid="data-admin-panel" className="flex flex-col bg-[#242823] text-[#e8ece1]">
+    <div data-testid="data-admin-panel" className="flex flex-col bg-[#242823] text-[#e8ece1] min-h-full">
       {/* Header */}
-      <div className="mc-section-header px-4 py-3">
-        <div className="flex items-start gap-2.5 min-w-0">
+      <div className="mc-section-header px-4 py-3 flex-wrap gap-3">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
           <HardDrive size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
           <div className="min-w-0">
-            <h2 id="data-admin-title" className="mc-section-title text-xs">
+            <h2 id="data-admin-title" className="ui-panel-title">
               数据管理
             </h2>
-            <p className="mt-1 text-[10px] font-mono-code text-[#8e9988] leading-relaxed">
-              可清理后端<b>全局</b>下载缓存、上传缓存、安装暂存和桥接运行时残留。后端服务日志由系统自动轮转，此处仅可查看。
+            <p className="mt-1 text-xs font-mono-code text-[#8e9988] leading-relaxed">
+              可清理后端<b>全局</b>下载缓存、上传缓存、安装暂存和桥接运行时残留。服务端基础缓存与服务端版本元数据请前往各自子菜单维护。
               实例级数据不在此清理，请在实例管理中处理。所有统计均为有界扫描，超出上限会如实标注“已截断”。
             </p>
           </div>
         </div>
-      </div>
-
-      {/* Toolbar: total + refresh */}
-      <div className="mc-toolbar justify-between border-t-0 border-x-0 border-b-2 border-black">
-        <div className="text-[10px] font-mono-code text-[#a4ad9f]">
-          <span className="text-[#717d6b]">受管区域合计</span>{' '}
-          <span className="text-[#55ff55] text-[12px]">{formatSize(totalBytes)}</span>
-          <span className="text-[#5f6958] ml-1">（仅统计下列区域，不含未列出的其他数据）</span>
-          {truncated && <span className="text-[#e5c158] ml-2">部分区域统计已截断</span>}
-        </div>
-        <button
-          type="button"
-          onClick={() => void loadSummary()}
-          disabled={loadState === 'loading'}
-          className="mc-btn mc-btn-gray text-[9px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
-        >
-          {loadState === 'loading' ? (
-            <Loader2 size={12} className="animate-spin" />
-          ) : (
-            <RefreshCw size={12} />
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenSection && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenSection('metadata')}
+                className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+              >
+                版本元数据
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenSection('foundation')}
+                className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+              >
+                服务端基础缓存
+              </button>
+            </>
           )}
-          刷新
-        </button>
+          <button
+            type="button"
+            onClick={() => void loadSummary()}
+            disabled={loadState === 'loading'}
+            className="mc-btn mc-btn-gray ui-btn ui-btn-sm flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {loadState === 'loading' ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <RefreshCw size={12} />
+            )}
+            刷新
+          </button>
+        </div>
       </div>
 
-      <div className="p-3 space-y-3">
+      {/* KPI Summary Strip */}
+      <div className="px-4 pt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="border-2 border-black bg-[#1b1f19] p-3">
+          <div className="text-[11px] font-mono-code text-[#8e9988]">受管区域合计</div>
+          <div className="mt-1 text-lg font-bold font-mono-code text-[#55ff55]">{formatSize(totalBytes)}</div>
+          <div className="text-[11px] font-mono-code text-[#6f7a68]">
+            仅统计下列受管区域{truncated ? ' · 部分已截断' : ''}
+          </div>
+        </div>
+        <div className="border-2 border-black bg-[#1b1f19] p-3">
+          <div className="text-[11px] font-mono-code text-[#8e9988]">可清理区域占用</div>
+          <div className="mt-1 text-lg font-bold font-mono-code text-[#e5c158]">{formatSize(cleanableBytes)}</div>
+          <div className="text-[11px] font-mono-code text-[#6f7a68]">清理前强制先执行试运行预览</div>
+        </div>
+        <div className="border-2 border-black bg-[#1b1f19] p-3">
+          <div className="text-[11px] font-mono-code text-[#8e9988]">受管目录数</div>
+          <div className="mt-1 text-lg font-bold font-mono-code text-[#e8ece1]">
+            {summary?.areas.length ?? 0} 个区域
+          </div>
+          <div className="text-[11px] font-mono-code text-[#6f7a68]">点击「查看最大条目」直接在下方展开</div>
+        </div>
+      </div>
+
+      <div className="p-4 space-y-3">
         {actionError && (
-          <div className="border-2 border-black bg-[#2a1a1a] px-3 py-2 flex items-start gap-2 text-[11px] font-mono-code text-[#f0b0b0]">
+          <div className="border-2 border-black bg-[#2a1a1a] px-3 py-2 flex items-start gap-2 text-[13px] font-mono-code text-[#f0b0b0]">
             <AlertTriangle size={14} className="text-[#ff6b6b] shrink-0 mt-0.5" />
             <span className="break-words">{actionError}</span>
           </div>
         )}
         {notice && !actionError && (
-          <div className="border-2 border-black bg-[#1b2417] px-3 py-2 text-[11px] font-mono-code text-[#9fdf86]">
+          <div className="border-2 border-black bg-[#1b2417] px-3 py-2 text-[13px] font-mono-code text-[#9fdf86]">
             {notice}
           </div>
         )}
 
         {loadState === 'error' ? (
-          <div className="border-2 border-black bg-[#1b1e19] px-3 py-3 flex items-center justify-between gap-2 flex-wrap text-[11px] font-mono-code text-[#f0b0b0]">
+          <div className="border-2 border-black bg-[#1b1e19] px-3 py-3 flex items-center justify-between gap-2 flex-wrap text-[13px] font-mono-code text-[#f0b0b0]">
             <span className="flex items-center gap-2">
               <AlertTriangle size={14} className="text-[#ff6b6b]" /> 获取数据区域失败：{loadError}
             </span>
             <button
               type="button"
               onClick={() => void loadSummary()}
-              className="mc-btn mc-btn-gray text-[9px] py-1 px-2"
+              className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
             >
               重试
             </button>
           </div>
         ) : loadState === 'loading' && !summary ? (
-          <div className="flex items-center gap-2 text-[11px] font-mono-code text-[#8e9988] py-10 justify-center">
+          <div className="flex items-center gap-2 text-[13px] font-mono-code text-[#8e9988] py-10 justify-center">
             <Loader2 size={14} className="animate-spin" /> 正在统计后端数据区域…
           </div>
         ) : !summary || summary.areas.length === 0 ? (
@@ -408,24 +557,26 @@ export function DataAdminSection() {
             暂无受管的数据区域。
           </div>
         ) : (
-          <ul className="flex flex-col gap-2">
+          <ul className="flex flex-col gap-2.5">
             {summary.areas.map((area) => {
               const isPreviewing = preview?.area === area.key;
               const isBusy = busyArea === area.key;
+              const isEntriesOpen = entriesArea === area.key;
+              const pct = totalBytes > 0 ? Math.min(100, Math.round((area.total_bytes / totalBytes) * 100)) : 0;
               return (
                 <li
                   key={area.key}
-                  className="mc-panel-sub border-2 border-black"
+                  className="mc-panel-sub border-2 border-black bg-[#1b1f19]"
                   data-testid="data-area-row"
                   data-area-key={area.key}
                 >
-                  <div className="px-3 py-2.5">
+                  <div className="px-3.5 py-3">
                     <div className="flex items-start justify-between gap-2 flex-wrap">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-pixel text-[11px] text-[#e8ece1]">{area.label}</span>
+                          <span className="font-pixel text-[13px] text-[#e8ece1]">{area.label}</span>
                           <span
-                            className={`px-1.5 py-0.5 border text-[9px] font-pixel ${
+                            className={`px-1.5 py-0.5 border text-xs font-pixel ${
                               area.cleanable
                                 ? 'bg-[#1c2a19] text-[#9fdf86] border-[#3f6b34]'
                                 : 'bg-[#20241e] text-[#a4ad9f] border-[#3b4238]'
@@ -434,27 +585,45 @@ export function DataAdminSection() {
                             {area.cleanable ? '可清理' : '仅查看'}
                           </span>
                           {!area.exists && (
-                            <span className="text-[9px] font-mono-code text-[#717d6b]">（目录不存在）</span>
+                            <span className="text-xs font-mono-code text-[#717d6b]">（目录不存在）</span>
                           )}
                         </div>
-                        <p className="mt-1 text-[10px] font-mono-code text-[#8e9988] leading-relaxed">
+                        <p className="mt-1 text-xs font-mono-code text-[#8e9988] leading-relaxed">
                           {area.description}
                         </p>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        {onOpenSection && area.key === 'server_metadata' && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenSection('metadata')}
+                            className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+                          >
+                            前往管理
+                          </button>
+                        )}
+                        {onOpenSection && area.key === 'bridge_artifacts' && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenSection('bridge')}
+                            className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+                          >
+                            前往管理
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => openEntries(area.key)}
-                          className="mc-btn mc-btn-gray text-[9px] py-1 px-2"
+                          onClick={() => (isEntriesOpen ? setEntriesArea(null) : openEntries(area.key))}
+                          className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
                         >
-                          查看最大条目
+                          {isEntriesOpen ? '收起最大条目' : '查看最大条目'}
                         </button>
                         {area.cleanable && (
                           <button
                             type="button"
                             onClick={() => void requestDryRun(area.key)}
                             disabled={anyBusy || !area.exists}
-                            className="mc-btn mc-btn-red text-[9px] py-1 px-2 flex items-center gap-1 disabled:opacity-50"
+                            className="mc-btn mc-btn-red ui-btn ui-btn-sm flex items-center gap-1 disabled:opacity-50"
                             title={area.exists ? undefined : '目录不存在，无可清理内容'}
                           >
                             {isBusy && !isPreviewing ? (
@@ -468,7 +637,16 @@ export function DataAdminSection() {
                       </div>
                     </div>
 
-                    <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-1 text-[10px] font-mono-code">
+                    {totalBytes > 0 && area.total_bytes > 0 && (
+                      <div className="mt-2 h-1.5 bg-[#10120f] border border-[#2a3124] overflow-hidden">
+                        <div
+                          className={area.cleanable ? 'h-full bg-[#e5c158]' : 'h-full bg-[#4c7d3b]'}
+                          style={{ width: `${Math.max(2, pct)}%` }}
+                        />
+                      </div>
+                    )}
+
+                    <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-1 text-xs font-mono-code">
                       <div className="min-w-0">
                         <span className="text-[#717d6b]">路径 </span>
                         <span className="text-[#c7cec2] break-all select-text">{area.path}</span>
@@ -490,12 +668,12 @@ export function DataAdminSection() {
                       </div>
                     </div>
 
-                    <p className="mt-1.5 text-[9px] font-mono-code text-[#7d8679]">{area.clean_hint}</p>
+                    <p className="mt-1.5 text-xs font-mono-code text-[#7d8679]">{area.clean_hint}</p>
                   </div>
 
                   {isPreviewing && preview && (
-                    <div className="border-t-2 border-black bg-[#2a1a1a] px-3 py-2.5">
-                      <div className="flex items-start gap-2 text-[11px] font-mono-code text-[#f0b0b0]">
+                    <div className="border-t-2 border-black bg-[#2a1a1a] px-3.5 py-2.5">
+                      <div className="flex items-start gap-2 text-[13px] font-mono-code text-[#f0b0b0]">
                         <AlertTriangle size={14} className="text-[#ff6b6b] shrink-0 mt-0.5" />
                         <span className="break-words">
                           将删除 <span className="text-[#e5c158]">{preview.entries}</span> 个条目，释放约{' '}
@@ -509,7 +687,7 @@ export function DataAdminSection() {
                           type="button"
                           onClick={() => setPreview(null)}
                           disabled={isBusy}
-                          className="mc-btn mc-btn-gray text-[9px] py-1 px-3 disabled:opacity-50"
+                          className="mc-btn mc-btn-gray ui-btn ui-btn-sm disabled:opacity-50"
                         >
                           取消
                         </button>
@@ -517,7 +695,7 @@ export function DataAdminSection() {
                           type="button"
                           onClick={() => void confirmClean(area.key)}
                           disabled={isBusy}
-                          className="mc-btn mc-btn-red text-[9px] py-1 px-3 flex items-center gap-1 disabled:opacity-50"
+                          className="mc-btn mc-btn-red ui-btn ui-btn-sm flex items-center gap-1 disabled:opacity-50"
                         >
                           {isBusy ? (
                             <Loader2 size={11} className="animate-spin" />
@@ -529,114 +707,12 @@ export function DataAdminSection() {
                       </div>
                     </div>
                   )}
+
+                  {isEntriesOpen && renderInlineEntriesPanel(area.key, area.label)}
                 </li>
               );
             })}
           </ul>
-        )}
-
-        {/* Bounded entries view for one area */}
-        {entriesArea && (
-          <div className="mc-panel-sub border-2 border-black" data-testid="data-entries-panel">
-            <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#1b1e19] border-b-2 border-black">
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setEntriesArea(null)}
-                  className="text-[#9aa495] hover:text-white"
-                  aria-label="收起条目"
-                >
-                  <ChevronDown size={14} />
-                </button>
-                <span className="font-pixel text-[11px] text-[#e5c158]">
-                  最大条目 · {summary?.areas.find((area) => area.key === entriesArea)?.label ?? entriesArea}
-                </span>
-                {entriesView && (
-                  <span className="text-[9px] font-mono-code text-[#717d6b]">
-                    共 {entriesView.total_entries} 个顶层条目，按大小降序
-                    {entriesView.truncated ? '（统计已截断）' : ''}
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setEntriesArea(null)}
-                className="mc-btn mc-btn-gray text-[9px] py-1 px-2"
-              >
-                关闭
-              </button>
-            </div>
-
-            {entriesState === 'error' ? (
-              <div className="px-3 py-3 flex items-center justify-between gap-2 flex-wrap text-[11px] font-mono-code text-[#f0b0b0]">
-                <span className="flex items-center gap-2">
-                  <AlertTriangle size={14} className="text-[#ff6b6b]" /> 获取条目失败：{entriesError}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void loadEntries(entriesArea, entriesLimit)}
-                  className="mc-btn mc-btn-gray text-[9px] py-1 px-2"
-                >
-                  重试
-                </button>
-              </div>
-            ) : entriesState === 'loading' && !entriesView ? (
-              <div className="flex items-center gap-2 text-[11px] font-mono-code text-[#8e9988] py-8 justify-center">
-                <Loader2 size={14} className="animate-spin" /> 正在读取最大条目…
-              </div>
-            ) : entriesView && entriesView.entries.length === 0 ? (
-              <div className="text-center text-[#5f6958] py-8 italic text-xs font-mono-code">
-                该区域暂无条目。
-              </div>
-            ) : entriesView ? (
-              <div>
-                <ul className="divide-y divide-[#10120f]">
-                  {entriesView.entries.map((entry) => (
-                    <li
-                      key={entry.path}
-                      className="px-3 py-1.5 flex items-center gap-2 text-[10px] font-mono-code"
-                    >
-                      {entry.is_dir ? (
-                        <ChevronRight size={11} className="text-[#7d8679] shrink-0" />
-                      ) : (
-                        <span className="w-[11px] shrink-0" />
-                      )}
-                      <span className="flex-1 min-w-0 truncate text-[#e2e8dd]" title={entry.path}>
-                        {entry.name}
-                        {entry.is_dir ? '/' : ''}
-                      </span>
-                      {entry.is_dir && entry.file_count !== undefined && (
-                        <span className="text-[#717d6b] shrink-0">{entry.file_count} 文件</span>
-                      )}
-                      <span className="text-[#717d6b] shrink-0 w-36 text-right">
-                        {formatTime(entry.modified_ms)}
-                      </span>
-                      <span className="text-[#55ff55] shrink-0 w-20 text-right">
-                        {formatSize(entry.size)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                <div className="px-3 py-2 border-t-2 border-black flex items-center justify-between gap-2">
-                  <span className="text-[9px] font-mono-code text-[#717d6b]">
-                    显示 {entriesView.entries.length} / 上限 {MAX_ENTRIES_LIMIT}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={showMore}
-                    disabled={entriesState === 'loading' || entriesLimit >= MAX_ENTRIES_LIMIT}
-                    className="mc-btn mc-btn-gray text-[9px] py-1 px-2 disabled:opacity-50"
-                  >
-                    {entriesState === 'loading' ? (
-                      <Loader2 size={11} className="animate-spin" />
-                    ) : (
-                      '显示更多'
-                    )}
-                  </button>
-                </div>
-              </div>
-            ) : null}
-          </div>
         )}
       </div>
     </div>

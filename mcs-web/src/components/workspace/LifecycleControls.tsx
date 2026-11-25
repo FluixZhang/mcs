@@ -3,7 +3,7 @@ import { RotateCw, Square } from 'lucide-react';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { DelayPicker, LoadingSettings, useRestartSettings } from './RestartFields';
 import { lifecycleAction } from './restartSettings';
-import { fetchInstanceOperations } from './operationsTypes';
+import type { Operation } from './operationsTypes';
 
 type Action = 'restart' | 'stop';
 
@@ -39,47 +39,23 @@ function Confirmation({ instanceId, name, action, close, accepted }: {
   </WorkspaceDialog>;
 }
 
-export function LifecycleControls({ instanceId, name, running, onAccepted, showToast }: {
-  instanceId: string; name: string; running: boolean; onAccepted: () => void; showToast: (message: string) => void;
+export function LifecycleControls({ instanceId, name, running, operation, snapshotToken, onAccepted, showToast }: {
+  instanceId: string; name: string; running: boolean; operation?: Operation | null; snapshotToken: Operation[]; onAccepted: () => void; showToast: (message: string) => void;
 }) {
   const [action, setAction] = useState<Action | null>(null);
-  const [hint, setHint] = useState('正在确认实例操作状态…');
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    if (!running) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function check() {
-      try {
-        let before: number | undefined;
-        let message = '';
-        do {
-          const page = await fetchInstanceOperations(instanceId, { status: 'running', before, limit: 100 }, controller.signal);
-          if (controller.signal.aborted) return;
-          const op = page.items.find(item => item.kind === 'lifecycle_stop' || item.kind === 'lifecycle_restart');
-          if (op) {
-            const label = op.kind === 'lifecycle_stop' ? '关停' : '重启';
-            message = `${label}${op.phase === 'countdown' ? '倒计时中' : '执行中'}，暂不能再次关停或重启。`;
-            setAction(null);
-            break;
-          }
-          before = page.next_before ?? undefined;
-        } while (before !== undefined);
-        setHint(message);
-      } catch {
-        if (!controller.signal.aborted) setHint(previous => previous || '暂时无法确认操作状态，正在重试…');
-      }
-      if (!controller.signal.aborted) timer = setTimeout(check, 3000);
-    }
-    void check();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [instanceId, running, revision]);
+  const latestToken = useRef(snapshotToken);
+  latestToken.current = snapshotToken;
+  const [acceptedAt, setAcceptedAt] = useState<Operation[] | null>(null);
+  const hint = operation === undefined ? '正在确认实例操作状态…' : operation
+    ? `${operation.kind === 'lifecycle_stop' ? '关停' : '重启'}${operation.phase === 'countdown' ? '倒计时中' : '执行中'}，暂不能再次关停或重启。`
+    : acceptedAt === snapshotToken ? '请求已受理，正在同步状态…' : '';
+  useEffect(() => { if (hint) setAction(null); }, [hint]);
   return <>
     {running && <button type="button" title={hint || '关停实例'} disabled={!!hint} className="mc-btn mc-btn-red gap-1.5 disabled:opacity-50" onClick={() => setAction('stop')}><Square size={12} />关停</button>}
     <button type="button" title={running ? hint || '重启实例' : '实例未运行'} disabled={!running || !!hint} className="mc-btn mc-btn-gold gap-1.5 disabled:opacity-50" onClick={() => setAction('restart')}><RotateCw size={12} />重启</button>
     {running && hint && <span role="status" className="text-xs text-[#e5c158]">{hint}</span>}
-    {action && running && <Confirmation instanceId={instanceId} name={name} action={action} close={() => setAction(null)} accepted={() => {
-      setHint(`${action === 'stop' ? '关停' : '重启'}请求已受理，正在同步状态…`); setRevision(value => value + 1);
+    {action && !hint && running && <Confirmation instanceId={instanceId} name={name} action={action} close={() => setAction(null)} accepted={() => {
+      setAcceptedAt(latestToken.current);
       setAction(null); showToast(`${action === 'stop' ? '关停' : '重启'}请求已受理`); onAccepted();
     }} />}
   </>;

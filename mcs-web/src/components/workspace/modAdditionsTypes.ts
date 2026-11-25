@@ -48,6 +48,12 @@ export interface PlanRisk {
 }
 
 export interface AdditionPlan {
+  squaremap_config?: {
+    path: string;
+    action: 'create' | 'update' | 'unchanged' | 'blocked';
+    changes: Array<{key: string; before: boolean | null; after: false}>;
+    reason?: string;
+  } | null;
   plan_id: string;
   confirmation_token: string;
   expires_at_ms?: number | null;

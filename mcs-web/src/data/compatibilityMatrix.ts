@@ -33,7 +33,7 @@ const catalog: [menu: string, id: string, label: string, platformNote?: string][
   ['世界管理', 'squaremap', '识别已安装的 squaremap 模组'],
   ['世界管理', 'worldTiles', '浏览已发布的地图瓦片', '平台从实例默认 squaremap/web/tiles/ 读取有效的投影、索引及 PNG；有合规发布数据即可浏览，不要求当前运行 squaremap，也不保证能生成瓦片（api_instance_files/world.rs、world/status.rs）。'],
   ['世界管理', 'worldData', '区块分布、存档浏览与 NBT 编辑', '平台直接读取可识别的维度目录、Region 和 NBT；停服且无待恢复操作才可保存受支持格式，不代表区块正在加载（world_occupancy.rs、instance_files/nbt）。'],
-  ['模组管理', 'modInfo', '信息同步与依赖诊断', '平台根据 JAR 和已匹配的发布资料分析；缺少描述或上游证据时显示未知，不保证每个依赖可解析（mod_scanner、mod_enrichment）。'],
+  ['模组管理', 'modInfo', '信息同步与依赖诊断', '已安装模组的依赖诊断仅使用与文件匹配的 Modrinth 发布声明；缺少平台声明时为未知，不代表没有依赖。'],
   ['模组管理', 'modChanges', '社区安装、上传、启停与删除', '平台校验候选文件、实例版本与加载器，受管变更要求停服；不保证第三方模组可运行（api_mods/additions、api_mods/operations）。'],
   ['备份管理', 'backup', '停服世界备份、定期备份设置与保留', '平台管理备份计划和 world/ 的 ZIP 归档，不是整服快照；运行中执行计划另受刷盘条件限制（application/service/backups.rs、backup_scheduler.rs）。'],
   ['备份管理', 'onlineBackup', '运行中公告、刷盘与备份'],

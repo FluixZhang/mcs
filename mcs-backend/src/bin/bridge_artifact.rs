@@ -41,8 +41,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("retire-offline") {
         return retire::run(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("uninstall-offline") {
+        return retire::uninstall(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("verify-offline") {
+        return retire::verify(&args[1..]).await;
+    }
     if args.first().map(String::as_str) == Some("upgrade-offline") {
         return retire::upgrade(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("candidate-batch-offline") {
+        return retire::candidate_batch(&args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("import-offline") {
         return retire::import(&args[1..]).await;

@@ -442,9 +442,8 @@ fn reviewed_risks(plan: &Value) -> Result<Vec<String>, Box<dyn std::error::Error
         let code = risk["code"].as_str().ok_or("risk missing code")?;
         let message = risk["message"].as_str().ok_or("risk missing message")?;
         assert!(!message.is_empty());
-        assert!(matches!(code, "loader_language_version_unknown" | "java_version_unknown"
-            | "environment_version_unknown" | "dependency_version_unknown" | "breaks_version_unknown"
-            | "installed_language_requirements_unknown"),
+        assert!(matches!(code, "java_version_unknown" | "environment_version_unknown"
+            | "dependency_version_unknown" | "breaks_version_unknown"),
             "unreviewed risk {code}: {message}");
         eprintln!("verification: API-only risk acknowledged: {code}: {message}");
         codes.push(code.to_owned());

@@ -146,7 +146,7 @@ impl Service {
                 status: TaskStatus::Running, phase: "cancelling".into(), started_ms: now_ms(), finished_ms: None, current_file: None,
                 total: 0, completed: 0, cancel_requested: true, error: None, community_failure: None, batch_id: Some(batch_id.into()),
                 log_id: id, plan_id: None, plan: None, changed_files: None, refresh_error: None };
-            let job = ActiveJob::new(task); job.cancel();
+            let job = ActiveJob::new(task); job.status_owner(actor); job.cancel();
             self.instances.lock().unwrap().entry(instance_id.into()).or_default().active_job = Some(job.clone());
             {
                 let mut record = batch.record.lock().unwrap(); record.cancel_requested = true; record.selection_token = None;

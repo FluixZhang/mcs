@@ -4,6 +4,7 @@
 pub(crate) mod operations;
 pub(crate) mod additions;
 mod squaremap;
+pub(crate) mod status_stream;
 pub(crate) mod upgrades;
 use crate::application::{AppError, Application};
 use crate::auth::{self, Authenticator};
@@ -57,6 +58,7 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
 fn routes(state: Arc<ModsState>, authenticator: Arc<dyn Authenticator>, origin: String) -> Router {
     let routes = Router::new()
         .merge(additions::routes())
+        .route("/api/instances/:id/mods/status/stream", get(status_stream::stream))
         .merge(upgrades::routes())
         .merge(squaremap::routes(state.app.clone()))
         .route("/api/instances/:id/mods/impact/preview", post(operations::mutations::impact::preview))
@@ -254,8 +256,8 @@ struct DependencyEntry {
     satisfied: bool,
     version_range: Option<String>,
     satisfied_by: Option<String>,
-    /// `satisfied` | `missing` | `disabled` | `version_mismatch` | `conflict` |
-    /// `no_problem`. See [`resolve_dependency`].
+    /// `satisfied` | `missing` | `disabled` | `release_id_mismatch` | `conflict` |
+    /// `no_problem`. Only verified platform declarations produce entries.
     status: &'static str,
     /// Short Chinese label for `status` (never contains trailing punctuation).
     status_label: &'static str,
@@ -668,93 +670,69 @@ struct BuiltEntries {
 struct PlatformProvider { file: String, enabled: bool, version: Option<String>, project: String }
 #[derive(Default)]
 struct PlatformInventory {
-    projects: HashMap<(String, String), Vec<PlatformProvider>>,
-    versions: HashMap<(String, String), Vec<PlatformProvider>>,
-    complete: HashMap<String, bool>,
+    projects: HashMap<String, Vec<PlatformProvider>>,
+    versions: HashMap<String, Vec<PlatformProvider>>,
+    complete: bool,
 }
 fn platform_inventory(records: &[ModRecord]) -> PlatformInventory {
-    let mut out = PlatformInventory::default();
-    out.complete.insert("modrinth".into(), true); out.complete.insert("curseforge".into(), true);
+    let mut out = PlatformInventory { complete: true, ..Default::default() };
     for record in records.iter().filter(|r| r.enabled_name != BRIDGE_COMPANION) {
-        let mut found = std::collections::HashSet::new();
-        for matched in &record.enrichment.file_metadata {
+        let mut identified = false;
+        for matched in record.enrichment.file_metadata.iter().filter(|m| m.provider == EnrichProvider::Modrinth) {
             if crate::mod_platform::verified_file_facts(matched, &record.hashes.sha1, &record.hashes.sha512, record.size).is_none() { continue }
-            let provider = matched.provider.as_str().to_string(); found.insert(provider.clone());
-            let item = PlatformProvider { file: record.file.clone(), project: matched.project_id.clone(), enabled: record.state.enabled(), version: matched.version_id.clone().or(matched.file_id.clone()) };
-            out.projects.entry((provider.clone(), matched.project_id.clone())).or_default().push(item.clone());
-            if let Some(version) = &item.version { out.versions.entry((provider, version.clone())).or_default().push(item); }
+            identified = true;
+            let item = PlatformProvider { file: record.file.clone(), project: matched.project_id.clone(), enabled: record.state.enabled(), version: matched.version_id.clone() };
+            out.projects.entry(matched.project_id.clone()).or_default().push(item.clone());
+            if let Some(version) = &item.version { out.versions.entry(version.clone()).or_default().push(item); }
         }
-        for provider in ["modrinth", "curseforge"] {
-            // A nested Jar may provide the project even without a separate file.
-            // Until its platform identity is proven, absence is not evidence.
-            if !found.contains(provider) || !record.metadata.nested_jars.is_empty() || record.provided.iter().any(|p| p.depth >= 2) { out.complete.insert(provider.into(), false); }
-        }
+        // Neither CF nor a Jar descriptor identifies a Modrinth project.
+        out.complete &= identified;
     }
     out
 }
-fn platform_dependencies(assessment: &crate::mod_platform::EffectiveMetadata, inventory: &PlatformInventory) -> Vec<DependencyEntry> {
+fn platform_dependencies(assessment: &crate::mod_platform::EffectiveMetadata, inventory: &PlatformInventory, source_enabled: bool) -> Vec<DependencyEntry> {
     use crate::mod_platform::DependencyKind::*;
     assessment.platform.dependencies.iter().map(|dep| {
-        let candidates = if let Some(version) = &dep.version_id { inventory.versions.get(&(dep.provider.clone(), version.clone())) }
-            else { dep.project_id.as_ref().and_then(|id| inventory.projects.get(&(dep.provider.clone(), id.clone()))) };
+        let candidates = if let Some(version) = &dep.version_id { inventory.versions.get(version) }
+            else { dep.project_id.as_ref().and_then(|id| inventory.projects.get(id)) };
         fn choose(items: Option<&Vec<PlatformProvider>>) -> Option<&PlatformProvider> { items.and_then(|items| items.iter().find(|p| p.enabled).or_else(|| items.first())) }
-        let exact = choose(candidates);
-        let project_candidates = dep.project_id.as_ref().and_then(|id| inventory.projects.get(&(dep.provider.clone(), id.clone())));
+        let exact = if dep.kind == Incompatible {
+            // Only active files matching *both* declared identifiers conflict.
+            candidates.into_iter().flatten().find(|p| p.enabled && dep.project_id.as_ref().is_none_or(|id| id == &p.project))
+        } else { choose(candidates) };
+        let project_candidates = dep.project_id.as_ref().and_then(|id| inventory.projects.get(id));
         let project = choose(project_candidates);
         let mut active = candidates.into_iter().chain(project_candidates).flatten().filter(|p| p.enabled).map(|p| &p.file);
         let ambiguous = dep.kind != Incompatible && active.next().is_some_and(|first| active.any(|file| file != first));
         let project_conflict = exact.is_some_and(|p| dep.project_id.as_ref().is_some_and(|id| *id != p.project));
         let wrong_version = dep.version_id.is_some() && exact.is_none() && project.is_some();
-        let found = exact.or(project.filter(|_| wrong_version)).filter(|_| !ambiguous);
+        let found = exact.or(project.filter(|_| wrong_version && dep.kind != Incompatible)).filter(|_| !ambiguous);
         let optional = matches!(dep.kind, Optional | Embedded | Tool | Include);
-        let (status, status_label, satisfied) = if project_conflict || dep.kind == Unknown || assessment.dependency_source == "conflict" { ("unknown", "平台关系不确定", false) }
+        let (status, status_label, satisfied) = if dep.kind == Incompatible {
+                if !source_enabled { ("no_problem", "声明冲突的模组已停用", true) }
+                else if exact.is_some() { ("conflict", "已启用声明中列出的冲突模组", false) }
+                else { ("no_problem", "未检测到已启用的冲突目标", true) }
+            } else if project_conflict || dep.kind == Unknown || assessment.dependency_source == "conflict" { ("unknown", "平台关系不确定", false) }
             else if ambiguous { ("ambiguous_provider", "多个文件提供此模组", false) }
-            else if dep.kind == Incompatible {
-                if !wrong_version && found.is_some_and(|p| p.enabled) { ("conflict", "平台声明不兼容", false) } else { ("no_problem", "未发现冲突提供者", true) }
-            } else if wrong_version && !optional { ("version_mismatch", "平台要求的精确版本不匹配", false)
-            } else if let Some(item) = found {
-                if item.enabled { ("satisfied", "已匹配平台文件", true) } else if optional { ("no_problem", "可选提供者已禁用", false) } else { ("disabled", "平台依赖已禁用", false) }
+            else if wrong_version { ("release_id_mismatch", "本地文件对应的是另一个发布版本", false) }
+            else if let Some(item) = found {
+                if item.enabled { ("satisfied", if dep.version_id.is_some() { "已安装指定版本" } else { "已安装；未指定版本" }, true) } else if optional { ("no_problem", "可选提供者已禁用", false) } else { ("disabled", "平台依赖已禁用", false) }
             } else if optional { ("no_problem", if dep.kind == Embedded { "平台声明嵌入依赖" } else { "非必需平台关系" }, false) }
-            else if assessment.platform.dependencies_complete && inventory.complete.get(&dep.provider) == Some(&true) { ("missing", "缺少平台声明的项目/版本", false) }
+            else if assessment.platform.dependencies_complete && inventory.complete { ("missing", "未匹配到声明的依赖", false) }
             else { ("unknown", "未找到已验证提供者（可能嵌入或信息不全）", false) };
         DependencyEntry { mod_id: format!("{}:{}{}", dep.provider, dep.project_id.as_deref().unwrap_or("version"), dep.version_id.as_ref().map(|id| format!("@{id}")).unwrap_or_default()),
             kind: if dep.kind == Incompatible { "breaks" } else if optional { "recommends" } else { "depends" }, satisfied, version_range: None,
-            satisfied_by: found.filter(|p| p.enabled).map(|p| p.file.clone()), status, status_label,
+            satisfied_by: found.filter(|p| dep.kind != Incompatible && p.enabled && satisfied).map(|p| p.file.clone()), status, status_label,
             provider_file: found.map(|p| p.file.clone()), provider_version: found.and_then(|p| p.version.clone()), provider_enabled: found.map(|p| p.enabled) }
     }).collect()
 }
 
 fn build_entries(ctx: &ModsContext, records: &[ModRecord], state: &ModsStateFile) -> BuiltEntries {
     let platform_inventory = platform_inventory(records);
-    // Every id provided by every readable jar (enabled OR disabled), resolved to
-    // the *declaring* mod with its own version. Disabled providers are kept so a
-    // dependency on them is reported as `disabled`, never as `missing`.
-    let mut providers: HashMap<String, Vec<ProviderInfo>> = HashMap::new();
-    for record in records {
-        let enabled = record.state.enabled();
-        for provided in &record.provided {
-            providers
-                .entry(provided.id.to_lowercase())
-                .or_default()
-                .push(ProviderInfo {
-                    provider_mod_id: provided.provider_mod_id.clone(),
-                    provider_version: provided.provider_version.clone(),
-                    file: record.file.clone(),
-                    enabled,
-                    depth: provided.depth,
-                });
-        }
-    }
 
     // First file wins as the canonical owner of a duplicated mod id.
     let mut canonical: HashMap<String, String> = HashMap::new();
 
-    let versions = InstanceVersions {
-        mc_version: &ctx.mc_version,
-        loader: ctx.loader,
-        loader_version: ctx.loader_version.as_deref(),
-        java_version: ctx.java_version.as_deref(),
-    };
 
     let mut entries = Vec::with_capacity(records.len());
     let mut counts = Counts {
@@ -772,8 +750,7 @@ fn build_entries(ctx: &ModsContext, records: &[ModRecord], state: &ModsStateFile
         let is_bridge = record.enabled_name == BRIDGE_COMPANION;
 
         let matches: Vec<_> = record.enrichment.file_metadata.iter().collect();
-        // Legacy bool remains permissive for unknown; the explicit nullable
-        // assessment distinguishes unknown from a proven compatible file.
+        // Preserve the legacy permissive bool; nullable assessment carries uncertainty.
         let compatible = assessment.compatible != Some(false);
         let incompatible_reason = assessment.incompatible_reason.clone();
 
@@ -802,28 +779,8 @@ fn build_entries(ctx: &ModsContext, records: &[ModRecord], state: &ModsStateFile
         };
         let disabled_reason_label = disabled_reason.and_then(disabled_reason_label);
 
-        let dependencies = if assessment.dependency_source == "jar_fallback" {
-            let mut local = record.metadata.clone();
-            if matches!(assessment.minecraft_source.as_str(), "platform" | "conflict") {
-                local.depends.retain(|d| !d.mod_id.eq_ignore_ascii_case("minecraft"));
-                local.recommends.retain(|d| !d.mod_id.eq_ignore_ascii_case("minecraft"));
-                local.breaks.retain(|d| !d.mod_id.eq_ignore_ascii_case("minecraft"));
-            }
-            build_dependencies(&local, &providers, &versions)
-        } else {
-            let mut dependencies = platform_dependencies(&assessment, &platform_inventory);
-            // Platform project relations do not describe the selected JVM or
-            // loader runtime. Keep the descriptor's environment constraints.
-            let mut environment = record.metadata.clone();
-            let builtin = |dep: &modmeta::ModDependencyRef| matches!(dep.mod_id.to_ascii_lowercase().as_str(), "java" | "fabricloader" | "forge" | "neoforge")
-                || (dep.mod_id.eq_ignore_ascii_case("minecraft") && !matches!(assessment.minecraft_source.as_str(), "platform" | "conflict"));
-            environment.depends.retain(builtin);
-            environment.recommends.retain(builtin);
-            environment.breaks.retain(builtin);
-            dependencies.extend(build_dependencies(&environment, &providers, &versions));
-            dependencies
-        };
-        let dependency_graphs = matches.iter().filter(|m| Some(m.provider.as_str()) == assessment.platform.dependency_provider.as_deref()).filter(|m| crate::mod_platform::verified_file_facts(m, &record.hashes.sha1, &record.hashes.sha512, record.size).is_some()).filter_map(|m| m.dependency_graph.clone()).collect();
+        let dependencies = platform_dependencies(&assessment, &platform_inventory, enabled);
+        let dependency_graphs = matches.iter().filter(|m| m.provider == EnrichProvider::Modrinth && crate::mod_platform::verified_file_facts(m, &record.hashes.sha1, &record.hashes.sha512, record.size).is_some()).filter_map(|m| m.dependency_graph.clone()).collect();
         // One mod is counted once per problem class, however many edges it has.
         let has_status = |status: &str| dependencies.iter().any(|dep| dep.status == status);
 
@@ -974,113 +931,6 @@ fn non_empty_static(value: &str) -> Option<&'static str> {
     }
 }
 
-/// One candidate provider for a dependency id, resolved to the mod that
-/// actually declares the id (a nested jar-in-jar mod keeps its own identity).
-#[derive(Debug, Clone)]
-struct ProviderInfo {
-    provider_mod_id: String,
-    provider_version: Option<String>,
-    /// Physical jar on disk that carries the provider (with any disable suffix).
-    file: String,
-    enabled: bool,
-    /// `0` own id, `1` top-level `provides`, `2` nested (jar-in-jar).
-    depth: u8,
-}
-
-/// The instance versions a built-in dependency id is resolved against.
-#[derive(Debug, Clone, Copy)]
-struct InstanceVersions<'a> {
-    mc_version: &'a str,
-    loader: Option<ModLoaderType>,
-    loader_version: Option<&'a str>,
-    java_version: Option<&'a str>,
-}
-/// The outcome of resolving one dependency edge.
-struct ResolvedDependency {
-    status: &'static str,
-    satisfied: bool,
-    satisfied_by: Option<String>,
-    provider_file: Option<String>,
-    provider_version: Option<String>,
-    provider_enabled: Option<bool>,
-}
-
-impl ResolvedDependency {
-    fn plain(status: &'static str) -> Self {
-        ResolvedDependency {
-            status,
-            satisfied: false,
-            satisfied_by: None,
-            provider_file: None,
-            provider_version: None,
-            provider_enabled: None,
-        }
-    }
-}
-
-/// Pick the most direct provider (lowest `depth`, then file name for
-/// determinism). Preferring the lowest depth is what keeps a direct `provides`
-/// (or the mod's own id) ahead of an unrelated jar that merely bundles it.
-fn pick_provider<'a>(candidates: impl Iterator<Item = &'a ProviderInfo>) -> Option<&'a ProviderInfo> {
-    candidates.min_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file)))
-}
-
-fn build_dependencies(
-    meta: &ModMetadata,
-    providers: &HashMap<String, Vec<ProviderInfo>>,
-    versions: &InstanceVersions,
-) -> Vec<DependencyEntry> {
-    let mut out = Vec::new();
-    for dep in &meta.depends {
-        let resolved = resolve_dependency("depends", &dep.mod_id, dep.version_range.as_deref(), providers, versions);
-        out.push(dependency_entry(dep, "depends", resolved));
-    }
-    for dep in &meta.recommends {
-        let resolved = resolve_dependency("recommends", &dep.mod_id, dep.version_range.as_deref(), providers, versions);
-        out.push(dependency_entry(dep, "recommends", resolved));
-    }
-    for dep in &meta.breaks {
-        let resolved = resolve_dependency("breaks", &dep.mod_id, dep.version_range.as_deref(), providers, versions);
-        out.push(dependency_entry(dep, "breaks", resolved));
-    }
-    out
-}
-
-fn dependency_entry(
-    dep: &modmeta::ModDependencyRef,
-    kind: &'static str,
-    resolved: ResolvedDependency,
-) -> DependencyEntry {
-    DependencyEntry {
-        mod_id: dep.mod_id.clone(),
-        kind,
-        satisfied: resolved.satisfied,
-        version_range: dep.version_range.clone(),
-        satisfied_by: resolved.satisfied_by,
-        status: resolved.status,
-        status_label: status_label(resolved.status),
-        provider_file: resolved.provider_file,
-        provider_version: resolved.provider_version,
-        provider_enabled: resolved.provider_enabled,
-    }
-}
-
-/// Short, punctuation-free Chinese label for a dependency status.
-fn status_label(status: &str) -> &'static str {
-    match status {
-        "ambiguous_provider" => "多个文件提供此模组",
-        "satisfied" => "正常",
-        "missing" => "缺少该模组",
-        "disabled" => "依赖的模组已被禁用",
-        "version_mismatch" => "依赖版本不一致",
-        "conflict" => "版本冲突",
-        "unknown" => "无法确认版本",
-        _ => "无需处理",
-    }
-}
-
-/// Chinese label for the platform/user disable reason. Unknown reasons are left
-/// unmapped (`null`) rather than echoed as a raw enum.
 fn disabled_reason_label(reason: &'static str) -> Option<&'static str> {
     match reason {
         "platform" => Some("平台禁用（历史原因未记录）"),
@@ -1092,237 +942,6 @@ fn disabled_reason_label(reason: &'static str) -> Option<&'static str> {
     }
 }
 
-/// Whether a declared version requirement (a `depends`/`recommends` range)
-/// accepts the provider's version. No range means any version; a range against
-/// an unknown provider version is [`RangeMatch::Unknown`], never a match.
-fn requirement_verdict(version_range: Option<&str>, version: Option<&str>) -> modmeta::RangeMatch {
-    let trivial = version_range
-        .map(|range| {
-            let range = range.trim();
-            range.is_empty() || range == "*"
-        })
-        .unwrap_or(true);
-    if trivial {
-        return modmeta::RangeMatch::Match;
-    }
-    match version {
-        Some(version) => modmeta::version_range_verdict(version_range.unwrap(), version),
-        None => modmeta::RangeMatch::Unknown,
-    }
-}
-
-/// Whether a `breaks` entry applies to a provider. No range means any version;
-/// an unknown target version is never escalated to a conflict.
-fn break_verdict(version_range: Option<&str>, version: Option<&str>) -> modmeta::RangeMatch {
-    let trivial = version_range
-        .map(|range| {
-            let range = range.trim();
-            range.is_empty() || range == "*"
-        })
-        .unwrap_or(true);
-    if trivial {
-        return modmeta::RangeMatch::Match;
-    }
-    match version {
-        Some(version) => modmeta::version_range_verdict(version_range.unwrap(), version),
-        None => modmeta::RangeMatch::Unknown,
-    }
-}
-
-fn builtin_satisfied(mod_id: &str, version: Option<&str>) -> ResolvedDependency {
-    ResolvedDependency {
-        status: "satisfied",
-        satisfied: true,
-        satisfied_by: Some(mod_id.to_string()),
-        provider_file: None,
-        provider_version: version.map(str::to_string),
-        provider_enabled: None,
-    }
-}
-
-/// Resolve a built-in dependency id against the instance's real runtime. Only
-/// the loader the instance actually runs is consulted; `java` is resolved
-/// against the selected runtime when known and is otherwise `unknown` rather
-/// than guessed. A trivial range (`*`/absent) is always satisfied.
-fn resolve_builtin(
-    lower: &str,
-    original: &str,
-    version_range: Option<&str>,
-    versions: &InstanceVersions,
-) -> Option<ResolvedDependency> {
-    let wanted_loader = match lower { "fabricloader" => Some(ModLoaderType::Fabric), "forge" => Some(ModLoaderType::Forge), "neoforge" => Some(ModLoaderType::NeoForge), _ => None };
-    if wanted_loader.is_some_and(|loader| versions.loader != Some(loader)) { return Some(ResolvedDependency::plain("missing")); }
-    if lower == "java" && versions.java_version.is_none() { return Some(ResolvedDependency::plain("unknown")); }
-    let actual: Option<&str> = match lower {
-        "minecraft" => Some(versions.mc_version),
-        "fabricloader" => loader_version_if(versions, ModLoaderType::Fabric),
-        "forge" => loader_version_if(versions, ModLoaderType::Forge),
-        "neoforge" => loader_version_if(versions, ModLoaderType::NeoForge),
-        "java" => versions.java_version,
-        _ => return None,
-    };
-    let trivial = version_range
-        .map(|range| {
-            let range = range.trim();
-            range.is_empty() || range == "*"
-        })
-        .unwrap_or(true);
-    if trivial {
-        return Some(builtin_satisfied(original, actual));
-    }
-    let range = version_range.unwrap_or("*");
-    Some(match actual {
-        Some(version) => match modmeta::version_range_verdict(range, version) {
-            modmeta::RangeMatch::Match => builtin_satisfied(original, Some(version)),
-            modmeta::RangeMatch::NoMatch => ResolvedDependency {
-                status: "version_mismatch",
-                satisfied: false,
-                satisfied_by: Some(original.to_string()),
-                provider_file: None,
-                provider_version: Some(version.to_string()),
-                provider_enabled: None,
-            },
-            modmeta::RangeMatch::Unknown => ResolvedDependency {
-                status: "unknown",
-                satisfied: false,
-                satisfied_by: Some(original.to_string()),
-                provider_file: None,
-                provider_version: Some(version.to_string()),
-                provider_enabled: None,
-            },
-        },
-        // No known runtime version (e.g. `java`, or a foreign loader): honest
-        // `unknown`, never a bare `true`.
-        None => ResolvedDependency {
-            status: "unknown",
-            satisfied: false,
-            satisfied_by: Some(original.to_string()),
-            provider_file: None,
-            provider_version: None,
-            provider_enabled: None,
-        },
-    })
-}
-
-fn loader_version_if<'a>(versions: &InstanceVersions<'a>, loader: ModLoaderType) -> Option<&'a str> {
-    (versions.loader == Some(loader)).then_some(versions.loader_version).flatten()
-}
-
-/// Resolve one dependency edge to a provider, never inventing one.
-///
-/// * `depends`/`recommends`: an enabled provider explicitly inside the range →
-///   `satisfied`; explicitly outside → `version_mismatch`; present but
-///   undecidable → `unknown`; only disabled providers → `disabled` (`depends`)
-///   / `no_problem` (`recommends`); nothing → `missing` (`depends`) /
-///   `no_problem` (`recommends`).
-/// * `breaks`: `conflict` only when an **enabled**, present target matches the
-///   break range explicitly; anything else is `no_problem`.
-fn resolve_dependency(
-    kind: &str,
-    mod_id: &str,
-    version_range: Option<&str>,
-    providers: &HashMap<String, Vec<ProviderInfo>>,
-    versions: &InstanceVersions,
-) -> ResolvedDependency {
-    let lower = mod_id.to_lowercase();
-    if let Some(resolved) = resolve_builtin(&lower, mod_id, version_range, versions) {
-        return resolved;
-    }
-    let empty: Vec<ProviderInfo> = Vec::new();
-    let candidates = providers.get(&lower).unwrap_or(&empty);
-
-    if kind == "breaks" {
-        // Only an enabled, present target can be broken, and only a definite
-        // `Match` escalates to a conflict.
-        if let Some(provider) = pick_provider(candidates.iter().filter(|candidate| {
-            candidate.enabled
-                && break_verdict(version_range, candidate.provider_version.as_deref())
-                    == modmeta::RangeMatch::Match
-        })) {
-            return ResolvedDependency {
-                status: "conflict",
-                satisfied: false,
-                satisfied_by: None,
-                provider_file: Some(provider.file.clone()),
-                provider_version: provider.provider_version.clone(),
-                provider_enabled: Some(true),
-            };
-        }
-        return ResolvedDependency::plain("no_problem");
-    }
-
-    // Distinct enabled dependency providers need not be duplicate archives. Depth
-    // alone does not prove which nested version the loader will actually select.
-    let mut active = candidates.iter().filter(|p| p.enabled).map(|p| &p.file);
-    if active.next().is_some_and(|first| active.any(|file| file != first)) {
-        return ResolvedDependency::plain("ambiguous_provider");
-    }
-
-    // A present, enabled provider explicitly inside the declared range.
-    if let Some(provider) = pick_provider(candidates.iter().filter(|candidate| {
-        candidate.enabled
-            && requirement_verdict(version_range, candidate.provider_version.as_deref())
-                == modmeta::RangeMatch::Match
-    })) {
-        return ResolvedDependency {
-            status: "satisfied",
-            satisfied: true,
-            satisfied_by: Some(provider.provider_mod_id.clone()),
-            provider_file: Some(provider.file.clone()),
-            provider_version: provider.provider_version.clone(),
-            provider_enabled: Some(true),
-        };
-    }
-
-    // An enabled provider exists, but its version is explicitly outside the range.
-    if let Some(provider) = pick_provider(candidates.iter().filter(|candidate| {
-        candidate.enabled
-            && requirement_verdict(version_range, candidate.provider_version.as_deref())
-                == modmeta::RangeMatch::NoMatch
-    })) {
-        return ResolvedDependency {
-            status: "version_mismatch",
-            satisfied: false,
-            satisfied_by: Some(provider.provider_mod_id.clone()),
-            provider_file: Some(provider.file.clone()),
-            provider_version: provider.provider_version.clone(),
-            provider_enabled: Some(true),
-        };
-    }
-
-    // An enabled provider exists but the range/version cannot be decided. This
-    // is deliberately NOT reported as satisfied (we would be inventing one).
-    if let Some(provider) = pick_provider(candidates.iter().filter(|candidate| candidate.enabled)) {
-        return ResolvedDependency {
-            status: "unknown",
-            satisfied: false,
-            satisfied_by: Some(provider.provider_mod_id.clone()),
-            provider_file: Some(provider.file.clone()),
-            provider_version: provider.provider_version.clone(),
-            provider_enabled: Some(true),
-        };
-    }
-
-    // Only disabled providers. A recommendation to a disabled mod is not a
-    // dependency defect.
-    if let Some(provider) = pick_provider(candidates.iter()) {
-        if kind == "recommends" {
-            return ResolvedDependency::plain("no_problem");
-        }
-        return ResolvedDependency {
-            status: "disabled",
-            satisfied: false,
-            satisfied_by: Some(provider.provider_mod_id.clone()),
-            provider_file: Some(provider.file.clone()),
-            provider_version: provider.provider_version.clone(),
-            provider_enabled: Some(false),
-        };
-    }
-
-    // Nothing provides it: a hard dependency is missing, a recommendation is
-    // simply not actionable.
-    ResolvedDependency::plain(if kind == "recommends" { "no_problem" } else { "missing" })
-}
 
 // ---------------------------------------------------------------------------
 // State file
@@ -1439,23 +1058,57 @@ mod tests {
         let matched = ProviderMatch { provider: Provider::Modrinth, project_id: "root".into(), version_id: Some("root-v".into()), exact_file: Some(ExactFileMetadata { sha1: Some("a".repeat(40)), size: Some(100), dependencies: Some(vec![PlatformDependency { project_id: Some("dep-project".into()), version_id: Some("v1".into()), kind: DependencyKind::Required }]), ..Default::default() }), ..Default::default() };
         let assessment = crate::mod_platform::assess(&[&matched], &"a".repeat(40), "", 100, &ModMetadata::default(), "1.21.1", Some(ModLoaderType::NeoForge), None);
         let mut inventory = PlatformInventory::default();
-        assert_eq!(platform_dependencies(&assessment, &inventory)[0].status, "unknown");
+        assert_eq!(platform_dependencies(&assessment, &inventory, true)[0].status, "unknown");
+        inventory.complete = true;
+        let unmatched = platform_dependencies(&assessment, &inventory, true);
+        assert_eq!((unmatched[0].status, unmatched[0].status_label), ("missing", "未匹配到声明的依赖"));
         let item = PlatformProvider { file: "dep.jar".into(), enabled: true, version: Some("v2".into()), project: "dep-project".into() };
-        inventory.projects.insert(("modrinth".into(), "dep-project".into()), vec![item.clone()]);
-        assert_eq!(platform_dependencies(&assessment, &inventory)[0].status, "version_mismatch");
+        inventory.projects.insert("dep-project".into(), vec![item.clone()]);
+        let different = &platform_dependencies(&assessment, &inventory, true)[0];
+        assert_eq!(different.status, "release_id_mismatch");
+        assert!(!different.satisfied && different.satisfied_by.is_none());
+        let mut optional = assessment.clone(); optional.platform.dependencies[0].kind = DependencyKind::Optional;
+        assert_eq!(platform_dependencies(&optional, &inventory, true)[0].status, "release_id_mismatch");
+        let mut incompatible = assessment.clone(); incompatible.platform.dependencies[0].kind = DependencyKind::Incompatible;
+        let mismatched = platform_dependencies(&incompatible, &inventory, true);
+        assert_eq!(mismatched[0].status, "no_problem"); assert!(mismatched[0].provider_file.is_none());
         let mut exact = item; exact.version = Some("v1".into()); exact.enabled = false;
-        inventory.versions.insert(("modrinth".into(), "v1".into()), vec![exact.clone()]);
-        assert_eq!(platform_dependencies(&assessment, &inventory)[0].status, "disabled");
-        exact.enabled = true; inventory.versions.insert(("modrinth".into(), "v1".into()), vec![exact]);
-        let resolved = platform_dependencies(&assessment, &inventory);
+        inventory.versions.insert("v1".into(), vec![exact.clone()]);
+        assert_eq!(platform_dependencies(&assessment, &inventory, true)[0].status, "disabled");
+        assert_eq!(platform_dependencies(&incompatible, &inventory, true)[0].status, "no_problem");
+        exact.enabled = true; inventory.versions.insert("v1".into(), vec![exact]);
+        assert_eq!(platform_dependencies(&incompatible, &inventory, true)[0].status, "conflict");
+        let resolved = platform_dependencies(&assessment, &inventory, true);
         assert_eq!(resolved[0].status, "satisfied"); assert!(resolved[0].version_range.is_none());
         assert!(resolved[0].mod_id.starts_with("modrinth:"));
-        inventory.projects.get_mut(&("modrinth".into(), "dep-project".into())).unwrap()[0].file = "other-version.jar".into();
-        let resolved = platform_dependencies(&assessment, &inventory);
+        inventory.projects.get_mut("dep-project").unwrap()[0].file = "other-version.jar".into();
+        let resolved = platform_dependencies(&assessment, &inventory, true);
         assert_eq!(resolved[0].status, "ambiguous_provider");
         assert!(!resolved[0].satisfied && resolved[0].provider_file.is_none());
     }
 
+    #[test]
+    fn absence_of_a_detected_conflict_is_not_an_issue_even_with_incomplete_inventory() {
+        use crate::{mod_platform::{ExactFileMetadata, PlatformDependency, DependencyKind}, mod_enrichment::{Provider, ProviderMatch}};
+        let matched = ProviderMatch { provider: Provider::Modrinth, project_id: "root".into(), version_id: Some("root-v".into()),
+            exact_file: Some(ExactFileMetadata { sha1: Some("a".repeat(40)), size: Some(100),
+                dependencies: Some(vec![PlatformDependency { project_id: Some("conflict".into()), version_id: None, kind: DependencyKind::Incompatible }]), ..Default::default() }),
+            dependency_graph: Some(crate::platform_dependencies::Graph { complete: true, ..Default::default() }), ..Default::default() };
+        let assessment = crate::mod_platform::assess(&[&matched], &"a".repeat(40), "", 100, &ModMetadata::default(), "1.21.1", Some(ModLoaderType::NeoForge), None);
+        let mut inventory = PlatformInventory::default();
+        let absent = platform_dependencies(&assessment, &inventory, true);
+        assert_eq!(absent[0].status, "no_problem"); assert!(absent[0].satisfied);
+        inventory.complete = true;
+        assert_eq!(platform_dependencies(&assessment, &inventory, true)[0].status, "no_problem");
+        inventory.projects.insert("conflict".into(), vec![PlatformProvider {
+            file: "conflict.jar".into(), enabled: true, version: Some("v".into()), project: "conflict".into(),
+        }]);
+        assert_eq!(platform_dependencies(&assessment, &inventory, true)[0].status, "conflict");
+        let inactive = platform_dependencies(&assessment, &inventory, false);
+        assert_eq!((inactive[0].status, inactive[0].status_label), ("no_problem", "声明冲突的模组已停用"));
+        assert_eq!(inactive[0].provider_file.as_deref(), Some("conflict.jar"));
+        assert!(inactive[0].satisfied_by.is_none());
+    }
     fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buffer = Vec::new();
         {
@@ -1570,273 +1223,19 @@ mod tests {
     }
 
     #[test]
-    fn dependency_satisfaction_uses_provides_and_nested_jij() {
+    fn local_declarations_do_not_produce_dependency_verdicts_or_counts() {
         let fixture = fixture();
         let mods = fixture.dir.join("mods");
-        // A "fabric-api"-like provider exposing `fabric` and a nested module.
-        let nested = build_jar(&[(
-            "fabric.mod.json",
-            br#"{"id":"nested_module"}"#,
-        )]);
-        let provider = build_jar(&[
-            (
-                "fabric.mod.json",
-                br#"{"id":"fabric-api","version":"0.100.0","provides":["fabric"],"jars":[{"file":"META-INF/jars/nested.jar"}]}"#,
-            ),
-            ("META-INF/jars/nested.jar", &nested),
-        ]);
-        std::fs::write(mods.join("fabric-api.jar"), provider).unwrap();
-        let consumer = br#"{"id":"consumer","version":"1.0.0","depends":{"fabric":"*","nested_module":"*","absentmod":"*"}}"#;
-        write_jar(&mods, "consumer.jar", &[("fabric.mod.json", consumer)]);
-
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let consumer = response.mods.iter().find(|entry| entry.file == "consumer.jar").unwrap();
-        let by_id = |id: &str| consumer.dependencies.iter().find(|dep| dep.mod_id == id).unwrap();
-        assert!(by_id("fabric").satisfied);
-        assert_eq!(by_id("fabric").satisfied_by.as_deref(), Some("fabric-api"));
-        assert!(by_id("nested_module").satisfied);
-        assert!(!by_id("absentmod").satisfied);
-        assert_eq!(response.counts.missing_deps, 1);
-    }
-
-    // ---- dependency status contract --------------------------------------
-
-    fn dep_of<'a>(response: &'a ModsResponse, file: &str, mod_id: &str) -> &'a DependencyEntry {
-        response
-            .mods
-            .iter()
-            .find(|entry| entry.file == file)
-            .unwrap_or_else(|| panic!("no mod {file}"))
-            .dependencies
-            .iter()
-            .find(|dep| dep.mod_id == mod_id)
-            .unwrap_or_else(|| panic!("no dependency {mod_id}"))
-    }
-
-    #[test]
-    fn depends_via_provides_resolves_to_the_declaring_mod_not_a_bystander() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        // `fabric` is provided by a mod whose own id is `fabric-api`...
-        write_jar(
-            &mods,
-            "fabric-api.jar",
-            &[("fabric.mod.json", br#"{"id":"fabric-api","version":"0.100.0","provides":["fabric"]}"#)],
-        );
-        // ...and an unrelated mod that provides nothing sits alongside it.
-        write_jar(
-            &mods,
-            "coroutil.jar",
-            &[("fabric.mod.json", br#"{"id":"coroutil","version":"1.3.7"}"#)],
-        );
-        write_jar(
-            &mods,
-            "consumer.jar",
-            &[("fabric.mod.json", br#"{"id":"consumer","version":"1.0.0","depends":{"fabric":">=0.83.0"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let dep = dep_of(&response, "consumer.jar", "fabric");
-        assert_eq!(dep.status, "satisfied");
-        assert!(dep.satisfied);
-        assert_eq!(dep.satisfied_by.as_deref(), Some("fabric-api"));
-        assert_eq!(dep.provider_file.as_deref(), Some("fabric-api.jar"));
-        assert_eq!(dep.provider_version.as_deref(), Some("0.100.0"));
-        assert_eq!(dep.provider_enabled, Some(true));
-        assert_ne!(dep.satisfied_by.as_deref(), Some("coroutil"));
-        assert_eq!(response.counts.missing_deps, 0);
-    }
-
-    #[test]
-    fn depends_with_only_a_bystander_is_missing_never_a_bogus_provider() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "coroutil.jar",
-            &[("fabric.mod.json", br#"{"id":"coroutil","version":"1.3.7"}"#)],
-        );
-        write_jar(
-            &mods,
-            "consumer.jar",
-            &[("fabric.mod.json", br#"{"id":"consumer","version":"1.0.0","depends":{"fabric":">=0.83.0"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let dep = dep_of(&response, "consumer.jar", "fabric");
-        assert_eq!(dep.status, "missing");
-        assert!(!dep.satisfied);
-        assert!(dep.satisfied_by.is_none());
-        assert!(dep.provider_file.is_none());
-        assert_eq!(response.counts.missing_deps, 1);
-    }
-
-    #[test]
-    fn nested_jar_provider_keeps_its_own_identity() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        // Mirrors `coroutil`: a bundle whose *nested* jar provides `fabric`.
-        let nested = build_jar(&[(
-            "fabric.mod.json",
-            br#"{"id":"fabric-api","version":"0.83.0+1.20.1","provides":["fabric"]}"#,
-        )]);
-        let bundle = build_jar(&[
-            (
-                "fabric.mod.json",
-                br#"{"id":"coroutil","version":"1.3.7","jars":[{"file":"META-INF/jars/fabric-api.jar"}]}"#,
-            ),
-            ("META-INF/jars/fabric-api.jar", &nested),
-        ]);
-        std::fs::write(mods.join("coroutil.jar"), bundle).unwrap();
-        write_jar(
-            &mods,
-            "consumer.jar",
-            &[("fabric.mod.json", br#"{"id":"consumer","version":"1.0.0","depends":{"fabric":">=0.83.0"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let dep = dep_of(&response, "consumer.jar", "fabric");
-        assert_eq!(dep.status, "satisfied");
-        // The provider is the nested mod's own id, not the container jar.
-        assert_eq!(dep.satisfied_by.as_deref(), Some("fabric-api"));
-        assert_eq!(dep.provider_file.as_deref(), Some("coroutil.jar"));
-        assert_eq!(dep.provider_version.as_deref(), Some("0.83.0+1.20.1"));
-    }
-
-    #[test]
-    fn breaks_conflicts_only_when_a_present_target_matches_the_range() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(&mods, "oldlib.jar", &[("fabric.mod.json", fabric("oldlib", "0.5.0", "").as_slice())]);
-        write_jar(&mods, "newlib.jar", &[("fabric.mod.json", fabric("newlib", "2.0.0", "").as_slice())]);
-        let json = br#"{"id":"consumer","version":"1.0.0","breaks":{"absent":"<1.0.0","oldlib":"<1.0.0","newlib":"<1.0.0"}}"#;
-        write_jar(&mods, "consumer.jar", &[("fabric.mod.json", json)]);
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        // Absent target: fine.
-        assert_eq!(dep_of(&response, "consumer.jar", "absent").status, "no_problem");
-        // Present and inside the break range: a real conflict.
-        let conflict = dep_of(&response, "consumer.jar", "oldlib");
-        assert_eq!(conflict.status, "conflict");
-        assert!(!conflict.satisfied);
-        assert_eq!(conflict.provider_file.as_deref(), Some("oldlib.jar"));
-        // Present but outside the break range: fine.
-        assert_eq!(dep_of(&response, "consumer.jar", "newlib").status, "no_problem");
-        assert_eq!(response.counts.conflicts, 1);
-        assert_eq!(response.counts.missing_deps, 0);
-    }
-
-    #[test]
-    fn disabled_provider_is_disabled_not_missing_for_both_suffixes() {
-        for suffix in [".disabled", ".client-only-disabled"] {
-            let fixture = fixture();
-            let mods = fixture.dir.join("mods");
-            let sodium = fabric("sodium", "0.5.13", "");
-            write_jar(
-                &mods,
-                &format!("sodium.jar{suffix}"),
-                &[("fabric.mod.json", sodium.as_slice())],
-            );
-            write_jar(
-                &mods,
-                "iris.jar",
-                &[("fabric.mod.json", br#"{"id":"iris","version":"1.7.6","depends":{"sodium":">=0.5.6"}}"#)],
-            );
-            let ctx = context(&fixture.dir, "1.20.1", true);
-            let response = build_response(&ctx).unwrap();
-            let dep = dep_of(&response, "iris.jar", "sodium");
-            assert_eq!(dep.status, "disabled", "suffix {suffix}");
-            assert!(!dep.satisfied);
-            assert_eq!(dep.provider_enabled, Some(false), "suffix {suffix}");
-            assert_eq!(dep.provider_file, Some(format!("sodium.jar{suffix}")));
-            assert_eq!(dep.provider_version.as_deref(), Some("0.5.13"));
-            assert_eq!(response.counts.disabled_deps, 1, "suffix {suffix}");
-            assert_eq!(response.counts.missing_deps, 0, "suffix {suffix}");
+        write_jar(&mods, "root.jar", &[("fabric.mod.json", br#"{"id":"root","version":"1","depends":{"missing":"*","java":">=99"},"breaks":{"target":"*"}}"#)]);
+        write_jar(&mods, "target.jar", &[("fabric.mod.json", br#"{"id":"target","version":"1"}"#)]);
+        let response = build_response(&context(&fixture.dir,"1.20.1",true)).unwrap();
+        for row in &response.mods {
+            assert!(row.dependencies.is_empty());
+            assert_eq!(row.metadata_assessment.dependency_source, "unknown");
+            assert!(!row.metadata_assessment.platform.dependencies_complete);
         }
-    }
-
-    #[test]
-    fn enabled_provider_out_of_range_is_version_mismatch_not_missing() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(&mods, "lib.jar", &[("fabric.mod.json", fabric("lib", "1.0.0", "").as_slice())]);
-        write_jar(
-            &mods,
-            "consumer.jar",
-            &[("fabric.mod.json", br#"{"id":"consumer","version":"1.0.0","depends":{"lib":">=2.0.0"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let dep = dep_of(&response, "consumer.jar", "lib");
-        assert_eq!(dep.status, "version_mismatch");
-        assert!(!dep.satisfied);
-        assert_eq!(dep.provider_version.as_deref(), Some("1.0.0"));
-        assert_eq!(dep.provider_enabled, Some(true));
-        assert_eq!(response.counts.version_mismatch_deps, 1);
         assert_eq!(response.counts.missing_deps, 0);
-    }
-
-    #[test]
-    fn absent_recommends_is_no_problem_and_never_counted() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "consumer.jar",
-            &[("fabric.mod.json", br#"{"id":"consumer","version":"1.0.0","recommends":{"nice":"*"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let dep = dep_of(&response, "consumer.jar", "nice");
-        assert_eq!(dep.kind, "recommends");
-        assert_eq!(dep.status, "no_problem");
-        assert_eq!(dep.status_label, "无需处理");
-        assert!(!dep.satisfied);
-        assert_eq!(response.counts.missing_deps, 0);
-        assert_eq!(response.counts.disabled_deps, 0);
-        assert_eq!(response.counts.version_mismatch_deps, 0);
         assert_eq!(response.counts.conflicts, 0);
-    }
-
-    #[test]
-    fn counts_classify_each_mod_once_per_class() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "sodium.jar.client-only-disabled",
-            &[("fabric.mod.json", fabric("sodium", "0.5.13", "").as_slice())],
-        );
-        write_jar(
-            &mods,
-            "iris.jar",
-            &[("fabric.mod.json", br#"{"id":"iris","version":"1.7.6","depends":{"sodium":">=0.5.6"}}"#)],
-        );
-        // `extra` is one mod but has two problem classes; it must be counted in
-        // each exactly once, and `sodium` itself is a plain disabled mod.
-        write_jar(
-            &mods,
-            "extra.jar",
-            &[("fabric.mod.json", br#"{"id":"extra","version":"0.5.9","depends":{"sodium":"*","absent":"*"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        assert_eq!(response.counts.total, 3);
-        assert_eq!(response.counts.enabled, 2);
-        assert_eq!(response.counts.disabled_platform, 1);
-        assert_eq!(response.counts.missing_deps, 1);
-        assert_eq!(response.counts.disabled_deps, 2);
-        assert_eq!(response.counts.version_mismatch_deps, 0);
-        assert_eq!(response.counts.conflicts, 0);
-        // Platform disable is shown in Chinese, never as the raw enum.
-        let sodium = response
-            .mods
-            .iter()
-            .find(|entry| entry.file.starts_with("sodium"))
-            .unwrap();
-        assert_eq!(sodium.disabled_reason, Some("platform"));
-        assert_eq!(sodium.disabled_reason_label, Some("平台禁用（历史原因未记录）"));
     }
 
     #[test]
@@ -1848,145 +1247,6 @@ mod tests {
         assert_eq!(disabled_reason_label("override"), None);
     }
 
-    // ---- dependency diagnostics audit regressions -------------------------
-
-    /// A disabled requester's edges are still detailed, but never inflate the
-    /// server's actionable counters (all real BMC2 "missing" came from
-    /// client-only-disabled mods that never load on the server).
-    #[test]
-    fn disabled_requester_does_not_inflate_dependency_counts() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        // A disabled requester with a genuinely missing dependency.
-        write_jar(
-            &mods,
-            "clientaddon.jar.client-only-disabled",
-            &[("fabric.mod.json", br#"{"id":"clientaddon","version":"1.0.0","depends":{"absentmod":"*"}}"#)],
-        );
-        // An enabled requester with the same missing dependency.
-        write_jar(
-            &mods,
-            "servermod.jar",
-            &[("fabric.mod.json", br#"{"id":"servermod","version":"1.0.0","depends":{"alsomissing":"*"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        // Only the enabled requester's missing edge is counted.
-        assert_eq!(response.counts.missing_deps, 1);
-        // The disabled requester's detail still exists.
-        let disabled = response
-            .mods
-            .iter()
-            .find(|entry| entry.file == "clientaddon.jar.client-only-disabled")
-            .unwrap();
-        let dep = disabled
-            .dependencies
-            .iter()
-            .find(|dep| dep.mod_id == "absentmod")
-            .unwrap();
-        assert_eq!(dep.status, "missing");
-    }
-
-    /// A recommendation whose target is merely disabled is not a defect.
-    #[test]
-    fn recommends_disabled_provider_is_no_problem() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "modmenu.jar.client-only-disabled",
-            &[("fabric.mod.json", fabric("modmenu", "7.2.2", "").as_slice())],
-        );
-        write_jar(
-            &mods,
-            "debugify.jar",
-            &[("fabric.mod.json", br#"{"id":"debugify","version":"1.0.0","recommends":{"modmenu":"*"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        let dep = dep_of(&response, "debugify.jar", "modmenu");
-        assert_eq!(dep.kind, "recommends");
-        assert_eq!(dep.status, "no_problem");
-        assert_eq!(response.counts.disabled_deps, 0);
-    }
-
-    /// A `breaks` against a disabled target cannot happen (it never loads).
-    #[test]
-    fn breaks_disabled_target_is_no_problem() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "sodium.jar.disabled",
-            &[("fabric.mod.json", fabric("sodium", "0.5.13", "").as_slice())],
-        );
-        write_jar(
-            &mods,
-            "grassify.jar",
-            &[("fabric.mod.json", br#"{"id":"grassify","version":"1.0.0","breaks":{"sodium":"<1.0.0"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        assert_eq!(dep_of(&response, "grassify.jar", "sodium").status, "no_problem");
-        assert_eq!(response.counts.conflicts, 0);
-    }
-
-    /// The two false BMC2 `breaks` conflicts the audit found must not fire: a
-    /// significant `-suffix` is compared, and a trailing `-` is not
-    /// "matches everything".
-    #[test]
-    fn audited_false_breaks_conflicts_do_not_fire() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "structureessentials.jar",
-            &[("fabric.mod.json", fabric("structureessentials", "1.20.1-4.8", "").as_slice())],
-        );
-        write_jar(
-            &mods,
-            "cloth-config2.jar",
-            &[("fabric.mod.json", fabric("cloth-config2", "11.1.136", "").as_slice())],
-        );
-        write_jar(
-            &mods,
-            "bumblezone.jar",
-            &[("fabric.mod.json", br#"{"id":"the_bumblezone","version":"7.9.8","breaks":{"structureessentials":"=1.20.1-4.5"}}"#)],
-        );
-        write_jar(
-            &mods,
-            "rei.jar",
-            &[("fabric.mod.json", br#"{"id":"roughlyenoughitems","version":"12.1.785","breaks":{"cloth-config2":"<6.2-"}}"#)],
-        );
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        assert_eq!(dep_of(&response, "bumblezone.jar", "structureessentials").status, "no_problem");
-        assert_eq!(dep_of(&response, "rei.jar", "cloth-config2").status, "no_problem");
-        assert_eq!(response.counts.conflicts, 0);
-    }
-
-    /// Built-ins are checked against the instance runtime, never a bare `true`.
-    #[test]
-    fn builtin_ranges_are_checked_against_the_runtime() {
-        let fixture = fixture();
-        let mods = fixture.dir.join("mods");
-        write_jar(
-            &mods,
-            "consumer.jar",
-            &[("fabric.mod.json", br#"{"id":"consumer","version":"1.0.0","depends":{"minecraft":">=1.21","java":">=17","fabricloader":"*"}}"#)],
-        );
-        // Instance is MC 1.20.1 with Fabric loader 0.15.7.
-        let ctx = context(&fixture.dir, "1.20.1", true);
-        let response = build_response(&ctx).unwrap();
-        // `>=1.21` against 1.20.1 is a definite mismatch.
-        assert_eq!(dep_of(&response, "consumer.jar", "minecraft").status, "version_mismatch");
-        // The JVM version is not known, so `java` is `unknown`, never satisfied.
-        let java = dep_of(&response, "consumer.jar", "java");
-        assert_eq!(java.status, "unknown");
-        assert!(!java.satisfied);
-        // A trivial loader range is satisfied.
-        assert!(dep_of(&response, "consumer.jar", "fabricloader").satisfied);
-    }
 
     /// Opt-in smoke check against a real instance directory. Skipped unless
     /// `MCS_BMC2_INSTANCE_DIR` points at one, so it is never a hard dependency.
@@ -2035,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_uses_real_instance_version() {
+    fn ignored_fabric_dependency_cannot_establish_minecraft_incompatibility() {
         let fixture = fixture();
         let mods = fixture.dir.join("mods");
         let json = br#"{"id":"modern","version":"1.0.0","depends":{"minecraft":">=1.20.1"}}"#;
@@ -2043,8 +1303,9 @@ mod tests {
         let legacy = context(&fixture.dir, "1.7.10", true);
         let response = build_response(&legacy).unwrap();
         let entry = response.mods.iter().find(|entry| entry.file == "modern.jar").unwrap();
-        assert!(!entry.compatible);
-        assert_eq!(response.counts.incompatible, 1);
+        assert_eq!(entry.metadata_assessment.minecraft_compatible, None);
+        assert_eq!(entry.metadata_assessment.minecraft_source, "unknown");
+        assert_eq!(response.counts.incompatible, 0);
     }
 
     #[test]
@@ -2287,9 +1548,9 @@ mod tests {
         assert!(groups.iter().any(|g| g["kind"] == "mod_id" && g["key"] == "plain" && g["enabled_count"] == 2 && g["files"] == json!(["copy.jar", "old.jar.disabled", "plain.jar"])));
         let consumer = rows.iter().find(|r| r["file"] == "consumer.jar").unwrap();
         assert!(!groups.iter().any(|g| g["key"] == "sharedlib" || g["key"] == "sharedalias"));
-        for id in ["plain", "sharedlib", "sharedalias"] {
-            assert!(consumer["dependencies"].as_array().unwrap().iter().any(|d| d["mod_id"] == id && d["status"] == "ambiguous_provider" && d["satisfied"] == false), "{id}");
-        }
+        assert!(consumer["dependencies"].as_array().unwrap().is_empty(), "Jar dependencies and aliases must not create platform dependency verdicts");
+        assert_eq!(consumer["metadata_assessment"]["dependency_source"], "unknown");
+        assert_eq!(consumer["metadata_assessment"]["platform"]["dependencies_complete"], false);
     }
 
     #[tokio::test]
@@ -2621,7 +1882,6 @@ mod tests {
         let _fixture_guard = operations::mutations::impact::lock_impact_http_fixture().await;
         let (base, app, _store, _temp) = http_fixture().await;
         operations::mutations::impact::install_test_transport(&app).await;
-        seed_info(&app).await;
         let ctx = load_context(&app, "inst").await.unwrap();
         let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
         let url = |path: &str| format!("{base}{path}");
@@ -2633,6 +1893,9 @@ mod tests {
             &[("fabric.mod.json", fabric("dep_mod", "1.0.0", r#", "depends": {"plain": "*"}"#).as_slice())],
         );
 
+        operations::mutations::impact::install_platform_transport(&app, &ctx, json!({
+            "dep_mod.jar":{"dependencies":[{"project_id":"plain","dependency_type":"required"}]}
+        })).await;
         // Diagnose so that the instance report includes dep_mod.jar
         app.request_mod_operation("inst", crate::mod_operations::Kind::Diagnose, "test").await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), app.mod_operations().tasks.wait_idle()).await.unwrap();

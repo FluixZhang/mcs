@@ -26,7 +26,7 @@ test('ZIP upload, background progress and conflict confirmation share one operat
   await page.getByLabel('选择 ZIP 压缩包',{exact:true}).setInputFiles({name:'locale.zip',mimeType:'application/zip',buffer:Buffer.from('test')});
   await page.getByRole('button',{name:'上传 Patch',exact:true}).click();
   await page.getByRole('dialog').getByText('上传文件',{exact:true}).waitFor();
-  await page.getByRole('button',{name:'关闭整合包 Patch'}).click();
+  await page.getByRole('button',{name:'最小化整合包 Patch'}).click();
   assert.match(await button.textContent(),/上传文件/);
   task.phase='awaiting_confirmation';
   await page.reload(); await page.evaluate(()=>window.__FM_TEST__.setServerState('STOPPED'));
@@ -34,7 +34,11 @@ test('ZIP upload, background progress and conflict confirmation share one operat
   await page.getByText('options.txt',{exact:true}).waitFor();
   assert.equal(await page.getByRole('dialog').getByRole('button',{name:'查看日志'}).count(),0);
   assert.ok(await page.getByRole('button',{name:'确认应用'}).isDisabled());
-  await page.getByRole('button',{name:'关闭整合包 Patch'}).click();
+  await page.getByRole('group',{name:items[0].path}).getByRole('button',{name:'覆盖',exact:true}).click();
+  await page.getByRole('button',{name:'最小化整合包 Patch'}).click();
+  await button.click();
+  assert.equal(await page.getByRole('group',{name:items[0].path}).getByRole('button',{name:'覆盖',exact:true}).getAttribute('aria-pressed'),'true');
+  await page.getByRole('button',{name:'最小化整合包 Patch'}).click();
 
   const events=await context.newPage();
   const operation={id,kind:'patch_apply',status:'blocked',phase:'awaiting_confirmation',source_id:'patch',instance_id:'fixture',sequence:1,started_at:'1000',updated_at:'1000',finished_at:null,logs:[],blockers:[],context:{},cleanup:'retained',progress:null,result:null,capabilities:{delete:false,cancel_url:null,resolve_url:null}};

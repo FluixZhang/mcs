@@ -93,6 +93,7 @@ pub(super) async fn metadata(mut work: Work, app: Arc<Application>, instance: St
         _ = cancel.wait_for(|v| *v) => Err("操作已取消".into()),
         result = tokio::time::timeout_at(deadline, operation) => result.unwrap_or_else(|_| Err(METADATA_TIMEOUT.into())),
     };
+    graph.fill_publisher_names();
     if let Some(records) = &label_records {
         let names_deadline = deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
         tokio::select! {
@@ -334,8 +335,8 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
         will_install: n.item.selected && n.item.needs_acquisition == Some(true),
     }).collect();
     let mut plan = InternalPlan {
-        source_batch_id: Some(record.batch_id.clone()), source_task_id:None,
-        plan: Plan { plan_id: plan_id.clone(), confirmation_token: secure_random_token(), expires_at_ms: record.expires_at_ms.min(super::super::now_ms() + 600_000),
+        squaremap_config_revision: None, source_batch_id: Some(record.batch_id.clone()), source_task_id:None,
+        plan: Plan { squaremap_config: None, plan_id: plan_id.clone(), confirmation_token: secure_random_token(), expires_at_ms: record.expires_at_ms.min(super::super::now_ms() + 600_000),
             include_dependencies: true, target_mod: TargetModView { provider: Some(root.file.identity.provider.name().into()), project_id: Some(root.file.identity.project_id.clone()),
                 version_id: Some(root.file.identity.version_id.clone()), name: record.graph.nodes[0].item.name.clone().unwrap_or_else(|| root.file.identity.project_id.clone()),
                 file_name: root.file.filename.clone(), size_bytes: root.file.expected_size.unwrap_or(0), sha512: root.file.observed_hashes.as_ref().and_then(|h| h.sha512.clone()),
@@ -348,10 +349,17 @@ pub(super) async fn finalize(work: &mut Work, app: &Arc<Application>) -> Result<
     for issue in record.graph.issues.iter().filter(|i| i.requires_acknowledgement) {
         community::merge_risk(&mut plan.preparation_risks, &issue.code, issue.message.clone());
     }
-    for result in &results {
-        if !result.missing_server_dependencies.is_empty() {
-            plan.preparation_blockers.push(format!("{} 仍缺少必需依赖：{}。未自动下载这些依赖，请重新检查选择。", result.file_name,
-                result.missing_server_dependencies.iter().take(16).cloned().collect::<Vec<_>>().join("、")));
+    if record.install_intent == Some(InstallIntent::WorldSquaremap) && record.graph.nodes[0].item.selected
+        && record.graph.nodes[0].item.needs_acquisition == Some(true) {
+        let preview = if additions::terrain::authorized(&plan, &results) {
+            additions::terrain::preview(&work.admission.root)
+        } else { Err("未验证到所选 squaremap 制品".into()) };
+        match preview {
+            Ok(p) => { plan.plan.squaremap_config = Some(p.view); plan.squaremap_config_revision = Some(p.revision); }
+            Err(e) => {
+                plan.preparation_blockers.push(format!("squaremap/config.yml：{}", e));
+                plan.plan.squaremap_config = Some(additions::terrain::blocked_view(&e));
+            }
         }
     }
     community::apply_validation(&mut plan, &results);

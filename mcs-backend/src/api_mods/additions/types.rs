@@ -276,6 +276,8 @@ pub struct RiskView {
 /// The public Execution Plan. Safe to serialize directly to clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squaremap_config: Option<serde_json::Value>,
     pub plan_id: String,
     pub confirmation_token: String,
     pub expires_at_ms: u64,
@@ -309,6 +311,8 @@ pub struct InternalArtifact {
 /// and physical file checksum snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squaremap_config_revision: Option<String>,
     pub plan: Plan,
     /// v2 closed selection cannot be changed through the legacy boolean select API.
     #[serde(default)]
@@ -340,6 +344,8 @@ pub struct InternalPlan {
 /// and detect incomplete / orphaned commits at startup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitJournal {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_squaremap_config: bool,
     pub task_id: String,
     pub plan_id: String,
     pub started_ms: u64,

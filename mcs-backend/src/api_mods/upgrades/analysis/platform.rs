@@ -153,16 +153,13 @@ pub(super) fn inspect(
         }
         // Same field-by-field precedence as mod_platform::decide. A verified
         // CF declaration can fill a missing MR field; never trust aliases across providers.
-        let Some(source) = jar
+        let source = jar
             .releases
             .iter()
             .find(|r| r.verified && r.dependencies.is_some())
             .or_else(|| jar.releases.iter().find(|r| r.dependencies.is_some()))
-            .or_else(|| jar.releases.first())
-        else {
-            continue;
-        };
-        let pin = source.pin();
+            .or_else(|| jar.releases.first());
+        let pin = source.map(Release::pin).unwrap_or_default();
         let fingerprint = format!("{}:{pin}", jar.sha);
         let own_edit = edited.contains(file);
         let uncertainty_pins = if own_edit {
@@ -170,7 +167,7 @@ pub(super) fn inspect(
         } else {
             edit_pins.as_slice()
         };
-        if !source.verified || source.dependencies.is_none() {
+        if !source.is_some_and(|r| r.verified && r.dependencies.is_some()) {
             charge(1 + uncertainty_pins.len())?;
             out.issue(
                 file,
@@ -182,6 +179,7 @@ pub(super) fn inspect(
                 "无法核实此平台版本的依赖声明",
             );
         }
+        let Some(source) = source.filter(|r| r.verified) else { continue };
         for dep in source.dependencies.iter().flatten() {
             charge(1)?;
             let project = dep.project_id.as_deref();
@@ -197,7 +195,7 @@ pub(super) fn inspect(
                 DependencyKind::Include => "include",
                 DependencyKind::Unknown => "unknown",
             };
-            if !source.verified || kind == "unknown" || (project.is_none() && version.is_none()) {
+            if kind == "unknown" || (project.is_none() && version.is_none()) {
                 charge(uncertainty_pins.len())?;
                 out.issue(
                     file,

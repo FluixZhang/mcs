@@ -1,7 +1,7 @@
 import './workspace-shell.css';
 import { PlusSquare } from 'lucide-react';
 import { InstanceHeaderInfo } from './components/layout/InstanceHeaderInfo';
-import { isActivePhase, normalizePhase } from './components/tasks/taskStatus';
+import { activeTaskCount } from './components/tasks/taskStatus';
 import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   Archive,
@@ -22,7 +22,7 @@ import {
 import type { ModpackItem } from './types/installer';
 import { InstanceSelector, type InstanceSelectItem } from './components/layout/InstanceSelector';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
-import { fetchOperationActivity, type ActivitySummary } from './components/workspace/operationsTypes';
+import { useWorkspaceStream, type WorkspaceSnapshot } from './components/workspace/useWorkspaceStream';
 import type { InstancePendingRequests } from './components/workspace/additions/useAdditionBatch';
 import type { LeaveGuard } from './components/workspace/files/FileManager';
 import { DialogVisibility, WorkspaceDialog } from './components/workspace/WorkspaceDialog';
@@ -83,7 +83,11 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const [loggingOut, setLoggingOut] = useState(false);
   const fileLeaveGuard = useRef<LeaveGuard | null>(null);
   const missingInstancePrompted = useRef<string | null>(null);
-  const registerFileGuard = useCallback((guard: LeaveGuard | null) => { fileLeaveGuard.current = guard; }, []);
+  const deferredSelection = useRef<(() => void) | null>(null);
+  const registerFileGuard = useCallback((guard: LeaveGuard | null) => {
+    fileLeaveGuard.current = guard;
+    if (!guard) deferredSelection.current?.();
+  }, []);
   const leaveFiles = (next: () => void) => { if (fileLeaveGuard.current) fileLeaveGuard.current(next); else next(); };
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => {
     try {
@@ -100,7 +104,13 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
     } catch { /* restricted browser storage */ }
   }, [activeTab]);
   const [instanceList, setInstanceList] = useState<InstanceWithError[]>([]);
-  const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() => {
+    try { return localStorage.getItem(INSTANCE_SELECTION_KEY) || ''; } catch { return ''; }
+  });
+  // Server selection is a result, not a new subscription request. In particular,
+  // resolving the default first instance must not repeat the initial GET/WS.
+  const [requestedInstanceId, setRequestedInstanceId] = useState(selectedInstanceId);
+  const requestedInstanceIdRef = useRef(requestedInstanceId);
   // A minimized additions wizard can still own browser File objects and an upload queue.
   const [mountedModsInstance, setMountedModsInstance] = useState('');
   const [terrainTrip, setTerrainTrip] = useState<{ instanceId: string; dimension: string; target?: TerrainTarget } | null>(null);
@@ -111,7 +121,9 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const keepModsMounted = useCallback((keep: boolean) => {
     setMountedModsInstance(id => keep ? selectedInstanceId : id === selectedInstanceId ? '' : id);
   }, [selectedInstanceId]);
-  const [serverState, setServerState] = useState<ServerState>('STOPPED');
+  const [startingId, setStartingId] = useState('');
+  const startRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => startRequest.current?.abort(), []);
   const [wizardGeneration, setWizardGeneration] = useState(0);
   const [upgrade, setUpgrade] = useState<PackUpgrade | null>(null);
   const [installerVisibility, setInstallerVisibility] = useState<'unopened' | 'open' | 'hidden'>('unopened');
@@ -124,18 +136,12 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const handleLogFocusHandled = useCallback(() => setFocusedLogId(null), []);
   const [focusedOperationId, setFocusedOperationId] = useState<string | null>(null);
   const handleOperationFocusHandled = useCallback(() => setFocusedOperationId(null), []);
-  const [activityNonce, setActivityNonce] = useState(0);
-  const [instanceActivity, setInstanceActivity] = useState<ActivitySummary | null>(null);
-  const [globalActivity, setGlobalActivity] = useState<ActivitySummary | null>(null);
-  // Guards for the live instance poll. `refreshSeqRef` is a monotonically
-  // increasing request id so a slow response can never overwrite a newer one;
-  // `selectedInstanceIdRef` mirrors the current selection so an in-flight
-  // response can be dropped if the user switched instances meanwhile.
-  const refreshSeqRef = useRef(0);
+  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const markUnavailable = useCallback(() => setUnavailable(true), []);
   const iconRevisions = useRef(new Map<string, number>());
   const selectedInstanceIdRef = useRef(selectedInstanceId);
   useEffect(() => {
-    selectedInstanceIdRef.current = selectedInstanceId;
     if (selectedInstanceId) {
       try { localStorage.setItem(INSTANCE_SELECTION_KEY, selectedInstanceId); } catch { /* Storage may be disabled. */ }
     }
@@ -143,7 +149,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
 
   // Live background-task feed (WebSocket with polling fallback).
   const { tasks, mode: taskMode } = useTaskStream();
-  const activeTaskCount = tasks.filter(task => isActivePhase(normalizePhase(task.status))).length + (installerSession?.active ? 1 : 0);
+  const activeCount = activeTaskCount(tasks, installerSession);
 
   // 模态弹窗状态
   const [dialogInfo, setDialogInfo] = useState<{ open: boolean; title: string; desc: string; confirmLabel?: string; onConfirm?: () => void } | null>(null);
@@ -155,265 +161,118 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
     setTimeout(() => setToast(null), TOAST_DURATION_MS);
   };
 
-  // Applies an authoritative server list, preserving the current selection when
-  // it still exists and otherwise falling back to the first instance / empty.
-  const applyInstanceList = useCallback((list: InstanceWithError[]) => {
-    // Preserve the whole old context when a background poll loses the edited
-    // instance. Updating only selectedId would still unmount the editor.
-    const apply = () => {
-      missingInstancePrompted.current = null;
-      setInstanceList(list);
-      let remembered: string | null = null;
-      if (!selectedInstanceIdRef.current) {
-        try { remembered = localStorage.getItem(INSTANCE_SELECTION_KEY); } catch { /* Use the default selection. */ }
-      }
-      setSelectedInstanceId((current) => {
-        if (current && list.some((i) => i.id === current)) return current;
-        if (!current && remembered && list.some((i) => i.id === remembered)) return remembered;
-        return list.length > 0 ? list[0].id : '';
-      });
-    };
-    const current = selectedInstanceIdRef.current;
-    if (current && !list.some(instance => instance.id === current) && fileLeaveGuard.current) {
-      // 留在此处 must leave time to copy the draft, not reopen every 3 seconds.
-      if (missingInstancePrompted.current === current) return;
-      if (fileLeaveGuard.current(apply)) missingInstancePrompted.current = current;
-    } else apply();
+  const changeSelection = useCallback((id: string) => {
+    deferredSelection.current = null;
+    startRequest.current?.abort(); startRequest.current = null;
+    selectedInstanceIdRef.current = id;
+    setSelectedInstanceId(id);
+    setSnapshot(null);
+    setStartingId('');
+    setFocusedOperationId(null); setFocusedLogId(null); setDialogInfo(null);
+    missingInstancePrompted.current = null;
   }, []);
-
-  // 1. 拉取后端真实实例列表 (/api/instances)。轮询、手动刷新与删除后刷新共用。
-  //    `force` skips the selection-changed guard (used right after a delete).
-  const refreshInstances = useCallback(
-    async (options?: { force?: boolean }) => {
-      const seq = ++refreshSeqRef.current;
-      const selectionAtRequest = selectedInstanceIdRef.current;
-      try {
-        const res = await fetch('/api/instances', { credentials: 'include' });
-        if (res.status === 401 && seq === refreshSeqRef.current) { onSignedOut(); return; }
-        if (!res.ok) return;
-        const data = await res.json();
-        const list: InstanceWithError[] = (Array.isArray(data) ? data : []).map((item: any) => {
-          const meta = item?.metadata ?? item ?? {};
-          const revision = iconRevisions.current.get(meta.id);
-          const iconUrl = item?.icon_url && revision ? `${item.icon_url}?v=${revision}` : item?.icon_url ?? null;
-          return {
-            id: String(meta.id ?? ''),
-            name: String(meta.name ?? meta.id ?? ''),
-            loader: meta.loader ? String(meta.loader) : 'vanilla',
-            loader_version: meta.loader_version ?? null,
-            mc_version: String(meta.mc_version ?? ''),
-            state: String(meta.state ?? 'stopped').toUpperCase(),
-            pid: meta.pid ?? null,
-            syncing_mod_info: item?.syncing_mod_info === true,
-            recovery_required: item?.recovery_required === true,
-            icon_url: iconUrl,
-            modpack_info: item?.icon_url && item.icon_url === meta.modpack_info?.icon_url
-              ? { ...meta.modpack_info, icon_url: iconUrl } : meta.modpack_info ?? null,
-            last_error:
-              typeof item?.last_error === 'string'
-                ? item.last_error
-                : typeof meta.last_error === 'string'
-                  ? meta.last_error
-                  : null,
-          };
-        });
-        // Drop a response a newer request has already superseded.
-        if (seq !== refreshSeqRef.current) return;
-        // Drop a response if the user switched instances while it was in flight,
-        // so stale data can never clobber the newly selected instance.
-        if (!options?.force && selectedInstanceIdRef.current !== selectionAtRequest) return;
-        applyInstanceList(list);
-      } catch (e) {
-        console.warn('Failed to load instances from backend:', e);
-      }
-    },
-    [applyInstanceList, onSignedOut],
-  );
-
-  // Live refresh: poll /api/instances every ~3s while the workspace is visible,
-  // pause while the tab is hidden, and refresh immediately on visibilitychange
-  // (tab becomes visible) and window focus. The interval is cleared on unmount.
-  useEffect(() => {
-    void refreshInstances();
-
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const startTimer = () => {
-      if (timer !== null) return;
-      timer = setInterval(() => {
-        if (!document.hidden) void refreshInstances();
-      }, 3000);
+  const receive = useCallback((data: WorkspaceSnapshot, requested: string) => {
+    if (requested !== requestedInstanceIdRef.current) return;
+    const list: InstanceWithError[] = data.instances.map((item: any) => {
+      const meta = item?.metadata ?? item ?? {};
+      const revision = iconRevisions.current.get(meta.id);
+      const iconUrl = item?.icon_url && revision ? `${item.icon_url}?v=${revision}` : item?.icon_url ?? null;
+      return {
+        id: String(meta.id ?? ''),
+        name: String(meta.name ?? meta.id ?? ''),
+        loader: meta.loader ? String(meta.loader) : 'vanilla',
+        loader_version: meta.loader_version ?? null,
+        mc_version: String(meta.mc_version ?? ''),
+        state: String(meta.state ?? 'stopped').toUpperCase(),
+        pid: meta.pid ?? null,
+        syncing_mod_info: item?.syncing_mod_info === true,
+        recovery_required: item?.recovery_required === true,
+        icon_url: iconUrl,
+        modpack_info: item?.icon_url && item.icon_url === meta.modpack_info?.icon_url
+          ? { ...meta.modpack_info, icon_url: iconUrl } : meta.modpack_info ?? null,
+        last_error:
+          typeof item?.last_error === 'string'
+            ? item.last_error
+            : typeof meta.last_error === 'string'
+              ? meta.last_error
+              : null,
+      };
+    });
+    const current = selectedInstanceIdRef.current;
+    const next = data.selected_instance_id || '';
+    const apply = () => {
+      if (requested !== requestedInstanceIdRef.current) return;
+      if (next !== selectedInstanceIdRef.current) changeSelection(next);
+      deferredSelection.current = null; missingInstancePrompted.current = null;
+      setInstanceList(list); setSnapshot(data); setUnavailable(false);
     };
-    const stopTimer = () => {
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-    };
-
-    if (!document.hidden) startTimer();
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        stopTimer();
-      } else {
-        void refreshInstances();
-        startTimer();
-      }
-    };
-    const handleFocus = () => {
-      if (!document.hidden) void refreshInstances();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      ++refreshSeqRef.current; // Ignore late poll responses after logout.
-      stopTimer();
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [refreshInstances]);
-
-  // Poll authoritative operation activity counts (excluding `run`) for global & current instance.
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const loadActivity = async () => {
-      try {
-        const [globalAct, instAct] = await Promise.all([
-          fetchOperationActivity(undefined, controller.signal).catch(() => null),
-          selectedInstanceId
-            ? fetchOperationActivity(selectedInstanceId, controller.signal).catch(() => null)
-            : Promise.resolve(null),
-        ]);
-        if (controller.signal.aborted) return;
-        if (globalAct) setGlobalActivity(globalAct);
-        setInstanceActivity(instAct);
-      } finally {
-        if (!controller.signal.aborted) {
-          timer = setTimeout(() => {
-            if (!document.hidden) void loadActivity();
-            else timer = setTimeout(() => void loadActivity(), 4000);
-          }, 4000);
-        }
-      }
-    };
-
-    void loadActivity();
-    return () => {
-      controller.abort();
-      if (timer) clearTimeout(timer);
-    };
-  }, [selectedInstanceId, serverState, activityNonce]);
-  const currentInstance = instanceList.find((i) => i.id === selectedInstanceId) || null;
-
-  // Keep the header state in sync with the selected instance.
-  useEffect(() => {
-    if (!currentInstance) {
-      setServerState('STOPPED');
-      return;
-    }
-    setServerState(toServerState(currentInstance.state));
-  }, [currentInstance]);
-
-  // 切换实例
+    // Never unmount an unsaved editor merely because its instance disappeared.
+    if (current && current !== next && fileLeaveGuard.current) {
+      deferredSelection.current = apply;
+      if (missingInstancePrompted.current === current) return;
+      missingInstancePrompted.current = current;
+      if (!fileLeaveGuard.current(() => deferredSelection.current?.())) missingInstancePrompted.current = null;
+    } else apply();
+  }, [changeSelection]);
+  const refreshInstances = useWorkspaceStream(requestedInstanceId, receive, markUnavailable, onSignedOut);
+  const currentInstance = snapshot?.selected_instance_id === selectedInstanceId
+    ? instanceList.find(i => i.id === selectedInstanceId) : null;
+  const instanceActivity = snapshot?.instance_activity;
+  const globalActivity = snapshot?.global_activity;
+  const serverState = startingId && startingId === selectedInstanceId ? 'STARTING' : toServerState(currentInstance?.state);
   const handleSelectInstance = (id: string) => {
-    if (id !== selectedInstanceId) leaveFiles(() => setSelectedInstanceId(id));
+    if (id !== selectedInstanceId) leaveFiles(() => {
+      requestedInstanceIdRef.current = id;
+      changeSelection(id); setRequestedInstanceId(id);
+    });
   };
 
-  // Real start (assumes the backend state is `stopped`).
-  const startInstance = async () => {
-    if (!selectedInstanceId) return;
-    setServerState('STARTING');
-    showToastMsg('正在发送实例启动指令...');
-
+  const mayStart = !unavailable && !snapshot?.lifecycle_operation && (serverState === 'CRASHED' || serverState === 'STOPPED');
+  const startContext = useRef({ id: selectedInstanceId, serverState, mayStart });
+  startContext.current = { id: selectedInstanceId, serverState, mayStart };
+  const startInstance = async (recover: boolean) => {
+    const context = startContext.current;
+    if (startRequest.current || !context.mayStart || selectedInstanceId !== context.id || recover !== (context.serverState === 'CRASHED')) return;
+    const controller = new AbortController();
+    startRequest.current = controller; setStartingId(context.id);
+    const path = `/api/instances/${encodeURIComponent(context.id)}`;
+    const post = async (action: string, body?: string) => {
+      const response = await fetch(`${path}/${action}`, { method: 'POST', credentials: 'include', signal: controller.signal,
+        headers: { 'X-MCS-Request': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body });
+      if (!response.ok) throw Error((await response.json().catch(() => null))?.message || `HTTP ${response.status}`);
+    };
     try {
-      const res = await fetch(`/api/instances/${selectedInstanceId}/start`, {
-        method: 'POST',
-        headers: {
-          Origin: window.location.origin,
-          'X-MCS-Request': '1',
-        },
-        credentials: 'include',
-      });
-      if (res.ok) {
-        showToastMsg('启动请求已受理，正在刷新实例状态。');
-      } else {
-        const err = await res.json().catch(() => ({}));
-        showToastMsg(`启动失败: ${err.message || '预检或状态冲突'}`);
+      if (recover) await post('recover', JSON.stringify({ confirm_stopped: true }));
+      if (controller.signal.aborted) return;
+      await post('start');
+      if (!controller.signal.aborted) showToastMsg('启动请求已受理，正在刷新实例状态。');
+    } catch (e) {
+      if (!controller.signal.aborted) showToastMsg(`启动未确认，请查看实例状态或日志：${e instanceof Error ? e.message : '请求失败'}`);
+    } finally {
+      if (!controller.signal.aborted) {
+        await refreshInstances();
+        if (startRequest.current === controller) { startRequest.current = null; setStartingId(''); }
       }
-    } catch (e: any) {
-      showToastMsg(`启动结果尚未确认，请查看实例状态或日志：${e.message}`);
+    }
+  };
+  const handleStartServer = () => {
+    if (!mayStart) return;
+    if (serverState === 'CRASHED') setDialogInfo({
+      open: true, title: '确认崩溃并重启？', desc: '将先确认崩溃进程已停止，再重新启动实例。若进程仍在运行，将拒绝重启。',
+      onConfirm: () => void startInstance(true),
+    });
+    else void startInstance(false);
+  };
+
+  const handleInstanceDeleted = useCallback((id: string) => {
+    if (selectedInstanceIdRef.current === id) {
+      changeSelection('');
+      if (requestedInstanceIdRef.current) {
+        requestedInstanceIdRef.current = ''; setRequestedInstanceId(''); return;
+      }
     }
     refreshInstances();
-  };
-
-  // Crashed path: explicitly acknowledge the crashed process, then start.
-  // `recover` fails closed (409) when the old process is still live/unreaped.
-  const recoverAndStartInstance = async () => {
-    if (!selectedInstanceId) return;
-    setServerState('STARTING');
-    showToastMsg('正在确认崩溃进程已停止...');
-
-    try {
-      const recoverRes = await fetch(`/api/instances/${selectedInstanceId}/recover`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Origin: window.location.origin,
-          'X-MCS-Request': '1',
-        },
-        credentials: 'include',
-        body: JSON.stringify({ confirm_stopped: true }),
-      });
-      if (!recoverRes.ok) {
-        const err = await recoverRes.json().catch(() => ({}));
-        showToastMsg(`确认崩溃失败: ${err.message || '崩溃进程可能仍在运行，无法确认已停止'}`);
-        refreshInstances();
-        return;
-      }
-    } catch (e: any) {
-      showToastMsg(`恢复结果尚未确认，请查看实例状态后重试：${e.message}`);
-      refreshInstances();
-      return;
-    }
-
-    // Recovery succeeded (backend state is now `stopped`): proceed to start.
-    await startInstance();
-  };
-
-  // Entry point for every start control. A CRASHED instance must be explicitly
-  // acknowledged first, so route it through a confirmation dialog rather than
-  // silently starting (which the backend would reject with 409 anyway).
-  const handleStartServer = () => {
-    if (!selectedInstanceId) return;
-    if (serverState === 'CRASHED') {
-      setDialogInfo({
-        open: true,
-        title: '确认崩溃并重启？',
-        desc: '将先确认崩溃进程已停止，再重新启动实例。若进程仍在运行，将拒绝重启。',
-        onConfirm: () => {
-          void recoverAndStartInstance();
-        },
-      });
-      return;
-    }
-    void startInstance();
-  };
-
-  // After a successful delete, clear the selection if the deleted instance was
-  // selected, then refresh the authoritative list (picking another instance or
-  // the empty state). `force` bypasses the selection-changed guard because we
-  // intentionally changed the selection ourselves.
-  const handleInstanceDeleted = useCallback(
-    (id: string) => {
-      setSelectedInstanceId((current) => (current === id ? '' : current));
-      void refreshInstances({ force: true });
-    },
-    [refreshInstances],
-  );
+  }, [changeSelection, refreshInstances]);
 
   const logout = async () => {
     setLoggingOut(true);
@@ -445,7 +304,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
     <div className="workspace-shell h-screen overflow-hidden bg-[#121411] text-[#e8ece1] flex flex-col">
       {showAdmin && (
         <Suspense fallback={<p role="status" className="p-4">加载系统管理…</p>}>
-          <SystemAdminPage onBack={() => setShowAdmin(false)} />
+          <SystemAdminPage onBack={() => setShowAdmin(false)} onLogout={requestLogout} loggingOut={loggingOut} tasks={tasks} />
         </Suspense>
       )}
       {/* Keep workspace jobs and minimized transfers mounted while visiting system settings. */}
@@ -458,7 +317,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
             instances={instanceList}
             selectedId={selectedInstanceId}
             onSelect={handleSelectInstance}
-            globalActivity={globalActivity}
+            globalActivity={globalActivity ?? null}
           />
           {currentInstance && <InstanceHeaderInfo key={currentInstance.id} instance={currentInstance} onUpgrade={openPackUpgrade} onOpenDetail={setDetailModpack} />}
         </div>
@@ -472,7 +331,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
             title="切换任务面板"
           >
             <ListChecks size={16} /><span className="workspace-action-label">任务</span>
-            {activeTaskCount > 0 && <span className="workspace-task-count" aria-label={`${activeTaskCount} 个进行中的任务`}>{activeTaskCount}</span>}
+            {activeCount > 0 && <span className="workspace-task-count" aria-label={`${activeCount} 个进行中的任务`}>{activeCount}</span>}
           </button>
           <button type="button" onClick={requestLogout} disabled={loggingOut} className="ui-btn" aria-label="退出登录" title="退出登录">
             <LogOut size={16} /><span className="workspace-action-label">退出登录</span>
@@ -489,6 +348,9 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
         </div>
       </header>
 
+      {snapshot && unavailable && <p role="status" className="px-4 py-1 text-xs text-[#e5c158]">
+        工作区状态暂未同步，显示上次快照。 <button type="button" className="underline" onClick={refreshInstances}>重新获取</button>
+      </p>}
       <div className="workspace-body flex-1 min-h-0 flex overflow-hidden">
         {currentInstance ? (
 
@@ -550,7 +412,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                     <div hidden={activeTab !== 'mods'}>
                       <DialogVisibility visible={activeTab === 'mods'}>
                         <Suspense fallback={<p role="status">加载模组管理…</p>}>
-                          <ModsPanel key={currentInstance.id} instanceId={currentInstance.id}
+                          <ModsPanel key={currentInstance.id} instanceId={currentInstance.id} visible={!showAdmin && activeTab === 'mods'}
                             terrainTrip={activeTab === 'mods' && terrainTrip?.instanceId === currentInstance.id ? terrainTrip : undefined}
                             onBackToWorld={() => { setTerrainTrip(null); setActiveTab('world'); }}
                             onKeepMountedChange={keepModsMounted} serverState={serverState}
@@ -565,11 +427,13 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                   )}
                   <Suspense fallback={<p role="status" className="text-sm text-[#8e9988]">加载工作区…</p>}>
                     {activeTab === 'home' && (
-                      <HomePanel
+                      <HomePanel key={currentInstance.id}
                         instance={currentInstance}
                         serverState={serverState}
+                        metricsVisible={!showAdmin}
+                        actionsUnavailable={unavailable}
                         onStart={handleStartServer}
-                        onLifecycleAccepted={() => { void refreshInstances(); setActivityNonce(v => v + 1); }}
+                        onLifecycleAccepted={refreshInstances}
                         onOpenLogs={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
                         onBasicInfoSaved={(iconChanged) => {
                           if (iconChanged) iconRevisions.current.set(currentInstance.id, Date.now());
@@ -579,7 +443,8 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                         showToast={showToastMsg}
                         onInstanceDeleted={handleInstanceDeleted}
                         activity={instanceActivity}
-                        activityNonce={activityNonce}
+                        recentOperations={snapshot!.recent_operations}
+                        lifecycleOperation={unavailable ? undefined : snapshot!.lifecycle_operation}
                         onOpenOperations={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
                         onOpenOperation={(opId) => {
                           setFocusedLogId(null);
@@ -591,7 +456,8 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                     {activeTab === 'jvm' && <JvmParametersPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onSaved={() => { void refreshInstances(); }} />}
 
                     {activeTab === 'events' && (
-                      <EventsPanel
+                      <EventsPanel key={currentInstance.id} visible={!showAdmin} activity={instanceActivity}
+                        recentOperations={snapshot!.recent_operations}
                         instanceId={currentInstance.id}
                         serverState={serverState}
                         mcVersion={currentInstance.mc_version}
@@ -600,7 +466,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                         onLogFocusHandled={handleLogFocusHandled}
                         focusedOperationId={focusedOperationId}
                         onOperationFocusHandled={handleOperationFocusHandled}
-                        onOperationsChanged={() => setActivityNonce((v) => v + 1)}
+                        onOperationsChanged={refreshInstances}
                         instancePendingLocks={pendingLocksByInstance[currentInstance.id]}
                         onPendingLocksChange={(locks) =>
                           setPendingLocksByInstance((prev) => ({
@@ -653,6 +519,8 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
 
             </div>
           </div>
+        ) : !snapshot ? (
+          <p role="status" className="m-auto">{unavailable ? '工作区暂不可用' : '正在读取工作区…'} <button className="ui-btn" onClick={refreshInstances}>刷新</button></p>
         ) : (
         /* 未选择实例时的优雅空状态占位 */
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
@@ -737,6 +605,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           <ModpackInstallerModal
             key={wizardGeneration}
             upgrade={upgrade}
+            tasks={tasks}
             isOpen={installerVisibility === 'open'}
             onClose={() => { setUpgrade(null); setInstallerSession(null); setInstallerVisibility('unopened'); }}
             onMinimize={() => setInstallerVisibility('hidden')}

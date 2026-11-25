@@ -9,16 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod operations;
+mod workspace;
 mod restart_scheduler;
 mod backup_scheduler;
+pub mod installer_experience;
 #[cfg(test)]
 mod operations_tests;
 mod users;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Clone)]
 pub struct SqliteStore {
     connection: Arc<Mutex<Connection>>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SqliteStore {
@@ -50,8 +53,13 @@ impl SqliteStore {
                 .pragma_update(None, "journal_mode", "WAL")
                 .map_err(database_error)?;
             migrate(&mut connection)?;
+            // Ephemeral, transactional invalidations. Reconnect always fetches
+            // an initial baseline, so no schema migration or persistent cursor.
+            connection.execute_batch("CREATE TEMP TABLE mod_mutation_revision(instance TEXT NOT NULL, actor TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(instance,actor));
+                CREATE TEMP TRIGGER clear_mod_revisions AFTER DELETE ON main.instances BEGIN DELETE FROM mod_mutation_revision WHERE instance=OLD.id; END;").map_err(database_error)?;
             Ok(Self {
                 connection: Arc::new(Mutex::new(connection)),
+                revision: Default::default(),
             })
         })
         .await
@@ -97,9 +105,15 @@ impl SqliteStore {
         operation: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
         let connection = self.connection.clone();
+        let revision = self.revision.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = connection.lock().map_err(unavailable)?;
-            operation(&mut guard)
+            let before = guard.total_changes();
+            let result = operation(&mut guard);
+            if before != guard.total_changes() {
+                revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            result
         })
         .await
         .map_err(unavailable)?
@@ -182,6 +196,14 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     if version < 5 { restart_scheduler::migrate(&tx)?; }
     if version < 6 { backup_scheduler::migrate(&tx)?; }
     if version < 7 { users::migrate(&tx)?; }
+    if version < 8 {
+        // Keep live workspace reads independent of the size of retained history.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS workspace_attention ON operations(instance_id, sequence DESC)
+            WHERE status!='finished' OR cleanup!='retained'").map_err(database_error)?;
+    }
+    if version < 9 {
+        installer_experience::migrate(&tx)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(database_error)?;
     tx.commit().map_err(database_error)
@@ -282,6 +304,10 @@ fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceEvent> {
 
 #[async_trait]
 impl ApplicationStore for SqliteStore {
+    fn workspace_revision(&self) -> u64 { self.revision.load(std::sync::atomic::Ordering::Acquire) }
+    async fn workspace_rows(&self, actor: String, requested: Option<String>) -> Result<super::store::WorkspaceRows, StoreError> {
+        self.execute(move |db| workspace::snapshot(db, actor, requested)).await
+    }
     async fn backup_settings(&self, id: &str) -> Result<super::BackupSettings, StoreError> {
         self.read_backup_settings(id.to_owned()).await
     }
@@ -341,6 +367,15 @@ impl ApplicationStore for SqliteStore {
         .await
     }
 
+    async fn mod_status_instance(&self, id: &str, actor: &str) -> Result<(StoredInstance,u64),StoreError> {
+        let (id, actor)=(id.to_owned(),actor.to_owned());
+        self.execute(move |db| {
+            db.query_row("SELECT metadata,last_error,recovery_required,
+                (SELECT COALESCE(SUM(revision),0) FROM temp.mod_mutation_revision WHERE instance=?1 AND actor IN ('',?2))
+                FROM instances WHERE id=?1", params![id,actor], |row| Ok((read_instance(row)?,row.get(3)?)))
+                .optional().map_err(database_error)?.ok_or(StoreError::NotFound(id))
+        }).await
+    }
     async fn get_instance(&self, id: &str) -> Result<StoredInstance, StoreError> {
         let id = id.to_owned();
         self.execute(move |connection| {

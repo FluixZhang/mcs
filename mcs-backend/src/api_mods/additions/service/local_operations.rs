@@ -57,6 +57,7 @@ impl Service {
         registry.live.entry(source).or_insert_with(||Arc::new(Binding{record:Mutex::new(record),root,instance})).clone()
     }
     pub(crate) async fn ensure_local_operation(self:&Arc<Self>,admission:&Admission,actor:&str)->Result<(),String> {
+        admission.job.status_owner(actor);
         let task=admission.job.view(); if task.kind!=TaskKind::UploadInspect { return Ok(()); }
         if let Some(binding)=self.local_binding(&task.id) {
             if binding.record.lock().unwrap().actor!=actor { return Err("上传任务身份不匹配".into()); }

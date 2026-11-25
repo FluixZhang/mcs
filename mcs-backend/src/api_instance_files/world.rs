@@ -1,4 +1,4 @@
-//! Read-only Fabric/NeoForge squaremap default publication. Never honor a path supplied
+//! Fabric/NeoForge squaremap default publication and targeted rendering. Never honor a path supplied
 //! by server YAML or proxy the mod's embedded web server.
 use super::{reply, value};
 use crate::{
@@ -16,6 +16,7 @@ use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 use tokio::sync::Semaphore;
 mod installation;
+mod render;
 mod status;
 const TILES: &str = "squaremap/web/tiles";
 const INDEX: &str = "squaremap/web/tiles/settings.json";
@@ -26,6 +27,10 @@ static STATUS: Semaphore = Semaphore::const_new(2);
 pub(super) fn routes() -> Router<Arc<Application>> {
     Router::new()
         .route("/api/instances/:id/world/status", get(status_route))
+        .route(
+            "/api/instances/:id/world/render-chunk",
+            axum::routing::post(render::chunk).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/api/instances/:id/world/occupancy", get(occupancy))
         .route("/api/instances/:id/world/region", get(region))
         .route("/api/instances/:id/world/map/:kind", get(global))
@@ -208,10 +213,29 @@ async fn tile(
     })
     .await
 }
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Storage {
+    #[default]
+    Region,
+    Poi,
+    Entities,
+}
+impl Storage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Region => "region",
+            Self::Poi => "poi",
+            Self::Entities => "entities",
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegionQuery {
     dimension: String,
+    storage: Option<Storage>,
     rx: i32,
     rz: i32,
 }
@@ -234,25 +258,31 @@ impl RegionQuery {
         {
             return Err(Error(400, "维度标识无效"));
         }
+        let storage = self.storage.unwrap_or_default().name();
         let modern = format!("world/dimensions/{ns}/{key}");
-        for marker in ["region", "data", "entities", "poi"] {
-            match root.open(&format!("{modern}/{marker}")) {
-                Ok(f) if f.metadata()?.is_dir() => return Ok(format!("{modern}/region")),
-                Ok(_) if marker == "region" => return Err(Error(415, "区域路径不是目录")),
-                Ok(_) | Err(Error(404, _)) => (),
-                Err(e) => return Err(e),
+        // Resolve the dimension before falling back: a modern data-only dimension
+        // must not accidentally expose a stale legacy sibling at the same coordinates.
+        let legacy = match self.dimension.as_str() {
+            "minecraft:overworld" => Some("world"),
+            "minecraft:the_nether" => Some("world/DIM-1"),
+            "minecraft:the_end" => Some("world/DIM1"),
+            _ => None,
+        };
+        for (base, is_modern) in std::iter::once((modern.as_str(), true))
+            .chain(legacy.map(|base| (base, false)))
+        {
+            let markers = ["region", "entities", "poi", "data"].into_iter()
+                .filter(|&m| m != storage && (m != "data" || is_modern));
+            for marker in std::iter::once(storage).chain(markers) {
+                match root.open(&format!("{base}/{marker}")) {
+                    Ok(f) if f.metadata()?.is_dir() => return Ok(format!("{base}/{storage}")),
+                    Ok(_) if marker == storage => return Err(Error(415, "区域路径不是目录")),
+                    Ok(_) | Err(Error(404, _)) => (),
+                    Err(e) => return Err(e),
+                }
             }
         }
-        let old = match self.dimension.as_str() {
-            "minecraft:overworld" => "world/region",
-            "minecraft:the_nether" => "world/DIM-1/region",
-            "minecraft:the_end" => "world/DIM1/region",
-            _ => return Err(Error(404, "维度不存在")),
-        };
-        if !root.open(old)?.metadata()?.is_dir() {
-            return Err(Error(415, "区域路径不是目录"));
-        }
-        Ok(old.into())
+        Err(Error(404, "维度不存在"))
     }
 }
 async fn occupancy(
@@ -261,6 +291,9 @@ async fn occupancy(
     axum::extract::Query(q): axum::extract::Query<RegionQuery>,
 ) -> Result<Response> {
     asset(app, id, move |r| {
+        if q.storage.is_some() {
+            return Err(Error(400, "覆盖查询只支持地形区域"));
+        }
         Ok(value(crate::world_occupancy::region(
             &r,
             &q.directory(&r)?,

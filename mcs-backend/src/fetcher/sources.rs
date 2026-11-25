@@ -15,7 +15,8 @@ pub(crate) const NEO: Source = Source(
     "https://maven.neoforged.net/releases",
 );
 pub(crate) const ADOPTIUM: Source = Source("adoptium_base_url", "https://api.adoptium.net/v3");
-pub(crate) const FABRIC_INSTALLER: Source = Source("fabric_installer_version", "1.0.1");
+pub(crate) const FABRIC_MAVEN: Source = Source("fabric_maven_base_url", "https://maven.fabricmc.net");
+pub(crate) const FABRIC_INSTALLER: Source = Source("fabric_installer_version", "auto");
 pub(crate) const UA: Source = Source("user_agent", defaults::USER_AGENT);
 
 impl Source {
@@ -99,10 +100,11 @@ pub(crate) async fn api_timeout(store: Option<&dyn ConfigStore>) -> std::time::D
 pub(super) fn schema() -> Vec<ConfigFieldDef> {
     [
         (FABRIC, "Fabric Meta API 基础地址"),
+        (FABRIC_MAVEN, "Fabric Maven 基础地址"),
         (FORGE, "Forge Maven 基础地址"),
         (NEO, "NeoForge Maven 基础地址"),
         (ADOPTIUM, "Adoptium API 基础地址"),
-        (FABRIC_INSTALLER, "Fabric 服务端安装器版本"),
+        (FABRIC_INSTALLER, "Fabric 服务端安装器版本（auto 为自动选择最新稳定版）"),
     ]
     .into_iter()
     .map(|(source, label)| ConfigFieldDef {

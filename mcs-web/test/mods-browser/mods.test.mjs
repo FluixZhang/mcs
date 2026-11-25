@@ -4,6 +4,9 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'vite';
+import {clientBatchCases} from './client-batch-cases.mjs';
+import {mockModStatus} from './status-stream.mjs';
+import {statusCases} from './status-cases.mjs';
 import {upgradeCases} from './upgrade-cases.mjs';
 
 const base = '/api/instances/fixture/mods';
@@ -12,7 +15,7 @@ const mod = (overrides = {}) => ({
   description:'Local summary', enabled:true, size:1024, is_bridge:false, toggleable:true, deletable:true,
   platforms:[], hashes:{sha1:'abc',sha512:'def'}, environment:'both', ...overrides,
 });
-async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTasks = [], batches = {}, startTasks = {}, diagnostic = null, disablePreview = null, mutationDetails = [], respond = null} = {}) {
+async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTasks = [], batches = {}, startTasks = {}, diagnostic = null, disablePreview = null, mutationDetails = [], respond = null, clock = false} = {}) {
   const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_PATH || 'playwright');
   // Keep concurrent implementation edits from hot-reloading an in-flight browser assertion.
   const vite = await createServer({configLoader:'runner',root:fileURLToPath(new URL('../../',import.meta.url)),logLevel:'error',server:{host:'127.0.0.1',port:0,hmr:false,watch:null},cacheDir:'/tmp/mods-vite-cache'});
@@ -22,21 +25,25 @@ async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTask
   const page = await browser.newPage(); page.setDefaultTimeout(10000);
   const mutations = [], reads = [], errors = [], operationReads = [];
   page.on('pageerror', error => errors.push(error.message));
+  const stream = await mockModStatus(page);
+  if (clock) await page.clock.install();
   let inventory = mods;
   await page.route('**/api/**', async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
     if (req.method() !== 'GET') {
       mutations.push({path,method:req.method(),body:req.postDataJSON(),header:req.headers()['x-mcs-request']});
-      if (path.endsWith('/metadata')) {inventory=[]; return route.fulfill({status:204});}
+      if (path.endsWith('/metadata')) {inventory=[]; stream.change('fixture','inventory','mutations'); return route.fulfill({json:{log_id:"clear-log",unified_operation_id:"clear-id"}});}
       const kind = path === base+'/sync' ? 'sync' : path === base+'/diagnostics' ? 'diagnosis' : null;
       if (kind && startTasks[kind]) {
         tasks = {...tasks, [kind]:startTasks[kind]};
+        stream.change('fixture','sync');
         return route.fulfill({json:startTasks[kind]});
       }
       if (path.endsWith('/cancel')) {
         for (const [key,value] of Object.entries(tasks)) {
           if (path === base+`/operations/${value.id}/cancel`) tasks = {...tasks,[key]:{...value,cancel_requested:true}};
         }
+        stream.change('fixture','sync');
         return route.fulfill({json:{}});
       }
       // Stop at the impact preview: this test must never bypass server-side confirmation.
@@ -71,10 +78,13 @@ async function fixture(t, {mods = [mod()], state = '', tasks = {}, additionsTask
   await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/test/mods-browser/fixture.html${state}`);
   await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).first().waitFor();
   t.after(() => assert.deepEqual(errors,[], 'no React/runtime errors'));
-  return {page,mutations,reads,operationReads,setTasks:value => {tasks=value;},setAdditionsTasks:value => {additionsTasks=value;}};
+  return {page,mutations,reads,operationReads,stream,
+    setTasks:(value,notify=true) => {tasks=value; if (notify) stream.change('fixture','sync');},
+    setAdditionsTasks:value => {additionsTasks=value; stream.change('fixture','tasks');}};
 }
 
 upgradeCases(fixture, mod, base);
+statusCases(fixture, mod, base);
 
 test('duplicate IDs and identical hashes retain separately addressable files', async t => {
   const files = [mod(), mod({file:'example-copy.jar'}), mod({file:'example-next.jar.disabled',enabled:false,version:'2.0',hashes:{sha1:'other',sha512:'other'}})];
@@ -100,15 +110,78 @@ test('duplicate badges distinguish top-level collisions from bundled components 
   ]}]};
   const {page,mutations} = await fixture(t,{mods:files,diagnostic});
   const rows=page.locator('tbody tr');
-  await rows.filter({hasText:'example.jar'}).getByText('顶层 ID 重复：example · 1/2 份启用').waitFor();
-  await rows.filter({hasText:'older.jar.disabled'}).getByText('相同文件 · 1/2 份启用').waitFor();
+  await rows.filter({hasText:'example.jar'}).getByText('本地模组重复：顶层 ID example · 1/2 份启用').waitFor();
+  await rows.filter({hasText:'older.jar.disabled'}).getByText('本地模组重复：文件内容相同 · 1/2 份启用').waitFor();
   const bundle=rows.filter({hasText:'bundle.jar'});
-  assert.equal(await bundle.getByText(/顶层 ID 重复|相同文件/).count(),0);
+  assert.equal(await bundle.getByText(/本地模组重复/).count(),0);
   await bundle.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'模组详情'});
   await dialog.getByText('内嵌组件与别名（3 项）').click();
   await dialog.getByText('提供的别名：cloth-config2 · 声明者：cloth-config · 11.1.136').waitFor();
   await dialog.getByText('提供的别名：bundle_api').waitFor();
+  assert.deepEqual(mutations,[]);
+});
+
+test('a CurseForge-only file opens its description and exact upgrade project without a Modrinth release', async t => {
+  const cf = {provider:'curseforge',project_id:'1234',file_id:'25'};
+  const {page,mutations} = await fixture(t,{mods:[mod(),mod({file:'expandeddelight.jar',name:'Expanded Delight',mod_id:'expandeddelight',
+    platforms:[],upgrade_projects:[cf],diagnosis:{compatible:true},dependency_relations:{available:true,outgoing:[],incoming:[]}})],respond:url=>{
+    if (url.pathname === base+'/expandeddelight.jar/description' && url.searchParams.get('provider') === 'curseforge') return {body:'CurseForge 项目介绍',format:'html'};
+    if (url.pathname === '/api/catalog/mods/curseforge/1234') return {project_id:'1234',name:'Expanded Delight'};
+    if (url.pathname === '/api/catalog/mods/curseforge/1234/versions') return {versions:[{version_id:'26',name:'Next version',game_versions:['1.21.1'],loaders:['fabric']}],pagination:{offset:0,limit:16,returned:1,total:1,has_more:false}};
+  }});
+  const row=page.getByRole('row').filter({hasText:'expandeddelight.jar'});
+  await row.getByRole('cell',{name:'未在 modrinth 找到模组信息。',exact:true}).waitFor();
+  await row.getByRole('button',{name:'查看 Expanded Delight 的详情'}).click();
+  const details=page.getByRole('dialog',{name:'模组详情',exact:true});
+  await details.getByRole('button',{name:'模组详细介绍'}).click();
+  const description=page.getByRole('dialog',{name:'模组详细介绍',exact:true});
+  await description.getByText('CurseForge 项目介绍',{exact:true}).waitFor();
+  await description.getByRole('button',{name:'返回模组信息'}).click();
+  await details.getByRole('button',{name:'版本升级',exact:true}).click();
+  const versions=page.getByRole('dialog',{name:'版本升级',exact:true});
+  await versions.getByText('Next version',{exact:true}).waitFor();
+  assert.deepEqual(mutations,[]);
+  const posted=page.waitForRequest(r=>r.url().endsWith('/mods/upgrades') && r.method()==='POST');
+  await versions.getByRole('button',{name:'使用此版本升级'}).click();
+  assert.deepEqual((await posted).postDataJSON(),{file:'expandeddelight.jar',sha512:'def',provider:'cf',project_id:'1234',version_id:'26'});
+});
+
+test('a catalog-only CurseForge project opens directly, but upgrading still requires manual binding', async t => {
+  const projectPath='/api/catalog/mods/curseforge/1234';
+  const {page,mutations,reads} = await fixture(t,{mods:[mod({catalog_projects:[{provider:'curseforge',project_id:'1234'}]})],respond:url=>{
+    if (url.pathname === projectPath) return {project_id:'1234',name:'Catalog title',description:'Catalog project description',description_format:'html'};
+    if (url.pathname === projectPath+'/versions') return {versions:[{version_id:'26',name:'Next version',game_versions:['1.21.1'],loaders:['fabric']}],pagination:{offset:0,limit:16,returned:1,total:1,has_more:false}};
+  }});
+  await page.getByRole('button',{name:'查看 Example Mod 的详情'}).click();
+  await page.getByRole('button',{name:'模组详细介绍'}).click();
+  const catalog=page.getByRole('dialog').filter({has:page.getByText('Catalog project description',{exact:true})});
+  await catalog.getByRole('button',{name:'返回模组信息'}).click();
+  await page.getByRole('button',{name:'版本升级',exact:true}).click();
+  await page.getByRole('button',{name:'使用此版本升级'}).click();
+  const confirm=page.getByRole('dialog',{name:'确认对应项目'});
+  await confirm.getByText('CurseForge · 1234',{exact:true}).waitFor();
+  assert.ok(!reads.includes('/api/catalog/mods/search'));
+  assert.deepEqual(mutations,[]);
+  const posted=page.waitForRequest(r=>r.url().endsWith('/mods/upgrades') && r.method()==='POST');
+  await confirm.getByRole('button',{name:'确认并升级'}).click();
+  assert.deepEqual((await posted).postDataJSON(),{file:'example.jar',sha512:'def',provider:'cf',project_id:'1234',version_id:'26',manual_project:true});
+});
+
+test('an unlinked file can browse a CurseForge description without associating a project', async t => {
+  const target={project_id:'1234',name:'Expanded Delight',categories:[],authors:[],description:'社区模组介绍',description_format:'html'};
+  const pagination={offset:0,limit:16,returned:1,total:1,has_more:false};
+  const {page,mutations} = await fixture(t,{mods:[mod(),mod({file:'expandeddelight.jar',name:'Expanded Delight',mod_id:'expandeddelight'})],respond:url=>{
+    if (!url.pathname.startsWith('/api/catalog/mods/')) return;
+    if (url.pathname.endsWith('/capabilities')) return {available:true,supported_fields:[],group_fields:[],category_modes:[],loaders:[],limits:{limit:16}};
+    if (url.pathname.endsWith('/filters')) return {dictionary_errors:[],loaders:[],game_versions:[]};
+    if (url.pathname.endsWith('/search')) return {hits:url.searchParams.get('q') === 'Expanded Delight' && url.searchParams.get('provider') === 'curseforge' ? [target] : [],pagination};
+    if (url.pathname === '/api/catalog/mods/curseforge/1234') return target;
+  }});
+  await page.getByRole('button',{name:'查看 Expanded Delight 的详情'}).click();
+  await page.getByRole('button',{name:'模组详细介绍'}).click();
+  await page.getByRole('button',{name:'查看详情',exact:true}).click();
+  await page.getByText('社区模组介绍',{exact:true}).waitFor();
   assert.deepEqual(mutations,[]);
 });
 
@@ -149,17 +222,18 @@ test('header exposes maintenance actions with icons and explanatory tooltips, wi
   }
   await page.setViewportSize({width:1280,height:900});
   assert.equal(await page.locator('header summary').count(),0);
-  for (const name of ['添加模组','检查模组','更新模组信息','清除缓存']) {
+  for (const name of ['添加模组','更新模组信息','模组信息分析','清除缓存']) {
     const button=page.getByRole('button',{name,exact:true});
     assert.ok(await button.isVisible());
     assert.equal(await button.locator('svg').count(),1);
     assert.ok(await button.evaluate(e => e.classList.contains('ui-btn')));
   }
+  assert.equal(await maintenanceButton(page,'sync').evaluate(e => e.nextElementSibling?.textContent.trim()),'模组信息分析');
   assert.equal(await page.getByRole('button',{name:'清除缓存',exact:true}).locator('.lucide-broom').count(),1);
   assert.match(await page.getByRole('button',{name:'清除缓存',exact:true}).getAttribute('title'),/不删除模组文件/);
   await page.getByRole('button',{name:'更新模组信息',exact:true}).click();
   await page.waitForFunction(() => !document.querySelector('header button:disabled'));
-  await page.getByRole('button',{name:'检查模组',exact:true}).click();
+  await page.getByRole('button',{name:'模组信息分析',exact:true}).click();
   assert.deepEqual(mutations.map(({path,method,header}) => ({path,method,header})),[
     {path:base+'/sync',method:'POST',header:'1'}, {path:base+'/diagnostics',method:'POST',header:'1'},
   ]);
@@ -207,10 +281,12 @@ test('dormant required consumers are informational in delete preview', async t =
   await page.route('**/mods/impact/preview', route => route.fulfill({json:{
     confirmation_token:'fixture',action:'delete',file:'example.jar',cascade_files:[],dependents:[],
     warnings:[],requires_ack:false,dormant_required_consumers:['sleeping.jar.disabled'],
+    unknown:['平台依赖信息不完整，无法排除其他模组依赖此文件'],
   }}));
   await page.getByRole('button',{name:'删除 Example Mod',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'删除模组与反向依赖影响',exact:true});
   await dialog.getByText('sleeping.jar.disabled',{exact:true}).waitFor();
+  await dialog.getByText('平台依赖信息不完整，无法排除其他模组依赖此文件',{exact:true}).waitFor();
   assert.equal(await dialog.getByRole('checkbox').count(),0);
   assert.equal(await dialog.getByRole('button',{name:'确认删除',exact:true}).isEnabled(),true);
   assert.deepEqual(mutations,[],'preview did not commit or mutate any file');
@@ -228,7 +304,21 @@ test('clear cache still requires confirmation and cancellation makes no request'
   await dialog.getByRole('button',{name:'确认清理',exact:true}).click();
   await dialog.waitFor({state:'detached'});
   await page.getByText('暂无模组文件',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('dialog').count(),0,'clearing and refreshing does not open a result or log dialog');
   assert.deepEqual(mutations.map(({path,method,header})=>({path,method,header})),[{path:base+'/metadata',method:'DELETE',header:'1'}]);
+});
+
+test('clear cache keeps a failed confirmation visible and allows retry', async t => {
+  const {page} = await fixture(t);
+  await page.route('**/mods/metadata', route => route.fulfill({status:409,json:{message:'清理失败：文件状态已变化'}}),{times:1});
+  await page.getByRole('button',{name:'清除缓存',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'清除识别缓存'});
+  const confirm=dialog.getByRole('button',{name:'确认清理'});
+  await confirm.click();
+  await dialog.getByRole('alert').filter({hasText:'清理失败：文件状态已变化'}).waitFor();
+  await confirm.click();
+  await page.getByText('暂无模组文件',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('dialog').count(),0);
 });
 
 test('running and protected mods keep mutation locks while details remain available', async t => {
@@ -273,14 +363,14 @@ test('enable retains confirmation and disable retains server impact preview', as
 });
 
 const task = (overrides = {}) => ({id:'task',kind:'sync',status:'succeeded',phase:'finished',total:3,completed:3,hashed:3,failed:0,cancel_requested:false,...overrides});
-const maintenanceButton = (page,kind) => page.locator('section > header').getByRole('button',{name:kind === 'sync' ? /^更新模组信息/ : /^检查模组/});
+const maintenanceButton = (page,kind) => page.locator('section > header').getByRole('button',{name:kind === 'sync' ? /^更新模组信息/ : /^模组信息分析/});
 const monitor = page => page.getByRole('dialog');
 
 async function assertCleanHome(page) {
   assert.equal(await page.getByRole('dialog').count(),0,'no monitor is opened automatically');
   assert.equal(await page.locator('.mc-operation-log:visible').count(),0,'no visible operation log on the homepage');
   assert.equal(await page.getByRole('button',{name:/近期记录|收起日志/}).count(),0,'no local history or inline-log controls');
-  assert.equal(await page.getByRole('button',{name:/信息同步 ·|依赖分析 ·/}).count(),0,'no routine task cards on the mod homepage');
+  assert.equal(await page.getByRole('button',{name:/更新模组信息 · 已完成|模组信息分析 · 已完成/}).count(),0,'no routine task cards on the mod homepage');
 }
 async function minimize(page) {
   await monitor(page).getByRole('button',{name:/^最小化/}).first().click();
@@ -291,7 +381,7 @@ async function minimize(page) {
 // These are UI/API-contract tests: every endpoint is intercepted, no real instance is contacted.
 test('routine task history has no homepage cards, inline logs, or automatic monitor', async t => {
   const {page,mutations,reads} = await fixture(t,{
-    tasks:{sync:task(),diagnosis:task({id:'diagnosis',kind:'diagnosis',status:'failed',error:'Historical check failure'})},
+    tasks:{sync:task(),diagnosis:task({id:'diagnosis',kind:'diagnose',status:'failed',error:'Historical check failure'})},
     additionsTasks:[task({id:'old-upload',kind:'upload_inspect',status:'cancelled'})],
   });
   await assertCleanHome(page);
@@ -303,14 +393,16 @@ test('routine task history has no homepage cards, inline logs, or automatic moni
 
 for (const kind of ['sync','diagnosis']) {
   test(`${kind}: corresponding button restores a running operation, minimizes and restores after reload without creating a task`, async t => {
-    const running=task({id:`live-${kind}`,log_id:`${kind}-log`,kind,status:'running',phase:kind === 'sync' ? 'hashing' : 'diagnosing',completed:1});
+    const running=task({id:`live-${kind}`,log_id:`${kind}-log`,kind:kind === 'sync' ? 'sync' : 'diagnose',status:'running',phase:kind === 'sync' ? 'hashing' : 'diagnosing',completed:1});
     const {page,mutations,reads} = await fixture(t,{tasks:{[kind]:running}});
     await page.waitForFunction(() => [...document.querySelectorAll('button')].find(e => e.textContent.trim() === '停用')?.disabled);
     await assertCleanHome(page);
     await maintenanceButton(page,kind).click();
     await monitor(page).getByText('Fixture operation log',{exact:false}).waitFor();
+    assert.ok(await page.getByRole('dialog',{name:kind === 'sync' ? '更新模组信息日志' : '模组信息分析日志',exact:true}).isVisible());
     assert.ok(reads.includes(`/api/instances/fixture/mod-scans/${kind}-log/log`));
-    assert.match(await monitor(page).innerText(),kind === 'sync' ? /核对文件/ : /依赖分析中/);
+    assert.match(await monitor(page).innerText(),kind === 'sync' ? /核对文件/ : /正在分析模组信息/);
+    assert.equal(await monitor(page).getByRole('button',{name:/^关闭/}).count(),0);
     await minimize(page);
     await maintenanceButton(page,kind).click();
     await monitor(page).getByText('Fixture operation log',{exact:false}).waitFor();
@@ -325,7 +417,7 @@ for (const kind of ['sync','diagnosis']) {
   });
 
   test(`${kind}: a new operation opens monitoring, repeated recovery creates only one task, completion remains readable`, async t => {
-    const running=task({id:`new-${kind}`,log_id:`new-${kind}-log`,kind,status:'running',phase:kind === 'sync' ? 'hashing' : 'diagnosing',completed:1});
+    const running=task({id:`new-${kind}`,log_id:`new-${kind}-log`,kind:kind === 'sync' ? 'sync' : 'diagnose',status:'running',phase:kind === 'sync' ? 'hashing' : 'diagnosing',completed:1});
     const {page,mutations,setTasks} = await fixture(t,{startTasks:{[kind]:running}});
     await maintenanceButton(page,kind).dblclick();
     await monitor(page).getByText('Fixture operation log',{exact:false}).waitFor();
@@ -334,27 +426,39 @@ for (const kind of ['sync','diagnosis']) {
     await monitor(page).getByText('Fixture operation log',{exact:false}).waitFor();
     setTasks({[kind]:task({...running,status:'succeeded',phase:'finished',completed:3})});
     await monitor(page).getByText(/已完成/).first().waitFor();
-    assert.match(await monitor(page).innerText(),kind === 'sync' ? /信息同步 · 已完成/ : /依赖分析 · 已完成/,'completion identifies the operation and its result in user-readable language');
+    assert.match(await monitor(page).innerText(),kind === 'sync' ? /更新模组信息 · 已完成/ : /模组信息分析 · 已完成/,'completion identifies the operation and its result in user-readable language');
     assert.ok(await monitor(page).getByText('Fixture operation log',{exact:false}).isVisible(),'log remains readable after completion');
     assert.deepEqual(mutations.map(({path,method,header}) => ({path,method,header})),[
       {path:base+(kind === 'sync' ? '/sync' : '/diagnostics'),method:'POST',header:'1'},
     ]);
+    assert.equal(await monitor(page).getByRole('button',{name:/^关闭/}).count(),0);
     await page.keyboard.press('Escape');
     await monitor(page).waitFor({state:'detached'});
     await assertCleanHome(page);
+    await page.getByRole('button',{name:'查看模组操作日志',exact:true}).click();
+    await monitor(page).getByText(/已完成/).first().waitFor();
+    assert.equal(mutations.length,1,'restoring the finished log does not submit another operation');
   });
 }
 
+test('analysis cancellation uses the maintenance endpoint for the backend diagnose task kind', async t => {
+  const {page,mutations} = await fixture(t,{tasks:{diagnosis:task({id:'analysis',kind:'diagnose',status:'running',phase:'diagnosing'})}});
+  await maintenanceButton(page,'diagnosis').click();
+  await monitor(page).getByRole('button',{name:'取消',exact:true}).click();
+  await monitor(page).getByText('模组信息分析 · 正在取消',{exact:true}).waitFor();
+  assert.deepEqual(mutations.map(({path,method}) => ({path,method})),[{path:base+'/operations/analysis/cancel',method:'POST'}]);
+});
+
 test('queued diagnosis restores monitoring during prerequisite sync, then follows analysis progress without another POST', async t => {
   const sync=task({id:'prerequisite',log_id:'prerequisite',status:'running',phase:'syncing',completed:1});
-  const diagnosis=task({id:'dependent',log_id:'dependent-log',kind:'diagnosis',status:'queued',phase:'waiting_sync',depends_on:'prerequisite',completed:0});
+  const diagnosis=task({id:'dependent',log_id:'dependent-log',kind:'diagnose',status:'queued',phase:'waiting_sync',depends_on:'prerequisite',completed:0});
   const {page,mutations,reads,setTasks}=await fixture(t,{tasks:{sync,diagnosis}});
   await maintenanceButton(page,'diagnosis').click();
   await monitor(page).getByText('Fixture log path: /api/instances/fixture/mod-scans/prerequisite/log',{exact:false}).waitFor();
-  await monitor(page).getByText(/等待信息同步/).first().waitFor();
+  await monitor(page).getByText(/等待更新模组信息/).first().waitFor();
   assert.ok(reads.includes('/api/instances/fixture/mod-scans/prerequisite/log'),'waiting analysis exposes the prerequisite operation log');
   setTasks({sync:task({...sync,status:'succeeded',phase:'finished'}),diagnosis:task({...diagnosis,status:'running',phase:'diagnosing'})});
-  await monitor(page).getByText(/依赖分析中/).first().waitFor();
+  await monitor(page).getByText(/正在分析模组信息/).first().waitFor();
   await monitor(page).getByText('Fixture log path: /api/instances/fixture/mod-scans/dependent-log/log',{exact:false}).waitFor();
   assert.deepEqual(mutations,[]);
 });
@@ -425,24 +529,7 @@ for (const kind of ['install','upload_inspect','community_prepare']) {
   });
 }
 
-test('client-only batch disable still requires a server preview and explicit confirmation', async t => {
-  const {page,mutations,reads}=await fixture(t,{
-    diagnostic:{operation_id:'report',candidates:['example.jar'],counts:{client:1}},
-    disablePreview:{report_id:'report',revision:1,candidate_count:1,cascade_count:0,total_count:1,files:[{file:'example.jar',reason:'client_candidate',causes:[]}],inventory_hash:'fixture-hash',confirmation_token:'fixture-confirmation'},
-  });
-  await page.getByRole('button',{name:'查看建议',exact:true}).click();
-  const preview=page.getByRole('dialog',{name:'确认停用客户端模组',exact:true});
-  await preview.getByRole('button',{name:'确认停用 1 个模组',exact:true}).waitFor();
-  assert.ok(reads.includes(base+'/disable-clients/preview'));
-  assert.deepEqual(mutations,[],'preview does not mutate files');
-  await preview.getByRole('button',{name:'取消',exact:true}).click();
-  assert.deepEqual(mutations,[],'cancelling preview does not disable any file');
-  await page.getByRole('button',{name:'查看建议',exact:true}).click();
-  await preview.getByRole('button',{name:'确认停用 1 个模组',exact:true}).click();
-  await preview.waitFor({state:'detached'});
-  assert.deepEqual(mutations,[{path:base+'/disable-clients',method:'POST',body:{confirmation_token:'fixture-confirmation'},header:'1'}]);
-});
-
+clientBatchCases(fixture, mod, base);
 
 test('continuing a dependency batch opens its existing selection, and minimize preserves the same workflow without a new batch', async t => {
   const batch={phase:'selection_ready',instance_id:'fixture',created_at_ms:Date.now(),current_task_id:null,cancel_requested:false,
@@ -451,7 +538,7 @@ test('continuing a dependency batch opens its existing selection, and minimize p
     files:[],environment_checks:[],issues:[],progress:{completed:1,total:1,current_file:null},
     capabilities:{can_select:true,can_acquire:true,can_retry:false,can_upload:false,can_sync_modrinth:false,can_commit:false,can_cancel:true},
     plan:null,execution_task_id:null,changed_files:[],refresh_error:null};
-  const {page,mutations,reads}=await fixture(t,{additionsTasks:[task({id:'selection-task',kind:'community_batch',phase:'selection_ready',batch_id:'existing-batch'})],batches:{'existing-batch':batch}});
+  const {page,mutations,reads,stream}=await fixture(t,{additionsTasks:[task({id:'selection-task',kind:'community_batch',phase:'selection_ready',batch_id:'existing-batch'})],batches:{'existing-batch':batch}});
   await page.locator('section > header').getByRole('button',{name:/^添加模组/}).click();
   await monitor(page).getByRole('button',{name:'选择前置模组',exact:true}).click();
   const selection=page.getByRole('dialog',{name:'选择前置模组',exact:true});
@@ -460,8 +547,16 @@ test('continuing a dependency batch opens its existing selection, and minimize p
   await selection.getByRole('button',{name:/^最小化/}).first().click();
   await selection.waitFor({state:'detached'});
   await assertCleanHome(page);
+  await page.waitForLoadState('networkidle');
+  const batchPath=base+'/additions/batches/existing-batch';
+  const initialReads=reads.filter(path=>path===batchPath).length;
+  batch.revision=2; batch.items[0].name='Remote batch rename';
+  const changed=page.waitForResponse(r=>new URL(r.url()).pathname === batchPath);
+  stream.change('fixture','batch');
+  await changed;
   await page.locator('section > header').getByRole('button',{name:/^添加模组/}).click();
-  await selection.getByText('Fixture batch root',{exact:true}).waitFor();
+  await selection.getByText('Remote batch rename',{exact:true}).waitFor();
+  assert.equal(reads.filter(path=>path===batchPath).length,initialReads+1,'parent and minimized dialog must not both fetch the same batch');
   assert.equal(await page.getByRole('dialog').count(),1);
   assert.deepEqual(mutations,[],'batch continuation/minimize/restore never POSTs create, selection, acquire or cancellation');
 });
@@ -511,7 +606,9 @@ async function restorePublicMutation(t,{detail,entry,rowBound=false}) {
     const dialog=publicMutationDialog(page);
     await dialog.getByText(`Fixture log path: ${logPath}`,{exact:false}).waitFor();
     assert.equal(await page.getByRole('dialog').count(),1,'restoring a write operation creates exactly one visible dialog');
-    await dialog.getByRole('button',{name:'最小化模组写操作详情与日志',exact:true}).click();
+    assert.equal(await dialog.getByRole('button',{name:/^关闭/}).count(),0);
+    if (attempt === 0) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button',{name:'最小化模组写操作详情与日志',exact:true}).click();
     await dialog.waitFor({state:'detached'});
     await assertCleanHome(page);
   }
@@ -540,211 +637,172 @@ for (const [index,{kind,label,binding}] of mutationKinds.entries()) {
   });
 }
 
+test('status stream: a remote file mutation binds the row and the same detail dialog follows completion', async t => {
+  const details=[];
+  const {page,mutations,stream}=await fixture(t,{mutationDetails:details});
+  await page.waitForLoadState('networkidle');
+  const detail=mutationDetail('mod_disable',{binding:'event-file'});
+  details.push(detail);
+  stream.change('fixture','mutations');
+  await page.locator('tbody tr').getByRole('button',{name:/^停用模组 · /}).click();
+  const dialog=publicMutationDialog(page);
+  await dialog.getByText(/Fixture operation log/).waitFor();
+  assert.ok(await page.getByRole('button',{name:'添加模组',exact:true}).isDisabled());
+  Object.assign(detail.operation,{status:'finished',phase:'finished',result:{code:'success',payload:{},issues:[],item_results:[]}});
+  stream.change('fixture','mutations','inventory');
+  await dialog.getByTestId('operation-result-section').waitFor();
+  assert.equal(await dialog.getByRole('button',{name:/^关闭/}).count(),0);
+  await dialog.getByRole('button',{name:'最小化模组写操作详情与日志',exact:true}).click();
+  await page.waitForFunction(()=>[...document.querySelectorAll('button')].find(el=>el.textContent.trim() === '停用')?.disabled === false);
+  await page.getByRole('button',{name:'查看模组写操作结果',exact:true}).click();
+  await dialog.getByTestId('operation-result-section').waitFor();
+  assert.deepEqual(mutations,[]);
+});
+
 test('public mutation mod_metadata_clear: refresh restores the cache button and minimizes/reopens without clearing again', async t => {
   await restorePublicMutation(t,{detail:mutationDetail('mod_metadata_clear',{status:'running'}),
     entry:page => page.locator('section > header').getByRole('button',{name:/^清除缓存 · /})});
 });
 
-test('old client report separates server policy, unverified files and a real platform issue; rescan is explicit', async t => {
-  const local = {source:'file',dependency_id:'cloth-config',kind:'required',status:'client_unverified',verification_scope:'client_files'};
-  const item = mod({environment:'client_only', diagnosis:{compatible:false,incompatible_reason:'仅客户端模组',metadata_assessment:{auto_disable:true},dependencies:[
-    {mod_id:'cloth-config',kind:'depends',status:'ambiguous_provider',display_status:'client_unverified',verification_scope:'client_files'},
-    {mod_id:'modrinth:other',status:'missing'}]}, dependency_relations:{available:true,verification_scope:'client_files',client_inventory_complete:false,
-      outgoing:[{...local,source_file:'example.jar',target_file:null,evidence:[local]}],incoming:[]}});
-  const {page,mutations} = await fixture(t,{mods:[item]});
-  const row=page.locator('tbody tr').first();
-  const text=await row.innerText();
-  for(const expected of ['仅客户端','服务端不适用 · 建议停用','客户端文件未核验','依赖异常']) assert.ok(text.includes(expected),text);
-  assert.doesNotMatch(text,/服务端不兼容|依赖来源不唯一/);
-  await page.getByLabel('筛选模组').selectOption('problems');
-  await row.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'模组详情'});
-  await dialog.getByText('客户端文件检查',{exact:true}).waitFor();
-  assert.doesNotMatch(await dialog.getByRole('row').filter({hasText:'cloth-config'}).innerText(),/未匹配|缺少依赖|依赖来源不唯一/);
-  assert.deepEqual(mutations,[]);
-  await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === base+'/diagnostics' && r.request().method() === 'POST'),
-    dialog.getByRole('button',{name:'重新检查模组'}).click()]);
-  assert.deepEqual(mutations.map(m=>m.path),[base+'/diagnostics']);
+test('inventory actions stay on one line inside their cell, including an active mutation', async t => {
+  const second = mod({file:'other.jar',name:'Other Mod',mod_id:'other'});
+  const {page} = await fixture(t,{mods:[mod(),second],mutationDetails:[mutationDetail('mod_disable_clients',{binding:'event-file'})]});
+  for (const width of [390,1440]) {
+    await page.setViewportSize({width,height:800});
+    for (const [name,toggle] of [['Example Mod','停用客户端模组 · 进行中'],['Other Mod','停用']]) {
+      const cell = page.getByRole('cell').filter({has:page.getByRole('button',{name:`删除 ${name}`,exact:true})});
+      for (const label of [`查看 ${name} 的详情`,toggle,`删除 ${name}`]) {
+        await cell.getByRole('button',{name:label,exact:true}).waitFor();
+      }
+      const {bounds,buttons} = await cell.evaluate(td => ({
+        bounds:td.getBoundingClientRect().toJSON(),
+        buttons:[...td.querySelectorAll('button')].map(button => button.getBoundingClientRect().toJSON()),
+      }));
+      const context = `${name} at ${width}px`;
+      assert.equal(buttons.length,3,context);
+      for (const [i,rect] of buttons.entries()) {
+        assert.ok(rect.width > 0 && rect.height > 0,`visible: ${context}`);
+        assert.ok(rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 &&
+          rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1,`inside action cell: ${context}`);
+        assert.ok(Math.abs(rect.top - buttons[0].top) <= 1,`same row: ${context}`);
+        if (i) assert.ok(rect.left >= buttons[i-1].right,`no overlap: ${context}`);
+      }
+    }
+  }
 });
 
-test('Sodium local client match and exact release mismatch stay distinct in list, filters and evidence', async t => {
-  const local={source:'file',verification_scope:'client_files',dependency_id:'sodium',status:'satisfied',status_label:'客户端候选文件版本符合声明',version_range:'~0.5.11',target_version:'0.5.11'};
-  const platform={source:'modrinth',dependency_id:'modrinth:Sodium@OtherRelease',status:'version_mismatch',status_label:'已找到对应模组，但版本不符合要求'};
-  const mixed={source:'file',source_file:'example.jar',target_file:'sodium.jar',dependency_id:'sodium',kind:'required',status:'mixed',status_label:'来源检查结果不同，请查看证据',evidence:[local,platform]};
-  const item=mod({environment:'client',diagnosis:{compatible:false,dependencies:[{mod_id:'sodium',kind:'depends',status:'missing',display_status:'satisfied',verification_scope:'client_files'}]},
-    dependency_relations:{verification_scope:'client_files',client_inventory_complete:true,available:true,outgoing:[mixed],incoming:[]}});
-  const {page}=await fixture(t,{mods:[item]});
+test('disabled inventory rows have a distinct background and retain their status text', async t => {
+  const {page} = await fixture(t,{mods:[mod(),mod({file:'off.jar.disabled',name:'Off Mod',mod_id:'off',enabled:false})]});
+  const backgrounds = [];
+  for (const [name,status] of [['Example Mod','已启用'],['Off Mod','已停用']]) {
+    const row = page.getByRole('row').filter({has:page.getByRole('button',{name:`查看 ${name} 的详情`,exact:true})});
+    await row.getByRole('cell',{name:status,exact:true}).waitFor();
+    backgrounds.push(await row.evaluate(tr => getComputedStyle(tr).backgroundColor));
+  }
+  assert.notEqual(backgrounds[1],backgrounds[0],'the whole row, not just its status text, distinguishes disabled mods');
+});
+
+test('environment cells keep client and server guidance on distinct unwrapped lines', async t => {
+  const cases = [
+    ['client_only', {}, '仅客户端模组'],
+    ['server', {}, '仅服务端模组'],
+    ['both', {}, '客户端和服务端均可用'],
+    ['client', {enabled:false}, '仅客户端模组', '仅客户端模组已停用'],
+    ['client', {diagnosis:{metadata_assessment:{required_by:[{file:'server.jar'}]}}}, '仅客户端模组', '服务端依赖，建议保留'],
+    ['client', {diagnosis:{metadata_assessment:{filter_deferred:true}}}, '仅客户端模组'],
+    ['server_only_client_optional', {}, '服务端为主'],
+  ];
+  const {page} = await fixture(t,{mods:cases.map(([environment, overrides], i) =>
+    mod({file:`side-${i}.jar`,name:i ? `Side ${i}` : 'Example Mod',environment,...overrides}))});
+  for (const width of [1280,390]) {
+    await page.setViewportSize({width,height:800});
+    for (const [i, [,,...labels]] of cases.entries()) {
+      const cell = page.getByRole('row').filter({has:page.getByRole('button',{name:`查看 ${i ? `Side ${i}` : 'Example Mod'} 的详情`,exact:true})}).getByRole('cell').nth(2);
+      await cell.waitFor();
+      assert.deepEqual((await cell.innerText()).trim().split(/\n+/),labels);
+      assert.ok(await cell.evaluate(td => {
+        const bounds = td.getBoundingClientRect();
+        return [...td.querySelectorAll('span > span')].every(span => {
+          const range = document.createRange(); range.selectNodeContents(span);
+          const rects = range.getClientRects();
+          return rects.length === 1 && rects[0].left >= bounds.left && rects[0].right <= bounds.right;
+        });
+      }),`unwrapped inside environment column at ${width}px: ${labels}`);
+    }
+  }
+});
+
+test('client mods show platform dependency issues without descriptor or client verification warnings', async t => {
+  const local = {source:'file',dependency_id:'descriptor_only',kind:'required',status:'client_unverified',status_label:'客户端文件未核验'};
+  const platform = {source:'modrinth',dependency_id:'modrinth:P7dR8mSH@XheZ9iGK',kind:'required',status:'release_id_mismatch',status_label:'本地版本与指定版本的发布 ID 不同',target_release_id:'rvI2dfzR',requested_version:'0.86.1+1.20.1',local_release_version:'0.92.12+1.20.1'};
+  const project = {source:'curseforge',dependency_id:'curseforge:123',status:'project_match',status_label:'已安装；未指定版本'};
+  const report = rows => ({available:true,verification_scope:'client_files',client_inventory_complete:false,incoming:[],outgoing:rows});
+  const mods = [mod({version:'2.4',verified_modrinth_release:{version_number:'1.20.1-fabric-2.4'},environment:'client_only',diagnosis:{compatible:false,incompatible_reason:'仅客户端模组',metadata_assessment:{auto_disable:true}},
+    dependency_relations:report([...Array.from({length:19},(_,i)=>({...platform,kind:'incompatible',status:'unknown',dependency_id:`modrinth:b${i}`,dependency_name:`Borderless ${i}`})),{...platform,kind:'incompatible',target_file:'conflict.jar',status:'conflict'},local,{...local,status:'mixed',source_file:'example.jar',target_file:'installed.jar',evidence:[local,project,platform]}])}),
+    mod({file:'second.jar',name:'Other',environment:'client_only',mod_id:'other',verified_modrinth_release:{version_number:'1.0'},diagnosis:{compatible:true},dependency_relations:report([])})];
+  const {page,mutations,reads}=await fixture(t,{mods});
+  const table=page.locator('table').first();
+  await table.getByRole('row').filter({has:page.getByRole('button',{name:'查看 Other 的详情'})}).getByRole('cell').nth(3).getByText('考虑禁用客户端模组',{exact:true}).waitFor();
+  assert.doesNotMatch(await table.innerText(),/客户端文件未核验|已核对客户端文件/);
   await page.getByLabel('筛选模组').selectOption('problems');
-  const modRow=page.getByRole('row').filter({hasText:'example.jar'});
-  assert.match(await modRow.innerText(),/来源检查结果不同/);
-  assert.doesNotMatch(await modRow.innerText(),/已核对客户端文件|服务端不兼容|客户端文件依赖异常/);
-  await modRow.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
+  assert.equal(await table.getByRole('button',{name:'查看 Other 的详情'}).count(),1);
+  assert.match(await table.innerText(),/本地依赖与 Modrinth 声明的发布版本不一致：installed\.jar（要求 0\.86\.1\+1\.20\.1，本地 0\.92\.12\+1\.20\.1）/);
+  await table.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'模组详情'});
   await dialog.getByLabel('筛选依赖').selectOption('problems');
-  const group=dialog.getByRole('row').filter({hasText:'状态分歧'});
-  await group.getByText(/平台声明核对的是对应发布/).waitFor();
-  await group.getByRole('button',{name:/来源证据/}).click();
-  const details=dialog.getByRole('row').filter({hasText:'来源证据列表'});
-  for(const text of ['客户端文件检查','客户端候选文件版本符合声明','约束：~0.5.11','平台发布关系','modrinth:Sodium@OtherRelease','已找到对应模组，但版本不符合要求'])
-    await details.getByText(text,{exact:true}).waitFor();
+  assert.ok(!reads.includes('/api/mods/modrinth/versions'));
+  const requests = [];
+  page.on('request', req => requests.push(req.url()));
+  await dialog.getByText('版本 1.20.1-fabric-2.4',{exact:true}).waitFor();
+  assert.match(await table.innerText(), /1.20.1-fabric-2.4/);
+  assert.equal(await dialog.getByRole('list',{name:'分析问题'}).getByRole('listitem').count(),2);
+  await dialog.getByRole('button',{name:'冲突项检测 (1 项冲突 / 20 条声明)'}).click();
+  await dialog.getByText('Borderless 0',{exact:true}).waitFor();
+  await dialog.getByLabel('筛选依赖').selectOption('problems');
+  await dialog.getByText('已启用声明中列出的冲突模组',{exact:true}).waitFor();
+  assert.doesNotMatch(await dialog.innerText(), /Borderless 0/);
+  await dialog.getByRole('button',{name:'依赖项 (1 条关系)'}).click();
+  const evidence=dialog.getByRole('table');
+  for (const text of ['Modrinth','Modrinth 指定版本：0.86.1+1.20.1','本地版本：0.92.12+1.20.1','本地文件对应的是另一个发布版本']) await evidence.getByText(text,{exact:true}).waitFor();
+  assert.deepEqual(requests,[], 'switching relation views only reads report fields');
+  for (const contents of [await dialog.innerText(), ...(await dialog.locator('[title]').evaluateAll(nodes=>nodes.map(n=>n.title)))])
+    assert.doesNotMatch(contents,/modrinth:|curseforge:|XheZ9iGK|rvI2dfzR|P7dR8mSH|发布 ID/);
+  assert.doesNotMatch(await dialog.innerText(),/descriptor_only|客户端文件未核验|客户端文件检查|重新检查模组|状态分歧|本地声明/);
+  await dialog.getByRole('button',{name:/反向关系/}).click();
+  await dialog.getByText('无符合当前筛选条件的反向关系。').waitFor();
+  assert.deepEqual(mutations,[]);
 });
 
-test('client file evidence shows older candidate versions; only a confirmed primary proves its own identity', async t => {
-  const edge = (id,status,extra={}) => {
-    const ev = {source:'file',dependency_id:id,status,version_range:'>=2.0',verification_scope:'client_files',...extra};
-    return {...ev,source_file:'example.jar',target_file:extra.alias_summary?.primary_file ?? null,kind:'required',evidence:[ev]};
-  };
-  const summary = {primary_id:'api',alias_file_count:1,examples:[{file:'carrier.jar',owner:'different-component',version:'2.1'}]};
-  const outgoing=[edge('cloth-config','client_candidates_mixed',{provider_summary:{owner:'cloth-config',file_count:2,matching_files:1,mismatching_files:1,
-    examples:[{file:'recent.jar',nested:true,version:'2.3',matches:true},{file:'older.jar',nested:true,version:'1.1',matches:false}]}}),
-    edge('api','primary_with_aliases',{alias_summary:{...summary,primary_file:'api.jar',primary_version:'2.2'}}),
-    edge('unknown-api','alias_only_unverified',{alias_summary:{...summary,primary_id:'unknown-api'}})];
-  const {page}=await fixture(t,{mods:[mod({environment:'client',diagnosis:{compatible:true,dependencies:outgoing.map(e=>({mod_id:e.dependency_id,kind:'depends',
-    status:'ambiguous_provider',verification_scope:'client_files',display_status:e.status}))},dependency_relations:{verification_scope:'client_files',client_inventory_complete:true,available:true,outgoing,incoming:[]}})]});
+test('an unmatched mod shows one short message in its list row and detail view', async t => {
+  const {page} = await fixture(t, {mods:[mod({diagnosis:{compatible:true},dependency_relations:{available:true,outgoing:[],incoming:[]}})]});
+  const label = '未在 modrinth 找到模组信息。';
+  await page.getByRole('cell',{name:label,exact:true}).waitFor();
+  await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
+  await page.getByRole('dialog',{name:'模组详情'}).getByText(label,{exact:true}).waitFor();
+});
+
+test('single pinned declarations show requested and local versions from the report without requests', async t => {
+  const pin = {source:'modrinth',kind:'required',status:'release_id_mismatch',status_label:'旧标签',source_file:'example.jar',dependency_id:'modrinth:P7dR8mSH@XheZ9iGK',target_file:'api.jar',target_release_id:'rvI2dfzR',target_version:'older-fallback',requested_version:'0.86.1+1.20.1',local_release_version:'0.92.12+1.20.1'};
+  const missing = {...pin,dependency_id:'modrinth:WrongParent@XheZ9iGK',target_file:null,requested_version:null,local_release_version:null,target_version:null,target_release_id:null};
+  const {page,reads}=await fixture(t,{mods:[mod({dependency_relations:{available:true,incoming:[],outgoing:[{...pin,evidence:[pin]},missing]}})]});
   await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'模组详情'});
-  assert.equal(await dialog.getByRole('button',{name:'重新检查模组'}).count(),0);
-  const row=dialog.getByRole('row').filter({hasText:'内嵌候选版本不一'});
-  await row.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('older.jar · 内嵌库版本：1.1（版本不符）',{exact:true}).waitFor();
-  await dialog.getByText('recent.jar · 内嵌库版本：2.3（符合要求）',{exact:true}).waitFor();
-  const primary=dialog.getByRole('row').filter({hasText:'主 ID 与别名'});
-  await primary.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('所查标识：api · 独立文件：api.jar · 声明版本：2.2',{exact:true}).waitFor();
-  await dialog.getByText('carrier.jar · different-component · 2.1',{exact:true}).waitFor();
-  await dialog.getByLabel('筛选依赖').selectOption('problems');
-  await row.first().waitFor();
-  await dialog.getByRole('row').filter({hasText:'仅别名证据'}).getByText(/不能据此确认所需组件/).waitFor();
-  assert.equal(await primary.count(),0);
+  for (const label of ['Modrinth 指定版本：0.86.1+1.20.1','Modrinth 指定版本：未获取版本号，请同步模组信息','本地版本：0.92.12+1.20.1'])
+    await dialog.getByText(label,{exact:true}).waitFor();
+  assert.ok(!reads.includes('/api/mods/modrinth/versions'));
+  assert.doesNotMatch(await dialog.innerText(),/XheZ9iGK|rvI2dfzR|P7dR8mSH|WrongParent|older-fallback|modrinth:|发布 ID/);
 });
 
-test('shared provider is informational; unrelated ambiguous providers remain in problem filters', async t => {
-  const shared = {mod_id:'lib',status:'ambiguous_provider',display_status:'shared_provider'};
-  const ambiguous = {mod_id:'other',status:'ambiguous_provider'};
-  const outgoing = [shared,ambiguous].map(dep => {
-    const evidence = {...(dep === shared && {target_version:'2.3',shared_provider:{provider_mod_id:'lib',file_count:3,
-      nested_examples:[{file:'coroutil.jar',version:'2.1'},{file:'other-bundle.jar',version:'2.2'}]}}), source:'file', dependency_id:dep.mod_id, status:dep.display_status ?? dep.status};
-    return {...evidence, source_file:'mixed.jar', target_file:dep === shared ? 'lib.jar' : null, kind:'required', evidence:[evidence]};
-  });
-  const files = [mod({diagnosis:{compatible:true,dependencies:[shared,{...shared,mod_id:'terraform',display_status:'bundled_provider'}]}}),
-    mod({file:'mixed.jar',diagnosis:{compatible:true,dependencies:[shared,ambiguous]},
-      dependency_relations:{available:true,outgoing,incoming:[]}})];
-  const {page,mutations} = await fixture(t,{mods:files});
-  await page.getByLabel('筛选模组').selectOption('problems');
-  await page.getByTitle('mixed.jar',{exact:true}).waitFor();
-  assert.equal(await page.getByTitle('example.jar',{exact:true}).count(),0);
-  await page.getByRole('button',{name:'查看 Example Mod 的详情'}).click();
-  const dialog = page.getByRole('dialog',{name:'模组详情'});
-  const sharedRow = dialog.getByRole('row').filter({hasText:'共享库 · 版本均兼容'});
-  await sharedRow.getByText('独立与内嵌来源').waitFor();
-  assert.doesNotMatch(await sharedRow.innerText(),/实际版本：|未匹配|缺少依赖/);
-  assert.match(await sharedRow.innerText(),/独立文件：lib.jar.*独立文件版本：2.3/);
-  await sharedRow.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('来源证据列表', {exact:false}).waitFor();
-  assert.equal(await dialog.getByText('共享库 · 版本均兼容',{exact:true}).count(),2);
-  await dialog.getByText('coroutil.jar · 内嵌库版本：2.1',{exact:true}).waitFor();
-  await dialog.getByText('other-bundle.jar · 内嵌库版本：2.2',{exact:true}).waitFor();
-  await dialog.getByText('独立文件：lib.jar · 声明版本：2.3',{exact:true}).waitFor();
-  await dialog.getByLabel('筛选依赖').selectOption('problems');
-  await dialog.getByRole('row').filter({hasText:'other'}).getByText('依赖来源不唯一').waitFor();
-  assert.equal(await sharedRow.count(),0);
-  assert.deepEqual(mutations,[]);
-});
-
-test('verified embedded sources stay visible without a standalone target; mismatching copies have source-level advisories', async t => {
-  const embedded = 'embedded_providers', advisory = 'root_matches_nested_mismatch';
-  const dep = (mod_id, display_status) => ({mod_id,kind:'depends',status:'ambiguous_provider',display_status});
-  const resource = dep('fabric-resource-loader-v0', embedded), cloth = dep('cloth-config', advisory);
-  const carrier = (file,version,matches) => ({file,version,matches,nested:true});
-  const edge = (dep, file_count, matching_files, examples, target_file=null, target_version=null) => {
-    const ev = {source:'file',dependency_id:dep.mod_id,status:dep.display_status,target_version,declared_sides:['both'],
-      provider_summary:{owner:dep.mod_id,file_count,matching_files,mismatching_files:file_count-matching_files,examples}};
-    return {...ev,source_file:'inspect.jar',target_file,kind:'required',evidence:[ev]};
-  };
-  const resourceEdge = edge(resource,7,7,[carrier('resource-bundle.jar','1.0',true)]);
-  const clothEdge = edge(cloth,3,2,[carrier('FarmAndCharm.jar','11.1.136',true),carrier('WilderNature.jar','8.2.88',false),
-    {file:'cloth.jar',version:'11.1.136',matches:true,nested:false}], 'cloth.jar','11.1.136');
-  const unresolved = {source:'modrinth',dependency_id:'modrinth:other',status:'unknown',status_label:'平台待核实'};
-  const mixed = {...clothEdge,dependency_id:'another-library',target_file:'another.jar',status:'mixed',status_label:'来源检查结果不同',
-    evidence:[{...clothEdge.evidence[0],dependency_id:'another-library',provider_summary:{owner:'another-library',file_count:2,matching_files:1,
-      mismatching_files:1,examples:[carrier('alternate-bundle.jar','9.0',false)]}},unresolved]};
-  const files = [mod({diagnosis:{compatible:true,dependencies:[resource]}}),
-    mod({file:'inspect.jar',name:'Inspect',diagnosis:{compatible:true,dependencies:[resource,cloth]},
-      dependency_relations:{available:true,outgoing:[resourceEdge,clothEdge,mixed],incoming:[]}}),
-    mod({file:'incompatible.jar',diagnosis:{compatible:false,dependencies:[resource]}})];
-  const {page} = await fixture(t,{mods:files});
-  await page.getByLabel('筛选模组').selectOption('problems');
-  await page.getByText('内嵌副本版本提示',{exact:true}).waitFor();
-  await page.getByTitle('incompatible.jar',{exact:true}).waitFor();
-  assert.equal(await page.getByTitle('example.jar',{exact:true}).count(),0);
-  await page.getByRole('button',{name:'查看 Inspect 的详情'}).click();
-  const dialog = page.getByRole('dialog',{name:'模组详情'});
-  const embeddedRow = dialog.getByRole('row').filter({hasText:'仅内嵌来源'});
-  const rootRow = dialog.getByRole('row').filter({hasText:'独立与内嵌来源'});
-  await embeddedRow.getByText(resource.mod_id,{exact:true}).waitFor();
-  assert.doesNotMatch(await embeddedRow.innerText(),/缺少依赖|未匹配|依赖来源不唯一/);
-  assert.match(await rootRow.innerText(),/独立文件：cloth.jar.*独立文件版本：11.1.136/);
-  assert.doesNotMatch(await rootRow.innerText(),/实际版本|版本均兼容|依赖来源不唯一/);
-  assert.equal(await dialog.getByText('WilderNature.jar',{exact:true}).count(),0);
-  await embeddedRow.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('共 7 个提供文件（符合要求：7，版本不符：0）',{exact:false}).waitFor();
-  await rootRow.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('共 3 个提供文件（符合要求：2，版本不符：1）',{exact:false}).waitFor();
-  await dialog.getByText('符合要求的独立文件：cloth.jar · 声明版本：11.1.136',{exact:true}).waitFor();
-  await dialog.getByText('WilderNature.jar · 内嵌库版本：8.2.88（版本不符）',{exact:true}).waitFor();
-  assert.match(await dialog.innerText(),/依赖的是库，不是这些载体模组/);
-  await dialog.getByLabel('筛选依赖').selectOption('problems');
-  await rootRow.waitFor();
-  assert.equal(await embeddedRow.count(),0);
-  const mixedRow = dialog.getByRole('row').filter({hasText:'来源检查结果不同'});
-  await mixedRow.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('平台待核实',{exact:true}).waitFor();
-  await dialog.getByText('alternate-bundle.jar · 内嵌库版本：9.0（版本不符）',{exact:true}).waitFor();
-});
-
-test('embedded-only disclosure filters and paginates outgoing groups, resetting for another file', async t => {
-  const edge = (id, extra = {}) => ({source:'file',source_file:'example.jar',target_file:null,
-    dependency_id:id,kind:'required',status:'satisfied',status_label:'正常', ...extra});
-  const nested = Array.from({length:9}, (_,i) => edge(`nested_${i}`,{embedded_only:true,
-    kind:i===0?'required':'optional', status:'embedded_requirement', evidence:[{source:'file',dependency_id:`nested_${i}`,status:'embedded_requirement',declared_by:['child_a','child_b']}]}));
-  const outgoing = [edge('direct',{provided_in_source:true,target_file:'example.jar'}),
-    edge('broken',{status:'missing'}),edge('second',{target_file:'second.jar'}), ...nested];
-  const second = mod({file:'second.jar',name:'Second',dependency_relations:{available:true,outgoing:[nested[0]],incoming:[]}});
-  const {page} = await fixture(t,{mods:[mod({dependency_relations:{available:true,outgoing,incoming:[
-    edge('incoming',{embedded_only:true,source_file:'declaring.jar'})]}}), second]});
-  await page.getByRole('button',{name:'查看 Example Mod 的详情'}).click();
-  const dialog = page.getByRole('dialog',{name:'模组详情'});
-  const toggle = dialog.getByRole('button',{name:/仅由内嵌组件声明/});
-  const filter = dialog.getByLabel('筛选依赖');
-  assert.equal(await toggle.getAttribute('aria-expanded'),'false');
-  assert.match(await toggle.innerText(),/9 条/);
-  await dialog.getByText('direct',{exact:true}).waitFor();
-  assert.equal(await dialog.getByText('nested_0',{exact:true}).count(),0);
-  assert.equal(await dialog.getByRole('button',{name:'下一页'}).count(),0);
-  await filter.selectOption('required');
-  assert.match(await toggle.innerText(),/1 条/);
-  await toggle.press('Enter');
-  const nestedRow = dialog.getByRole('row').filter({hasText:'nested_0'});
-  await nestedRow.getByText('已知提供版本均符合声明',{exact:true}).waitFor();
-  assert.doesNotMatch(await nestedRow.innerText(),/独立文件|未匹配|状态分歧|缺少依赖|依赖来源不唯一/);
-  await nestedRow.getByRole('button',{name:/来源证据/}).click();
-  await dialog.getByText('声明者：child_a、child_b',{exact:true}).waitFor();
-  assert.equal(await dialog.getByText('已知提供版本均符合声明',{exact:true}).count(),2);
-  await filter.selectOption('problems');
-  await dialog.getByText('broken',{exact:true}).waitFor();
-  assert.equal(await toggle.count(),0);
-  assert.equal(await dialog.getByText('nested_0',{exact:true}).count(),0);
-  await filter.selectOption('all');
-  await dialog.getByRole('button',{name:'下一页'}).click();
-  await dialog.getByText('nested_8',{exact:true}).waitFor();
-  await toggle.click();
-  await dialog.getByText('direct',{exact:true}).waitFor();
+test('reverse relation keeps the target version unknown without cached labels', async t => {
+  const rel={source:'modrinth',source_file:'upstream.jar',target_file:'example.jar',kind:'required',dependency_id:'modrinth:P7dR8mSH@XheZ9iGK',target_release_id:'rvI2dfzR',status:'release_id_mismatch',status_label:'旧标签'};
+  const {page,reads}=await fixture(t,{mods:[mod({dependency_relations:{available:true,incoming:[rel],outgoing:[]}}),mod({file:'upstream.jar',name:'Upstream',version:'wrong-source-version'})]});
+  const path='/api/mods/modrinth/versions';
+  await page.getByRole('button',{name:'查看 Example Mod 的详情',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'模组详情'});
+  assert.ok(!reads.includes(path));
   await dialog.getByRole('button',{name:/反向关系/}).click();
-  await dialog.getByText('declaring.jar',{exact:true}).waitFor();
-  assert.equal(await toggle.count(),0);
-  await dialog.getByRole('button',{name:/^依赖项/}).click();
-  await toggle.click();
-  await dialog.getByRole('button',{name:'Second',exact:true}).click();
-  await dialog.getByText('当前筛选下的依赖均已折叠，可展开查看。').waitFor();
-  assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+  await dialog.getByText('Modrinth 指定版本：未获取版本号，请同步模组信息',{exact:true}).waitFor();
+  await dialog.getByText('本地版本：未获取版本号，请同步模组信息',{exact:true}).waitFor();
+  assert.ok(!reads.includes(path));
+  assert.doesNotMatch(await dialog.innerText(),/wrong-source-version|XheZ9iGK|rvI2dfzR|P7dR8mSH/);
 });

@@ -17,6 +17,37 @@ use tokio::sync::Mutex;
 
 const TASK_CAP: usize = 128 * 1024;
 const REPORT_CAP: usize = 16 * 1024 * 1024;
+/// Schema 4 excludes CurseForge from installed-file dependency decisions.
+/// Schema 3 graphs could authorize mutations using CurseForge evidence.
+const DIAGNOSTIC_GRAPH_SCHEMA: u64 = 4;
+// Older reports only advertised automatic recommendations. Require a fresh
+// analysis before exposing the broader, explicit all-client batch scope.
+const CLIENT_BATCH_SCOPE_SCHEMA: u64 = 1;
+
+fn report_is_current(report: &Value, revision: &Value, ctx: &ModsContext, generation: &Value) -> bool {
+    report["schema"] == 1 && report["graph_schema"] == DIAGNOSTIC_GRAPH_SCHEMA
+        && revision["id"].as_str().is_some_and(|id| !id.is_empty())
+        && report["revision"] == revision["id"]
+        && report["operation_id"].as_str().is_some_and(|id| !id.is_empty())
+        && report["instance_generation"] == *generation
+        && report["facts_schema"] == 1
+        && report["facts_parser_version"] == crate::mod_scanner::PARSER_VERSION
+        && report["facts_context"] == installed_facts::context_key(ctx)
+}
+
+fn report_inventory_matches(report: &Value, records: &[CachedFile]) -> bool {
+    let Some(files) = report["files"].as_array() else { return false; };
+    if files.len() != records.len() { return false; }
+    let hashes: HashMap<_, _> = records.iter().map(|record| (record.file.as_str(), record.hashes.sha512.as_str())).collect();
+    if hashes.len() != records.len() { return false; }
+    let mut seen = std::collections::HashSet::new();
+    files.iter().all(|file| {
+        let Some(name) = file["file"].as_str() else { return false; };
+        let Some(hash) = file["sha512"].as_str() else { return false; };
+        seen.insert(name) && hash.len() == 128 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && hashes.get(name).copied() == Some(hash)
+    })
+}
 
 pub(crate) struct Operations {
     pub tasks: Arc<mod_operations::Service>,
@@ -82,10 +113,10 @@ impl Native {
             let Some(directory) = Directory::instance(&dir, MOD_METADATA, create).map_err(|e| e.to_string())? else { return Ok(None); };
             let owner = directory.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?;
             if let Some(owner) = owner {
-                if owner["instance_id"] != id || owner["schema"] != 1 { return Err("模组信息来源不匹配，请先清空模组信息".into()); }
+                if owner["instance_id"] != id || owner["schema"] != 1 { return Err("模组信息来源不匹配，请先点击“清除缓存”".into()); }
             } else {
                 if !create { return Ok(None); }
-                if directory.path().join("index.sqlite3").exists() { return Err("模组信息来源不明，请先清空模组信息".into()); }
+                if directory.path().join("index.sqlite3").exists() { return Err("模组信息来源不明，请先点击“清除缓存”".into()); }
                 directory.write("owner.json", &json!({"instance_id":id,"schema":1}), 4096).map_err(|e| e.to_string())?;
             }
             if !create && !directory.path().join("index.sqlite3").exists() { return Ok(None); }
@@ -180,7 +211,7 @@ impl Native {
             if let Some(task) = view.as_mut().filter(|task| task.active()) {
                 task.status = Status::Interrupted;
                 task.phase = "finished".into();
-                task.error = Some("服务重启，任务已中断；请重新同步".into());
+                task.error = Some(format!("服务重启，任务已中断；请重新运行“{}”", task.kind.label()));
             }
             Ok(view)
         }).await.map_err(|e| e.to_string())?
@@ -188,19 +219,23 @@ impl Native {
 
     pub async fn diagnostic(&self, ctx: &ModsContext) -> Result<Option<Value>, String> {
         let Some(cache) = self.cache(ctx, false).await? else { return Ok(None); };
-        let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?;
-        let root = ctx.dir.clone();
+        let Some(revision) = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())? else { return Ok(None); };
+        let snapshot = ctx.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-            let Some(dir) = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let generation = mutations::generation(&snapshot)?;
+            let Some(dir) = Directory::instance(&snapshot.dir, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else { return Ok(None); };
             let report: Option<Value> = dir.read("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?;
-            Ok(report.filter(|report| &report["revision"] == revision.as_ref().map(|r| &r["id"]).unwrap_or(&Value::Null)).map(|mut report| {
+            Ok(report.filter(|report| report_is_current(report, &revision, &snapshot, &generation)).map(|mut report| {
                 duplicates::refresh(&mut report);
                 report
             }))
         }).await.map_err(|e| e.to_string())??;
-        // Metadata and report must also still describe the physical directory.
-        if result.is_some() {
-            let empty = cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?.is_empty() && physical_names(&ctx.mods_dir())?.is_empty();
+        // Both the persisted inventory and the scanner snapshot must still agree
+        // with the physical directory. No parsing or provider requests on GET.
+        if let Some(report) = &result {
+            let records = cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?;
+            if !report_inventory_matches(report, &records) { return Ok(None); }
+            let empty = records.is_empty() && physical_names(&ctx.mods_dir())?.is_empty();
             if !empty && cache.scanner.stale(&ctx.id, &ctx.mods_dir()).await.map_err(|e| e.to_string())?.stale { return Ok(None); }
         }
         Ok(result)
@@ -212,7 +247,7 @@ impl Backend for Native {
     async fn begin(&self, task: &View) -> Result<(), String> {
         self.save_task(task).await?;
         let app = self.app()?;
-        let title = match task.kind { Kind::Sync => "同步模组信息", Kind::Diagnose => "分析模组依赖" };
+        let title = task.kind.label();
         app.begin_scan_log(&task.instance_id, &task.id, &format!("{title}\n")).await.map_err(|e| e.to_string())?;
         self.owned_logs.lock().unwrap().insert(task.id.clone(),false);
         app.mod_operations().additions.note_local_log_created(&task.source,&task.id)?;
@@ -292,31 +327,20 @@ impl Backend for Native {
     async fn diagnose(&self, context: &Context) -> Result<(), String> {
         let app = self.app()?;
         let ctx = load_context(&app, &context.view().instance_id).await.map_err(|_| "无法读取实例状态".to_string())?;
-        let cache = self.cache(&ctx, false).await?.ok_or("请先同步模组信息")?;
+        let cache = self.cache(&ctx, false).await?.ok_or("请先更新模组信息")?;
         let instance_generation = mutations::generation(&ctx)?;
         let revision = cache.directory.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or("同步快照不存在")?;
         let rows = cache.scanner.list_files(&ctx.id).await.map_err(|e| e.to_string())?;
-        let mut ctx = ctx;
-        // Probe only the instance-selected runtime, never launch the game. A
-        // failed probe remains unknown rather than trusting script contents.
-        use crate::jvm::traits::JvmProbe;
-        let selected = app.get(&ctx.id).await.map_err(|e| e.to_string())?.metadata.launch_spec.java_path;
-        let probe = crate::jvm::probe::SystemProcessProbe::new();
-        ctx.java_version = tokio::select! {
-            biased;
-            _ = context.cancelled() => return Err("依赖分析已取消".into()),
-            result = probe.probe(&selected) => result.ok().map(|runtime| runtime.full_version),
-        };
         let mut records = cached_to_records(&ctx, rows, None);
         let total = records.len();
-        context.report("开始模组依赖分析", |view| { view.phase = "diagnosing".into(); view.total = total; }).await?;
+        context.report("开始模组信息分析", |view| { view.phase = "diagnosing".into(); view.total = total; }).await?;
         for (index, record) in records.iter_mut().enumerate() {
             context.checkpoint()?;
             let path = record.path.clone();
             let loader = ctx.loader;
             let expected = record.hashes.sha512.clone();
             let (metadata, provided) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                if hash_file(&path).map_err(|e| e.to_string())?.sha512 != expected { return Err("模组文件已变化，请重新同步".into()); }
+                if hash_file(&path).map_err(|e| e.to_string())?.sha512 != expected { return Err("模组文件已变化，请重新运行“模组信息分析”".into()); }
                 let metadata = modmeta::read_diagnostic_metadata(&path, loader);
                 let provided = metadata.server_provided.clone().unwrap_or_default();
                 Ok((metadata, provided))
@@ -336,7 +360,7 @@ impl Backend for Native {
                 context.report(&format!("依赖保留：{:?}", row.file), |_| {}).await?;
             }
             if let Some(issue) = records.iter().find(|record| record.file == row.file).and_then(|record| record.metadata.server_fact_issues.first()) {
-                context.report(&format!("依赖读取未完成 {:?}：{issue}", row.file), |_| {}).await?;
+                context.report(&format!("本地文件事实读取未完成 {:?}：{issue}", row.file), |_| {}).await?;
             }
         }
         let hashes: Vec<_> = records.iter().map(|row| json!({"file":row.file,"sha512":row.hashes.sha512})).collect();
@@ -349,17 +373,19 @@ impl Backend for Native {
         // server facts, so absence in the sync cache is not an incomplete read.
         let local_facts: Vec<_> = records.iter().map(|row| json!({
             "file":row.file,"complete":row.metadata.server_facts_complete,
-            "issues":row.metadata.server_fact_issues,"dependencies":row.metadata.server_dependencies,
+            "issues":row.metadata.server_fact_issues,
             "provided":row.metadata.server_provided,
             "parse_error":row.metadata.parse_error,
             "metadata":row.metadata,
             "archive_kind":if modmeta::is_declared_library(&row.metadata) {"loader_library"} else if row.metadata.mod_id.is_some() {"mod"} else {"unknown"},
         })).collect();
         if mutations::generation(&ctx)? != instance_generation { return Err("实例世代在分析期间变化，请重新分析".into()); }
-        let mut report = json!({"schema":1,"graph_schema":2,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
+        let platform_complete = result.entries.iter().filter(|r| r.enabled).all(|r| r.metadata_assessment.platform.dependencies_complete
+            && !r.dependencies.iter().any(|d| matches!(d.status, "unknown" | "ambiguous_provider")));
+        let mut report = json!({"schema":1,"graph_schema":DIAGNOSTIC_GRAPH_SCHEMA,"client_batch_scope_schema":CLIENT_BATCH_SCOPE_SCHEMA,"platform_dependencies_complete":platform_complete,"operation_id":context.view().id,"revision":revision["id"],"files":hashes,"candidates":candidates,"counts":result.counts,"mods":result.entries,"disable_graph":graph,"local_facts":local_facts,"instance_generation":instance_generation,
             "facts_schema":1,"facts_parser_version":crate::mod_scanner::PARSER_VERSION,"facts_context":installed_facts::context_key(&ctx)});
         duplicates::refresh(&mut report);
-        context.report(&format!("依赖分析结果：{} 个客户端模组可停用，{} 个模组缺少必需依赖，{} 组重复文件或模组标识", candidates.len(), result.counts.missing_deps, report["duplicate_groups"].as_array().map_or(0, Vec::len)), |_| {}).await?;
+        context.report(&format!("平台依赖证据{}：{} 个客户端模组可停用，{} 个模组缺少必需依赖，{} 组重复文件或模组标识", if platform_complete { "完整" } else { "不完整" }, candidates.len(), result.counts.missing_deps, report["duplicate_groups"].as_array().map_or(0, Vec::len)), |_| {}).await?;
         let root = ctx.dir.clone();
         let write_context = context.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -410,10 +436,10 @@ pub(super) fn verify_inventory(mods: &FsPath, expected: &[(String, String)]) -> 
     let actual = physical_names(mods)?;
     let mut names: Vec<_> = expected.iter().map(|(name, _)| name.clone()).collect();
     names.sort();
-    if actual != names { return Err("模组目录已变化，请重新同步并分析模组依赖".into()); }
+    if actual != names { return Err("模组目录已变化，请重新运行“模组信息分析”".into()); }
     for (name, expected) in expected {
         sanitize_file(name).map_err(|_| "模组文件名不合法".to_string())?;
-        if hash_file(&mods.join(name)).map_err(|e| e.to_string())?.sha512 != *expected { return Err(format!("{name:?} 已变化，请重新同步并分析模组依赖")); }
+        if hash_file(&mods.join(name)).map_err(|e| e.to_string())?.sha512 != *expected { return Err(format!("{name:?} 已变化，请重新运行“模组信息分析”")); }
     }
     Ok(())
 }
@@ -451,6 +477,10 @@ struct TaskEnrichment { native: Arc<EnrichmentService>, context: Context }
 impl ModEnrichment for TaskEnrichment {
     fn file_concurrency(&self) -> usize { self.native.file_concurrency() }
     fn provider_policy(&self) -> Option<u8> { self.native.provider_policy() }
+    async fn enrich_release_labels(&self, cache: crate::mod_enrichment::ReleaseCache) -> crate::mod_enrichment::ReleaseCache {
+        // Scanner's journal cancellation drops the whole buffered batch future.
+        self.native.enrich_release_labels(cache).await
+    }
     async fn enrich_dependency_names(&self, projects: Vec<crate::mod_enrichment::ProjectName>) -> Result<Vec<crate::mod_enrichment::ProjectName>, String> {
         self.context.checkpoint()?;
         tokio::select! {
@@ -514,8 +544,8 @@ pub(super) async fn clear(State(state): State<Arc<ModsState>>, Path(id): Path<St
             let ctx = context_from_instance(instance);
             let mut audit = mutations::audit::Audit::begin(&state.app, &id, "mod_metadata_clear").await?;
             let result: Result<_, AppError> = async {
-                audit.start_log(&state.app, &id, "清空模组信息\n").await?;
-                state.app.record_mod_event(&id, "mod_metadata_clear", "清空模组信息", Some(audit.log.clone()), json!({"log_kind":"scan","unified_operation_id":audit.id()})).await?;
+                audit.start_log(&state.app, &id, "清除模组识别缓存\n").await?;
+                state.app.record_mod_event(&id, "mod_metadata_clear", "清除模组识别缓存", Some(audit.log.clone()), json!({"log_kind":"scan","unified_operation_id":audit.id()})).await?;
                 if let Err(error) = ops.native.clear(&ctx).await {
                     audit.warning("metadata_clear_outcome_unknown");
                     return Err(AppError::Invalid(error));
@@ -559,13 +589,23 @@ pub(super) async fn information(State(state): State<Arc<ModsState>>, Path(id): P
         let mut facts: Vec<_> = row.enrichment.file_metadata.iter().filter_map(|matched| crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size).map(|facts| (matched, facts))).collect();
         facts.sort_by_key(|(matched, _)| if matched.provider == EnrichProvider::Modrinth { 0 } else { 1 });
         let environment = facts.iter().find_map(|(_, facts)| facts.environment.clone()).or_else(|| meta.environment.map(|env| match env { ModEnvironment::Client => "client".into(), ModEnvironment::Server => "server".into(), ModEnvironment::Both => "both".into() }));
+        // Display labels may include project-level metadata; only exact side
+        // evidence (or a loader-coherent descriptor) admits a batch target.
+        let verified_client_only = diagnosis.as_ref().map_or_else(|| {
+            let matches: Vec<_> = row.enrichment.file_metadata.iter().collect();
+            crate::mod_platform::assess(&matches, &row.hashes.sha1, &row.hashes.sha512, row.size, meta,
+                &ctx.mc_version, ctx.loader, ctx.loader_version.as_deref()).environment == Some(ModEnvironment::Client)
+        }, |entry| entry["environment"] == "client");
         mods.push(json!({
             "file":row.file,"name":row.enrichment.title.as_ref().or(meta.name.as_ref()),"mod_id":meta.mod_id,"version":meta.version,
+            "verified_modrinth_release":facts.iter().find(|(m,_)| m.provider == EnrichProvider::Modrinth)
+                .map(|(m,_)| json!({"version_number":m.modrinth_release_number()})),
+            "catalog_projects":row.enrichment.catalog_projects,
             "upgrade_projects":facts.iter().map(|(m,_)| json!({"provider":m.provider.as_str(),"project_id":m.project_id})).collect::<Vec<_>>(),
             "authors":meta.authors,"description":row.enrichment.summary.as_ref().or(meta.description.as_ref()),"enabled":row.enabled,
             "disabled_by":if row.enabled { None } else { Some(if row.platform { "platform" } else { "user" }) },
             "disabled_reason":if row.enabled { None } else { Some(if row.platform { "platform" } else { "user" }) },
-            "environment":environment,"size":row.size,"hashes":row.hashes,"sha256":row.hashes.sha256,
+            "environment":environment,"verified_client_only":verified_client_only,"size":row.size,"hashes":row.hashes,"sha256":row.hashes.sha256,
             "is_bridge":row.is_bridge,"toggleable":ctx.writable() && !row.is_bridge,"deletable":ctx.writable() && !row.is_bridge,
             "icon_url":icon_url,"platforms":row.enrichment.platforms,"preferred_provider":row.enrichment.preferred_provider,
             "provider_title":row.enrichment.title,"provider_summary":row.enrichment.summary,"provider_author":row.enrichment.author,
@@ -596,6 +636,28 @@ pub(super) async fn asset(State(state): State<Arc<ModsState>>, Path((id, key)): 
     ], Body::from(bytes)).into_response())
 }
 
+/// Explicit provider requests never fall through to another namespace. Without a
+/// preference from the caller, prefer MR then CF. Catalog-only evidence may
+/// select a description, never an installed release or an upgrade target.
+fn description_project<'a>(row: &'a CachedFile, requested: Option<&str>) -> Result<(EnrichProvider, &'a str), ApiError> {
+    let providers: &[EnrichProvider] = match requested {
+        None => &[EnrichProvider::Modrinth, EnrichProvider::CurseForge],
+        Some("modrinth") => &[EnrichProvider::Modrinth],
+        Some("curseforge") => &[EnrichProvider::CurseForge],
+        Some(_) => return Err(ApiError::Mods(ModsError::Invalid("平台不受支持".into()))),
+    };
+    for &provider in providers {
+        let mut ids = row.enrichment.file_metadata.iter().filter(|m| m.provider == provider
+            && crate::mod_platform::verified_file_facts(m, &row.hashes.sha1, &row.hashes.sha512, row.size).is_some())
+            .map(|m| m.project_id.as_str())
+            .chain(row.enrichment.catalog_projects.iter().filter(|p| p.provider == provider).map(|p| p.project_id.as_str()));
+        if let Some(id) = ids.next() {
+            if ids.all(|other| other == id) { return Ok((provider, id)); }
+        }
+    }
+    Err(ApiError::Mods(ModsError::NotAssociated))
+}
+
 pub(super) async fn description(State(state): State<Arc<ModsState>>, Path((id, file)): Path<(String, String)>, Query(query): Query<DescriptionQuery>) -> Result<Json<crate::mod_enrichment::ModDescription>, ApiError> {
     let ctx = load_context(&state.app, &id).await?;
     sanitize_file(&file)?;
@@ -605,11 +667,9 @@ pub(super) async fn description(State(state): State<Arc<ModsState>>, Path((id, f
     let row = rows.into_iter().find(|row| row.file == file).ok_or(ApiError::Mods(ModsError::NotFound))?;
     let path = resolve_mod_file(&ctx, &file)?;
     let actual = tokio::task::spawn_blocking(move || hash_file(&path)).await.map_err(|error| api_error(error.to_string()))?.map_err(|error| api_error(error.to_string()))?;
-    if actual.sha512 != row.hashes.sha512 { return Err(ApiError::Mods(ModsError::Invalid("文件已变化，请先同步模组信息".into()))); }
-    let wanted = query.provider.as_deref().or(row.enrichment.preferred_provider.as_deref()).unwrap_or("modrinth");
-    let provider = match wanted { "modrinth" => EnrichProvider::Modrinth, "curseforge" => EnrichProvider::CurseForge, _ => return Err(ApiError::Mods(ModsError::Invalid("平台不受支持".into()))) };
-    let association = row.enrichment.file_metadata.iter().find(|matched| matched.provider == provider && crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size).is_some()).ok_or(ApiError::Mods(ModsError::NotAssociated))?;
-    Ok(Json(cache.enrichment.fetch_description(provider, &association.project_id).await.map_err(|error| ApiError::Mods(ModsError::Enrichment(error)))?))
+    if actual.sha512 != row.hashes.sha512 { return Err(ApiError::Mods(ModsError::Invalid("文件已变化，请先更新模组信息".into()))); }
+    let (provider, project_id) = description_project(&row, query.provider.as_deref())?;
+    Ok(Json(cache.enrichment.fetch_description(provider, project_id).await.map_err(|error| ApiError::Mods(ModsError::Enrichment(error)))?))
 }
 pub(super) async fn one(State(state): State<Arc<ModsState>>, Path((id, file)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
     let Json(body) = information(State(state), Path(id)).await?;
@@ -617,7 +677,7 @@ pub(super) async fn one(State(state): State<Arc<ModsState>>, Path((id, file)): P
 }
 
 pub(super) async fn retired() -> (StatusCode, Json<Value>) {
-    (StatusCode::GONE, Json(json!({"message":"请使用模组信息同步或独立依赖分析"})))
+    (StatusCode::GONE, Json(json!({"message":"请使用“更新模组信息”或“模组信息分析”"})))
 }
 
 

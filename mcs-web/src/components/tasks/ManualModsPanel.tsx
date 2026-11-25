@@ -297,11 +297,11 @@ export function ManualModsPanel({ task, onUpdate }: { task: ManualTask; onUpdate
 
       {error && <div role="alert" className="mx-3 mb-3 border border-[#6b2b2b] bg-[#291818] p-2.5 text-xs text-[#ffb0b0]">{error}</div>}
 
-      <footer className="border-t border-[#514322] p-3 flex flex-wrap justify-between gap-2 items-center">
-        <div className="text-[10px] text-[#a4ad9f]">
+      <footer className="border-t border-[#514322] p-3 flex flex-wrap justify-end gap-2 items-center">
+        <div className="mr-auto text-[10px] text-[#a4ad9f]">
           {uploaded === mods.length ? '全部文件已通过校验，可以继续安装。' : '待处理项未清空前不可继续安装；已通过的文件会自动保存。'}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <button
             type="button"
             className="mc-btn mc-btn-gray text-[10px] px-3 py-1.5 disabled:opacity-50"

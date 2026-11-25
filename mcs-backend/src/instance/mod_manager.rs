@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -8,15 +7,6 @@ use zip::ZipArchive;
 
 use crate::instance::types::InstanceError;
 use crate::modpack::ModLoaderType;
-
-/// 模组依赖声明
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ModDependencyInfo {
-    pub mod_id: String,
-    pub mandatory: bool,
-    pub version_range: Option<String>,
-    pub satisfied: bool,
-}
 
 /// 已安装模组的元数据模型
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,7 +20,6 @@ pub struct InstalledModInfo {
     pub description: Option<String>,
     pub authors: Vec<String>,
     pub loaders: Vec<ModLoaderType>,
-    pub dependencies: Vec<ModDependencyInfo>,
     pub is_client_only: bool,
 }
 
@@ -43,7 +32,6 @@ pub struct ModCompatibilityReport {
     pub detected_name: Option<String>,
     pub detected_version: Option<String>,
     pub detected_loaders: Vec<ModLoaderType>,
-    pub missing_mandatory_dependencies: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -51,7 +39,7 @@ pub struct ModCompatibilityReport {
 pub struct ModManager;
 
 impl ModManager {
-    /// 1. 扫描实例目录下的 mods/ 文件夹，读取并解析所有安装的模组与依赖拓扑
+    /// 1. 扫描实例目录下的 mods/ 文件夹，读取并解析已安装模组的信息
     pub async fn list_mods<P: AsRef<Path>>(instance_dir: P) -> Result<Vec<InstalledModInfo>, InstanceError> {
         let mods_dir = instance_dir.as_ref().join("mods");
         if !mods_dir.exists() {
@@ -59,8 +47,7 @@ impl ModManager {
         }
 
         let mut read_dir = tokio::fs::read_dir(&mods_dir).await.map_err(InstanceError::Io)?;
-        let mut raw_mods = Vec::new();
-        let mut all_installed_mod_ids = HashSet::new();
+        let mut result = Vec::new();
 
         while let Some(entry) = read_dir.next_entry().await.map_err(InstanceError::Io)? {
             let path = entry.path();
@@ -83,18 +70,6 @@ impl ModManager {
 
             // 解析 jar 包内清单
             let parsed = parse_mod_jar_metadata(&path);
-            all_installed_mod_ids.insert(parsed.mod_id.to_lowercase());
-
-            raw_mods.push((file_name, enabled, file_size_bytes, parsed));
-        }
-
-        // 统一拓扑检查依赖满足情况 (satisfied)
-        let mut result = Vec::new();
-        for (file_name, enabled, file_size_bytes, mut parsed) in raw_mods {
-            for dep in &mut parsed.dependencies {
-                dep.satisfied = all_installed_mod_ids.contains(&dep.mod_id.to_lowercase());
-            }
-
             result.push(InstalledModInfo {
                 file_name,
                 enabled,
@@ -105,7 +80,6 @@ impl ModManager {
                 description: parsed.description,
                 authors: parsed.authors,
                 loaders: parsed.loaders,
-                dependencies: parsed.dependencies,
                 is_client_only: parsed.is_client_only,
             });
         }
@@ -163,9 +137,9 @@ impl ModManager {
         Ok(())
     }
 
-    /// 4. 检查外部/待安装模组与当前实例的兼容性 (Loader 匹配、MC 版本及必须前置检测)
+    /// 4. 检查外部/待安装模组与当前实例的兼容性 (Loader 匹配与客户端警告)
     pub async fn check_compatibility<P: AsRef<Path>>(
-        instance_dir: P,
+        _instance_dir: P,
         instance_loader: Option<ModLoaderType>,
         _instance_mc_version: &str,
         jar_bytes: &[u8],
@@ -181,7 +155,6 @@ impl ModManager {
                     detected_name: None,
                     detected_version: None,
                     detected_loaders: vec![],
-                    missing_mandatory_dependencies: vec![],
                     warnings: vec![],
                     errors: vec![format!("不是合法的 Minecraft 模组 Jar 归档文件: {}", e)],
                 });
@@ -216,26 +189,6 @@ impl ModManager {
             warnings.push("该模组为纯客户端模组 (如优化/渲染类)，安装到服务端可能引起崩溃或不生效".to_string());
         }
 
-        // 3. 依赖满足性检查
-        let installed = Self::list_mods(instance_dir).await?;
-        let installed_ids: HashSet<String> = installed.iter().map(|m| m.mod_id.to_lowercase()).collect();
-
-        let mut missing_mandatory = Vec::new();
-        for dep in &parsed.dependencies {
-            if dep.mandatory {
-                // 忽略原版/基础 loader 前置如 minecraft / forge / fabricloader / neoforge
-                let dep_lower = dep.mod_id.to_lowercase();
-                if dep_lower == "minecraft" || dep_lower == "forge" || dep_lower == "neoforge" || dep_lower == "fabricloader" || dep_lower == "fabric" {
-                    continue;
-                }
-
-                if !installed_ids.contains(&dep_lower) {
-                    missing_mandatory.push(dep.mod_id.clone());
-                    warnings.push(format!("缺少必须的前置模组: '{}' (版本要求: {:?})", dep.mod_id, dep.version_range));
-                }
-            }
-        }
-
         let is_compatible = errors.is_empty();
 
         Ok(ModCompatibilityReport {
@@ -245,7 +198,6 @@ impl ModManager {
             detected_name: Some(parsed.name),
             detected_version: Some(parsed.version),
             detected_loaders: parsed.loaders,
-            missing_mandatory_dependencies: missing_mandatory,
             warnings,
             errors,
         })
@@ -294,7 +246,6 @@ struct ParsedModMetadata {
     description: Option<String>,
     authors: Vec<String>,
     loaders: Vec<ModLoaderType>,
-    dependencies: Vec<ModDependencyInfo>,
     is_client_only: bool,
 }
 
@@ -381,26 +332,6 @@ fn try_parse_forge_or_neoforge_toml<R: std::io::Read + std::io::Seek>(
         }
     }
 
-    let mut dependencies = Vec::new();
-    if let Some(deps_table) = val.get("dependencies").and_then(|v| v.as_table()) {
-        for (_key, arr) in deps_table {
-            if let Some(dep_arr) = arr.as_array() {
-                for dep_item in dep_arr {
-                    if let Some(dep_id) = dep_item.get("modId").and_then(|v| v.as_str()) {
-                        let mandatory = dep_item.get("mandatory").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let version_range = dep_item.get("versionRange").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        dependencies.push(ModDependencyInfo {
-                            mod_id: dep_id.to_string(),
-                            mandatory,
-                            version_range,
-                            satisfied: false,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
     let loaders = if is_neoforge {
         vec![ModLoaderType::NeoForge]
     } else {
@@ -416,7 +347,6 @@ fn try_parse_forge_or_neoforge_toml<R: std::io::Read + std::io::Seek>(
         description,
         authors,
         loaders,
-        dependencies,
         is_client_only,
     })
 }
@@ -447,19 +377,6 @@ fn try_parse_fabric_json<R: std::io::Read + std::io::Seek>(
         }
     }
 
-    let mut dependencies = Vec::new();
-    if let Some(depends) = val.get("depends").and_then(|v| v.as_object()) {
-        for (dep_id, ver_val) in depends {
-            let ver_range = ver_val.as_str().map(|s| s.to_string());
-            dependencies.push(ModDependencyInfo {
-                mod_id: dep_id.clone(),
-                mandatory: true,
-                version_range: ver_range,
-                satisfied: false,
-            });
-        }
-    }
-
     let env_str = val.get("environment").and_then(|v| v.as_str()).unwrap_or("*");
     let is_client_only = env_str == "client" || is_client_only_mod(&mod_id);
 
@@ -470,7 +387,6 @@ fn try_parse_fabric_json<R: std::io::Read + std::io::Seek>(
         description,
         authors,
         loaders: vec![ModLoaderType::Fabric],
-        dependencies,
         is_client_only,
     })
 }
@@ -513,7 +429,6 @@ fn try_parse_mcmod_info<R: std::io::Read + std::io::Seek>(
         description,
         authors,
         loaders: vec![ModLoaderType::Forge],
-        dependencies: vec![],
         is_client_only,
     })
 }
@@ -528,7 +443,6 @@ fn fallback_metadata(path: &Path) -> ParsedModMetadata {
         description: None,
         authors: vec![],
         loaders: vec![],
-        dependencies: vec![],
         is_client_only: is_client_only_mod(clean_stem),
     }
 }
@@ -620,9 +534,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(m2.mod_id, "create");
-        assert_eq!(m2.dependencies.len(), 1);
-        assert_eq!(m2.dependencies[0].mod_id, "flywheel");
-        assert!(m2.dependencies[0].satisfied, "Dependency on installed flywheel must be satisfied");
+        assert_eq!(m2.authors, vec!["Fluix".to_owned()]);
+        assert!(serde_json::to_value(m2).unwrap().get("dependencies").is_none());
 
         // 3. 测试禁用开关 (.jar <-> .jar.disabled)
         let toggled_name = ModManager::toggle_mod(&inst_dir, "create-1.20.4.jar", false).await.unwrap();

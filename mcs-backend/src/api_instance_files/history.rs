@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn label(action: &str) -> &'static str {
     match action {
         "edit" => "编辑文件", "world_text" => "编辑世界文本", "world_nbt" | "files_nbt" => "编辑 NBT 文件", "create" => "新建文件或目录", "upload" => "上传文件",
-        "delete" => "删除文件或空目录", "move" => "重命名或移动", "copy" => "复制文件", "cut" => "剪切移动",
+        "delete" => "删除文件或目录", "move" => "重命名或移动", "copy" => "复制文件", "cut" => "剪切移动",
         _ => "文件操作",
     }
 }

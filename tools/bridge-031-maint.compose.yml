@@ -1,0 +1,26 @@
+# Template only. This mounts production writable! Do NOT start before explicit GO,
+# quiescence, backup, verified release, and a clean stop of the actual supervisor.
+name: mcs-bridge-031-maint
+services:
+  maint:
+    container_name: mcs-bridge-031-maint
+    image: ${REVIEWED_RUNTIME_IMAGE:?set reviewed immutable local image ID}
+    user: '1000:1000'
+    restart: 'no'
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2.0
+    mem_limit: 3g
+    tmpfs: ["/tmp:exec,mode=1777"]
+    environment:
+      MCS_DATA_PATH: /data
+      TZ: Asia/Shanghai
+    volumes:
+      - /data/srv/mcs/data:/data
+      - /data/srv/build/mcs/.test-data/compat/release-0.3.1-wildcard-r2/packages:/packages:ro
+      - ${REVIEWED_LAB:?set private lab}/bin/bridge-artifact:/opt/window/bridge-artifact:ro
+      - ${REVIEWED_LAB:?set private lab}/bin/probe:/opt/mcs-validation-player/probe:ro
+      - ${REVIEWED_LAB:?set private lab}/data/bridge-validation/seeds:/data/bridge-validation/seeds:ro
+    entrypoint: [/bin/sleep, infinity]

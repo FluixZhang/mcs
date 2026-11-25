@@ -10,17 +10,17 @@ export async function fetchTasks(signal?: AbortSignal): Promise<TaskRecord[]> {
     method: 'GET',
     headers: { Accept: 'application/json' },
     credentials: 'include',
+    cache: 'no-store',
     signal,
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const data: unknown = await response.json().catch(() => null);
-  const record = data && typeof data === 'object' ? (data as { tasks?: unknown }) : null;
-  const list = Array.isArray(record?.tasks)
-    ? record?.tasks
-    : Array.isArray(data)
-    ? data
-    : [];
-  return (list ?? []) as TaskRecord[];
+  const data: unknown = await response.json();
+  const list = Array.isArray(data) ? data : (data as { tasks?: unknown } | null)?.tasks;
+  // A malformed response is not an authoritative removal of all tasks.
+  if (!Array.isArray(list) || !list.every(task => typeof task?.id === 'string')) {
+    throw new Error('无效的任务列表');
+  }
+  return list as TaskRecord[];
 }
 
 /**

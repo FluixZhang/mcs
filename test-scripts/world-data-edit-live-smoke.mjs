@@ -168,7 +168,7 @@ try{
   await worldFile();await btn(page,'smoke-notes.txt').click();
   assert.equal(await page.getByRole('textbox',{name:'只读文件内容'}).inputValue(),'saved from world UI\n');
   await btn(page,'返回').click();await page.getByRole('region',{name:'维度地图'}).press('Enter');
-  await btn(page,'查看 NBT').click();const chunk=page.getByRole('dialog',{name:/区块 NBT/});await chunk.waitFor();
+  await btn(page,'查看地形 NBT').click();const chunk=page.getByRole('dialog',{name:/地形 NBT.*region\/r\.0\.0\.mca.*槽位 1/});await chunk.waitFor();
   await edit(page,{path:regionPath,scope:'world',field:'LastUpdate',from:nextTick-1n,to:nextTick});
   assert.deepEqual(await readSpawn(),after,'only the selected Long may change in the chunk NBT');
   await structuralRoundTrip(page,{path:regionPath,endpoint:`${api}/world/nbt`,baseline:after,readDisk:readSpawn,confirm,evidence:structure,label:'map-chunk'});

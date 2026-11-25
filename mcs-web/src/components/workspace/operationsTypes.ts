@@ -115,8 +115,8 @@ const KIND_LABELS: Record<string, string> = {
   bridge_install: '安装 Bridge',
   bridge_replace: '更换 Bridge',
   bridge_uninstall: '卸载 Bridge',
-  mod_sync: '同步模组信息',
-  mod_diagnose: '分析模组依赖',
+  mod_sync: '更新模组信息',
+  mod_diagnose: '模组信息分析',
   mod_batch: '添加模组',
   mod_install_batch: '添加模组',
   mod_install: '安装模组',
@@ -164,7 +164,7 @@ const PHASE_LABELS: Record<string, string> = {
   analyzing: '分析冲突',
   awaiting_confirmation: '待确认',
   copying: '复制文件',
-  reanalyzing: '依赖分析',
+  reanalyzing: '模组信息分析',
   cleaning: '清理工作区',
   archiving: '处理归档中',
   resuming: '恢复自动保存',
@@ -197,7 +197,7 @@ const PHASE_LABELS: Record<string, string> = {
   resolving_metadata: '解析依赖中',
   hashing: '核对文件',
   syncing: '同步信息',
-  diagnosing: '依赖分析中',
+  diagnosing: '正在分析模组信息',
   publishing: '写入配置中',
   saving: '保存中',
   finalizing: '收尾中',
@@ -415,7 +415,7 @@ export function mergeOperationsHead(
   return [...dedupeHead, ...tail].sort((a, b) => b.sequence - a.sequence);
 }
 
-/** Filters recent operations for non-run active/blocked summary previews. Counts must still come from `/api/operations/activity`. */
+/** Filters recent operations for non-run active/blocked summary previews. Counts come from the workspace snapshot. */
 export function nonRunActiveOperations(items: Operation[]): Operation[] {
   return items.filter((op) => op.kind !== 'run' && op.status !== 'finished');
 }
@@ -429,7 +429,7 @@ function summaryPriority(op: Operation): number {
 
 /**
  * Selects & prioritizes non-run operations requiring attention on HomePanel:
- * `blocked` > `running` > `cleanup === 'failed'`, deduplicated by `id` and
+ * `blocked` > `running` > failed cleanup > pending cleanup, deduplicated by `id` and
  * ordered newest `sequence` first within each priority tier.
  */
 export function prioritizeNonRunSummaries(items: Operation[], limit = 4): Operation[] {
@@ -439,7 +439,7 @@ export function prioritizeNonRunSummaries(items: Operation[], limit = 4): Operat
     const relevant =
       op.status === 'blocked' ||
       op.status === 'running' ||
-      (op.status === 'finished' && op.cleanup === 'failed');
+      (op.status === 'finished' && (op.cleanup === 'failed' || op.cleanup === 'pending'));
     if (!relevant) continue;
     const prev = byId.get(op.id);
     if (!prev || op.sequence > prev.sequence || op.updated_at > prev.updated_at) {
@@ -475,7 +475,7 @@ const ISSUE_CODE_LABELS: Record<string, string> = {
   unsafe_origin: '非受信任下载来源',
   artifact_invalid: '模组文件无效',
   post_refresh_failed: '后续依赖刷新异常',
-  refresh_failed: '后续依赖分析未完成',
+  refresh_failed: '后续模组信息分析未完成',
   partial_publication: '部分文件已写入实例',
   already_satisfied: '依赖已满足',
   recovery_required: '实例需先完成恢复',
@@ -529,7 +529,7 @@ const ITEM_ACTION_LABELS: Record<string, string> = {
   scan: '扫描',
   refresh: '刷新',
   sync: '同步',
-  diagnose: '诊断',
+  diagnose: '模组信息分析',
   skip: '跳过',
   // 文件管理操作动作
   edit: '编辑',
@@ -743,7 +743,7 @@ export function extractOperationFiles(op: Operation): OperationFileSummary {
     if (op.kind === 'file_edit') actionLabel = '编辑文件';
     else if (op.kind === 'file_create') actionLabel = '新建文件/目录';
     else if (op.kind === 'file_upload') actionLabel = '上传文件';
-    else if (op.kind === 'file_delete') actionLabel = '删除文件';
+    else if (op.kind === 'file_delete') actionLabel = operationKindLabel(op.kind);
     else if (op.kind === 'file_move') actionLabel = '移动/重命名';
     else if (op.kind === 'file_copy') actionLabel = '复制文件';
     else if (op.kind === 'file_cut') actionLabel = '剪切移动';
@@ -840,22 +840,6 @@ async function readApiJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new OperationApiError(message, response.status, errorCode);
   }
   return body as T;
-}
-
-export async function fetchOperationActivity(
-  instanceId?: string,
-  signal?: AbortSignal,
-): Promise<ActivitySummary> {
-  const query = instanceId ? `?instance_id=${encodeURIComponent(instanceId)}` : '';
-  const data = await readApiJson<Partial<ActivitySummary>>(`/api/operations/activity${query}`, { signal });
-  return {
-    running: typeof data?.running === 'number' && Number.isFinite(data.running) ? data.running : 0,
-    blocked: typeof data?.blocked === 'number' && Number.isFinite(data.blocked) ? data.blocked : 0,
-    cleanup_pending:
-      typeof data?.cleanup_pending === 'number' && Number.isFinite(data.cleanup_pending)
-        ? data.cleanup_pending
-        : 0,
-  };
 }
 
 export async function fetchInstanceOperations(

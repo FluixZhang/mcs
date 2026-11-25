@@ -13,7 +13,7 @@
 // `TaskResultView.tsx` narrow it and fall back to a readable key/value list for
 // unknown shapes.
 
-export type TaskKind = 'import' | 'installation';
+export type TaskKind = 'import' | 'installation' | 'server_metadata_sync';
 
 export interface TaskLogEntry {
   seq: number;

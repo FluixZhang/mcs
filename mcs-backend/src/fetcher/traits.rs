@@ -6,6 +6,16 @@ use std::path::{Path, PathBuf};
 /// 统一外部资产与元数据拉取器接口
 #[async_trait]
 pub trait ArtifactFetcher: Send + Sync {
+    /// Service-owned data root for the shared server foundation cache. Never infer it from an instance path.
+    fn foundation_data_root(&self) -> Option<&Path> { None }
+
+    /// Download a foundation file without populating the mod/modpack CAS.
+    async fn fetch_foundation_artifact(
+        &self, url: &str, expected_hash: Option<(&str, &str)>, name: &str, dest: &Path,
+        options: ArtifactDownloadOptions,
+    ) -> Result<PathBuf, FetcherError> {
+        self.fetch_artifact_with_options(url, expected_hash, name, dest, None, options).await
+    }
     /// Exact-hash platform details. The caller persists every returned match,
     /// including a platform consulted only for missing server/client metadata.
     async fn resolve_mod_platforms(

@@ -110,6 +110,9 @@ pub enum InstanceError {
     #[error("Launch failed: {0}")]
     LaunchFailed(String),
 
+    #[error("No compatible bridge artifact for this installation")]
+    BridgeIncompatible,
+
     #[error("Game messaging requires a connected bridge with server chat capture")]
     ServerChatUnavailable,
 

@@ -27,10 +27,10 @@ test('dialog dimensions are customizable; only content scrolls at either viewpor
       await opener.click();
       assert.equal(await dialog.getByRole('textbox').inputValue(), '保留输入');
       await dialog.getByRole('button', {name:'查看详情'}).click();
-      const detail = page.getByRole('dialog', {name:'任务详情'});
-      await detail.getByRole('button', {name:'最小化任务详情'}).click();
+      const detail = page.getByRole('dialog', {name:'嵌套示例'});
+      await detail.getByRole('button', {name:'最小化嵌套示例'}).click();
       await opener.click();
-      await detail.getByRole('button', {name:'关闭任务详情'}).click(); // restored above its parent
+      await detail.getByRole('button', {name:'关闭嵌套示例'}).click(); // restored above its parent
       await detail.waitFor({state:'hidden'});
       assert.ok(await dialog.locator('.mc-dialog-body').evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop > 0; }));
       assert.deepEqual(await header.boundingBox(), top);

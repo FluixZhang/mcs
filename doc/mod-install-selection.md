@@ -155,7 +155,7 @@ type IssueView = {
   requires_acknowledgement: boolean;
 };
 type CheckView = {
-  kind: "minecraft" | "java" | "loader" | "language_loader";
+  kind: "minecraft" | "java" | "loader";
   state: "metadata_only" | "unknown" | "compatible" | "incompatible";
   message: string;
 };

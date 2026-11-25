@@ -21,13 +21,13 @@ impl Native {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let metadata = Directory::instance_with_root(&root, MOD_METADATA, false).map_err(|e| e.to_string())?
-                .ok_or("缺少模组信息，请先同步并分析模组依赖")?;
-            let owner = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?.ok_or("缺少模组信息来源，请重新同步")?;
-            let revision = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or("缺少同步版本，请重新同步")?;
+                .ok_or("缺少模组信息，请先运行“模组信息分析”")?;
+            let owner = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?.ok_or("缺少模组信息来源，请运行“更新模组信息”")?;
+            let revision = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or("缺少同步版本，请运行“更新模组信息”")?;
             let diagnostics = Directory::instance_with_root(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())?
-                .ok_or("缺少完整已安装事实，请先分析模组依赖")?;
+                .ok_or("缺少完整已安装事实，请先运行“模组信息分析”")?;
             let report = diagnostics.read::<Value>("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?
-                .ok_or("缺少依赖分析报告，请先分析模组依赖")?;
+                .ok_or("缺少依赖分析报告，请先运行“模组信息分析”")?;
             let stat = root.metadata().map_err(|e| e.to_string())?;
             let generation = json!({"device": stat.dev(), "inode": stat.ino()});
             restore(&ctx, &generation, &owner, &revision, &report, records, &physical)
@@ -37,10 +37,11 @@ impl Native {
 
 fn restore(ctx: &ModsContext, generation: &Value, owner: &Value, revision: &Value, report: &Value,
            mut records: Vec<CachedFile>, physical: &HashMap<String, String>) -> Result<Vec<CachedFile>, String> {
-    let bad = || "已安装事实来源、版本或清单不匹配，请重新同步并分析模组依赖".to_string();
+    let bad = || "已安装事实来源、版本或清单不匹配，请重新运行“模组信息分析”".to_string();
     if owner["schema"] != 1 || owner["instance_id"] != ctx.id
         || revision["id"].as_str().is_none_or(str::is_empty)
         || report["revision"] != revision["id"] || report["schema"] != 1
+        || report["graph_schema"] != mutations::impact::REQUIRED_GRAPH_SCHEMA
         || report["operation_id"].as_str().is_none_or(str::is_empty)
         || report["instance_generation"] != *generation
         || report["facts_schema"] != 1 || report["facts_parser_version"] != crate::mod_scanner::PARSER_VERSION
@@ -74,12 +75,11 @@ fn restore(ctx: &ModsContext, generation: &Value, owner: &Value, revision: &Valu
         // have persisted the actual full parser output, not an abbreviated view.
         if serde_json::to_value(&metadata).map_err(|_| bad())? != fact["metadata"]
             || fact["complete"] != metadata.server_facts_complete
-            || fact["dependencies"] != json!(metadata.server_dependencies)
             || fact["provided"] != json!(metadata.server_provided)
             || fact["issues"] != json!(metadata.server_fact_issues)
             || fact["parse_error"] != json!(metadata.parse_error) { return Err(bad()); }
-        if row.enabled && (!metadata.server_facts_complete || metadata.server_dependencies.is_none()
-            || metadata.server_provided.is_none() || metadata.server_language_requirements.is_none() || metadata.parse_error.is_some() || !metadata.server_fact_issues.is_empty()) {
+        if row.enabled && (!metadata.server_facts_complete
+            || metadata.server_provided.is_none() || metadata.parse_error.is_some() || !metadata.server_fact_issues.is_empty()) {
             return Err(format!("{} 的完整已安装事实不可用，请重新分析并处理解析问题", row.file));
         }
         row.provided = metadata.server_provided.clone().unwrap_or_default();

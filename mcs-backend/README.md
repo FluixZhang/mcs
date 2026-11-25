@@ -37,4 +37,22 @@ cargo build --release --bin mcs-backend
 
 终态写库失败会保留内存 pending commit 并对账重试（包括 spawn_failed 与 recover），不声称 pending 可跨进程恢复。SQLite 更新保持注册目录不变，持久化状态不依赖目录仍在磁盘；启动/预检/恢复另行校验路径。核心日志采用 dirfd/nofollow、拒绝硬链接、4MiB 轮转；EULA/properties 安全普通文件最大 64KiB，文件读取等待 1 秒、预检总等待 10 秒，完整语义见第一阶段文档。
 
+Bridge 安装清单 schema 3 可为准确的 MC 列表、加载器类型和 Java major 声明乐观兼容区间。`loader_versions` 通常是多个备选的稳定数字坐标：每项为精确版本、`>=LOW <HIGH` 或 `>=LOW <=HIGH`（坐标段数一致）。例如同一 MC 的 NeoForge `>=20.4.237 <20.5.0` 可选择未列入上游快照的 `20.4.999`，但不能选择 `20.5.0` 或 beta。仅 NeoForge 还可声明裸的精确预发布坐标，如 `26.1.0.19-beta`；`-alpha`、`-beta`、`-rc`（可跟 `.N`）按字面匹配，不推断相邻预发布构建或稳定版。已知不兼容版本用不连续区间排除；Forge 1.21.9 / 59.0.5 始终不匹配 schema 3。范围声明不是运行验证：当前精确通过证据优先；没有证据时按兼容声明选择最新版，精确失败则拒绝该制品，包括手动安装。schema 1 的旧版匹配和 schema 2 的隔离规则不变。旧后端无法读取 schema 3 清单。
+
 验证 CLI 的参数与副作用先查对应 `src/bin/` 源码及 [Bridge 契约](../doc/bridge-artifacts-and-protocol.md)，不要假设均支持 `--help`；涉及下载、Java 启动或实例写入的验证须使用专用测试数据目录，不在生产实例上盲跑。测试数量及真实服兼容性以对应执行日志为准。
+
+### 工作区快照
+
+`GET /api/workspace/snapshot?instance_id=…` 和 `WS /api/workspace/stream?instance_id=…` 共用已登录用户的快照结构。`instances` 与 `/api/instances` 一致；未指定或找不到请求的实例时选列表首项，空列表 `selected_instance_id` 为 `null`。`global_activity` 和 `instance_activity` 为精确的用户可见计数（不含 run，无选中实例时实例计数全零）。`recent_operations` 是所选实例最近 12 条及最多 4 条需关注操作的并集，按 sequence 降序；翻页和完整历史仍使用 operations 接口。`lifecycle_operation` 独立返回该实例运行中的关停或重启操作，否则为 `null`。
+
+WS 握手要求与配置完全相符的 Origin 和有效的会话 Cookie。连接和重连均先发完整 JSON，此后仅发送有变化的快照；空闲连接每 20 秒发送协议级 Ping（不是 JSON），浏览器自动回复 Pong。发送前重新检查会话，退出或过期停止传输。WS 健康时无需再轮询 GET。快照读取不驱动进程 reconcile：实例状态由后台 supervisor 维护，数据库内容在同一读事务读取；相同用户和请求实例的连接共享投影缓存，另以低频刷新覆盖文件和内存中的变化。
+
+### Catalog-only mod associations
+
+`GET /api/instances/:id/mods` can return `catalog_projects: [{provider,project_id}]`
+for catalog navigation and project descriptions without identifying the installed release.
+Do not consume this field as `platforms`, `upgrade_projects`, compatibility or dependency evidence.
+For existing inventories run **Update mod information** (normal sync, with CurseForge enabled)
+**once** to refresh the cached descriptor/project evidence. No cache deletion, reinstall or
+instance restart is required. List reads do not search providers. If a current diagnostic
+report is needed after the parser update, run mod information analysis.

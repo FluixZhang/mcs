@@ -56,6 +56,7 @@ pub struct ModpackApiState {
     pub fetcher: Arc<UnifiedArtifactFetcher>,
     pub http_client: reqwest::Client,
     pub java_cache: JavaRequirementCache,
+    pub server_versions: Option<Arc<crate::server_versions::ServerVersionCatalogService>>,
 }
 
 impl Default for ModpackApiState {
@@ -75,7 +76,16 @@ impl ModpackApiState {
             fetcher,
             http_client,
             java_cache: JavaRequirementCache::default(),
+            server_versions: None,
         }
+    }
+
+    pub fn with_server_versions(
+        mut self,
+        server_versions: Arc<crate::server_versions::ServerVersionCatalogService>,
+    ) -> Self {
+        self.server_versions = Some(server_versions);
+        self
     }
 
     async fn get(&self, url: &str) -> reqwest::RequestBuilder {
@@ -208,122 +218,216 @@ fn loader_body_error(loader: &str, error: &reqwest::Error) -> Response {
     }))).into_response()
 }
 
-/// 实时拉取 Forge / Fabric / NeoForge 官方适配的版本列表
+#[derive(Debug, Deserialize, Default)]
+struct LegacyLoaderQuery {
+    #[serde(default)]
+    release_only: Option<bool>,
+}
+
+/// Shared official loader catalog used by both the installer UI and legacy callers.
 async fn get_loader_versions_handler(
     State(state): State<ModpackApiState>,
-    Path((loader_type, mc_version)): Path<(String, String)>,
+    Path((loader, mc)): Path<(String, String)>,
+    Query(query): Query<LegacyLoaderQuery>,
 ) -> Response {
-    let loader = loader_type.to_lowercase();
-    match loader.as_str() {
-        // 1. Forge 官方 Maven metadata (通过带 User-Agent 的请求避开 403)
-        "forge" => {
-            let url = format!("{}/net/minecraftforge/forge/maven-metadata.xml", state.base(sources::FORGE).await);
-            match state.get(&url).await.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let text = match resp.text().await {
-                        Ok(text) => text,
-                        Err(error) => return loader_body_error("forge", &error),
-                    };
-                    let prefix = format!("{}-", mc_version);
-                    // 提取 XML 中的 <version>标签
-                    let mut matched: Vec<String> = Vec::new();
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("<version>") && trimmed.ends_with("</version>") {
-                            let ver = &trimmed[9..trimmed.len() - 10];
-                            if ver.starts_with(&prefix) {
-                                // 截取去掉 mc_version- 前缀的干净构建版本
-                                let clean = ver.trim_start_matches(&prefix).to_string();
-                                matched.push(clean);
+    let loader_norm = loader.to_ascii_lowercase();
+    if let Some(svc) = &state.server_versions {
+        if svc.feature_flags().await.use_local_catalog {
+            // Preserve legacy behavior: omitted release_only includes preview builds,
+            // while MC exact dependency and Fabric 120h cutoff are enforced by the same service.
+            let release_only = query.release_only.unwrap_or(false);
+            let mut builds = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                match svc
+                    .list_loaders(&mc, Some(&loader_norm), release_only, Some(200), cursor.as_deref())
+                    .await
+                {
+                    Ok(page) => {
+                        for item in page.items {
+                            if item.installable {
+                                builds.push(item.version);
                             }
                         }
-                    }
-                    matched.reverse(); // 最新的排在最前面
-                    Json(matched).into_response()
-                }
-                Ok(resp) => (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": "upstream_error", "status": resp.status().as_u16() })),
-                ).into_response(),
-                Err(e) => (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": "network_error", "message": e.to_string() })),
-                ).into_response(),
-            }
-        }
-        // 2. Fabric 官方 Meta API
-        "fabric" => {
-            let url = format!("{}/versions/loader/{}", state.base(sources::FABRIC).await, mc_version);
-            match state.get(&url).await.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let items: serde_json::Value = match resp.json().await {
-                        Ok(items) => items,
-                        Err(error) => return loader_body_error("fabric", &error),
-                    };
-                    let mut versions = Vec::new();
-                    if let Some(arr) = items.as_array() {
-                        for item in arr {
-                            if let Some(v) = item.get("loader").and_then(|l| l.get("version")).and_then(|v| v.as_str()) {
-                                versions.push(v.to_string());
-                            }
+                        cursor = page.next_cursor;
+                        if cursor.is_none() {
+                            return Json(builds).into_response();
                         }
                     }
-                    Json(versions).into_response()
-                }
-                _ => (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": "fabric_meta_failed" })),
-                ).into_response(),
-            }
-        }
-        // 3. NeoForge 官方 Maven
-        "neoforge" => {
-            // The original 1.20.1 fork was published as net.neoforged:forge.
-            let legacy = mc_version == "1.20.1";
-            let artifact = if legacy { "forge" } else { "neoforge" };
-            let url = format!("{}/net/neoforged/{artifact}/maven-metadata.xml", state.base(sources::NEO).await);
-            match state.get(&url).await.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let text = match resp.text().await {
-                        Ok(text) => text,
-                        Err(error) => return loader_body_error("neoforge", &error),
-                    };
-                    let mut matched = Vec::new();
-                    if let Some(prefix) = crate::installer::loader::neoforge_release_prefix(&mc_version) {
-                        for line in text.lines() {
-                            let trimmed = line.trim();
-                            if trimmed.starts_with("<version>") && trimmed.ends_with("</version>") {
-                                let ver = &trimmed[9..trimmed.len() - 10];
-                                let build = if legacy {
-                                    let Some(build) = ver.strip_prefix("1.20.1-") else { continue };
-                                    build
-                                } else { ver };
-                                if crate::installer::loader::neoforge_release_matches(&prefix, build) {
-                                    matched.push(build.to_string());
-                                }
-                            }
-                        }
+                    Err(crate::server_versions::CatalogError::BadRequest(msg)) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "unsupported_loader", "loader": loader_norm, "message": msg})),
+                        )
+                            .into_response();
                     }
-                    matched.reverse();
-                    Json(matched).into_response()
+                    Err(crate::server_versions::CatalogError::McNotFound(m)) => {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error": "mc_version_not_found", "mc_version": m})),
+                        )
+                            .into_response();
+                    }
+                    Err(crate::server_versions::CatalogError::McReleaseTimeUnknown(m)) => {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"error": "mc_release_time_unknown", "mc_version": m})),
+                        )
+                            .into_response();
+                    }
+                    Err(e) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "catalog_unavailable", "message": e.to_string()})),
+                        )
+                            .into_response();
+                    }
                 }
-                _ => (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": "neoforge_maven_failed" })),
-                ).into_response(),
             }
         }
-        _ => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "unsupported_loader", "loader": loader_type })),
-        ).into_response(),
+    }
+    match state.loader_builds(&loader_norm, &mc).await {
+        Ok(builds) => Json(builds).into_response(),
+        Err(response) => response,
     }
 }
 
-/// 实时从 Mojang 官方 LauncherMeta 拉取所有正式发行版本
+impl ModpackApiState {
+    pub(crate) async fn loader_builds(
+        &self,
+        loader: &str,
+        mc: &str,
+    ) -> Result<Vec<String>, Response> {
+        let legacy = mc == "1.20.1";
+        let url = match loader {
+            "forge" => format!(
+                "{}/net/minecraftforge/forge/maven-metadata.xml",
+                self.base(sources::FORGE).await
+            ),
+            "fabric" => format!(
+                "{}/versions/loader/{}",
+                self.base(sources::FABRIC).await,
+                mc
+            ),
+            "neoforge" => format!(
+                "{}/net/neoforged/{}/maven-metadata.xml",
+                self.base(sources::NEO).await,
+                if legacy { "forge" } else { "neoforge" }
+            ),
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"unsupported_loader","loader":loader})),
+                )
+                    .into_response())
+            }
+        };
+        let upstream = || {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error":"invalid_loader_metadata","loader":loader})),
+            )
+                .into_response()
+        };
+        let response = self.get(&url).await.send().await.map_err(|_| upstream())?;
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|n| n > MAX_MANIFEST_BYTES as u64)
+        {
+            return Err(upstream());
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| loader_body_error(loader, &e))?;
+            if bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
+                return Err(upstream());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if loader == "fabric" {
+            #[derive(Deserialize)]
+            struct Entry {
+                loader: Build,
+            }
+            #[derive(Deserialize)]
+            struct Build {
+                version: String,
+            }
+            let entries: Vec<Entry> = serde_json::from_slice(&bytes).map_err(|_| upstream())?;
+            return Ok(entries
+                .into_iter()
+                .map(|entry| entry.loader.version)
+                .collect());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| upstream())?;
+        if !text.contains("<metadata") || !text.contains("</metadata>") {
+            return Err(upstream());
+        }
+        let forge_prefix = format!("{mc}-");
+        let neo_prefix = crate::installer::loader::neoforge_release_prefix(mc);
+        let mut builds = Vec::new();
+        for part in text.split("<version>").skip(1) {
+            let (raw, _) = part.split_once("</version>").ok_or_else(upstream)?;
+            let build = match loader {
+                "forge" => raw.strip_prefix(&forge_prefix),
+                _ => {
+                    let build = if legacy {
+                        raw.strip_prefix("1.20.1-")
+                    } else {
+                        Some(raw)
+                    };
+                    build.filter(|v| {
+                        neo_prefix.as_ref().is_some_and(|prefix| {
+                            crate::installer::loader::neoforge_release_matches(prefix, v)
+                        })
+                    })
+                }
+            };
+            if let Some(v) = build {
+                builds.push(v.to_owned());
+            }
+        }
+        builds.reverse();
+        Ok(builds)
+    }
+}
+
+/// 实时从 Mojang 官方 LauncherMeta 或本地元数据目录获取正式发行版本
 async fn get_mc_versions_handler(
     State(state): State<ModpackApiState>,
 ) -> Response {
+    if let Some(svc) = &state.server_versions {
+        if svc.feature_flags().await.use_local_catalog {
+            let mut releases = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                match svc.list_minecraft(true, Some(200), cursor.as_deref()) {
+                    Ok(page) => {
+                        for item in page.items {
+                            releases.push(json!({
+                                "id": item.version,
+                                "type": item.raw_type.unwrap_or_else(|| "release".into()),
+                                "url": item.mojang_detail_url.unwrap_or_default(),
+                            }));
+                        }
+                        cursor = page.next_cursor;
+                        if cursor.is_none() {
+                            return Json(releases).into_response();
+                        }
+                    }
+                    Err(e) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "catalog_unavailable", "message": e.to_string() })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
     let url = sources::MOJANG.read(Some(state.fetcher.store())).await;
     match state.get(&url).await.send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -475,6 +579,28 @@ async fn get_mc_java_handler(
     State(state): State<ModpackApiState>,
     Path(mc_version): Path<String>,
 ) -> Response {
+    if let Some(svc) = &state.server_versions {
+        if svc.feature_flags().await.use_local_catalog {
+            return match svc.resolve_java(&mc_version, None).await {
+                Ok(res) => Json(res).into_response(),
+                Err(crate::server_versions::CatalogError::McNotFound(_)) => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "unknown_mc_version", "mc_version": mc_version })),
+                )
+                    .into_response(),
+                Err(crate::server_versions::CatalogError::BadRequest(_)) => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "java_requirement_unknown" })),
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "catalog_unavailable", "message": e.to_string() })),
+                )
+                    .into_response(),
+            };
+        }
+    }
     let manifest = sources::MOJANG.read(Some(state.fetcher.store())).await;
     let key = format!("{manifest}\n{mc_version}");
     if let Some(cached) = state.java_cache.get(&key) {

@@ -583,7 +583,10 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         setOperationError(`${operationOutcome.unknown ? UNKNOWN_MUTATION_WARNING : outcomeWarning(operationOutcome.outcome)}。已刷新核对：${operation.kind === 'delete' ? sourceState : sourcePath ? `${sourceState}；${targetState}` : targetState}。此窗口不再重复提交；确认后可关闭并从最新目录重新发起操作。`);
         setConfirmed(false); setOperationConflict(true);
         if (parent.path === path) { directoryRef.current = parent; setDirectory(parent); }
-        if (sourcePath === path && !source && !parent.incomplete) setVerifiedNavigation(operation.kind !== 'delete' && target && isDirectory(target) ? target.path : parent.path);
+        if (sourcePath && !source && !parent.incomplete) {
+          if (operation.kind === 'delete' && pathAffectedByChange(path, sourcePath)) setVerifiedNavigation(parent.path);
+          else if (sourcePath === path) setVerifiedNavigation(target && isDirectory(target) ? target.path : parent.path);
+        }
         return;
       }
       const parent = await filesRequest<Directory>(base, `?${new URLSearchParams({ path: operation.parent.path })}`, 'GET', undefined, controller.signal);
@@ -1588,7 +1591,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                       确定要永久删除此{operation.entry?.kind === 'directory' ? '目录' : '文件'}吗？
                     </p>
                     <p className="text-xs text-[#d19c90] mt-1 leading-relaxed">
-                      此操作不可恢复。{operation.entry?.kind === 'directory' ? '目录必须为空目录，不会递归删除。' : ''}
+                      此操作不可恢复。{operation.entry?.kind === 'directory' ? '此目录下的所有文件和子目录也将被永久删除。' : ''}
                     </p>
                   </div>
                 </div>

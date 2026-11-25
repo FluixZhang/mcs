@@ -24,7 +24,6 @@ import {
   cleanupLabel,
   extractOperationFiles,
   fetchInstanceOperations,
-  fetchOperationActivity,
   fetchOperationDetail,
   formatOperationTimestamp,
   mergeOperationsHead,
@@ -56,6 +55,9 @@ export interface InstanceEvent {
 interface Props {
   instanceId: string;
   serverState: string;
+  activity?: ActivitySummary | null;
+  recentOperations?: Operation[];
+  visible?: boolean;
   mcVersion?: string;
   loader?: string;
   focusedLogId?: string | null;
@@ -80,7 +82,7 @@ function legacyTimestamp(event: InstanceEvent): string {
 /** Unified workspace entry for Instance Operations, Internal Events, Legacy Events, and Run Logs. */
 export const EventsPanel: React.FC<Props> = ({
   instanceId,
-  serverState,
+  serverState, activity, recentOperations, visible = true,
   mcVersion = '',
   loader = '',
   focusedLogId,
@@ -106,7 +108,8 @@ export const EventsPanel: React.FC<Props> = ({
   const [opsLoadingMore, setOpsLoadingMore] = useState(false);
   const [opsError, setOpsError] = useState('');
   const [opsRevision, setOpsRevision] = useState(0);
-  const [activity, setActivity] = useState<ActivitySummary | null>(null);
+  // The snapshot is only a preview. Fetch the complete filtered page when the preview changes.
+  const headSignature = JSON.stringify([recentOperations, activity]);
 
   const [selectedOpId, setSelectedOpId] = useState<string | null>(() => focusedOperationId ?? null);
   const [opDetail, setOpDetail] = useState<OperationDetail | null>(null);
@@ -157,7 +160,6 @@ export const EventsPanel: React.FC<Props> = ({
     setSelectedOpId(focusedOperationId ?? null);
     setOpDetail(null);
     setDetailError('');
-    setActivity(null);
 
     setSelectedEvent(null);
     setRunFocus(null);
@@ -201,24 +203,22 @@ export const EventsPanel: React.FC<Props> = ({
     [resetListScope],
   );
 
-  // Poll /api/instances/:id/operations (head page) + /api/operations/activity?instance_id=...
   useEffect(() => {
-    if (viewMode !== 'operations') return;
+    if (!visible || viewMode !== 'operations') return;
     const controller = new AbortController();
     const expectedEpoch = listEpochRef.current;
     const expectedInstance = instanceId;
     const expectedFilter = statusFilter;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     setOpsLoading(true);
+    let timer: number | undefined, loading = false, forbidden = false;
 
     const load = async () => {
-      let stopPolling = false;
+      clearTimeout(timer);
+      if (loading || forbidden || document.hidden || controller.signal.aborted) return;
+      loading = true;
       try {
         const statusParam = expectedFilter === 'all' ? undefined : expectedFilter;
-        const [page, act] = await Promise.all([
-          fetchInstanceOperations(expectedInstance, { status: statusParam, limit: 100 }, controller.signal),
-          fetchOperationActivity(expectedInstance, controller.signal).catch(() => null),
-        ]);
+        const page = await fetchInstanceOperations(expectedInstance, { status: statusParam, limit: 100 }, controller.signal);
         if (
           controller.signal.aborted ||
           listEpochRef.current !== expectedEpoch ||
@@ -228,13 +228,12 @@ export const EventsPanel: React.FC<Props> = ({
           return;
         }
 
-        const shouldReset = resetTailRef.current;
+        const shouldReset = resetTailRef.current || page.next_before === null;
         resetTailRef.current = false;
         setOperations((prev) => mergeOperationsHead(prev, page.items, shouldReset));
         if (shouldReset) {
           setNextBefore(page.next_before);
         }
-        if (act) setActivity(act);
         setOpsError('');
 
         setSelectedOpId((current) => {
@@ -248,7 +247,7 @@ export const EventsPanel: React.FC<Props> = ({
           instanceIdRef.current === expectedInstance
         ) {
           if (err instanceof OperationApiError && (err.status === 404 || err.status === 403)) {
-            stopPolling = true;
+            forbidden = true;
             setOperations([]);
             setNextBefore(null);
             setOpDetail(null);
@@ -264,23 +263,21 @@ export const EventsPanel: React.FC<Props> = ({
           listEpochRef.current === expectedEpoch &&
           instanceIdRef.current === expectedInstance
         ) {
-          setOpsLoading(false);
-          if (!stopPolling && !controller.signal.aborted) {
-            timer = setTimeout(() => {
-              if (!document.hidden) void load();
-              else timer = setTimeout(() => void load(), 3000);
-            }, 3000);
-          }
+          loading = false; setOpsLoading(false);
+          // The four-item preview cannot invalidate all historical entries.
+          // Reconcile the head infrequently while visible; manual refresh resets the tail and cursor.
+          if (!forbidden && !document.hidden) timer = window.setTimeout(load, 30000);
         }
       }
     };
 
+    document.addEventListener('visibilitychange', load);
     void load();
     return () => {
-      controller.abort();
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer); controller.abort();
+      document.removeEventListener('visibilitychange', load);
     };
-  }, [instanceId, serverState, statusFilter, opsRevision, viewMode]);
+  }, [instanceId, serverState, statusFilter, opsRevision, viewMode, headSignature, visible]);
 
   // Cleanup any pending load-more request on unmount
   useEffect(() => () => { loadMoreControllerRef.current?.abort(); }, []);
@@ -608,6 +605,7 @@ export const EventsPanel: React.FC<Props> = ({
             aria-label="刷新"
             className="mc-btn mc-btn-gray ui-btn"
             onClick={() => {
+              onOperationsChanged?.();
               if (viewMode === 'operations') {
                 listEpochRef.current += 1;
                 loadMoreControllerRef.current?.abort();
@@ -637,7 +635,7 @@ export const EventsPanel: React.FC<Props> = ({
       {clearNotice && <p role="status" className="text-xs text-[#a9da78]">{clearNotice}</p>}
       {clearInstance === instanceId && <ConfirmHistoryDelete title="清理操作历史" url={`/api/instances/${encodeURIComponent(instanceId)}/operations`} onClose={() => setClearInstance(null)} onDone={(result) => {
         setClearInstance(null);
-        resetListScope(); setSelectedOpId(null); setOpDetail(null); setActivity(null);
+        resetListScope(); setSelectedOpId(null); setOpDetail(null);
         setEvents([]); setSelectedEvent(null); setRunFocus(null); setLegacyLimit(100);
         setLegacyRevision(v => v + 1); setOpsRevision(v => v + 1); setDetailRevision(v => v + 1);
         setClearNotice(`已清理操作记录 ${result?.cleared_operations ?? 0} 条、历史事件 ${result?.cleared_events ?? 0} 条。${result?.skipped_operations ? `已跳过受保护操作 ${result.skipped_operations} 条。` : ''}运行日志已保留。`);

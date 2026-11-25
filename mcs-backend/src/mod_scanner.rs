@@ -34,6 +34,7 @@
 //! never touched: user state lives outside the derived cache.
 
 mod dependency_names;
+mod release_labels;
 
 use crate::api_mods::{split_state, FileState, BRIDGE_COMPANION};
 use crate::modmeta::{self, ModMetadata, ProvidedId};
@@ -50,7 +51,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 /// Bump to invalidate every cached parse. Rows with an older version are treated
 /// as changed and re-parsed on the next scan.
-pub const PARSER_VERSION: i64 = 7;
+pub const PARSER_VERSION: i64 = 10;
 const DB_SCHEMA_VERSION: i64 = 1;
 const DEFAULT_PARSE_CONCURRENCY: usize = 4;
 const DEFAULT_GLOBAL_CONCURRENCY: usize = 2;
@@ -184,6 +185,9 @@ pub struct PlatformAssociation {
 #[serde(default)]
 pub struct Enrichment {
     pub platforms: Vec<PlatformAssociation>,
+    /// Display/catalog only. Not an installed release or a dependency source.
+    pub catalog_projects: Vec<crate::mod_enrichment::CatalogProject>,
+    pub catalog_retry: bool,
     /// Preserve each provider's file/version facts independently of display preference.
     pub file_metadata: Vec<crate::mod_enrichment::ProviderMatch>,
     pub preferred_provider: Option<String>,
@@ -234,6 +238,7 @@ pub struct EnrichmentInput {
     /// A display-name hint (metadata name, then jar stem).
     pub preferred_name: Option<String>,
     pub mod_id_hint: Option<String>,
+    pub catalog_evidence: crate::mod_enrichment::CatalogEvidence,
     pub version_hint: Option<String>,
     /// The installer's recorded platform provenance for this exact content hash
     /// (only ever set from an exact-hash hint, never guessed).
@@ -268,6 +273,7 @@ pub trait ModEnrichment: Send + Sync {
     fn policy_changed(&self, enrichment: &Enrichment) -> bool {
         self.provider_policy().is_some_and(|policy| enrichment.provider_policy != Some(policy))
     }
+    async fn enrich_release_labels(&self, _cache: crate::mod_enrichment::ReleaseCache) -> crate::mod_enrichment::ReleaseCache { Default::default() }
     /// One bounded, non-recursive display pass per explicit Sync (not per file).
     async fn enrich_dependency_names(&self, _projects: Vec<crate::mod_enrichment::ProjectName>) -> Result<Vec<crate::mod_enrichment::ProjectName>, String> { Ok(Vec::new()) }
     async fn enrich_file(&self, input: EnrichmentInput) -> Result<EnrichmentOutput, String>;
@@ -891,6 +897,9 @@ impl ModScanner {
     /// every entry is stat'd, as required for in-place changes).
     pub async fn stale(&self, instance_id: &str, mods_dir: &Path) -> Result<StaleReport, ScanError> {
         let files = self.list_files(instance_id).await?;
+        if files.iter().any(|file| file.parser_version != PARSER_VERSION) {
+            return Ok(StaleReport { stale: true, reason: Some("模组元数据解析版本已更新".into()) });
+        }
         let dir = mods_dir.to_path_buf();
         let cached: HashMap<String, (u64, i64, Option<i64>, Option<u64>)> = files
             .iter()
@@ -1428,7 +1437,7 @@ impl ModScanner {
                                 provided: old.provided.clone(),
                                 enrichment: old.enrichment.clone(),
                                 moved_from: Some(old.file.clone()),
-                                enrich_needed: req.mode == ScanMode::Sync && (old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)),
+                                enrich_needed: req.mode == ScanMode::Sync && (old.enrichment.checked_ms.is_none() || old.enrichment.catalog_retry || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)),
                             },
                             log: format!("{}: 由 {} 移动而来（内容未变）", hashed.disk.file, old.file),
                         });
@@ -1532,7 +1541,7 @@ impl ModScanner {
             }
             if let PreparedKind::Touch { .. } = &item.kind {
                 if let Some(old) = cached.iter().find(|old| old.file == item.disk.file) {
-                    if self.config.enrich_enabled && (req.mode != ScanMode::Sync || old.enrichment.checked_ms.is_none() || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)) {
+                    if self.config.enrich_enabled && (req.mode != ScanMode::Sync || old.enrichment.checked_ms.is_none() || old.enrichment.catalog_retry || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)) {
                         item.kind = PreparedKind::Reuse {
                             hashes: old.hashes.clone(),
                             metadata: old.metadata.clone(),
@@ -1560,6 +1569,7 @@ impl ModScanner {
                         sha512: hashes.sha512.clone(),
                         murmur2: hashes.murmur2,
                         preferred_name: preferred,
+                        catalog_evidence: crate::mod_enrichment::CatalogEvidence::from_local(metadata, hints.as_ref(), hashes),
                         mod_id_hint: metadata.mod_id.clone(),
                         version_hint: metadata.version.clone(),
                         platform_hint: platform_hint(hints.as_ref(), hashes),
@@ -1620,7 +1630,7 @@ impl ModScanner {
             let (batch_indices, batch_outputs) = next.map_err(|error| ScanError::Invalid(format!("模组信息同步任务失败: {error}")))?;
             for (idx, outcome) in batch_indices.into_iter().zip(batch_outputs.into_iter()) {
                 let Some(item) = all.get_mut(idx) else { continue };
-                let PreparedKind::Reuse { enrichment, .. } = &mut item.kind else { continue };
+                let PreparedKind::Reuse { enrichment, hashes, .. } = &mut item.kind else { continue };
                 match outcome {
                     Ok(output) => {
                         let mut result = output.enrichment;
@@ -1650,6 +1660,7 @@ impl ModScanner {
                             enrichment.fetch_error = result.fetch_error;
                             enrichment.checked_ms = result.checked_ms;
                         } else {
+                            release_labels::retain_for_refresh(enrichment, &mut result, hashes, item.disk.stat.size);
                             *enrichment = result;
                         }
                         plan.counts.enriched += 1;
@@ -1702,6 +1713,7 @@ impl ModScanner {
         }
         if req.mode == ScanMode::Sync {
             self.sync_dependency_names(&mut all, &cached).await?;
+            self.sync_release_labels(&mut all, &cached).await?;
         }
         // Re-stat after all parsing/network activity. Never publish a mixed snapshot.
         let expected: Vec<_> = all.iter().map(|item| (item.disk.file.clone(), item.disk.stat.clone())).collect();
@@ -1924,6 +1936,7 @@ impl ModScanner {
                 sha512: hashes.sha512.clone(),
                 murmur2: hashes.murmur2,
                 preferred_name: preferred,
+                catalog_evidence: crate::mod_enrichment::CatalogEvidence::from_local(&metadata, hints.as_ref(), &hashes),
                 mod_id_hint: metadata.mod_id.clone(),
                 version_hint: metadata.version.clone(),
                 platform_hint: platform_hint(hints.as_ref(), &hashes),
@@ -2757,6 +2770,7 @@ fn new_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod dependency_names;
+    mod release_labels;
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -3313,8 +3327,10 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(harness.scanner.stale("inst", &harness.mods).await.unwrap().stale);
         let summary = harness.scan(ScanMode::Incremental).await;
         assert_eq!(summary.counts.parsed, 1, "a parser-version change invalidates the row");
+        assert!(!harness.scanner.stale("inst", &harness.mods).await.unwrap().stale);
     }
 
     #[tokio::test]

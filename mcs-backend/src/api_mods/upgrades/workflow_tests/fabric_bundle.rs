@@ -23,12 +23,12 @@ async fn upgrading_a_consumer_keeps_satisfied_fabric_bundle_out_of_the_plan() {
         let review = f.create().await;
         assert_eq!(review.phase, "review", "{:?}", review.message);
         let report = review.analysis.as_ref().unwrap();
-        assert!(report.issues.is_empty(), "unexpected issues: {:?}", report.issues);
+        assert!(report.issues.iter().all(|i| i.code == "platform_declarations_unknown"));
         assert_eq!(report.changes.len(), 1);
-        assert!(report.relations.iter().any(|r| r.dependency == "fabric-api"));
+        assert!(report.relations.is_empty(), "no platform declared a dependency");
         assert!(report.relations.iter().all(|r| r.file != library && r.file != "unrelated.jar"), "unrelated dependency rows: {:?}", report.relations);
         assert!(report.cycles.is_empty());
-        let done = f.act(&review, Action::Confirm(vec![])).await.unwrap();
+        let done = f.act(&review, Action::Confirm(report.required_acceptances.clone())).await.unwrap();
         assert_eq!(done.phase, "completed");
         assert_eq!(done.changed_files, [ROOT_NEW]);
         assert_eq!(fs::read(f.mods.join(library)).unwrap(), bundle);

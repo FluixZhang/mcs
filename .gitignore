@@ -1,6 +1,5 @@
 # Local extraction tools and generated reference text
 .tools/
-t1.extracted.txt
 
 # Secrets and local configuration
 .env
@@ -10,6 +9,7 @@ t1.extracted.txt
 *.key
 *.p12
 *.pfx
+.giteakey
 
 # Runtime data and logs (not source)
 /data/

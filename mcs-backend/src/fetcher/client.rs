@@ -23,6 +23,7 @@ pub struct UnifiedArtifactFetcher {
     config_store: Arc<dyn ConfigStore>,
     cache_store: Option<Arc<dyn ArtifactCacheStore>>,
     secret_store: DynSecretStore,
+    foundation_data_root: Option<PathBuf>,
 }
 
 /// 兼容别名
@@ -52,9 +53,14 @@ impl UnifiedArtifactFetcher {
             config_store,
             cache_store,
             secret_store,
+            foundation_data_root: None,
         }
     }
 
+    pub(crate) fn with_foundation_data_root(mut self, root: PathBuf) -> Self {
+        self.foundation_data_root = Some(root);
+        self
+    }
     pub(crate) fn store(&self) -> &dyn ConfigStore { self.config_store.as_ref() }
 
     async fn get_config_str(&self, key: &str, default: &str) -> String {
@@ -100,6 +106,14 @@ impl UnifiedArtifactFetcher {
 
 #[async_trait]
 impl ArtifactFetcher for UnifiedArtifactFetcher {
+    fn foundation_data_root(&self) -> Option<&Path> { self.foundation_data_root.as_deref() }
+
+    async fn fetch_foundation_artifact(
+        &self, url: &str, expected_hash: Option<(&str, &str)>, name: &str, dest: &Path,
+        options: ArtifactDownloadOptions,
+    ) -> Result<PathBuf, FetcherError> {
+        self.download_artifact(url, expected_hash, name, dest, None, options, false).await
+    }
     async fn resolve_vanilla_server(
         &self,
         mc_version: &str,
@@ -354,7 +368,7 @@ impl ArtifactFetcher for UnifiedArtifactFetcher {
         &self, url: &str, expected_hash: Option<(&str, &str)>, original_name: &str,
         dest_path: &Path, progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>, options: ArtifactDownloadOptions,
     ) -> Result<PathBuf, FetcherError> {
-        self.download_artifact(url, expected_hash, original_name, dest_path, progress, options).await
+        self.download_artifact(url, expected_hash, original_name, dest_path, progress, options, true).await
     }
 
     async fn is_cached(&self, algo: &str, hash: &str) -> bool {

@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 #[cfg(test)]
 pub(in crate::api_mods) use crate::api_mods::operations::tests::install_test_transport;
+#[cfg(test)]
+pub(in crate::api_mods) use crate::api_mods::operations::tests::install_platform_transport;
 
 // These HTTP tests assert business outcomes, not overload admission. Separate
 // fixtures still share both process-wide capacity limits; serialize only those
@@ -30,8 +32,7 @@ pub(in crate::api_mods) async fn lock_impact_http_fixture() -> tokio::sync::Mute
     tokio::time::timeout(std::time::Duration::from_secs(30), FIXTURE.lock())
         .await.expect("impact HTTP fixture must release its capacity isolation lock")
 }
-pub const REQUIRED_GRAPH_SCHEMA: u64 = 2;
-
+pub(crate) const REQUIRED_GRAPH_SCHEMA: u64 = crate::api_mods::operations::DIAGNOSTIC_GRAPH_SCHEMA;
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ImpactAction {
@@ -145,7 +146,7 @@ pub fn sanitize_icon_url(instance_id: &str, raw_icon: Option<&str>) -> Option<St
 }
 
 /// Load the latest diagnosis report only if it is complete, matches the physical inventory,
-/// instance generation has not changed, and graph schema is current (2).
+/// instance generation has not changed, and graph schema is current.
 fn preview_hash_semaphore() -> Arc<tokio::sync::Semaphore> {
     static SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))).clone()
@@ -265,12 +266,8 @@ fn dormant_required_consumers(
         if row["dependencies"].as_array().into_iter().flatten().any(|dep| {
             dep["kind"] == "depends" && dep["provider_file"] == target
                 && dep["provider_enabled"] == enabled
-                && if enabled { dep["status"] == "satisfied" } else {
-                    // `disabled` alone does not establish a local version match.
-                    dep["status"] == "disabled" && requirement_verdict(
-                        dep["version_range"].as_str(), dep["provider_version"].as_str(),
-                    ) == modmeta::RangeMatch::Match
-                }
+                && dep["version_range"].is_null()
+                && dep["status"] == if enabled { "satisfied" } else { "disabled" }
         }) { consumers.insert(file.to_owned()); }
     }
     consumers.into_iter().collect()
@@ -297,7 +294,7 @@ pub fn build_impact_plan(
     }
 
     if report.get("graph_schema").and_then(Value::as_u64) != Some(REQUIRED_GRAPH_SCHEMA) {
-        return Err(conflict("依赖分析图架构版本不匹配（需要 graph_schema: 2），请重新分析模组依赖"));
+        return Err(conflict("依赖分析图架构版本不匹配（需要 graph_schema），请重新运行“模组信息分析”"));
     }
 
     let mut work = 0usize;
@@ -314,7 +311,7 @@ pub fn build_impact_plan(
         .collect::<Result<_, ApiError>>()?;
 
     if !expected.iter().any(|(f, _)| f == target_file) {
-        return Err(conflict(&format!("目标文件 {target_file} 不在当前依赖分析清单中，请先同步并分析模组依赖")));
+        return Err(conflict(&format!("目标文件 {target_file} 不在当前依赖分析清单中，请先运行“模组信息分析”")));
     }
 
     let mut expected_sorted = expected;
@@ -335,6 +332,8 @@ pub fn build_impact_plan(
     let dormant_required_consumers = if action == ImpactAction::Delete {
         dormant_required_consumers(report, &expected_sorted, target_file, is_enabled)
     } else { Vec::new() };
+    let platform_incomplete = report["platform_dependencies_complete"] != true;
+    let platform_warning = "平台依赖信息不完整，无法排除其他模组依赖此文件";
 
     // If target file is already disabled and action is delete:
     // It has no running impact on the server.
@@ -357,9 +356,9 @@ pub fn build_impact_plan(
             dependents: Vec::new(),
             dormant_required_consumers,
             warnings: Vec::new(),
-            unknown: Vec::new(),
+            unknown: if platform_incomplete { vec![platform_warning.into()] } else { Vec::new() },
             residual_risks: Vec::new(),
-            requires_ack: false,
+            requires_ack: platform_incomplete && action != ImpactAction::Delete,
             revision: report["revision"].clone(),
             total: selected_files.len(),
             selected_files,
@@ -368,7 +367,7 @@ pub fn build_impact_plan(
 
     let graph = report["disable_graph"]
         .as_array()
-        .ok_or_else(|| conflict("依赖分析缺少依赖图，请重新分析模组依赖"))?;
+        .ok_or_else(|| conflict("依赖分析缺少依赖图，请重新运行“模组信息分析”"))?;
     budget(&mut work, graph.len() + 1).map_err(|e| conflict(&e))?;
 
     let mut by_file = BTreeMap::new();
@@ -379,45 +378,10 @@ pub fn build_impact_plan(
         }
     }
 
-    // Global inspection of local_facts for incomplete metadata across the instance.
-    let mut warnings = Vec::new();
+    // Only verified platform dependency availability determines graph uncertainty.
+    // Local descriptor parsing is display evidence, not a source of reverse edges.
+    let warnings = Vec::new();
     let mut unknown = Vec::new();
-
-    match report.get("local_facts").and_then(Value::as_array) {
-        None => {
-            unknown.push("依赖分析报告缺少本地事实详情（可能由旧版本生成），反向依赖关系可能不完整".into());
-        }
-        Some(local_facts) => {
-            for fact in local_facts {
-                let f = fact["file"].as_str().unwrap_or("unknown");
-                // A disabled consumer cannot introduce an unknown *active* reverse edge.
-                if action == ImpactAction::Delete && split_state(f).is_some_and(|(_, state)| !state.enabled()) {
-                    continue;
-                }
-                let parse_error = fact["parse_error"].as_str();
-                let complete = fact["complete"].as_bool().unwrap_or(true);
-                let issues = fact["issues"].as_array();
-
-                if let Some(err) = parse_error {
-                    if f == target_file {
-                        warnings.push(format!("目标文件 {f} 元数据解析异常: {err}"));
-                    } else {
-                        unknown.push(format!("模组 {f} 元数据解析异常: {err}，可能遗漏反向依赖边"));
-                    }
-                }
-                if !complete {
-                    let issue_text = issues
-                        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
-                        .unwrap_or_default();
-                    if !issue_text.is_empty() {
-                        unknown.push(format!("模组 {f} 依赖事实读取不完整: {issue_text}，可能遗漏反向依赖边"));
-                    } else {
-                        unknown.push(format!("模组 {f} 依赖事实读取未完成，可能遗漏反向依赖边"));
-                    }
-                }
-            }
-        }
-    }
 
     // Identify reverse dependency closure.
     let mut removed = BTreeSet::new();
@@ -633,12 +597,12 @@ pub fn build_impact_plan(
     selected_files.extend(selected_cascade.clone());
     let total = selected_files.len();
 
-    warnings.sort();
-    warnings.dedup();
+    // Missing platform metadata alone is advisory for a deletion without a known consumer.
+    let requires_ack = !residual_risks.is_empty() || !unknown.is_empty()
+        || (platform_incomplete && (action != ImpactAction::Delete || !dependents.is_empty()));
+    if platform_incomplete { unknown.push(platform_warning.into()); }
     unknown.sort();
     unknown.dedup();
-
-    let requires_ack = !residual_risks.is_empty() || !warnings.is_empty() || !unknown.is_empty();
 
     Ok(Plan {
         confirmation_token,
@@ -682,6 +646,7 @@ fn generate_token(
         &report["instance_generation"],
         &report["operation_id"],
         &report["revision"],
+        report,
     );
     let bytes = serde_json::to_vec(&payload).map_err(|e| api_error(e.to_string()))?;
     Ok(digest(&bytes))
@@ -794,10 +759,10 @@ pub async fn commit(
             // under this lifecycle lease, before any mutation or audit event.
             let report = load_diagnostic_snapshot(&ctx)
                 .await?
-                .ok_or_else(|| conflict("依赖分析不存在或已过期，请重新分析模组依赖"))?;
+                .ok_or_else(|| conflict("依赖分析不存在或已过期，请重新运行“模组信息分析”"))?;
 
             if report.get("graph_schema").and_then(Value::as_u64) != Some(REQUIRED_GRAPH_SCHEMA) {
-                return Err(conflict("依赖分析图架构版本不匹配（需要 graph_schema: 2），请重新分析模组依赖"));
+                return Err(conflict("依赖分析图架构版本不匹配（需要 graph_schema），请重新运行“模组信息分析”"));
             }
 
             if report["instance_generation"] != generation(&ctx).map_err(api_error)? {
@@ -824,7 +789,7 @@ pub async fn commit(
             .map_err(|e| api_error(e.to_string()))?;
 
             if let Err(err) = verify_res {
-                return Err(conflict(&format!("物理文件清单校验失败：{err}；请重新分析模组依赖")));
+                return Err(conflict(&format!("物理文件清单校验失败：{err}；请重新运行“模组信息分析”")));
             }
 
             let plan = build_impact_plan(

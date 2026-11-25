@@ -182,7 +182,7 @@ impl Service {
             status: TaskStatus::Running, phase: phase_name(phase), started_ms: now_ms(), finished_ms: None,
             current_file: None, total: 0, completed: 0, cancel_requested: false, error: None, community_failure: None,
             batch_id: Some(batch_id.clone()), log_id: id.clone(), plan_id: None, plan: None, changed_files: None, refresh_error: None };
-        let job = ActiveJob::new(task);
+        let job = ActiveJob::new(task); job.status_owner(actor);
         let receipt = receipt(instance, &root, &batch_id, &id, actor, request_id, payload)?;
         // Receipt precedes work and token consumption. The plan lock held by the
         // caller serializes all action admissions on this instance.
@@ -222,7 +222,12 @@ impl Service {
         if crate::api_mods::additions::storage::pending_commit_with_root(&root)? { return Err("recovery_required".into()); }
         let metadata = root.metadata().map_err(|e| e.to_string())?;
         let batch_id = secure_random_token();
-        let record = Record { schema_version: 2, batch_id: batch_id.clone(), instance_id: instance_id.into(),
+        if request.install_intent.is_some() && (request.provider != Platform::Modrinth
+            || request.project_id != crate::catalog::SQUAREMAP_PROJECT
+            || !matches!(instance.metadata.loader, Some(crate::modpack::ModLoaderType::Fabric | crate::modpack::ModLoaderType::NeoForge))) {
+            return Err("地形底图安装仅适用于当前实例的 squaremap 项目".into());
+        }
+        let record = Record { install_intent: request.install_intent, schema_version: 2, batch_id: batch_id.clone(), instance_id: instance_id.into(),
             instance_created_at: instance.metadata.created_at.clone(), instance_dev: metadata.dev(), instance_ino: metadata.ino(),
             actor_sub: actor.into(), runtime_id: self.batches.runtime_id.clone(), lease_owner: LeaseOwner::current()?,
             phase: BatchPhase::ResolvingMetadata, expires_at_ms: now_ms() + PREVIEW_MS, worker_active: false, cancel_requested: false,

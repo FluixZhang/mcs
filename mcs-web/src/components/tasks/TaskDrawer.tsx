@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronsRight, ListChecks, Loader2, Maximize2, PauseCircle, PlayCircle, X } from 'lucide-react';
+import { ChevronsRight, ListChecks, Loader2, Maximize2, PauseCircle, PlayCircle } from 'lucide-react';
 import type { TaskRecord } from './taskTypes';
+import { TaskMinimizeButton } from '../ui/TaskMinimizeButton';
 import { ManualModsPanel } from './ManualModsPanel';
 import {
   formatTaskTime,
@@ -19,6 +20,7 @@ export interface InstallerSession {
   active: boolean;
   label: string;
   step: string;
+  taskId?: string;
 }
 
 interface TaskDrawerProps {
@@ -116,6 +118,17 @@ export function deriveTaskLabel(task: TaskRecord): TaskLabel {
       asText(result?.mc_version) ?? asText(task.mc_version),
       asText(result?.loader) ?? asText(task.loader)
     );
+  }
+
+  if (kind === 'server_metadata_sync') {
+    const gen = typeof result?.generation === 'number' ? `Generation #${result.generation}` : null;
+    return {
+      action: '同步',
+      target: '服务端版本信息',
+      version: gen,
+      environment: null,
+      text: gen ? `同步服务端版本信息 · ${gen}` : '同步服务端版本信息',
+    };
   }
 
   const target = asText(result?.name) ?? asText(task.name) ?? asText(task.filename) ?? task.id;
@@ -259,7 +272,7 @@ const TaskItem: React.FC<{ task: TaskRecord; selected: boolean; onOpen: (task: T
   );
 };
 
-const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ task, onClose }) => {
+const TaskDetailModal: React.FC<{ task: TaskRecord; visible: boolean; onMinimize: () => void }> = ({ task, visible, onMinimize }) => {
   const panelRef = useRef<HTMLDivElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
@@ -271,21 +284,56 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
     (task as TaskRecord & { progress_detail?: ProgressDetail }).progress_detail
   );
 
+  const [cancellingSync, setCancellingSync] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState('');
+  const canCancelSync =
+    (task.kind ?? '').toLowerCase() === 'server_metadata_sync' && phase === 'running';
+
+  const handleCancelSync = async () => {
+    if (!canCancelSync || cancellingSync) return;
+    setCancellingSync(true);
+    setCancelNotice('');
+    try {
+      const res = await fetch(
+        `/api/system/server-metadata/sync/${encodeURIComponent(task.id)}/cancel`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { Origin: window.location.origin, 'X-MCS-Request': '1' },
+        },
+      );
+      const body = await res.json().catch(() => null);
+      if (res.status === 409) {
+        setCancelNotice(body?.message || '目录已进入提交阶段，无法取消。');
+      } else if (!res.ok) {
+        setCancelNotice(body?.message || `取消失败（HTTP ${res.status}）`);
+      } else {
+        setCancelNotice('已发送取消请求。');
+      }
+    } catch {
+      setCancelNotice('取消请求失败，请稍后重试。');
+    } finally {
+      setCancellingSync(false);
+    }
+  };
+
   // Focus the dialog on open and hand focus back to the trigger on close.
   useEffect(() => {
+    if (!visible) return;
     restoreRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     panelRef.current?.focus();
     return () => {
       restoreRef.current?.focus();
     };
-  }, []);
+  }, [visible]);
 
-  // Escape closes the dialog.
+  // Escape minimizes the detail without changing the task.
   useEffect(() => {
+    if (!visible) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onMinimize();
       }
       if (event.key === 'Tab') {
         const items = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]') ?? []).filter(node => node.getClientRects().length > 0);
@@ -298,18 +346,19 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+  }, [visible, onMinimize]);
 
   // Keep the newest log line in view as the task streams.
   useEffect(() => {
     const element = logRef.current;
-    if (element && !window.getSelection()?.toString()) element.scrollTop = element.scrollHeight;
-  }, [logs.length, task.id]);
+    if (visible && element && !window.getSelection()?.toString()) element.scrollTop = element.scrollHeight;
+  }, [visible, logs.length, task.id]);
 
   return createPortal(
     <div
+      style={visible ? undefined : { display: 'none' }}
       className="mc-dialog-overlay"
-      onClick={onClose}
+      onClick={onMinimize}
     >
       <div
         ref={panelRef}
@@ -324,14 +373,7 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
       >
         <header className="mc-dialog-header">
           <h2 id="task-detail-title" className="mc-dialog-title">任务详情</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭任务详情"
-            className="ui-btn ui-btn-icon shrink-0"
-          >
-            <X size={16} />
-          </button>
+          <TaskMinimizeButton label="最小化任务详情" onClick={onMinimize} />
         </header>
 
         <div className="mc-dialog-body space-y-3">
@@ -346,6 +388,21 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
               <span className="text-xs font-mono-code text-[#8e9988]">{kindLabel(task.kind)}</span>
             </div>
             <ProgressBar phase={phase} progress={task.progress} detailText={detailText} />
+            {canCancelSync && (
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={cancellingSync}
+                  onClick={() => void handleCancelSync()}
+                  className="mc-btn mc-btn-red ui-btn ui-btn-sm"
+                >
+                  {cancellingSync ? '正在取消…' : '取消同步'}
+                </button>
+                {cancelNotice && (
+                  <span className="text-xs font-mono-code text-[#e5c158]">{cancelNotice}</span>
+                )}
+              </div>
+            )}
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs font-mono-code">
               <dt className="text-[#8e9988]">阶段</dt>
               <dd className="break-words text-[#dfe7d6]">{task.stage || '—'}</dd>
@@ -392,22 +449,13 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; onClose: () => void }> = ({ 
           </div>
         </div>
 
-        <div className="mc-dialog-footer">
-          <button
-            type="button"
-            onClick={onClose}
-            className="ui-btn"
-          >
-            关闭
-          </button>
-        </div>
       </div>
     </div>,
     document.body,
   );
 };
 
-const InstallerSessionItem: React.FC<{ session: InstallerSession; onResume: () => void }> = ({ session, onResume }) => (
+const InstallerSessionItem: React.FC<{ session: InstallerSession; task?: TaskRecord; onResume: () => void; onDetail: (task: TaskRecord) => void }> = ({ session, task, onResume, onDetail }) => (
   <div className="border-2 border-[#5a4a20] bg-[#241f18] p-2.5" data-testid="installer-session-entry">
     <div className="flex items-center gap-2">
       <PlayCircle size={13} className="shrink-0 text-[#e5c158]" />
@@ -421,6 +469,7 @@ const InstallerSessionItem: React.FC<{ session: InstallerSession; onResume: () =
     <div className="mt-1 pl-5 text-xs font-mono-code text-[#8e9988]">
       {session.step ? `当前步骤：${session.step}` : '安装向导进行中'}
     </div>
+    {task && <ProgressBar phase={normalizePhase(task.status)} progress={task.progress} />}
     <button
       type="button"
       onClick={onResume}
@@ -428,6 +477,7 @@ const InstallerSessionItem: React.FC<{ session: InstallerSession; onResume: () =
     >
       <ChevronsRight size={12} /> 继续
     </button>
+    {task && <button type="button" className="ui-btn mt-2 w-full" onClick={() => onDetail(task)}>查看任务详情</button>}
   </div>
 );
 
@@ -444,15 +494,17 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
   const showSession = !!installerSession?.active;
   const selectedTask = selectedTaskId ? tasks.find((task) => task.id === selectedTaskId) ?? null : null;
 
+  const sessionTask = showSession ? tasks.find(task => task.id === installerSession?.taskId) : undefined;
+  const openDetail = (task: TaskRecord) => { setSelectedTaskId(task.id); setDetailOpen(true); };
+
   // Collapsing the drawer hides the list, so drop any open detail view.
   useEffect(() => {
     if (!isOpen) setDetailOpen(false);
   }, [isOpen]);
 
-  if (!isOpen) return null;
-
   return (
     <>
+    {isOpen && <>
     <button type="button" className="workspace-task-backdrop" aria-label="关闭任务面板" onClick={onToggle} />
     <aside id="task-drawer" aria-label="任务" className="task-drawer" onKeyDown={event => {
       if (event.key === 'Escape' && !detailOpen) { event.preventDefault(); onToggle(); }
@@ -475,7 +527,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
 
       <div className="flex-1 overflow-y-auto mc-scrollbar p-2.5 space-y-2">
         {showSession && installerSession && (
-          <InstallerSessionItem session={installerSession} onResume={onResumeInstaller} />
+          <InstallerSessionItem session={installerSession} task={sessionTask} onResume={onResumeInstaller} onDetail={openDetail} />
         )}
         {tasks.length === 0 && !showSession ? (
           <div className="flex flex-col items-center gap-2 py-10 text-center text-xs text-[#717d6b] font-mono-code">
@@ -484,8 +536,8 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
             <span className="text-xs text-[#5a6355]">导入或安装任务会实时显示在这里</span>
           </div>
         ) : (
-          tasks.map((task) => (
-            <TaskItem key={task.id} task={task} selected={selectedTaskId === task.id} onOpen={(opened) => { setSelectedTaskId(opened.id); setDetailOpen(true); }} />
+          tasks.filter(task => task !== sessionTask).map((task) => (
+            <TaskItem key={task.id} task={task} selected={selectedTaskId === task.id} onOpen={openDetail} />
           ))
         )}
         {mode === 'polling' && tasks.length > 0 && (
@@ -495,9 +547,12 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
           </div>
         )}
       </div>
-
-      {detailOpen && selectedTask && <TaskDetailModal task={selectedTask} onClose={() => setDetailOpen(false)} />}
     </aside>
+    </>}
+    {/* Keep local manual-upload progress alive while its task is minimized. */}
+    {selectedTask && (
+      <TaskDetailModal key={selectedTask.id} visible={isOpen && detailOpen} task={selectedTask} onMinimize={() => setDetailOpen(false)} />
+    )}
     </>
   );
 };

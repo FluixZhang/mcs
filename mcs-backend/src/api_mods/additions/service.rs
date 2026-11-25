@@ -45,6 +45,10 @@ fn now_ms() -> u64 {
 
 pub struct ActiveJob {
     task: Mutex<Task>,
+    // No plan cloning, disk projection or byte hashing in the status sampler.
+    status_id: String,
+    status_owner: std::sync::OnceLock<String>,
+    status_revision: std::sync::atomic::AtomicU64,
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
     updates_tx: watch::Sender<Task>,
@@ -58,6 +62,7 @@ impl ActiveJob {
         let (updates_tx, _) = watch::channel(task.clone());
         let (drained_tx, drained_rx) = watch::channel(false);
         Arc::new(Self {
+            status_id: task.id.clone(), status_owner: Default::default(), status_revision: Default::default(),
             task: Mutex::new(task),
             cancel_tx,
             cancel_rx,
@@ -67,6 +72,7 @@ impl ActiveJob {
         })
     }
 
+    pub(crate) fn status_owner(&self, actor: &str) { let _ = self.status_owner.set(actor.into()); }
     pub fn view(&self) -> Task {
         self.task.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -85,6 +91,7 @@ impl ActiveJob {
     pub fn update(&self, f: impl FnOnce(&mut Task)) -> Task {
         let mut t = self.task.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut t);
+        self.status_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
         let updated = t.clone();
         let _ = self.updates_tx.send(updated.clone());
         updated
@@ -94,6 +101,7 @@ impl ActiveJob {
         let mut t = self.task.lock().unwrap_or_else(|e| e.into_inner());
         t.cancel_requested = true;
         let _ = self.cancel_tx.send(true);
+        self.status_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
         let updated = t.clone();
         let _ = self.updates_tx.send(updated.clone());
         updated
@@ -242,6 +250,18 @@ impl Service {
     }
 
 
+    /// Copy only small status inputs under the slot lock. Never clone staging
+    /// owners into readers (commit requires exclusive ownership), and never do
+    /// filesystem I/O under this lock. The bounded plan IDs are process-owned.
+    pub(crate) fn status_inputs(&self,id:&str,actor:&str)->(Option<(String,u64)>, Vec<(String,bool)>) {
+        let slots=self.instances.lock().unwrap();
+        let Some(slot)=slots.get(id) else { return Default::default() };
+        let active=slot.active_job.as_ref().filter(|j|j.status_owner.get().is_none_or(|a|a==actor))
+            .map(|j|(j.status_id.clone(), j.status_revision.load(std::sync::atomic::Ordering::Acquire)));
+        let now=now_ms();
+        let mut leases:Vec<_>=slot.plan_staging.values().map(|(expiry,s)|(s.task_id().to_owned(),*expiry<=now)).collect();
+        leases.sort_unstable(); (active,leases)
+    }
     /// Checks whether an instance currently has active additions tasks running or draining.
     pub fn busy(&self, id: &str) -> bool {
         let instances = self.instances.lock().unwrap();
@@ -309,6 +329,9 @@ impl Service {
                 });
             }
 
+            if j.in_progress && j.includes_squaremap_config {
+                risks.push(RiskView { code: "squaremap_config_uncertain".into(), message: "此次安装还涉及 squaremap/config.yml，请同时核对地图配置".into() });
+            }
             if j.in_progress {
                 risks.push(RiskView {
                     code: "interrupted_commit".into(),
@@ -860,6 +883,25 @@ impl Service {
             ));
         }
 
+        if let Some(expected) = &internal.squaremap_config_revision {
+            // Keep the staging lease and offer a fresh confirmation after an edit.
+            let current = app.mod_files_write(instance_id, &root, |_| async {
+                Ok::<_, AppError>(super::terrain::preview(&root))
+            }).await.map_err(|e| e.to_string())?;
+            if !current.as_ref().is_ok_and(|p| &p.revision == expected) {
+                match current {
+                    Ok(p) => { internal.plan.squaremap_config = Some(p.view); internal.squaremap_config_revision = Some(p.revision); }
+                    Err(reason) => {
+                        internal.plan.blockers.push(format!("squaremap/config.yml：{reason}"));
+                        internal.plan.squaremap_config = Some(super::terrain::blocked_view(&reason));
+                        internal.squaremap_config_revision = None;
+                    }
+                }
+                internal.plan.confirmation_token = super::types::secure_random_token();
+                dir.write_json(&format!("plan-{}.json", req.plan_id), &internal, 512 * 1024).map_err(|e| e.to_string())?;
+                return Err("地图配置已变化，请刷新并重新确认".into());
+            }
+        }
         for risk in &internal.plan.risks {
             if !req.acknowledge_risks.contains(&risk.code) {
                 return Err(format!("存在未确认的风险 ({})：{}", risk.code, risk.message));
@@ -879,6 +921,7 @@ impl Service {
             changed_files: None, refresh_error: None,
         };
         let job = ActiveJob::new(initial_task.clone());
+        if let Some(actor)=actor_sub.as_deref() { job.status_owner(actor); }
         {
             let mut instances = self.instances.lock().unwrap();
             if self.closing.load(std::sync::atomic::Ordering::SeqCst) || app.is_closing() {
@@ -1220,8 +1263,8 @@ mod lifecycle_tests {
         }
         let environment = super::super::community::environment_fingerprint(&instance, &root).unwrap();
         let mut internal = super::super::types::InternalPlan {
-            source_batch_id: None, source_task_id:None,
-            plan: Plan {
+            squaremap_config_revision: None, source_batch_id: None, source_task_id:None,
+            plan: Plan { squaremap_config: None,
                 plan_id: "fixture-plan".into(), confirmation_token: secure_random_token(), expires_at_ms: now_ms() + 60_000,
                 include_dependencies: include, target_mod: super::super::types::TargetModView {
                     provider: Some("modrinth".into()), project_id: Some("root".into()), version_id: Some("v1".into()),
@@ -1275,7 +1318,7 @@ mod lifecycle_tests {
         let unselected = svc.select_plan("instance", &plan.plan_id, false, Some("owner".into())).await.unwrap();
         assert_ne!(unselected.confirmation_token, plan.confirmation_token);
         assert_eq!(unselected.install_items.len(), 1);
-        assert!(unselected.risks.iter().any(|r| r.code.contains("missing_dependency")));
+        assert!(unselected.risks.iter().any(|r| r.code == "required_dependency_not_installed"));
         assert!(!unselected.dependencies[0].will_install);
         let selected = svc.select_plan("instance", &plan.plan_id, true, Some("owner".into())).await.unwrap();
         assert!(!selected.risks.iter().any(|r| r.code.contains("missing_dependency")));
@@ -1300,23 +1343,60 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn neoforge_risk_is_previewed_and_requires_confirmation_before_publication() {
+    async fn neoforge_publication_does_not_require_language_acknowledgement() {
         let _fixture = super::super::community::lock_validation_fixture().await;
         let toml = b"modLoader=\"javafml\"\nloaderVersion=\"[4,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"fixture\"\nversion=\"1.0\"\n";
         let bytes = super::super::tests::jar_fixture(&[("META-INF/neoforge.mods.toml", toml)]);
         let (app, _temp, plan) = prepared_fixture(crate::modpack::ModLoaderType::NeoForge, vec![("neo.jar", bytes)], true).await;
         let svc = app.mod_operations().additions.clone();
         assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
-        assert!(plan.risks.iter().any(|r| r.code == "loader_language_version_unknown"), "{:?}", plan.risks);
+        assert!(plan.risks.is_empty(), "{:?}", plan.risks);
         let req = CommitRequest { plan_id: plan.plan_id.clone(), confirmation_token: plan.confirmation_token.clone(), acknowledge_risks: vec![] };
-        assert!(svc.commit_plan("instance", req, Some("owner".into())).await.is_err());
         let root = app.get("instance").await.unwrap().metadata.instance_dir;
-        assert!(!root.join("mods/neo.jar").exists());
-        let req = CommitRequest { plan_id: plan.plan_id, confirmation_token: plan.confirmation_token, acknowledge_risks: plan.risks.iter().map(|r| r.code.clone()).collect() };
         let task = svc.commit_plan("instance", req, Some("owner".into())).await.unwrap();
         let done = wait_for_task(&svc, &task.id, &root).await;
         assert_eq!(done.status, TaskStatus::Succeeded, "{:?}", done.error);
         assert!(root.join("mods/neo.jar").is_file());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_binds_launch_settings_but_does_not_probe_argument_file_contents() {
+        use super::super::community::environment_fingerprint;
+        let (app, _temp) = super::super::tests::application_fixture_with_launch(crate::modpack::ModLoaderType::NeoForge,
+            vec!["@server.args".into()], None).await;
+        let mut instance = app.get("instance").await.unwrap();
+        let root = app.pin_mod_write_instance("instance").await.unwrap();
+        let expected = environment_fingerprint(&instance, &root).unwrap();
+        std::fs::write(instance.metadata.instance_dir.join("server.args"), "--fml.fmlVersion 99").unwrap();
+        assert_eq!(environment_fingerprint(&instance, &root).unwrap(), expected);
+        instance.metadata.launch_spec.jvm_args.push("-Xmx2G".into());
+        assert_ne!(environment_fingerprint(&instance, &root).unwrap(), expected);
+        let other = tempfile::tempdir().unwrap();
+        assert!(environment_fingerprint(&instance, &std::fs::File::open(other.path()).unwrap()).is_err());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_confirmation_key_is_rejected_even_with_all_risks_acknowledged() {
+        let _fixture = super::super::community::lock_validation_fixture().await;
+        let bytes = fabric_jar(json!({"id":"fixture","version":"1","environment":"client"}));
+        let (app, _temp, plan) = prepared_fixture(crate::modpack::ModLoaderType::Fabric, vec![("root.jar", bytes)], true).await;
+        let root = app.get("instance").await.unwrap().metadata.instance_dir;
+        let mut old = storage::load_plan(&root, &plan.plan_id).unwrap().unwrap();
+        assert!(old.plan.risks.iter().any(|r| r.code == "client_only_environment"));
+        // Persist the pre-removal tuple and risk exactly as an older prepare would.
+        let mut key: Vec<serde_json::Value> = serde_json::from_str(&old.environment_fingerprint).unwrap();
+        key[4] = json!(app.get("instance").await.unwrap().metadata.launch_spec.java_path);
+        key.push(json!("0".repeat(64)));
+        old.environment_fingerprint = serde_json::to_string(&key).unwrap();
+        old.plan.risks.push(super::super::types::RiskView { code: "loader_language_version_unknown".into(), message: "old risk".into() });
+        storage::save_plan(&root, &old).unwrap();
+        let req = CommitRequest { plan_id: plan.plan_id, confirmation_token: plan.confirmation_token,
+            acknowledge_risks: old.plan.risks.iter().map(|r| r.code.clone()).collect() };
+        let err = app.mod_operations().additions.commit_plan("instance", req, Some("owner".into())).await.unwrap_err();
+        assert!(err.contains("环境已变化"), "{err}");
+        assert!(!root.join("mods/root.jar").exists());
         app.shutdown().await.unwrap();
     }
 
@@ -1386,10 +1466,10 @@ mod lifecycle_tests {
             assert_eq!(inspected.status,TaskStatus::Succeeded,"{:?}",inspected.error);
             let plan = inspected.plan.unwrap();
             assert!(plan.blockers.is_empty(),"{:?}",plan.blockers);
-            assert!(plan.risks.is_empty(),"unexpected risk at upload {index}: {:?}",plan.risks);
+            assert!(plan.risks.iter().all(|r| r.code == "platform_declarations_unknown"),"unexpected risk at upload {index}: {:?}",plan.risks);
             let selected = svc.select_plan("instance", &plan.plan_id, false, Some("owner".into())).await.unwrap();
-            assert!(selected.risks.is_empty(),"{:?}",selected.risks);
-            let task = svc.commit_plan("instance",CommitRequest { plan_id:selected.plan_id, confirmation_token:selected.confirmation_token, acknowledge_risks:vec![] },Some("owner".into())).await.unwrap();
+            assert!(selected.risks.iter().all(|r| r.code == "platform_declarations_unknown"),"{:?}",selected.risks);
+            let task = svc.commit_plan("instance",CommitRequest { plan_id:selected.plan_id, confirmation_token:selected.confirmation_token, acknowledge_risks:vec!["platform_declarations_unknown".into()] },Some("owner".into())).await.unwrap();
             let done = wait_for_task(&svc,&task.id,&root).await;
             assert_eq!(done.status,TaskStatus::Succeeded,"{:?}",done.error);
             assert!(done.refresh_error.is_none(),"{:?}",done.refresh_error);
@@ -1398,7 +1478,7 @@ mod lifecycle_tests {
             assert_eq!(diagnosis.status,crate::mod_operations::Status::Succeeded,"{diagnosis:?}");
             let ctx = crate::api_mods::context_from_instance(app.get("instance").await.unwrap());
             let rows = ops.native.records(&ctx).await.unwrap();
-            assert!(rows.iter().all(|row| !row.metadata.server_facts_complete && row.metadata.server_dependencies.is_none()));
+            assert!(rows.iter().all(|row| !row.metadata.server_facts_complete));
             let pinned = app.pin_mod_write_instance("instance").await.unwrap();
             let (_, restored, _) = super::super::community::verified_snapshot(&app,"instance",&pinned).await.unwrap();
             assert_eq!(restored.len(),index+1);
@@ -1423,21 +1503,21 @@ mod lifecycle_tests {
         let done = wait_for_task(&svc, &task.id, &root).await;
         assert_eq!(done.status, TaskStatus::Succeeded, "{:?}", done.error);
         let plan = done.plan.unwrap();
-        assert!(!plan.dependencies.is_empty());
+        assert!(plan.dependencies.is_empty());
         let selected = svc.select_plan("instance", &plan.plan_id, true, Some("owner".into())).await.unwrap();
         assert!(selected.dependencies.iter().all(|d| !d.will_install && d.file.is_none()));
         assert_eq!(selected.install_items.len(), 1);
-        assert!(selected.risks.iter().any(|r| r.code.contains("missing_dependency")));
+        assert!(selected.risks.iter().any(|r| r.code == "platform_declarations_unknown"));
         app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn same_risk_code_keeps_every_affected_jar_message() {
         let _fixture = super::super::community::lock_validation_fixture().await;
-        let one = super::super::tests::jar_fixture(&[("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\"\nloaderVersion=\"[4,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"first\"\nversion=\"1\"\n")]);
-        let two = super::super::tests::jar_fixture(&[("META-INF/neoforge.mods.toml", b"modLoader=\"javafml\"\nloaderVersion=\"[4,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"second\"\nversion=\"1\"\n")]);
-        let (app, _temp, plan) = prepared_fixture(crate::modpack::ModLoaderType::NeoForge, vec![("first.jar", one), ("second.jar", two)], true).await;
-        let risks: Vec<_> = plan.risks.iter().filter(|r| r.code == "loader_language_version_unknown").collect();
+        let one = fabric_jar(json!({"id":"first","version":"1","environment":"client"}));
+        let two = fabric_jar(json!({"id":"second","version":"1","environment":"client"}));
+        let (app, _temp, plan) = prepared_fixture(crate::modpack::ModLoaderType::Fabric, vec![("first.jar", one), ("second.jar", two)], true).await;
+        let risks: Vec<_> = plan.risks.iter().filter(|r| r.code == "client_only_environment").collect();
         assert_eq!(risks.len(), 1);
         assert!(risks[0].message.contains("first.jar"));
         assert!(risks[0].message.contains("second.jar"));
@@ -1502,6 +1582,18 @@ mod lifecycle_tests {
             cancel_requested: false, error: None, log_id: id.into(), plan_id: None,
             plan: None, changed_files: None, refresh_error: None,
         }
+    }
+
+    #[test]
+    fn mods_status_observes_in_memory_progress_cancel_and_drain_without_files() {
+        let service=Service::new(Weak::new());
+        let job=ActiveJob::new(task("sample")); job.status_owner("owner");
+        service.instances.lock().unwrap().entry("instance".into()).or_default().active_job=Some(job.clone());
+        let sample=||service.status_inputs("instance","owner").0;
+        let before=sample(); job.update(|t|t.completed=1);
+        assert_ne!(before,sample()); assert!(service.status_inputs("instance","peer").0.is_none());
+        let before=sample();job.cancel();assert_ne!(before,sample());
+        service.instances.lock().unwrap().clear(); assert!(sample().is_none());
     }
 
     fn admit(svc: &Arc<Service>, root: &Path, id: &str) -> Admission {

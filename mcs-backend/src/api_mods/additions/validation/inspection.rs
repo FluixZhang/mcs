@@ -1,7 +1,7 @@
 //! CRC-read every member of root and declared nested JARs within shared budgets.
 //! Undeclared embedded archives are opaque payloads, not recursively interpreted.
 use super::*;
-use crate::modmeta::{self, ModEnvironment};
+use crate::modmeta;
 use sha2::{Digest, Sha512};
 use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
@@ -197,23 +197,10 @@ fn crc_members<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, budget: &mut In
     Ok(())
 }
 
-// The shared display parser tolerates malformed relation shapes. Validation
-// must not turn a numeric/object predicate into an unconstrained dependency.
-fn check_relation_shapes<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata, languages: &mut Vec<(String, String)>) -> Result<(), String> {
+fn check_descriptor<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metadata: &ModMetadata) -> Result<(), String> {
     if metadata.descriptor.as_deref() == Some("fabric.mod.json") {
         let bytes = modmeta::read_bounded_entry(archive, "fabric.mod.json").ok_or("Fabric 描述文件读取失败")?;
         let value = modmeta::parse_fabric_mod_json(&bytes).ok_or("Fabric 描述文件无效")?;
-        for key in ["depends", "breaks", "conflicts"] {
-            if let Some(relations) = value.get(key) {
-                let map = relations.as_object().ok_or_else(|| format!("Fabric {key} 必须为对象"))?;
-                if map.len() > 2048 { return Err(format!("Fabric {key} 声明超过预算")); }
-                for (id, predicate) in map {
-                    let valid = predicate.as_str().is_some_and(|s| !s.trim().is_empty())
-                        || predicate.as_array().is_some_and(|parts| !parts.is_empty() && parts.iter().all(|p| p.as_str().is_some_and(|s| !s.trim().is_empty())));
-                    if id.is_empty() || !valid { return Err(format!("Fabric {key}.{id} 约束格式无效")); }
-                }
-            }
-        }
         if let Some(provides) = value.get("provides") {
             if !provides.as_array().is_some_and(|ids| ids.len() <= 2048 && ids.iter().all(|id| id.as_str().is_some_and(|s| !s.trim().is_empty()))) {
                 return Err("Fabric provides 声明无效或超过预算".into());
@@ -228,39 +215,7 @@ fn check_relation_shapes<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, metad
     if let Some(descriptor) = metadata.descriptor.as_deref().filter(|s| s.ends_with(".toml")) {
         let bytes = modmeta::read_bounded_entry(archive, descriptor).ok_or("Forge 描述文件读取失败")?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "Forge 描述文件不是 UTF-8")?;
-        let value: toml::Value = toml::from_str(text).map_err(|e| format!("Forge 描述文件无效: {e}"))?;
-        if let Some(loader) = value.get("modLoader") {
-            let loader = loader.as_str().filter(|s| !s.is_empty()).ok_or("modLoader 格式无效")?;
-            let range = value.get("loaderVersion").and_then(toml::Value::as_str).filter(|s| !s.is_empty()).ok_or("loaderVersion 缺失或格式无效")?;
-            let requirement = (loader.to_owned(), range.to_owned());
-            if !languages.contains(&requirement) { languages.push(requirement); }
-        }
-        if let Some(deps) = value.get("dependencies") {
-            let table = deps.as_table().ok_or("Forge dependencies 必须为表")?;
-            let mut count = 0;
-            for entries in table.values() {
-                let entries = entries.as_array().ok_or("Forge dependencies 子项必须为数组")?;
-                count += entries.len();
-                if count > 2048 { return Err("Forge 依赖声明超过预算".into()); }
-                for dep in entries {
-                    if dep.get("modId").and_then(toml::Value::as_str).is_none_or(|s| s.is_empty()) {
-                        return Err("Forge 依赖缺少 modId".into());
-                    }
-                    for key in ["versionRange", "side", "type"] {
-                        if dep.get(key).is_some_and(|v| v.as_str().is_none_or(|s| s.is_empty())) {
-                            return Err(format!("Forge 依赖 {key} 格式无效"));
-                        }
-                    }
-                    if dep.get("mandatory").is_some_and(|v| v.as_bool().is_none()) { return Err("Forge mandatory 格式无效".into()); }
-                    if let Some(kind) = dep.get("type").and_then(toml::Value::as_str) {
-                        if !matches!(kind.to_ascii_lowercase().as_str(), "required" | "optional" | "incompatible" | "discouraged") { return Err("Forge 依赖类型不受支持".into()); }
-                    } else if dep.get("mandatory").is_none() { return Err("Forge 依赖缺少 required/mandatory 事实".into()); }
-                    if dep.get("side").and_then(toml::Value::as_str).is_some_and(|s| !matches!(s.to_ascii_uppercase().as_str(), "BOTH" | "CLIENT" | "SERVER")) {
-                        return Err("Forge 依赖 side 无效".into());
-                    }
-                }
-            }
-        }
+        let _: toml::Value = toml::from_str(text).map_err(|e| format!("Forge 描述文件无效: {e}"))?;
     }
     Ok(())
 }
@@ -318,27 +273,13 @@ pub(crate) fn preflight_directory(file: &mut (impl Read + Seek), remaining_membe
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     Ok(())
 }
-fn walk(path: &Path, loader: Option<ModLoaderType>, depth: usize, budget: &mut InspectionBudget,
-    breaks: &mut Vec<crate::modmeta::ModDependencyRef>, dependencies: &mut Vec<crate::modmeta::ModDependencyRef>, languages: &mut Vec<(String, String)>, server_visible: bool,
-) -> Result<(), String> {
+fn walk(path: &Path, loader: Option<ModLoaderType>, depth: usize, budget: &mut InspectionBudget) -> Result<(), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     preflight_directory(&mut file, MAX_MEMBERS.saturating_sub(budget.members))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("不是有效 ZIP/JAR: {e}"))?;
     crc_members(&mut archive, budget)?;
     let metadata = modmeta::read_mod_info_for_loader(path, loader);
-    let mut declared_languages = Vec::new();
-    check_relation_shapes(&mut archive, &metadata, &mut declared_languages)?;
-    let visible = server_visible && metadata.environment != Some(ModEnvironment::Client)
-        && (modmeta::descriptor_matches_loader(&metadata, loader) || declared_library(&metadata, loader));
-    if visible {
-        for requirement in declared_languages { if !languages.contains(&requirement) { languages.push(requirement); } }
-        for declaration in super::resolution::declarations(&metadata, loader) {
-            if !dependencies.contains(&declaration) { dependencies.push(declaration); }
-        }
-        for declaration in &metadata.breaks {
-            if !breaks.contains(declaration) { breaks.push(declaration.clone()); }
-        }
-    }
+    check_descriptor(&mut archive, &metadata)?;
     for name in metadata.nested_jars.iter().collect::<std::collections::BTreeSet<_>>() {
         if depth >= 8 || budget.nested >= MAX_NESTED { return Err("嵌套 JAR 深度/数量超过预算".into()); }
         budget.nested += 1;
@@ -366,7 +307,7 @@ fn walk(path: &Path, loader: Option<ModLoaderType>, depth: usize, budget: &mut I
         }
         if read != size { return Err("嵌套 JAR 被截断".into()); }
         nested.as_file_mut().flush().map_err(|e| e.to_string())?;
-        walk(nested.path(), loader, depth + 1, budget, breaks, dependencies, languages, visible)?;
+        walk(nested.path(), loader, depth + 1, budget)?;
     }
     Ok(())
 }
@@ -382,13 +323,13 @@ pub(super) fn inspect(artifact: JarArtifact<'_>, loader: Option<ModLoaderType>, 
     let (mut snapshot, size, sha1, sha512) = snapshot(artifact.path, budget)?;
     output.size_bytes = size; output.sha1 = sha1; output.sha512 = sha512;
     snapshot.as_file_mut().seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    walk(snapshot.path(), loader, 0, budget, &mut output.breaks, &mut output.declared_dependencies, &mut output.language_requirements, true)?;
+    walk(snapshot.path(), loader, 0, budget)?;
     output.metadata = modmeta::read_mod_metadata_for_loader(snapshot.path(), loader);
     if let Some(error) = &output.metadata.parse_error { return Err(format!("元数据解析失败: {error}")); }
     if !modmeta::descriptor_matches_loader(&output.metadata, loader) && !declared_library(&output.metadata, loader) {
         return Err(format!("元数据描述符与实例 Loader ({}) 不匹配", loader.map(loader_str).unwrap_or("无 Loader")));
     }
-    if !output.metadata.server_facts_complete || output.metadata.server_provided.is_none() || output.metadata.server_dependencies.is_none() {
+    if !output.metadata.server_facts_complete || output.metadata.server_provided.is_none() {
         return Err(format!("服务端/嵌套声明不完整: {}", output.metadata.server_fact_issues.join("; ")));
     }
     output.provided = output.metadata.server_provided.clone().unwrap_or_default();

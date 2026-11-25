@@ -93,12 +93,13 @@ export type IssueView = {
 };
 
 export type CheckView = {
-  kind: 'minecraft' | 'java' | 'loader' | 'language_loader';
+  kind: 'minecraft' | 'java' | 'loader';
   state: 'metadata_only' | 'unknown' | 'compatible' | 'incompatible';
   message: string;
 };
 
 export type BatchView = {
+  install_intent?: 'world_squaremap' | null;
   batch_id: string;
   instance_id: string;
   revision: number;

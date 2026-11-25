@@ -43,7 +43,7 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> 
     Ok(())
 }
 
-fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
+pub(super) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
     let document: String = row.get(1)?;
     let mut op: Operation = serde_json::from_str(&document).map_err(|e|
         rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
@@ -57,6 +57,15 @@ fn find(db: &Connection, instance: &str, id: &str) -> Result<Operation, StoreErr
         .optional().map_err(database_error)?.ok_or_else(|| StoreError::NotFound(id.into()))
 }
 
+// Called inside the same transaction that changed the operation or its
+// detail. Only the owner (or everyone for unowned operations) sees the bump.
+fn mod_changed(db: &Connection, op: &Operation) -> Result<(), StoreError> {
+    if crate::api_mods::status_stream::mutation(&op.kind) {
+        db.execute("INSERT INTO temp.mod_mutation_revision(instance,actor,revision) VALUES (?1,?2,1)
+            ON CONFLICT(instance,actor) DO UPDATE SET revision=revision+1", params![op.instance_id,op.owner_sub.as_deref().unwrap_or("")]).map_err(database_error)?;
+    }
+    Ok(())
+}
 pub(super) fn save(db: &Connection, op: &Operation) -> Result<(), StoreError> {
     op.validate()?;
     if op.cleanup!=Cleanup::Retained { return Err(StoreError::Conflict("cleanup state is storage-owned".into())); }
@@ -97,7 +106,7 @@ pub(super) fn save(db: &Connection, op: &Operation) -> Result<(), StoreError> {
             ON CONFLICT(operation_id,kind,log_id) DO UPDATE SET owned=MAX(owned,excluded.owned)",
             params![op.id,op.instance_id,log.kind,log.id,log.owned]).map_err(database_error)?;
     }
-    Ok(())
+    mod_changed(db, op)
 }
 
 pub(super) fn save_run(db: &Connection, run: &RunRecord) -> Result<(), StoreError> {
@@ -147,7 +156,7 @@ pub(super) fn link_event(db: &Connection, event: &InstanceEvent) -> Result<(), S
             }
         }
     }
-    Ok(())
+    mod_changed(db, &op)
 }
 
 impl SqliteStore {
@@ -212,6 +221,7 @@ impl SqliteStore {
                     params![instance,log.kind,log.id,id], |r| r.get(0)).map_err(database_error)?;
                 if shared { log.owned=false; }
             }
+            mod_changed(&tx,&op)?;
             tx.commit().map_err(database_error)?;
             Ok(op)
         }).await
@@ -233,6 +243,7 @@ impl SqliteStore {
                 op.cleanup=Cleanup::Failed;
                 tx.execute("UPDATE operations SET cleanup='failed',document=?2 WHERE id=?1", params![id,serde_json::to_string(&op).map_err(unavailable)?]).map_err(database_error)?;
             }
+            mod_changed(&tx,&op)?;
             tx.commit().map_err(database_error)?;
             Ok(cleared_events)
         }).await

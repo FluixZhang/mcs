@@ -78,15 +78,13 @@ export function RegionMask({
     };
   }, [base, id, minX, minZ, maxX, maxZ, epoch]);
   const paths = [];
-  let failed = false,
-    loading = false;
+  let loading = false;
   for (let rz = minZ; rz <= maxZ; rz++)
     for (let rx = minX; rx <= maxX; rx++) {
       const key = `${rx}:${rz}`,
         d = cache.current.get(key);
       const fresh = !!d && Date.now() - d.time < TTL;
       loading ||= !fresh;
-      failed ||= fresh && !!d.failed;
       paths.push(
         <g
           key={key}
@@ -164,11 +162,6 @@ export function RegionMask({
       {loading && (
         <text x="8" y="60" fill="#e8ece1" fontSize="12">
           区块分布读取中…
-        </text>
-      )}
-      {failed && (
-        <text x="8" y="42" fill="#ffc879" fontSize="12">
-          部分区块分布不可读
         </text>
       )}
     </>

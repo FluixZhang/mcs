@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { startHarness } from '../file-manager-browser/harness.mjs';
 
@@ -16,7 +17,7 @@ test('browse mods without an instance, read the description, then view unfiltere
       const url = new URL(route.request().url());
       let json = {};
       if (url.pathname === '/api/auth/me') json = { sub: 'fixture', username: 'operator' };
-      if (url.pathname === '/api/instances') json = [];
+      if (url.pathname === '/api/workspace/snapshot') json = workspaceSnapshot([]);
       if (url.pathname.startsWith('/api/catalog/mods/')) {
         requests.push({ url, method: route.request().method() });
         switch (url.pathname.split('/').pop()) {

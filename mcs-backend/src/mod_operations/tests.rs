@@ -152,7 +152,7 @@ async fn failed_prerequisite_ends_diagnosis_without_executing_it() {
     idle(&service).await;
     let last = service.current("instance", Kind::Diagnose).unwrap();
     assert_eq!(last.status, Status::Failed);
-    assert!(last.error.unwrap().contains("前置模组信息同步未完成"));
+    assert!(last.error.unwrap().contains("前置模组信息更新未完成"));
     assert_eq!(backend.diagnoses.load(Ordering::SeqCst), 0);
 }
 

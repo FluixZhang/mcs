@@ -19,6 +19,32 @@ async fn prepared(f: &Fixture, mode: &str, path: &str, destination: &str) -> Val
 }
 
 #[tokio::test]
+async fn recursive_delete_requires_confirmation_and_current_revision_and_records_one_operation() {
+    let f = fixture().await;
+    std::fs::create_dir_all(f.dir.join("config/remove/sub/empty")).unwrap();
+    std::fs::write(f.dir.join("config/remove/sub/.hidden"), "content").unwrap();
+    std::fs::write(f.dir.join("config/keep"), "keep").unwrap();
+    let mut body = json!({"path":"config/remove", "expected_revision":revision(&f, "config/remove").await});
+    assert_eq!(request(&f, "POST", "/delete", Some(body.clone())).await.0, StatusCode::BAD_REQUEST);
+    std::fs::write(f.dir.join("config/remove/new"), "new").unwrap();
+    body["confirmed"] = json!(true);
+    assert_eq!(request(&f, "POST", "/delete", Some(body.clone())).await.0, StatusCode::CONFLICT);
+    assert!(f.dir.join("config/remove/sub/.hidden").is_file());
+    body["expected_revision"] = revision(&f, "config/remove").await;
+    ok(&f, "POST", "/delete", Some(body)).await;
+    assert!(!f.dir.join("config/remove").exists());
+    assert!(f.dir.join("config/keep").is_file());
+    let rows = operations(&f).await;
+    let completed: Vec<_> = rows.iter().filter(|row| row.result.as_ref().unwrap().code == "succeeded").collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].kind, "file_delete");
+    let summary = &completed[0].result.as_ref().unwrap().payload["summary"];
+    assert_eq!(summary["label"], "删除文件或目录");
+    assert_eq!(summary["path"], "config/remove");
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn file_history_edit_has_safe_paths_chinese_summary_and_exact_events() {
     let f = fixture().await;
     std::fs::create_dir(f.dir.join("config")).unwrap();

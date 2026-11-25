@@ -59,6 +59,11 @@ fn select_preferred_picks_newest_and_rejects_equal_newest_ties() {
         manager.select_preferred(&target).unwrap().artifact_id,
         "bridge-2"
     );
+    import("bridge-2-alias", "0.2.0");
+    let suggestions = manager.ranked_files(&target).unwrap();
+    assert_eq!(suggestions.len(), 3, "identical bytes must not consume both recommendation slots");
+    assert_eq!(suggestions[1].manifest.artifact_id, "bridge-3");
+    manager.remove("bridge-2-alias").unwrap();
     // `select` still rejects the ambiguity of three compatible artifacts.
     assert!(matches!(
         manager.select(&target),
@@ -77,6 +82,353 @@ fn select_preferred_picks_newest_and_rejects_equal_newest_ties() {
         manager.select_preferred(&target).unwrap().artifact_id,
         "bridge-5"
     );
+}
+
+#[test]
+fn digest_pinned_relations_rank_install_revoke_and_delete_bidirectionally() {
+    let f = Fixture::new();
+    f.import();
+    let older = f.manifest.clone();
+    let bytes = jar("1.1");
+    let newer = BridgeArtifactManifest { artifact_id: "newer".into(), bridge_version: "1.1".into(),
+        sha256: format!("{:x}",Sha256::digest(&bytes)), size: bytes.len() as u64,
+        loader_versions: vec![">=20.4.237 <=20.4.240".into()], ..older.clone() };
+    f.rewrite_manifest(&newer); fs::write(&f.jar_path,bytes).unwrap(); f.import();
+    let m=&f.manager;
+    let exact=|build:&str| VerifiedTarget { mc_version:"1.20.4".into(),loader:"neoforge".into(),loader_version:build.into() };
+    let t=BridgeCompatibility{loader_version:"20.4.238".into(),..f.target.clone()};
+    let evidence=|a:&BridgeArtifactManifest,t:&VerifiedTarget,passed| m.record_evidence(&a.artifact_id,&a.sha256,t,passed).unwrap();
+    assert_eq!(m.select_preferred(&t).unwrap(),newer);
+    evidence(&older,&exact("20.4.238"),true);
+    evidence(&older,&exact("20.4.239"),true);
+    assert_eq!(m.verified_targets(&older).unwrap(),[exact("20.4.238"),exact("20.4.239")]);
+    assert_eq!(m.select_preferred(&t).unwrap(),older);
+    assert_eq!(m.install(&f.instance,&older.artifact_id,&t).unwrap().artifact_id,older.artifact_id);
+    let low=BridgeCompatibility{java_major:8,..t.clone()};
+    assert!(m.recommendations(&low).unwrap().is_empty());
+    evidence(&newer,&exact("20.4.238"),true);
+    let rank=m.recommendations(&t).unwrap(); assert!(rank[0].verified && rank[1].verified);
+    assert_eq!(rank[0].manifest,newer);
+    // Journal pruning and reopening the store don't lose links.
+    let reopened=BridgeArtifactManager::new(m.config.clone()).unwrap();
+    assert_eq!(reopened.verified_targets(&newer).unwrap(),[exact("20.4.238")]);
+    evidence(&newer,&exact("20.4.238"),false);
+    assert_eq!(m.select_preferred(&t).unwrap(),older);
+    m.remove(&older.artifact_id).unwrap();
+    assert!(m.verified_targets(&older).unwrap().is_empty());
+    assert!(m.select_preferred(&t).is_err()); // failed declaration isn't auto-installed
+    m.record_evidence(&older.artifact_id,&older.sha256,&exact("20.4.238"),true).unwrap();
+    assert!(m.verified_targets(&older).unwrap().is_empty()); // late worker after deletion
+}
+
+#[test]
+fn validation_only_is_ranked_but_requires_exact_current_pass_for_install_and_rebind() {
+    let f = Fixture::new();
+    f.import(); // older release, exact for a different build
+    let body = jar("0.1.21");
+    let m = BridgeArtifactManifest { schema: 2, artifact_id: "candidate".into(),
+        bridge_version: "0.1.21".into(), sha256: format!("{:x}", Sha256::digest(&body)),
+        size: body.len() as u64, loader_versions: vec![">=20.4.238 <=20.4.239".into()], ..f.manifest.clone() };
+    f.rewrite_manifest(&m); fs::write(&f.jar_path, body).unwrap(); f.import();
+    let t = BridgeCompatibility { loader_version: "20.4.238".into(), ..f.target.clone() };
+    let store = &f.manager;
+    f.rewrite_manifest(&BridgeArtifactManifest { schema: 1, artifact_id: "candidate-as-release".into(), ..m.clone() });
+    assert!(matches!(store.import(&f.manifest_path,&f.jar_path), Err(BridgeArtifactError::Conflict(_))));
+    let manual = |target| store.selected_with_policy(&f.instance, &m.artifact_id, 17,
+        BridgeWritePolicy::Allow, Some(SelectionCheck::Manual(target)));
+    for (build,basis) in [("20.4.238", "validation_candidate"), ("20.4.240", "candidate_mc_only")] {
+        let t = BridgeCompatibility { loader_version: build.into(), ..t.clone() };
+        let r = store.ranked_files(&t).unwrap();
+        assert_eq!((&r[0].manifest, r[0].basis, r[0].verified), (&m, basis, false));
+        assert!(store.select_preferred(&t).is_err() && store.select(&t).is_err());
+        assert!(store.install(&f.instance,&m.artifact_id,&t).is_err());
+    }
+    assert!(manual(&t).is_err());
+    assert!(store.install_selected(&f.instance, &m.artifact_id, 17).is_err());
+    assert_eq!(store.select_preferred(&f.target).unwrap(), f.manifest);
+    assert_eq!(installation_catalog(store.list().unwrap()), vec![f.manifest.clone()]);
+    let exact = VerifiedTarget { mc_version:t.mc_version.clone(),loader:m.loader.clone(),loader_version:t.loader_version.clone() };
+    store.record_evidence(&m.artifact_id, &"0".repeat(64), &exact, true).unwrap();
+    assert!(store.select_preferred(&t).is_err());
+    store.record_evidence(&m.artifact_id, &m.sha256, &exact, true).unwrap();
+    assert_eq!(store.select_preferred(&t).unwrap(), m);
+    assert_eq!(store.select(&t).unwrap(), m);
+    assert!(store.select_preferred(&BridgeCompatibility {java_major:21, ..t.clone()}).is_err());
+    assert!(store.select_preferred(&BridgeCompatibility {loader_version:"20.4.239".into(), ..t.clone()}).is_err());
+    manual(&t).unwrap();
+    assert_eq!(installation_catalog(store.list().unwrap()), vec![f.manifest.clone()]);
+    store.record_evidence(&m.artifact_id, &m.sha256, &exact, false).unwrap();
+    assert!(manual(&t).is_err() && store.select_preferred(&t).is_err());
+    assert_eq!(store.ranked_files(&t).unwrap().last().unwrap().basis, "not_verified");
+}
+
+#[test]
+fn wildcard_release_trials_are_broad_but_installations_are_exact() {
+    let f = Fixture::new();
+    let m = BridgeArtifactManifest { schema: 4, loader_versions: vec!["*".into()], ..f.manifest.clone() };
+    for malformed in [
+        BridgeArtifactManifest { loader_versions: vec!["20.4.237".into()], ..m.clone() },
+        BridgeArtifactManifest { mc_versions: vec![">=1.20.4".into()], ..m.clone() },
+        BridgeArtifactManifest { schema: 3, ..m.clone() },
+    ] { assert!(malformed.validate(HARD_MAX_JAR).is_err()); }
+    f.rewrite_manifest(&m); f.import();
+    let store = &f.manager;
+    for build in ["999.999.0", "20.4.237-beta.7", "20.4.237-unknown+build"] {
+        let t = BridgeCompatibility { loader_version: build.into(), ..f.target.clone() };
+        let row = store.ranked_files(&t).unwrap().pop().unwrap();
+        assert_eq!((row.basis, row.verified), ("validation_candidate", false));
+        assert!(store.select(&t).is_err() && store.select_preferred(&t).is_err());
+    }
+    let t = &f.target;
+    let edge = VerifiedTarget { loader: m.loader.clone(), loader_version: t.loader_version.clone(), mc_version: t.mc_version.clone() };
+    let manual = || store.selected_with_policy(&f.instance, &m.artifact_id, t.java_major,
+        BridgeWritePolicy::Allow, Some(SelectionCheck::Manual(t)));
+    assert!(manual().is_err());
+    store.record_evidence(&m.artifact_id, &m.sha256, &edge, true).unwrap();
+    assert_eq!(store.select(t).unwrap(), m);
+    assert_eq!(store.select_preferred(t).unwrap(), m);
+    manual().unwrap();
+    for other in [
+        BridgeCompatibility { java_major: 21, ..t.clone() },
+        BridgeCompatibility { protocol: 2, ..t.clone() },
+        BridgeCompatibility { loader: ModLoaderType::Forge, ..t.clone() },
+        BridgeCompatibility { mc_version: "1.20.5".into(), ..t.clone() },
+        BridgeCompatibility { loader_version: "*".into(), ..t.clone() },
+    ] { assert!(store.ranked_files(&other).unwrap().is_empty()); }
+    rusqlite::Connection::open(store.config.store_dir.join("compatibility.sqlite3")).unwrap()
+        .execute("UPDATE evidence SET criteria='obsolete'", []).unwrap();
+    assert!(manual().is_err() && store.select_preferred(t).is_err());
+    store.record_evidence(&m.artifact_id, &m.sha256, &edge, false).unwrap();
+    assert!(!store.ranked_files(t).unwrap()[0].verified);
+    assert!(manual().is_err() && store.select(t).is_err());
+    assert!(installation_catalog(store.list().unwrap()).is_empty());
+}
+
+#[test]
+fn optimistic_catalog_admits_unlisted_build_without_manufacturing_evidence() {
+    let f = Fixture::new();
+    let m = BridgeArtifactManifest {
+        schema: 3,
+        loader_versions: vec![">=20.4.237 <20.4.250".into(), ">=20.4.251 <20.5.0".into()],
+        ..f.manifest.clone()
+    };
+    f.rewrite_manifest(&m);
+    f.import();
+    let store = &f.manager;
+    let t = BridgeCompatibility {
+        loader_version: "20.4.9999".into(),
+        ..f.target.clone()
+    };
+    let edge = VerifiedTarget {
+        mc_version: t.mc_version.clone(),
+        loader: m.loader.clone(),
+        loader_version: t.loader_version.clone(),
+    };
+    assert_eq!(store.select(&t).unwrap(), m);
+    assert_eq!(store.select_preferred(&t).unwrap(), m);
+    let row = store.ranked_files(&t).unwrap().pop().unwrap();
+    assert_eq!((row.basis, row.verified), ("optimistic", false));
+    assert!(store.verified_targets(&m).unwrap().is_empty());
+    store.install(&f.instance, &m.artifact_id, &t).unwrap();
+    for build in [
+        "20.4.236",
+        "20.4.250",
+        "20.5.0",
+        "20.4.250.0",
+        "20.4.300-beta",
+        "*",
+    ] {
+        let other = BridgeCompatibility {
+            loader_version: build.into(),
+            ..t.clone()
+        };
+        assert!(store.select_preferred(&other).is_err(), "{build}");
+    }
+    for other in [
+        BridgeCompatibility {
+            loader: ModLoaderType::Forge,
+            ..t.clone()
+        },
+        BridgeCompatibility {
+            mc_version: "1.20.5".into(),
+            ..t.clone()
+        },
+        BridgeCompatibility {
+            java_major: 21,
+            ..t.clone()
+        },
+    ] {
+        assert!(store.select_preferred(&other).is_err());
+    }
+    store
+        .record_evidence(&m.artifact_id, &m.sha256, &edge, true)
+        .unwrap();
+    assert!(store.ranked_files(&t).unwrap()[0].verified);
+    store
+        .record_evidence(&m.artifact_id, &m.sha256, &edge, false)
+        .unwrap();
+    assert!(store.select(&t).is_err() && store.select_preferred(&t).is_err());
+    assert!(store.install(&f.instance, &m.artifact_id, &t).is_err());
+    assert!(store
+        .selected_with_policy(
+            &f.instance,
+            &m.artifact_id,
+            17,
+            BridgeWritePolicy::Allow,
+            Some(SelectionCheck::Manual(&t))
+        )
+        .is_err());
+    assert!(store
+        .install_selected(&f.instance, &m.artifact_id, 17)
+        .is_err());
+    // Negative evidence for this exact build does not poison a neighboring build.
+    assert_eq!(store.select_preferred(&f.target).unwrap(), m);
+    // An alias cannot bypass the negative observation on these exact bytes.
+    f.rewrite_manifest(&BridgeArtifactManifest {
+        artifact_id: "alias".into(),
+        ..m
+    });
+    assert!(store.import(&f.manifest_path, &f.jar_path).is_err());
+}
+
+#[test]
+fn optimistic_families_require_explicit_envelopes_and_respect_forge_quarantine() {
+    let f = Fixture::new();
+    let m = BridgeArtifactManifest {
+        schema: 3,
+        loader: "forge".into(),
+        mc_versions: vec!["1.21.9".into()],
+        loader_versions: vec![">=59.0.4 <60.0.0".into()],
+        ..f.manifest.clone()
+    };
+    let t = BridgeCompatibility {
+        loader: ModLoaderType::Forge,
+        mc_version: "1.21.9".into(),
+        loader_version: "59.0.5".into(),
+        ..f.target.clone()
+    };
+    assert!(!m.is_compatible(&t));
+    assert!(m.is_compatible(&BridgeCompatibility {
+        loader_version: "59.0.999".into(),
+        ..t
+    }));
+    let fabric = BridgeArtifactManifest {
+        loader: "fabric".into(),
+        loader_versions: vec![">=0.16.14 <0.21.0".into()],
+        ..m.clone()
+    };
+    let fabric_target = BridgeCompatibility {
+        loader: ModLoaderType::Fabric,
+        loader_version: "0.20.999".into(),
+        ..f.target.clone()
+    };
+    assert!(fabric.is_compatible(&BridgeCompatibility {
+        mc_version: "1.21.9".into(),
+        ..fabric_target.clone()
+    }));
+    assert!(!fabric.is_compatible(&fabric_target));
+    for bad in [">=59.0.1", "<60", ">=59.0.4 <59.0.1", "*", "59.0.1-beta"] {
+        assert!(BridgeArtifactManifest {
+            loader_versions: vec![bad.into()],
+            ..m.clone()
+        }
+        .validate(u64::MAX)
+        .is_err());
+    }
+    assert!(BridgeArtifactManifest {
+        mc_versions: vec![">=1.20".into()],
+        ..m
+    }
+    .validate(u64::MAX)
+    .is_err());
+}
+
+#[test]
+fn schema3_qualified_neoforge_is_literal_and_subject_to_exact_evidence() {
+    let f = Fixture::new();
+    let pin = "26.1.0.19-beta";
+    let m = BridgeArtifactManifest {
+        schema: 3,
+        mc_versions: vec!["26.1".into()],
+        java_major: 25,
+        loader_versions: vec![pin.into()],
+        ..f.manifest.clone()
+    };
+    f.rewrite_manifest(&m);
+    f.import();
+    let t = BridgeCompatibility {
+        mc_version: "26.1".into(),
+        java_major: 25,
+        loader_version: pin.into(),
+        ..f.target.clone()
+    };
+    assert_eq!(f.manager.select_preferred(&t).unwrap(), m);
+    assert!(!f.manager.ranked_files(&t).unwrap()[0].verified);
+    for other in [
+        "26.1.0.18-beta",
+        "26.1.0.20-beta",
+        "26.1.0.19",
+        "26.1.0.19-beta.0",
+        "26.1.0.19-BETA",
+        "26.1.0.19-rc",
+        "26.1.0.19-beta+snapshot-1",
+    ] {
+        assert!(
+            f.manager
+                .select_preferred(&BridgeCompatibility {
+                    loader_version: other.into(),
+                    ..t.clone()
+                })
+                .is_err(),
+            "{other}"
+        );
+    }
+    for spec in [
+        ">=26.1.0.19-beta <26.1.1.0",
+        "26.1.0.19-beta.*",
+        "=26.1.0.19-beta",
+        "26.1.0.19-beta.00",
+        "26.1.0.19-beta.1.0",
+        "26.1.0.19-beta+pre-1",
+    ] {
+        assert!(
+            BridgeArtifactManifest {
+                loader_versions: vec![spec.into()],
+                ..m.clone()
+            }
+            .validate(u64::MAX)
+            .is_err(),
+            "{spec}"
+        );
+    }
+    for family in ["forge", "fabric"] {
+        assert!(BridgeArtifactManifest {
+            loader: family.into(),
+            ..m.clone()
+        }
+        .validate(u64::MAX)
+        .is_err());
+    }
+    for literal in ["26.1.0.19-alpha.2", "26.1.0.19-rc.1"] {
+        let alt = BridgeArtifactManifest {
+            loader_versions: vec![literal.into()],
+            ..m.clone()
+        };
+        alt.validate(u64::MAX).unwrap();
+        assert!(alt.is_compatible(&BridgeCompatibility {
+            loader_version: literal.into(),
+            ..t.clone()
+        }));
+    }
+    let edge = VerifiedTarget {
+        mc_version: t.mc_version.clone(),
+        loader: m.loader.clone(),
+        loader_version: pin.into(),
+    };
+    f.manager
+        .record_evidence(&m.artifact_id, &m.sha256, &edge, false)
+        .unwrap();
+    assert!(f.manager.select(&t).is_err() && f.manager.select_preferred(&t).is_err());
 }
 
 #[test]
@@ -510,6 +862,10 @@ fn store_operation_lock_excludes_other_manager_instances() {
             .import(&fixture.manifest_path, &fixture.jar_path),
         Err(BridgeArtifactError::Conflict(_))
     ));
+    // Simulate the descriptor briefly inherited by a concurrently spawning child.
+    // Closing the guard alone is insufficient while this duplicate is still open.
+    #[cfg(unix)]
+    let _inherited_fd = guard.file.try_clone().unwrap();
     drop(guard);
     fixture.import();
 }

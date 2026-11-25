@@ -10,7 +10,9 @@ use std::{
         unix::fs::MetadataExt,
     },
 };
+mod delete;
 mod image;
+pub(crate) mod squaremap_config;
 pub mod nbt;
 mod viewers;
 pub mod transfer;
@@ -331,7 +333,7 @@ impl Root {
         if f.metadata()?.is_dir() {
             let (names, partial) = self.names(path, 1)?;
             if partial || !names.is_empty() {
-                return Err(Error(409, "目录非空；仅可删除空目录，移动目录内容请使用剪切和粘贴"));
+                return Err(Error(409, "跨目录移动非空目录请使用剪切和粘贴"));
             }
         }
         Ok(())
@@ -367,30 +369,6 @@ impl Root {
         self.sync_committed(&parent)?;
         let mut f = self.open(path).map_err(committed)?;
         self.revision(path, &mut f, false).map_err(committed)
-    }
-    pub fn delete(&self, path: &str, expected: &str) -> Result<()> {
-        self.ensure_write(path)?;
-        let f = self.check(path, expected, false)?;
-        check_permissions(&f)?;
-        self.empty_dir(path, &f)?;
-        let (p, _, n) = self.parent(path)?;
-        let n = cs(&n)?;
-        if unsafe {
-            libc::unlinkat(
-                p.as_raw_fd(),
-                n.as_ptr(),
-                if f.metadata()?.is_dir() {
-                    libc::AT_REMOVEDIR
-                } else {
-                    0
-                },
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        self.sync_committed(&p)?;
-        Ok(())
     }
     pub fn move_file(
         &self,

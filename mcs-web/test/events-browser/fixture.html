@@ -5,5 +5,5 @@ import { EventsPanel } from '../../src/components/workspace/EventsPanel.tsx';
 import { OperationLog } from '../../src/components/workspace/OperationLog.tsx';
 import '../../src/index.css';
 const log = location.search === '?live';
-createRoot(document.querySelector('#root')).render(React.createElement(log ? OperationLog : EventsPanel, log ? {instanceId:'fixture', logId:'scan1', live:true} : {instanceId:'fixture', serverState:'STOPPED'}));
+createRoot(document.querySelector('#root')).render(React.createElement(log ? OperationLog : EventsPanel, log ? {instanceId:'fixture', logId:'scan1', live:true} : {instanceId:'fixture', serverState:'STOPPED', activity:window.fixtureSnapshot?.instance_activity, recentOperations:window.fixtureSnapshot?.recent_operations}));
 </script></body></html>

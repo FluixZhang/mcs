@@ -468,7 +468,7 @@ export function TransferConfirmDialog({
             ? '正在提交操作，请勿关闭窗口…'
             : ''}
       </div>
-      <div className="file-transfer-footer-actions">
+      <div className="file-transfer-footer-actions justify-end">
         {summary.overwriteCount > 0 && (
           <span
             className="file-transfer-overwrite-warning font-mono-code"

@@ -22,9 +22,13 @@ async function fixture(t) {
   return page;
 }
 
-async function minimize(page, footer = false) {
+async function minimize(page, draft = false) {
   const dialog = page.getByRole('dialog');
-  await dialog.locator(footer ? 'footer' : 'header').getByRole('button', {name: footer ? '稍后继续' : /最小化/}).click();
+  const button = dialog.locator('header').getByRole('button', {name:/^最小化/});
+  assert.equal((await button.innerText()).trim(),'最小化');
+  assert.equal(await dialog.getByRole('button',{name:/稍后继续|最小化/}).count(),1);
+  if (!draft) assert.equal(await dialog.getByRole('button',{name:/^关闭/}).count(),0);
+  await button.click();
   await page.waitForFunction(() => document.querySelector('[data-testid=visibility]').textContent === 'minimized');
   assert.equal(await page.locator('dialog[open]').count(), 0, 'minimized dialog must leave the native modal top layer');
   assert.equal(await page.evaluate(() => window.fixtureEvents.closed), 0, 'minimize is not close');
@@ -36,7 +40,7 @@ function batch(phase = 'awaiting_files') {
 
 const jar = name => ({name,mimeType:'application/java-archive',buffer:Buffer.from(`fixture ${name}`)});
 
-test('local upload selection and in-flight XHR survive minimize; task polling continues hidden', {timeout:25000}, async t => {
+for (const managed of [false,true]) test(`local upload selection and in-flight XHR survive minimize; ${managed ? 'status push updates' : 'standalone polling continues'} hidden`, {timeout:25000}, async t => {
   const page = await fixture(t);
   let finishUpload;
   const uploadSeen = new Promise(resolve => { finishUpload = resolve; });
@@ -54,10 +58,12 @@ test('local upload selection and in-flight XHR survive minimize; task polling co
     polls++;
     await route.fulfill({json:task});
   });
-  await page.evaluate(() => window.openFixture({initialMode:'upload'}));
+  const seed = {initialMode:'upload', ...(managed ? {taskChangeKey:0,batchChangeKey:0} : {})};
+  if (managed) await page.clock.install();
+  await page.evaluate(seed => window.openFixture(seed),seed);
   await page.locator('input[type=file]').setInputFiles(jar('local.jar'));
   await page.evaluate(() => { window.originalFileInput = document.querySelector('input[type=file]'); });
-  await minimize(page);
+  await minimize(page, true); // draft can also be discarded
   assert.ok(await page.evaluate(() => window.originalFileInput.isConnected));
   await page.getByRole('button',{name:'恢复添加模组',exact:true}).click();
   assert.ok(await page.evaluate(() => window.originalFileInput === document.querySelector('input[type=file]')));
@@ -68,15 +74,34 @@ test('local upload selection and in-flight XHR survive minimize; task polling co
   await uploadRoute.fulfill({json:task});
   // Wait for two real GETs, rather than claiming an unexecuted timer proves continued polling.
   await page.waitForFunction(() => window.fixtureEvents.tasks.includes('inspect-fixture'));
+  if (managed) {
+    await page.waitForLoadState('networkidle');
+    assert.equal(polls,1,'initial task detail GET');
+    await page.clock.fastForward(30_000);
+    await page.waitForLoadState('networkidle');
+    assert.equal(polls,1,'healthy subscription suppresses detail timers while minimized');
+    Object.assign(task,{status:'failed',error:'Remote inspection failed'});
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/tasks/inspect-fixture')),
+      page.evaluate(seed => window.openFixture({...seed,taskChangeKey:1}),seed),
+    ]);
+  }
   const deadline = Date.now() + 7000;
   while (polls < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
-  assert.ok(polls >= 2, 'hidden task keeps polling');
+  assert.ok(polls >= 2, 'hidden task receives a second authoritative detail read');
   assert.equal(posts, 1, 'restoring must not replay upload');
   assert.equal(await page.locator('dialog[open]').count(), 0, 'hidden upload-to-task transition must not reopen the dialog');
   await page.getByRole('button',{name:'恢复添加模组',exact:true}).click();
   await page.getByRole('heading',{name:'检查模组',exact:true}).waitFor();
-  await page.getByRole('dialog').locator('header').getByRole('button',{name:/^关闭/}).click();
-  assert.equal(await page.evaluate(() => window.fixtureEvents.closed), 1);
+  if (managed) {
+    await page.getByText('Remote inspection failed',{exact:true}).waitFor();
+    await page.getByRole('dialog').locator('header').getByRole('button',{name:/^关闭/}).click();
+    assert.equal(await page.evaluate(() => window.fixtureEvents.closed), 1);
+  } else {
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+    assert.equal(await page.evaluate(() => window.fixtureEvents.closed), 0);
+  }
 });
 
 test('batch sequential upload queue continues hidden and restores results without replay or cancellation', {timeout:25000}, async t => {
@@ -99,7 +124,7 @@ test('batch sequential upload queue continues hidden and restores results withou
   await page.getByRole('heading',{name:'补齐模组文件',exact:true}).waitFor();
   await page.locator('input[type=file][multiple]').setInputFiles([jar('one.jar'),jar('two.jar')]);
   const firstRoute = await first;
-  await minimize(page, true);
+  await minimize(page);
   const complete = async route => {
     snapshot.revision++;
     const nonce = /name="client_request_id"\r\n\r\n([^\r]+)/.exec(route.request().postData())?.[1];
@@ -121,27 +146,39 @@ test('batch sequential upload queue continues hidden and restores results withou
   assert.equal(await page.getByRole('button',{name:'取消添加',exact:true}).count(), 1, 'explicit cancellation remains available');
 });
 
-test('unverified loader requirements share one acknowledgement and collapsed details', async t => {
+test('resumed final review shows optional project titles, with a labelled fallback for unresolved projects', async t => {
   const page = await fixture(t);
-  const code = 'loader_language_version_unknown';
-  const messages = ['jei.jar: javafml [4,)', 'mezz_config.jar: javafml [4,)', 'squaremap.jar: javafml [1,)'];
+  const snapshot = batch('final_review');
+  snapshot.items = [{role:'optional', project_id:'OtherMod'}];
+  snapshot.plan = {plan_id:'p', confirmation_token:'v1', target_mod:{name:'squaremap'}, dependencies:
+    [{id:'KOHu7RCS',name:'Moonrise'}, {id:'OtherMod',name:null}].map(d => ({...d,relation:'optional',state:'unknown',will_install:false})),
+    blockers:[], warnings:[], risks:[]};
+  await page.route('**/api/**', route => { assert.equal(route.request().method(), 'GET'); return route.fulfill({json:snapshot}); });
+  await page.evaluate(() => window.openFixture({loader:'neoforge',initialBatchId:'batch'}));
+  const moonrise = page.getByRole('row').filter({hasText:'Moonrise'});
+  await moonrise.getByText('不安装',{exact:true}).waitFor();
+  assert.equal(await page.getByText('KOHu7RCS',{exact:true}).count(), 0);
+  const unknown = page.getByRole('row').filter({hasText:'依赖名称待确认'});
+  await unknown.getByText('项目 ID：OtherMod',{exact:true}).waitFor();
+});
+
+test('ordinary risk messages with the same code share one acknowledgement', async t => {
+  const page = await fixture(t);
+  const code = 'dependency_version_unknown';
+  const messages = ['无法确认依赖 A 的版本', '无法确认依赖 B 的版本'];
   const snapshot = batch('final_review');
   snapshot.plan = {plan_id:'p', confirmation_token:'v1', target_mod:{}, dependencies:[], blockers:[], warnings:[], risks:messages.map(message => ({code,message}))};
   snapshot.capabilities.can_commit = true;
   await page.route('**/api/**', route => route.fulfill({json:snapshot}));
   await page.evaluate(() => window.openFixture({loader:'neoforge',initialBatchId:'batch'}));
-  const summary = page.getByText('查看版本要求',{exact:true});
-  await summary.waitFor();
-  const confirm = page.getByRole('checkbox',{name:'仍要安装这些模组'});
+  const confirm = page.getByRole('checkbox', {name: messages.join(' '), exact: true});
   const install = page.getByRole('button',{name:'开始安装',exact:true});
-  assert.equal(await confirm.count(),1);
-  assert.ok(await install.isDisabled());
-  for (const m of messages) assert.ok(await page.getByText(m,{exact:true}).isHidden());
-  await summary.click();
-  for (const m of messages) await page.getByText(m,{exact:true}).waitFor();
+  await confirm.waitFor();
   assert.ok(await install.isDisabled());
   await confirm.check();
   assert.ok(await install.isEnabled());
+  await confirm.uncheck();
+  assert.ok(await install.isDisabled());
 });
 for (const source of ['upload', 'community']) {
   test(`${source}: ignoring NeoForge version requires separate confirmation for each plan`, {timeout:35000}, async t => {
@@ -227,7 +264,7 @@ for (const source of ['upload', 'community']) {
     await page.getByRole('checkbox',{name:'风险事项'}).check();
     assert.ok(await install.isEnabled());
     assert.equal(await page.getByRole('button',{name:/关闭/}).count(),0);
-    await minimize(page,true);
+    await minimize(page);
     await restore.click();
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.querySelector('dialog[open]'));
@@ -238,7 +275,7 @@ for (const source of ['upload', 'community']) {
     await cancel.click();
     const route = await pending;
     assert.ok(await install.isDisabled());
-    await minimize(page,true); // in-flight cancellation remains mounted
+    await minimize(page); // in-flight cancellation remains mounted
     if (source === 'community') {
       const nonce = route.request().postDataJSON().client_request_id;
       assert.match(nonce,/^[A-Za-z0-9_-]{16,64}$/);
@@ -294,4 +331,99 @@ test('community cancel follows can_cancel, independently of blockers, and surfac
   await page.getByText('该请求未获授权',{exact:true}).waitFor();
   assert.ok(await page.getByRole('button',{name:'开始安装',exact:true}).isDisabled());
   assert.equal(writes,1);
+});
+
+test('stream-backed manual batch is read once, then on batch changes only (including while minimized)', {timeout:20000}, async t => {
+  const page = await fixture(t);
+  let reads = 0;
+  const snapshot = batch('awaiting_files');
+  await page.route('**/api/**', async route => {
+    assert.ok(route.request().url().endsWith('/batches/batch'));
+    reads++;
+    await route.fulfill({json:snapshot});
+  });
+  const update = (batchChangeKey, taskChangeKey) => page.evaluate(seed => window.openFixture(seed),
+    {initialBatchId:'batch',batchChangeKey,taskChangeKey});
+  await update(1,1);
+  await page.getByRole('heading',{name:'补齐模组文件',exact:true}).waitFor();
+  await minimize(page);
+  await update(1,2);
+  await page.waitForTimeout(3400); // crosses old phase timer
+  assert.equal(reads,1);
+  snapshot.phase = 'final_review'; snapshot.revision++;
+  snapshot.plan = {plan_id:'p',confirmation_token:'t',target_mod:{},dependencies:[],risks:[],blockers:[],warnings:[]};
+  await update(2,2);
+  await page.getByRole('button',{name:'恢复添加模组',exact:true}).click();
+  await page.getByRole('heading',{name:'确认安装',exact:true}).waitFor();
+  assert.equal(reads,2);
+});
+
+test('task invalidation during upload-inspect GET is not lost; plan changes reset acknowledgements', {timeout:20000}, async t => {
+  const page = await fixture(t);
+  const update = taskChangeKey => page.evaluate(seed => window.openFixture(seed),
+    {initialTaskId:'inspect',taskChangeKey,batchChangeKey:1});
+  const task = {id:'inspect',kind:'upload_inspect',status:'running',phase:'inspecting'};
+  const plan = {plan_id:'p',confirmation_token:'t',target_mod:{},dependencies:[],risks:[{code:'risk',message:'安装风险一'}],blockers:[],warnings:[]};
+  let reads = 0, first;
+  const pending = new Promise(resolve => { first = resolve; });
+  await page.route('**/api/**', async route => {
+    assert.ok(route.request().url().endsWith('/tasks/inspect'));
+    if (++reads === 1) return first(route);
+    await route.fulfill({json:{...task,status:'succeeded',phase:'plan_ready',plan}});
+  });
+  await update(1);
+  const route = await pending;
+  await update(2);
+  await route.fulfill({json:task});
+  const risk = page.getByRole('checkbox',{name:'安装风险一'});
+  await risk.check();
+  await page.waitForTimeout(3300);
+  assert.equal(reads,2);
+  plan.confirmation_token = 'new-token';
+  await update(3);
+  await page.getByText('我已重新核对更新后的安装计划内容').waitFor();
+  assert.equal(await risk.isChecked(),false);
+  assert.equal(reads,3);
+});
+
+test('recovery detail stays paused off-page and catches up once when the page resumes', {timeout:18000}, async t => {
+  const page = await fixture(t);
+  let reads = 0;
+  const task = {id:'recover',kind:'recovery_accept',status:'running',phase:'recovering'};
+  await page.route('**/api/**', async route => {
+    assert.equal(route.request().method(),'GET');
+    assert.ok(route.request().url().endsWith('/tasks/recover'));
+    reads++;
+    await route.fulfill({json:task});
+  });
+  const update = (streamPaused,taskChangeKey) => page.evaluate(seed => window.openFixture(seed),
+    {initialTaskId:'recover',streamPaused,taskChangeKey});
+  await update(false,1);
+  await page.getByRole('heading',{name:'确认模组恢复'}).waitFor();
+  await update(true,undefined); // disabling the WS is not an invitation to poll
+  await page.waitForTimeout(1800);
+  assert.equal(reads,1);
+  task.status = 'succeeded';
+  await update(false,2);
+  await page.waitForFunction(() => window.fixtureEvents.closed === 1);
+  assert.equal(reads,2);
+});
+
+test('inspection read errors keep retrying when minimized; a terminal read error can be closed', async t => {
+  const page = await fixture(t);
+  let reads = 0;
+  await page.route('**/api/**', route => {
+    assert.equal(route.request().method(),'GET');
+    return route.fulfill({status:++reads === 1 ? 503 : 404,json:{message:reads === 1 ? '请稍后重试' : '任务已不存在'}});
+  });
+  const update = key => page.evaluate(taskChangeKey => window.openFixture({initialTaskId:'inspect',taskChangeKey}),key);
+  await update(1);
+  await page.getByRole('alert').waitFor();
+  await minimize(page);
+  await Promise.all([page.waitForResponse(r => r.status() === 404),update(2)]);
+  await page.getByRole('button',{name:'恢复添加模组'}).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.locator('header').getByRole('button',{name:/^关闭/}).click();
+  assert.equal(await page.evaluate(() => window.fixtureEvents.closed),1);
+  assert.equal(reads,2);
 });

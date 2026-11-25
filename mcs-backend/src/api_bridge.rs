@@ -84,6 +84,11 @@ fn from_app_error(error: AppError) -> ApiError {
     }
 }
 
+async fn recommendations(State(state): State<Arc<BridgeState>>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    let artifacts = state.app.bridge_recommendations(&id).await.map_err(from_app_error)?;
+    Ok(Json(json!({"artifacts": artifacts})))
+}
+
 async fn get_bridge(
     State(state): State<Arc<BridgeState>>,
     Path(id): Path<String>,
@@ -187,6 +192,7 @@ async fn delete_bridge(
 /// [`BridgeArtifactManifest`] without the internal `schema` field.
 #[derive(Serialize)]
 struct BridgeArtifactView {
+    verification_required: bool,
     artifact_id: String,
     bridge_version: String,
     protocol: u32,
@@ -202,6 +208,7 @@ struct BridgeArtifactView {
 impl From<BridgeArtifactManifest> for BridgeArtifactView {
     fn from(manifest: BridgeArtifactManifest) -> Self {
         Self {
+            verification_required: manifest.validation_only(),
             artifact_id: manifest.artifact_id,
             bridge_version: manifest.bridge_version,
             protocol: manifest.protocol,
@@ -268,6 +275,7 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
             "/api/instances/:id/bridge",
             get(get_bridge).post(post_bridge).delete(delete_bridge),
         )
+        .route("/api/instances/:id/bridge/recommendations", get(recommendations))
         .route("/api/bridge/artifacts", get(list_artifacts))
         .route("/api/bridge/artifacts/:artifact_id", delete(delete_artifact))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
@@ -393,6 +401,59 @@ mod tests {
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wildcard_release_api_requires_current_evidence_for_both_install_routes() {
+        use sha2::{Digest, Sha256};
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+        use tower::ServiceExt;
+        let (app, temp) = empty_application().await;
+        let dir = app.config().instances_root.join("trial");
+        let build = "20.4.999-beta.7";
+        let args = format!("libraries/net/neoforged/neoforge/{build}/unix_args.txt");
+        fs::create_dir_all(dir.join(&args).parent().unwrap()).unwrap();
+        fs::write(dir.join(&args), "").unwrap();
+        let java = app.config().java_roots[0].join("java");
+        fs::write(&java, "#!/bin/sh\necho 'openjdk version \"17.0.12\"' >&2\n").unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o700)).unwrap();
+        app.register(serde_json::from_value(json!({"id":"trial","name":"Trial","mc_version":"1.20.4",
+            "loader":"neoforge","instance_dir":dir,"java_path":java,"entrypoint":{"kind":"args_file","path":args}})).unwrap()).await.unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("META-INF/mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"[[mods]]\nmodId='mcs_bridge'\nversion='0.3.0'\n").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest = temp.path().join("trial.json");
+        let jar = temp.path().join("trial.jar");
+        fs::write(&manifest, json!({"schema":4,"artifact_id":"trial","bridge_version":"0.3.0","protocol":1,
+            "loader":"neoforge","mc_versions":["1.20.4"],"loader_versions":["*"],"java_major":17,
+            "sha256":sha,"size":bytes.len(),"file":"trial.jar"}).to_string()).unwrap();
+        fs::write(&jar, bytes).unwrap();
+        let store = app.bridge_store();
+        store.import(manifest, jar).unwrap();
+        let routes = router(app, Arc::new(StubAuth), "http://localhost:3000".into());
+        let request = |suffix: &str, payload: Option<&str>| {
+            let mut req = axum::http::Request::builder().uri(format!("/api/instances/trial/bridge{suffix}"))
+                .header("cookie", "mcs_session=test");
+            if payload.is_some() {
+                req = req.method("POST").header("origin", "http://localhost:3000").header("x-mcs-request", "1");
+            }
+            routes.clone().oneshot(req.body(axum::body::Body::from(payload.unwrap_or_default().to_owned())).unwrap())
+        };
+        let edge = crate::bridge::artifact::VerifiedTarget { mc_version:"1.20.4".into(),loader:"neoforge".into(),loader_version:build.into() };
+        for state in [None, Some(true), Some(false)] {
+            // Unit fixture evidence only: never exported to a release or a game store.
+            if let Some(passed) = state { store.record_evidence("trial", &sha, &edge, passed).unwrap(); }
+            let response = request("/recommendations", None).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v["artifacts"][0]["verified"], json!(state == Some(true)));
+            for body in ["{}", r#"{"artifact_id":"trial"}"#] {
+                let status = request("", Some(body)).await.unwrap().status();
+                assert_eq!(status.as_u16(), if state == Some(true) { 200 } else { 422 });
+            }
+            if state.is_none() { assert!(!dir.join("mods").join(crate::bridge::artifact::MANAGED_JAR).exists()); }
+        }
     }
 
     #[tokio::test]

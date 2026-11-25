@@ -46,7 +46,11 @@ export function PatchToolbar({instanceId,writable,onFinished}: {instanceId:strin
   return <><button type="button" aria-label="整合包 Patch" title={writable ? '整合包 Patch' : '停服后可上传 Patch'} className={`file-sidebar-tab ${active?'is-active':''}`} disabled={!writable} onClick={()=>setOpen(true)}>
     {active && phase!=='awaiting_confirmation' ? <Loader2 size={13} className="animate-spin"/> : <Archive size={13}/>} {operationId ? patchPhases[phase || 'uploading'] || 'Patch' : 'Patch'}
   </button>
-  {open && <WorkspaceDialog title="整合包 Patch" footer={done && <button type="button" className="mc-btn mc-btn-green" disabled={!writable} onClick={reset}>上传新 Patch</button>} wide={!!operationId} compact={!operationId} onClose={close}>
+  {(open || operationId) && <WorkspaceDialog
+    title="整合包 Patch" hidden={!open} wide={!!operationId} compact={!operationId}
+    minimizeOnly={active && writable} onMinimize={active && writable ? () => setOpen(false) : undefined}
+    onClose={close} footer={done && <button type="button" className="mc-btn mc-btn-green" disabled={!writable} onClick={reset}>上传新 Patch</button>}
+  >
     {error && <p role="alert" className="file-transfer-banner is-error mb-2">{error}</p>}
     {operationId ? <PatchTaskPanel key={operationId} onCancelAccepted={() => setOpen(false)} instanceId={instanceId} operationId={operationId} writable={writable} {...state} task={state.task?.phase==='uploading' && uploadBytes ? {...state.task,completed:Math.max(uploadBytes,state.task.completed)} : state.task}/> : <div className="space-y-4">
       <label className="flex relative flex-col items-center gap-3 border-2 border-dashed border-[#486437] bg-[#171f13] p-6 text-sm cursor-pointer focus-within:outline">

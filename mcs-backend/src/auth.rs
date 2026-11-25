@@ -343,6 +343,9 @@ pub struct SocketSession {
     token: String,
 }
 impl SocketSession {
+    pub(crate) async fn valid_for(&self, subject:&str) -> bool {
+        self.auth.authenticate(&self.token).await.is_ok_and(|actor| actor.sub==subject)
+    }
     pub async fn guard(self, stream: impl Future<Output = ()>) {
         let revoked = async {
             loop {
@@ -363,7 +366,7 @@ fn valid_cookie_value(value: &str) -> bool {
             .all(|c| matches!(c, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
 }
 
-fn session_cookie(headers: &HeaderMap) -> Result<String, AuthError> {
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Result<String, AuthError> {
     let mut session = None;
     for value in headers.get_all(header::COOKIE) {
         let value = value.to_str().map_err(|_| AuthError::Unauthorized)?;

@@ -10,10 +10,12 @@ const canChoose = (m: UpgradeMod & { is_bridge?: boolean }) => !m.is_bridge && !
 // Only concrete requirements/conflicts can be addressed by changing a related release.
 // In particular, providers on an uncertainty can be fingerprint evidence, not dependencies.
 const adjustmentReasons: Record<string, string> = {
-  version_mismatch: '依赖版本不匹配', platform_version_mismatch: '平台依赖版本不匹配',
-  missing_required: '缺少必需依赖', platform_missing_required: '缺少必需的平台版本',
-  incompatible: '版本冲突', platform_incompatible: '平台版本冲突',
+  version_mismatch: '依赖版本不匹配', platform_version_mismatch: '已启用文件与指定发布 ID 不符',
+  missing_required: '缺少必需依赖', platform_missing_required: '未匹配到必需的平台目标',
+  incompatible: '命中不兼容声明', platform_incompatible: '命中平台不兼容声明',
 };
+
+const platformScope = (range: string) => range === '*' ? '仅指定项目，未限定版本' : `指定发布 ID：${range}`;
 
 export function UpgradeWorkspace({ view, mods, mcVersion, loader, pending, writable, canRecover, error, hidden, onHide, onLog, submit }: {
   view: Upgrade; mods: UpgradeMod[]; mcVersion: string; loader: string; pending: boolean; writable: boolean; canRecover: boolean;
@@ -50,7 +52,7 @@ export function UpgradeWorkspace({ view, mods, mcVersion, loader, pending, writa
     }
     return <article key={issue.id} className="space-y-2 border border-[#48513d] bg-[#191f16] p-3">
       <strong className="block break-all text-sm">{reason ? `${nameOf(issue.file)}：${reason}（${issue.dependency}）` : issue.message}</strong>
-      {reason && <p className="break-all text-[#b6cbaa]">{issue.code.includes('incompatible') ? '冲突范围' : '要求'}：{issue.range === '*' ? '任意版本' : issue.range}</p>}
+      {reason && <p className="break-all text-[#b6cbaa]">{issue.code.startsWith('platform_') ? platformScope(issue.range) : `要求：${issue.range}`}</p>}
       {reason && [...evidence].map(([file, versions]) => {
         const planned = sourceByDestination.has(file) && issue.providers.some(p => p.file === file);
         const version = [...versions].join('、');
@@ -65,8 +67,8 @@ export function UpgradeWorkspace({ view, mods, mcVersion, loader, pending, writa
   });
   const title = byFile.get(view.file)?.name || view.file;
   const waiting = phase === 'preparing' || phase === 'executing';
-  return <WorkspaceDialog title="模组升级" wide hidden={hidden} onClose={onHide} onMinimize={onHide} footer={<>
-    {onLog && <button className="ui-btn mr-auto" onClick={onLog}>查看日志</button>}
+  return <WorkspaceDialog title="模组升级" wide hidden={hidden} onClose={onHide} onMinimize={isLive(view) ? onHide : undefined} minimizeOnly={isLive(view)} footer={<>
+    {onLog && <button className="ui-btn" onClick={onLog}>查看日志</button>}
     {phase === 'review' && <button className="ui-btn" disabled={pending} onClick={() => setCancelling(true)}>取消升级</button>}
     {phase === 'review' && <button className="ui-btn mc-btn-green" disabled={!editable || !analysis || remaining > 0} onClick={() => void submit({ accepted }, 'confirm')}>{remaining ? `还有 ${remaining} 项待决定` : '执行升级'}</button>}
     {phase === 'recovery_required' && <button className="ui-btn mc-btn-green" disabled={pending || !canRecover} onClick={() => void submit({}, 'recover')}>核对文件</button>}
@@ -78,6 +80,7 @@ export function UpgradeWorkspace({ view, mods, mcVersion, loader, pending, writa
       {view.message && <p className="break-words text-[#d8bd92]">{view.message}</p>}
       {error && <p role="alert" className="text-[#edb49a]">{error}</p>}
       {analysis && <>
+        <p>依赖核对仅比较平台发布声明与计划中的文件。</p>
         <section><h4 className="mb-2 font-bold">{phase === 'completed' ? '升级计划' : '计划变更'} · {analysis.changes.length}</h4>
           {analysis.changes.map(c => <div key={c.source ?? c.file} className="flex flex-wrap items-center justify-between gap-2 border-b border-[#394333] py-2"><div><strong className="break-all">{c.source && c.source !== c.file ? `${c.source} → ${c.file}` : c.file}</strong>{linked.some(e => e.file === c.source) && <small className="ml-2">联动</small>}{!c.enabled && <small className="ml-2">保持停用</small>}
             <div className="mt-1 flex items-center gap-2 font-mono-code">{c.old_version || '未知版本'}<ChevronRight size={12} />{c.version || '未知版本'}</div></div>
@@ -85,7 +88,7 @@ export function UpgradeWorkspace({ view, mods, mcVersion, loader, pending, writa
             {linked.some(e => e.file === c.source) && editable && <button className={actionButton} onClick={() => void submit({ edits: linked.filter(e => e.file !== c.source) }, 'plan')}>撤回联动</button>}</div>)}
         </section>
         {!!analysis.issues.length && <>{[false, true].map(group => { const issues = analysis.issues.filter(i => accepted.includes(i.id) === group); return issues.length ? <section key={String(group)} className="space-y-2"><h4 className="font-bold">{group ? '已接受风险' : phase === 'review' ? '待你决定' : '依赖风险'} · {issues.length}</h4>{cards(issues, group)}</section> : null; })}</>}
-        {!!satisfied.length && <details><summary className="cursor-pointer">已满足的直接依赖 · {satisfied.length}</summary><ul className="mt-2 space-y-2">{satisfied.map((r, i) => <li key={i} className="break-all">{nameOf(r.file)} → {r.dependency}{r.range !== '*' && ` ${r.range}`}</li>)}</ul></details>}
+        {!!satisfied.length && <details><summary className="cursor-pointer">已静态匹配的直接依赖 · {satisfied.length}</summary><ul className="mt-2 space-y-2">{satisfied.map((r, i) => <li key={i} className="break-all">{nameOf(r.file)} → {r.dependency} · {/^(modrinth|curseforge):/.test(r.dependency) ? platformScope(r.range) : `声明要求：${r.range}`}</li>)}</ul></details>}
         {!!analysis.cycles.length && <details><summary className="cursor-pointer">循环依赖 · {analysis.cycles.length}</summary>{analysis.cycles.map((c, i) => <p key={i} className="mt-2 break-all">{c.join(' ↔ ')}</p>)}</details>}
         {([['原有问题', analysis.baseline], ['已消除', analysis.resolved]] as const).map(([name, issues]) => issues.length > 0 && <details key={name}><summary className="cursor-pointer">{name} · {issues.length}</summary>{issues.map(i => <p key={i.id} className="mt-1 break-all">{i.message}</p>)}</details>)}
       </>}

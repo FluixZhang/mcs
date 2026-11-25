@@ -18,6 +18,10 @@ use tokio::sync::watch;
 pub enum Kind { Sync, Diagnose }
 
 impl Kind {
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::Sync => "更新模组信息", Self::Diagnose => "模组信息分析" }
+    }
+
     fn prefix(self) -> &'static str {
         match self { Self::Sync => "modsync", Self::Diagnose => "moddiagnose" }
     }
@@ -216,7 +220,7 @@ impl Service {
                 return Ok(job.view());
             }
             if slot.diagnose.as_ref().is_some_and(|job| job.view().active()) {
-                return Err("模组依赖分析正在进行，请先取消依赖分析".into());
+                return Err("模组信息分析正在进行，请先取消分析任务".into());
             }
             let job = Job::new(instance, Kind::Sync, source, None);
             slot.sync = Some(job.clone());
@@ -242,7 +246,7 @@ impl Service {
             if let Some(job) = slot.diagnose.as_ref().filter(|job| job.view().active()) {
                 let sync = match job.view().depends_on {
                     Some(id) => Some(slot.sync.as_ref().filter(|sync| sync.view().id == id)
-                        .ok_or("依赖分析的前置同步任务不可用")?.clone()),
+                        .ok_or("模组信息分析的前置信息更新任务不可用")?.clone()),
                     None => None,
                 };
                 return Ok(PreparationScan { sync, diagnostic: job.clone(), owned_sync: false, owned_diagnostic: false });
@@ -335,14 +339,14 @@ async fn run(job: Arc<Job>, backend: Arc<dyn Backend>, dependency: Option<Arc<Jo
         context.checkpoint()?;
         job.change(|view| view.status = Status::Running);
         if let Some(dependency) = dependency {
-            context.report("等待模组信息同步", |view| view.phase = "waiting_sync".into()).await?;
+            context.report("等待更新模组信息", |view| view.phase = "waiting_sync".into()).await?;
             let prerequisite = tokio::select! {
                 biased;
                 _ = job.cancelled() => return Err("操作已取消".to_string()),
                 view = dependency.terminal() => view,
             };
             if prerequisite.status != Status::Succeeded {
-                return Err(format!("前置模组信息同步未完成：{}", prerequisite.error.as_deref().unwrap_or("任务未成功")));
+                return Err(format!("前置模组信息更新未完成：{}", prerequisite.error.as_deref().unwrap_or("任务未成功")));
             }
         }
         context.checkpoint()?;

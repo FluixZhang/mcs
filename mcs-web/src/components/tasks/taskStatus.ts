@@ -44,6 +44,13 @@ export function normalizePhase(status?: string): TaskPhase {
 export const isActivePhase = (phase: TaskPhase): boolean =>
   phase === 'running' || phase === 'blocked';
 
+/** The local wizard can be active before it has a backend task, or after analysis finishes. */
+export function activeTaskCount(tasks: readonly TaskRecord[], session: { active: boolean; taskId?: string } | null): number {
+  return (session?.active ? 1 : 0) + tasks.filter(task =>
+    !(session?.active && session.taskId === task.id) && isActivePhase(normalizePhase(task.status))
+  ).length;
+}
+
 export const phaseLabel: Record<TaskPhase, string> = {
   running: '进行中',
   succeeded: '已完成',
@@ -105,6 +112,8 @@ export function kindLabel(kind?: string): string {
       return '导入分析';
     case 'installation':
       return '安装部署';
+    case 'server_metadata_sync':
+      return '元数据同步';
     default:
       return kind || '任务';
   }

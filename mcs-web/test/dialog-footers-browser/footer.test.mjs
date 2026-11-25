@@ -95,14 +95,14 @@ test('batch selection and download cancellation actions move into the existing f
   });
   const dialog = page.getByRole('dialog');
   await dialog.getByText('Fixture Mod',{exact:true}).waitFor();
-  await assertFooter(dialog,['取消添加','开始下载 (1 项)','稍后继续']);
+  await assertFooter(dialog,['取消添加','开始下载 (1 项)']);
   await dialog.getByRole('button',{name:'开始下载 (1 项)',exact:true}).click();
   await dialog.getByRole('heading',{name:'下载模组'}).waitFor();
   assert.equal(writes[0].header,'1');
   assert.equal(writes[0].body.expected_revision,1);
   assert.equal(writes[0].body.selection_token,'fixture-selection');
   assert.equal(writes[0].body.action,'start');
-  await assertFooter(dialog,['取消下载','稍后继续']);
+  await assertFooter(dialog,['取消下载']);
   await dialog.getByRole('button',{name:'取消下载',exact:true}).click();
   await dialog.getByRole('heading',{name:'已取消添加',exact:true}).waitFor();
   await assertFooter(dialog,['关闭','重新选择模组']);
@@ -151,7 +151,7 @@ test('pending-file cancellation is in the footer while file-level upload actions
   });
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('heading',{name:'补齐模组文件',exact:true}).waitFor();
-  await assertFooter(dialog,['取消添加','稍后继续']);
+  await assertFooter(dialog,['取消添加']);
   assert.equal(await dialog.locator('footer input[type=file]').count(),0);
   assert.equal(await dialog.locator('input[type=file][multiple]').count(),1);
   await dialog.getByRole('button',{name:'取消添加',exact:true}).click();

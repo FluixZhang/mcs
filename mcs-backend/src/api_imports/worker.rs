@@ -12,7 +12,7 @@ use super::{loader_slug, BaseInstallInput, Coordinator, InstallInput, Record, Re
 use crate::application::StoredInstance;
 use crate::fetcher::ArtifactFetcher;
 use crate::instance::ModpackOriginInfo;
-use crate::installer::loader::{LoaderInstaller, LoaderLaunchConfig};
+use crate::installer::loader::LoaderInstaller;
 use crate::installer::{
     InMemoryInstallStore, InstallOptions, InstallProgressEvent, InstallRequest, InstallService,
     InstallTarget, LogLevel,
@@ -793,8 +793,21 @@ impl Coordinator {
             5.0,
             &format!("Preparing the base server for Minecraft {mc_version}"),
         )?;
-        let (java_major, java_source) =
-            resolve_java_major(&self.http, &self.manifest_url().await, &mc_version, loader).await?;
+
+        let versions_svc = self.app.server_versions();
+        let flags = versions_svc.feature_flags().await;
+        let catalog_ready = versions_svc.metadata().active_generation().is_ok();
+
+        // Unified Java resolution: prefer verified Mojang requirement from local catalog.
+        let (java_major, java_source) = if flags.use_local_catalog && catalog_ready {
+            let res = versions_svc
+                .resolve_java(&mc_version, loader)
+                .await
+                .map_err(|e| format!("Failed to resolve Java requirement from catalog: {e}"))?;
+            (res.java_major, res.source.to_string())
+        } else {
+            resolve_java_major(&self.http, &self.manifest_url().await, &mc_version, loader).await?
+        };
         let mut warnings = Vec::new();
         if java_source == "mojang" {
             self.log(
@@ -819,65 +832,187 @@ impl Coordinator {
         } else {
             Arc::new(DefaultJvmRuleEngine::new())
         };
-        let service = self.per_job_service(install_id, rule_engine);
         let target_dir = self.app.config().instances_root.join(&request.instance_id);
-        let install_request = InstallRequest {
-            instance_id: request.instance_id.clone(),
-            instance_name: request.name.clone(),
-            target_dir: target_dir.clone(),
-            target: InstallTarget::Vanilla { mc_version: mc_version.clone() },
-            // No force overwrite and no client-supplied JVM memory: the installer
-            // default memory policy applies. EULA is written only when explicitly agreed.
-            options: InstallOptions {
-                agree_eula: request.agree_eula,
-                max_memory_mb: None,
-                force_overwrite: false,
-            },
-        };
 
-        self.log(install_id, "install", 20.0, "Running the installer pipeline")?;
-        let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgressEvent>();
-        let logger = {
-            let coordinator = self.clone();
-            let install_id = install_id.to_string();
-            tokio::spawn(async move { forward_progress(coordinator, install_id, progress_rx).await })
-        };
-        let result = service.install_with_progress(install_request, None, Some(progress_tx)).await;
-        let _ = logger.await;
-        let mut result = result.map_err(|error| format!("Installation failed: {error}"))?;
+        // Single StagingGuard transaction for both Vanilla and Loader base installs so
+        // any loader failure leaves zero partial files in `target_dir`.
+        let mut result = if let Some(loader) = loader {
+            let jvm_manager = JvmManager::new(
+                self.jvm_store.clone(),
+                self.jvm_probe.clone(),
+                rule_engine,
+                self.jvm_release.clone(),
+                self.jvm_downloader.clone(),
+                self.runtimes_root.clone(),
+            );
+            let jvm_res = jvm_manager
+                .resolve_or_ensure(&mc_version, Some(loader), None)
+                .await
+                .map_err(|e| format!("Failed to prepare Java runtime: {e}"))?;
+            let java_path = jvm_res.matched_jvm.java_path;
 
-        // The installer service has no dedicated loader target, so a loader is
-        // layered on top of the real vanilla base with the real loader pipeline.
-        if let Some(loader) = loader {
+            let staging_root = self.app.config().data_root().join("install-staging");
+            let guard = crate::installer::staging::StagingGuard::create(&staging_root, install_id)
+                .await
+                .map_err(|e| format!("Failed to create staging sandbox: {e}"))?;
+            let staging_dir = guard.path();
+
+            self.log(install_id, "download_server_jar", 25.0, "Preparing verified Mojang server.jar inside private staging")?;
+            let v_meta = if flags.use_manifest_installer && catalog_ready {
+                if let Ok(asset) = versions_svc.resolve_vanilla_server_asset(&mc_version).await {
+                    if let (Some(url), Some(sha1)) = (asset.url, asset.hash_value) {
+                        crate::fetcher::types::VanillaServerMeta {
+                            mc_version: mc_version.clone(),
+                            download_url: url,
+                            sha1,
+                            size_bytes: asset.size_bytes,
+                        }
+                    } else {
+                        self.fetcher
+                            .resolve_vanilla_server(&mc_version)
+                            .await
+                            .map_err(|e| format!("Failed to resolve vanilla server metadata: {e}"))?
+                    }
+                } else {
+                    self.fetcher
+                        .resolve_vanilla_server(&mc_version)
+                        .await
+                        .map_err(|e| format!("Failed to resolve vanilla server metadata: {e}"))?
+                }
+            } else {
+                self.fetcher
+                    .resolve_vanilla_server(&mc_version)
+                    .await
+                    .map_err(|e| format!("Failed to resolve vanilla server metadata: {e}"))?
+            };
+
+            let staging_server_jar = staging_dir.join("server.jar");
+            crate::installer::vanilla::place_base(self.fetcher.as_ref(), &v_meta, &staging_server_jar)
+                .await
+                .map_err(|e| format!("Failed to place vanilla server.jar: {e}"))?;
+
+            if request.agree_eula {
+                tokio::fs::write(
+                    staging_dir.join("eula.txt"),
+                    b"# Generated by MCS Installer\neula=true\n",
+                )
+                .await
+                .map_err(|e| format!("Failed to write eula.txt: {e}"))?;
+            }
+            crate::installer::staging::ensure_pause_when_empty_disabled(staging_dir)
+                .await
+                .map_err(|e| format!("Failed to configure server.properties: {e}"))?;
+
             let version = loader_version.clone().unwrap_or_default();
             let raw = format!("{}-{}", loader_slug(loader), version);
             self.log(
                 install_id,
                 "resolve_loader",
-                82.0,
-                &format!("Installing {} {version} into the base server", loader_slug(loader)),
+                60.0,
+                &format!("Installing {} {version} inside private staging sandbox", loader_slug(loader)),
             )?;
             let log = {
                 let coordinator = self.clone();
                 let install_id = install_id.to_string();
                 Arc::new(move |stage: &str, _level: LogLevel, message: &str| {
-                    let _ = coordinator.log(&install_id, stage, 85.0, message);
+                    let _ = coordinator.log(&install_id, stage, 78.0, message);
                 }) as Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>
             };
-            let launch_config = LoaderInstaller::ensure_loader_dependencies_with_config(
-                &target_dir,
+            let launch_config = LoaderInstaller::ensure_loader_dependencies_with_catalog(
+                staging_dir,
                 &mc_version,
                 &raw,
-                &result.launch_spec.java_path,
+                &java_path,
                 self.fetcher.as_ref(),
                 log,
                 None,
                 Some(self.config_store.as_ref()),
+                Some(versions_svc.clone()),
             )
             .await
             .map_err(|error| format!("Loader installation failed: {error}"))?;
-            apply_loader_launch(&mut result, &launch_config, loader, version);
-        }
+
+            self.log(install_id, "finalize_commit", 92.0, "Committing verified base + loader installation atomically")?;
+            crate::installer::staging::finalize_unlink_and_commit(staging_dir, &target_dir, false)
+                .await
+                .map_err(|e| format!("Failed to commit installation: {e}"))?;
+            guard.commit();
+
+            let default_mem = self
+                .config_store
+                .get("installer", "default_memory_mb")
+                .await
+                .ok()
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4096) as u32;
+            let mut jvm_args = vec![
+                format!("-Xms{}M", default_mem / 2),
+                format!("-Xmx{}M", default_mem),
+            ];
+            jvm_args.extend(launch_config.jvm_args_suffix.iter().cloned());
+
+            let modpack_origin = Some(crate::instance::ModpackOriginInfo {
+                provider: crate::modpack::ModpackProvider::Local,
+                project_id: "vanilla".into(),
+                project_name: "Minecraft Vanilla".into(),
+                project_slug: Some("minecraft-vanilla".into()),
+                version_id: mc_version.clone(),
+                version_name: mc_version.clone(),
+                icon_url: None,
+                summary: Some("Official Minecraft Base Server".into()),
+                website_url: Some("https://www.minecraft.net/".into()),
+                file_hashes: HashMap::new(),
+                disabled: true,
+            });
+            crate::installer::InstallResult {
+                instance_id: request.instance_id.clone(),
+                launch_spec: crate::installer::LaunchSpec {
+                    working_dir: target_dir.clone(),
+                    java_path,
+                    jvm_args,
+                    env: HashMap::new(),
+                },
+                receipt: crate::installer::InstallReceipt {
+                    instance_id: request.instance_id.clone(),
+                    mc_version: mc_version.clone(),
+                    loader: Some(loader),
+                    loader_version: Some(version),
+                    server_jar_path: target_dir.join("server.jar"),
+                    installed_at: format!(
+                        "timestamp:{}",
+                        crate::server_metadata::now_unix_secs()
+                    ),
+                    modpack_origin,
+                },
+                warnings: vec![],
+            }
+        } else {
+            let service = self.per_job_service(install_id, rule_engine);
+            let install_request = InstallRequest {
+                instance_id: request.instance_id.clone(),
+                instance_name: request.name.clone(),
+                target_dir: target_dir.clone(),
+                target: InstallTarget::Vanilla { mc_version: mc_version.clone() },
+                // No force overwrite and no client-supplied JVM memory: the installer
+                // default memory policy applies. EULA is written only when explicitly agreed.
+                options: InstallOptions {
+                    agree_eula: request.agree_eula,
+                    max_memory_mb: None,
+                    force_overwrite: false,
+                },
+            };
+
+            self.log(install_id, "install", 20.0, "Running the installer pipeline")?;
+            let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgressEvent>();
+            let logger = {
+                let coordinator = self.clone();
+                let install_id = install_id.to_string();
+                tokio::spawn(async move { forward_progress(coordinator, install_id, progress_rx).await })
+            };
+            let result = service.install_with_progress(install_request, None, Some(progress_tx)).await;
+            let _ = logger.await;
+            result.map_err(|error| format!("Installation failed: {error}"))?
+        };
 
         // A base server (vanilla or a bare loader) is not a real modpack. Its
         // installer-produced origin is a synthetic placeholder, so mark it as
@@ -917,26 +1052,6 @@ fn mark_synthetic_base_origin(result: &mut crate::installer::InstallResult) {
     if let Some(origin) = result.receipt.modpack_origin.as_mut() {
         origin.disabled = true;
     }
-}
-
-/// Apply a loader launch configuration to a completed vanilla install result:
-/// keep the memory flags and replace the entrypoint with the loader's own.
-fn apply_loader_launch(
-    result: &mut crate::installer::InstallResult,
-    config: &LoaderLaunchConfig,
-    loader: ModLoaderType,
-    loader_version: String,
-) {
-    let args = &result.launch_spec.jvm_args;
-    let entry = args.iter().position(|arg| arg == "-jar" || arg.starts_with('@'));
-    let mut jvm_args: Vec<String> = match entry {
-        Some(index) => args[..index].to_vec(),
-        None => args.clone(),
-    };
-    jvm_args.extend(config.jvm_args_suffix.iter().cloned());
-    result.launch_spec.jvm_args = jvm_args;
-    result.receipt.loader = Some(loader);
-    result.receipt.loader_version = Some(loader_version);
 }
 
 /// Run bounded extraction on the blocking pool, checking cancellation between

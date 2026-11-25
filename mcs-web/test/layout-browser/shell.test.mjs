@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { startHarness } from '../file-manager-browser/harness.mjs';
 
@@ -10,8 +11,8 @@ test('instance context, actions and task drawer at desktop and phone widths', as
     try {
       const { page } = session;
       await page.routeWebSocket('**/api/**', () => {});
-      await page.route('**/api/**', route => route.fulfill({ json: new URL(route.request().url()).pathname === '/api/instances'
-        ? [{ metadata: { id: 'sample', name: '测试实例', state: 'stopped', mc_version: '1.21', modpack_info: { provider: 'modrinth', project_id: 'sample', project_name: '测试整合包', version_name: '1.0' } } }]
+      await page.route('**/api/**', route => route.fulfill({ json: new URL(route.request().url()).pathname === '/api/workspace/snapshot'
+        ? workspaceSnapshot([{ metadata: { id: 'sample', name: '测试实例', state: 'stopped', mc_version: '1.21', modpack_info: { provider: 'modrinth', project_id: 'sample', project_name: '测试整合包', version_name: '1.0' } } }])
         : { items: [], running: 0, blocked: 0, cleanup_pending: 0 } }));
       await page.route('**/api/auth/me', route => route.fulfill({json:{sub:'fixture',username:'operator'}}));
       await page.goto(new URL('/', harness.baseUrl).href);
@@ -29,10 +30,11 @@ test('instance context, actions and task drawer at desktop and phone widths', as
       assert.ok(await create.evaluate(el => el === document.activeElement), '浏览三方平台模组 immediately precedes 新建实例 in tab order');
       await manage.click();
       const menu = page.getByRole('navigation', { name: '系统管理子菜单' });
-      for (const [name, heading] of [['系统配置', '系统配置'], ['Bridge 文件', 'Bridge 文件管理'], ['数据管理', '数据管理'], ['功能兼容矩阵', '功能兼容矩阵']]) {
+      for (const [name, heading] of [['系统配置', '系统配置'], ['数据管理', '数据管理'], ['服务端基础缓存', '服务端基础缓存'], ['Bridge 文件', 'Bridge 文件管理']]) {
         await menu.getByRole('button', { name: new RegExp(`^${name}`) }).click();
         await page.getByRole('heading', { name: heading, exact: true }).waitFor();
       }
+      await page.getByRole('heading', { name: 'Bridge 兼容性验证', exact: true }).waitFor();
       await page.getByRole('combobox', { name: 'MC 版本' }).waitFor();
       await page.getByRole('button', { name: /返回/ }).click();
       await selector.waitFor();

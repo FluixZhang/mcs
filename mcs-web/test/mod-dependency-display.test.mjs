@@ -5,78 +5,52 @@ import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {createServer} from 'vite';
 
-test('grouped unresolved projects render declared sides only from local evidence', async t => {
+test('installed dependency rows keep Modrinth names and links but never other sources', async t => {
   const server = await createServer({configFile:false, root:fileURLToPath(new URL('../',import.meta.url)),
     server:{middlewareMode:true,hmr:false,watch:null}, appType:'custom'});
   t.after(() => server.close());
   const {ModDependenciesView} = await server.ssrLoadModule('/src/components/workspace/ModDependenciesView.tsx');
-  const show = scoped => {
-    const outgoing = ['required','optional'].map((kind, i) => {
-      const source = 'modrinth', id = ['7tEfOcA7','BOHUKqOz'][i];
-      const ev = {source, dependency_id:`modrinth:${id}`, status:'unknown',status_label:'待确认'};
-      const local = { ...ev, source:'file', dependency_id:['mezz_config','mezz_config_gui'][i] };
-      return {...ev,kind,source_file:'jei.jar',target_file:null,dependency_name:['MezzConfig','MezzConfig GUI'][i],
-        evidence:[...(scoped || i === 0 ? [{...local,...(scoped && {declared_sides:[i===0?'both':'client']})}] : []),
-          ev,{...ev,source:'curseforge',declared_sides:['server']}]}; // platform is never a descriptor-scope witness
-    });
-    return renderToStaticMarkup(React.createElement(ModDependenciesView,{mod:{file:'jei.jar',dependency_relations:{available:true,outgoing,incoming:[]}}}));
-  };
-  const old = show(false), fresh = show(true);
-  for (const html of [old,fresh]) {
-    assert.match(html,/MezzConfig GUI/); assert.match(html,/依赖项 \(2 条关系\)/);
-    assert.doesNotMatch(html,/本地声明：仅服务端/);
+  const show = mod => renderToStaticMarkup(React.createElement(ModDependenciesView,{mod}));
+  const local = {source:'file', dependency_id:'descriptor_only',status:'client_unverified',status_label:'客户端文件未核验'};
+  const platform = {source:'modrinth',dependency_id:'modrinth:Config',status:'satisfied',status_label:'已匹配平台文件',
+    dependency_name:'Example Config',dependency_url:'https://modrinth.com/mod/Config'};
+  const other = {source:'curseforge',dependency_id:'curseforge:123',kind:'embedded',status:'no_problem',status_label:'非必需平台关系'};
+  const html = show({file:'example.jar',dependency_relations:{available:true,verification_scope:'client_files',outgoing:[
+    {...local,kind:'required'}, {...local,kind:'required',status:'mixed',evidence:[local,platform]},other],incoming:[local]}});
+  for (const expected of ['依赖项 (1 条关系)','反向关系 (0 条关系)','Example Config','https://modrinth.com/mod/Config',
+    '>Modrinth</span>','已匹配平台文件']) assert.ok(html.includes(expected),expected);
+  assert.doesNotMatch(html,/CurseForge|descriptor_only|客户端文件|重新检查模组|状态分歧|本地声明/);
+  const project = {...platform, kind:'required', status:'project_match',status_label:'已安装；未指定版本'};
+  const pinned = {...platform,kind:'required',dependency_id:'modrinth:Config@6IzdThGc',status:'release_id_mismatch',
+    status_label:'本地版本与指定版本的发布 ID 不同',target_version:'1.0.6',target_release_id:'mRS9jw1s'};
+  const rows = [{...pinned,source_file:'example.jar',target_file:'installed.jar',evidence:[pinned,project]}];
+  const grouped = show({file:'example.jar',dependency_relations:{available:true,outgoing:rows,incoming:[]}});
+  for (const expected of ['各项声明见来源证据','来源证据（2 条）','本地文件对应的是另一个发布版本']) assert.ok(grouped.includes(expected),expected);
+  assert.doesNotMatch(grouped,/已安装模组的依赖与冲突仅核对|未匹配到声明的冲突对象不算问题|状态分歧|版本冲突|发布 ID|6IzdThGc|mRS9jw1s|modrinth:Config/);
+  for (const [status, status_label] of [['project_match','已安装；未指定版本'], ['exact_match','已安装指定版本'], ['version_mismatch','本地文件不是指定版本的文件']]) {
+    const relation = {...(status === 'project_match' ? project : pinned), status, status_label};
+    const html = show({file:'example.jar',dependency_relations:{available:true,outgoing:[relation],incoming:[]}});
+    assert.ok(html.includes(`>${status_label}</span>`), status);
   }
-  assert.doesNotMatch(old,/本地声明：[双仅]/);
-  assert.match(fresh,/本地声明：双端/); assert.match(fresh,/本地声明：仅客户端/);
-});
-
-test('package-provided IDs render as named rows, not links back to their enclosing mod', async t => {
-  const server = await createServer({configFile:false, root:fileURLToPath(new URL('../',import.meta.url)),
-    server:{middlewareMode:true,hmr:false,watch:null}, appType:'custom'});
-  t.after(() => server.close());
-  const {ModDependenciesView} = await server.ssrLoadModule('/src/components/workspace/ModDependenciesView.tsx');
-  const file='squaremap.jar';
-  const outgoing=['adventure_platform_neoforge','cloud','terraform','external'].map(id => ({source:'file',source_file:file,
-    target_file:id==='external'?'external.jar':file, provided_in_source:id!=='external', dependency_id:id, target_version:id==='terraform'?'7.0.1':null,
-    kind:'required',status:id==='terraform'?'bundled_provider':'satisfied',status_label:'正常'}));
-  const mod={file,name:'Squaremap',enabled:true,dependency_relations:{available:true,outgoing,incoming:[]}};
-  const html=renderToStaticMarkup(React.createElement(ModDependenciesView,{mod,allMods:[mod,{file:'external.jar',name:'External',enabled:true}],onSelectMod:()=>{}}));
-  assert.match(html,/依赖项 \(4 条关系\)/); assert.match(html,/反向关系 \(0 条关系\)/);
-  for(const id of ['adventure_platform_neoforge','cloud','terraform']) assert.ok(html.includes(`>${id}</span>`));
-  assert.equal(html.split('>包内提供</span>').length-1, 3);
-  assert.match(html,/包内版本：7\.0\.1/);
-  assert.doesNotMatch(html,/切换查看 Squaremap/); assert.match(html,/切换查看 External/);
-});
-
-test('client file projections replace server-only raw verdicts only within client scope', async t => {
-  const server = await createServer({configFile:false, root:fileURLToPath(new URL('../',import.meta.url)),
-    server:{middlewareMode:true,hmr:false,watch:null}, appType:'custom'});
-  t.after(() => server.close());
-  const {dependencyDisplayStatus} = await server.ssrLoadModule('/src/components/workspace/ModDependenciesView.tsx');
-  for (const status of ['client_unverified','satisfied','missing','version_mismatch','conflict','no_problem','client_candidates_mixed']) {
-    const dep={status:'ambiguous_provider',display_status:status,verification_scope:'client_files'};
-    assert.equal(dependencyDisplayStatus(dep),status);
+  const repeatedSource = {...rows[0], evidence:[pinned, {...platform, status:'project_match'}, project]};
+  const summary = show({file:'example.jar',dependency_relations:{available:true,outgoing:[repeatedSource],incoming:[]}});
+  for (const provider of ['Modrinth']) {
+    assert.equal(summary.split(`>${provider}</span>`).length - 1, 1, 'one badge per distinct source');
+    assert.ok(summary.includes(`title="基于文件 SHA 哈希匹配的 ${provider} 发布声明"`));
   }
-  assert.equal(dependencyDisplayStatus({status:'satisfied',display_status:'alias_only_unverified'}),'alias_only_unverified');
-  assert.equal(dependencyDisplayStatus({status:'conflict',display_status:'satisfied'}),'conflict');
-});
-
-test('legacy provider detail needs an explicit per-dependency display override', async t => {
-  const server = await createServer({configFile:false, root:fileURLToPath(new URL('../',import.meta.url)),
-    server:{middlewareMode:true,hmr:false,watch:null}, appType:'custom'});
-  t.after(() => server.close());
-  const {ModDependenciesView} = await server.ssrLoadModule('/src/components/workspace/ModDependenciesView.tsx');
-  const show = extra => renderToStaticMarkup(React.createElement(ModDependenciesView,{mod:{file:'consumer.jar',
-    diagnosis:{dependencies:[{mod_id:'lib',status:'ambiguous_provider',status_label:'多个文件提供此模组',...extra}]}}}));
-  const shared = show({display_status:'shared_provider'});
-  assert.match(shared,/共享库 · 版本均兼容/);
-  assert.match(shared,/不表示重复安装，也无需补装/);
-  assert.doesNotMatch(shared,/依赖来源不唯一/);
-  const bundled = show({display_status:'bundled_provider'});
-  assert.match(bundled,/包内提供 · 当前文件内含符合声明的版本/);
-  assert.doesNotMatch(bundled,/依赖来源不唯一|独立文件|独立 JAR|共享库/);
-  assert.match(show({display_status:'embedded_providers'}),/仅内嵌提供/);
-  assert.match(show({display_status:'root_matches_nested_mismatch'}),/版本提示：独立文件符合要求/);
-  assert.match(show({status:'conflict',status_label:'不兼容',display_status:'embedded_providers'}),/不兼容/);
-  assert.match(show({}),/依赖来源不唯一/);
+  const incompatible = show({file:'example.jar',dependency_relations:{available:true,outgoing:[{...project,kind:'incompatible',status:'conflict',status_label:'旧版状态'}],incoming:[]}});
+  assert.match(incompatible,/冲突项检测 \(1 项冲突 \/ 1 条声明\)/); assert.match(incompatible,/依赖项 \(0 条关系\)/);
+  assert.doesNotMatch(incompatible,/旧版状态|>声明不能一起使用</);
+  const cfOnly = show({file:'cf.jar',dependency_relations:{available:true,outgoing:[other],incoming:[]}});
+  assert.match(cfOnly,/未在 modrinth 找到模组信息。/); assert.doesNotMatch(cfOnly,/此版本未列出依赖/);
+  const empty = show({file:'verified.jar',verified_modrinth_release:{version_number:'1'},dependency_relations:{available:true,outgoing:[],incoming:[]}});
+  assert.match(empty,/此版本未列出依赖/);
+  const single = show({file:'example.jar',dependency_relations:{available:true,outgoing:[{...pinned,evidence:[{...pinned,requested_version:"6IzdThGc",local_release_version:"mRS9jw1s"}]}],incoming:[]}});
+  assert.match(single,/Modrinth 指定版本：未获取版本号，请同步模组信息/); assert.match(single,/本地版本：1.0.6/);
+  assert.doesNotMatch(single,/6IzdThGc|mRS9jw1s|modrinth:Config|发布 ID|来源证据（/);
+  const cached = show({file:'example.jar',dependency_relations:{available:true,outgoing:[{...pinned,requested_version:'1.0.3',local_release_version:'1.0.7'}],incoming:[]}});
+  assert.match(cached,/Modrinth 指定版本：1.0.3</); assert.match(cached,/本地版本：1.0.7</);
+  assert.doesNotMatch(cached,/1\.0\.6|6IzdThGc|mRS9jw1s/);
+  const legacy = show({file:'example.jar',diagnosis:{dependencies:[{mod_id:'descriptor_only',status:'missing'}]}});
+  assert.match(legacy,/暂不可用/); assert.doesNotMatch(legacy,/descriptor_only|客户端文件/);
 });

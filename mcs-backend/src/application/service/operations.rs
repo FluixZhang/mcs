@@ -5,6 +5,25 @@ use crate::instance::manager::{open_directory_nofollow, open_relative, require_s
 use std::{io, os::fd::AsRawFd};
 
 impl Application {
+    pub(crate) fn workspace_revision(&self) -> u64 { self.store.workspace_revision() }
+
+    pub(crate) async fn workspace_rows(&self, actor: String, requested: Option<String>) -> Result<crate::application::store::WorkspaceRows, AppError> {
+        // The supervisor already reconciles at 100ms. A read must never drive it.
+        let mut rows = self.store.workspace_rows(actor, requested).await?;
+        for instance in &mut rows.instances { normalize_synthetic_origin(&mut instance.metadata); }
+        let selected = rows.instances.iter().find(|i| Some(&i.metadata.id) == rows.selected_instance_id.as_ref());
+        let active_run = if let Some(id) = &rows.selected_instance_id {
+            self.active.lock().await.get(id).map(|run| run.id.clone())
+        } else { None };
+        for op in rows.recent_operations.iter_mut().chain(rows.lifecycle_operation.iter_mut()) {
+            self.project_executor_capabilities(op, selected);
+            if op.kind == "run" && (selected.is_some_and(|i| i.recovery_required) || active_run.as_ref() == Some(&op.source_id)) {
+                op.capabilities.delete = false;
+            }
+        }
+        Ok(rows)
+    }
+
     /// Adapter-only snapshot: no lifecycle reconciliation/gate recursion.
     pub(crate) async fn operation_snapshot(&self,instance:&str,id:&str)->Result<OperationDetail,AppError> {
         Ok(self.store.operation_detail(instance,id).await?)

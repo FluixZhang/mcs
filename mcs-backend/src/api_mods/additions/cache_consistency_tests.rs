@@ -147,13 +147,13 @@ async fn cache_consistency_real_upload_repairs_cold_cache_but_select_commit_do_n
     let done = terminal(&app, &root, &task.id).await;
     assert_eq!(done.status, TaskStatus::Succeeded, "{:?}", done.error);
     let plan = done.plan.unwrap();
-    assert!(plan.blockers.is_empty() && plan.risks.is_empty(), "{plan:?}");
+    assert!(plan.blockers.is_empty() && plan.risks.iter().any(|r| r.code == "platform_declarations_unknown"), "{plan:?}");
     assert!(!root.join("mods/consumer.jar").exists(), "preparation must not publish");
     community::verified_snapshot(&app, "instance", &pinned).await.unwrap();
     let native_id = app.mod_operations().tasks.current("instance", Kind::Diagnose).unwrap().id;
     std::fs::write(root.join("mods/base.jar"), tests::jar_fixture(&[("fabric.mod.json", br#"{"schemaVersion":1,"id":"base","version":"2.0"}"#)])).unwrap();
     assert!(svc.select_plan("instance", &plan.plan_id, false, Some("owner".into())).await.is_err());
-    let commit = svc.commit_plan("instance", CommitRequest { plan_id: plan.plan_id, confirmation_token: plan.confirmation_token, acknowledge_risks: vec![] }, Some("owner".into())).await.unwrap();
+    let commit = svc.commit_plan("instance", CommitRequest { plan_id: plan.plan_id, confirmation_token: plan.confirmation_token, acknowledge_risks: vec!["platform_declarations_unknown".into()] }, Some("owner".into())).await.unwrap();
     let rejected = terminal(&app, &root, &commit.id).await;
     assert_eq!(rejected.status, TaskStatus::Failed);
     assert!(rejected.error.unwrap().contains("缓存"));
@@ -236,7 +236,7 @@ async fn cache_consistency_neoforge_legacy_report_one_upload_migrates_without_re
 async fn cache_consistency_pending_journal_and_replaced_root_fail_without_scanning() {
     let _quota = community::lock_validation_fixture().await;
     let (app, _temp, root, pinned) = fixture().await;
-    let journal = CommitJournal { task_id: "interrupted".into(), plan_id: "old-plan".into(), started_ms: 1, finished_ms: None,
+    let journal = CommitJournal { includes_squaremap_config: false, task_id: "interrupted".into(), plan_id: "old-plan".into(), started_ms: 1, finished_ms: None,
         in_progress: true, planned_files: vec!["uncertain.jar".into()], changed_files: vec![], failed_files: vec![], refresh_error: None };
     storage::save_commit_journal_with_root(&pinned, &journal).unwrap();
     assert!(prepare(&app, &pinned).await.unwrap_err().contains("未决提交"));

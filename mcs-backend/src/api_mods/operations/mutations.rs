@@ -91,8 +91,10 @@ async fn mutate(state: Arc<ModsState>, id: String, file: String, action: Action,
                         if let Some(row) = cache.scanner.list_files(&id).await?.into_iter().find(|row| row.file == file) {
                             let path = resolve_mod_file(&ctx, &file)?;
                             let actual = tokio::task::spawn_blocking(move || hash_file(&path)).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| api_error(e.to_string()))?;
-                            if actual.sha512 != row.hashes.sha512 { return Err(ApiError::App(AppError::Conflict("文件已变化，请重新同步模组信息".into()))); }
-                            client_only = row.metadata.environment == Some(ModEnvironment::Client) || row.enrichment.file_metadata.iter().filter_map(|matched| crate::mod_platform::verified_file_facts(matched, &row.hashes.sha1, &row.hashes.sha512, row.size)).any(|facts| facts.environment.as_deref() == Some("client_only"));
+                            if actual.sha512 != row.hashes.sha512 { return Err(ApiError::App(AppError::Conflict("文件已变化，请运行“更新模组信息”".into()))); }
+                            let matches: Vec<_> = row.enrichment.file_metadata.iter().collect();
+                            client_only = crate::mod_platform::assess(&matches, &row.hashes.sha1, &row.hashes.sha512, row.size,
+                                &row.metadata, &ctx.mc_version, ctx.loader, ctx.loader_version.as_deref()).server_compatible == Some(false);
                         }
                     }
                     let incompatible = ops.native.diagnostic(&ctx).await.map_err(api_error)?.and_then(|report| report["mods"].as_array().and_then(|rows| rows.iter().find(|row| row["file"] == file && row["compatible"] == false)).cloned()).is_some();
@@ -183,63 +185,28 @@ pub(in crate::api_mods) async fn delete(
     impact::commit(State(state), Path(id), Ok(Json(body))).await
 }
 
-pub(super) fn descriptor_matches_loader_or_library(meta: &ModMetadata, loader: Option<crate::modpack::ModLoaderType>) -> bool {
-    if modmeta::descriptor_matches_loader(meta, loader) { return true; }
-    if meta.parse_error.is_none() && modmeta::is_declared_library(meta) {
-        use crate::modpack::ModLoaderType::*;
-        return matches!(loader, Some(Forge | NeoForge));
-    }
-    false
-}
-// Snapshot all mandatory edges with every suitable enabled provider. This is
-// independent of required_by: that policy still defines the initial candidates.
+// Snapshot required platform relations using hash-verified enabled providers only.
+// Jar identifiers, local declarations, and descriptor aliases never supply edges.
 pub(super) fn diagnostic_graph(ctx: &ModsContext, records: &[ModRecord]) -> Result<Value, String> {
     use std::collections::BTreeMap;
     let mut work = 0usize;
-    let mut ids: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
     let mut platform: BTreeMap<(&str, &str, &str), Vec<(&str, &crate::mod_enrichment::ProviderMatch)>> = BTreeMap::new();
     for record in records.iter().filter(|r| r.state.enabled()) {
         budget(&mut work, 1)?;
-        if descriptor_matches_loader_or_library(&record.metadata, ctx.loader) {
-            // Client descriptors have no server_provided declarations, but
-            // their own IDs still identify the targets of reverse edges.
-            if record.metadata.environment == Some(ModEnvironment::Client) {
-                for id in record.metadata.mod_id.iter().chain(&record.metadata.provides) {
-                    budget(&mut work, 1)?;
-                    ids.entry(id.to_ascii_lowercase()).or_default().push((&record.file, record.metadata.version.as_deref()));
-                }
-            }
-            for p in record.metadata.server_provided.as_deref().unwrap_or(&record.provided) {
-                budget(&mut work, 1)?;
-                ids.entry(p.id.to_ascii_lowercase()).or_default().push((&record.file, p.provider_version.as_deref()));
-            }
-        }
-        for matched in &record.enrichment.file_metadata {
+        for matched in record.enrichment.file_metadata.iter().filter(|m| m.provider == EnrichProvider::Modrinth) {
             budget(&mut work, 1)?;
             if crate::mod_platform::verified_file_facts(matched, &record.hashes.sha1, &record.hashes.sha512, record.size).is_none() { continue; }
             let provider = matched.provider.as_str();
             platform.entry((provider, "project", &matched.project_id)).or_default().push((&record.file, matched));
-            if let Some(id) = &matched.version_id { platform.entry((provider, "version", id)).or_default().push((&record.file, matched)); }
-            if provider == "curseforge" { if let Some(id) = &matched.file_id { platform.entry((provider, "version", id)).or_default().push((&record.file, matched)); } }
+            let version = &matched.version_id;
+            if let Some(id) = version { platform.entry((provider, "version", id)).or_default().push((&record.file, matched)); }
         }
     }
     let mut rows = Vec::new();
     for record in records.iter().filter(|r| r.state.enabled()) {
+        budget(&mut work, record.enrichment.file_metadata.len() + 1)?;
         let mut dependencies = Vec::new();
-        if descriptor_matches_loader_or_library(&record.metadata, ctx.loader) {
-            for dep in record.metadata.server_dependencies.as_deref().unwrap_or(&record.metadata.depends) {
-                let id = dep.mod_id.to_ascii_lowercase();
-                if matches!(id.as_str(), "minecraft" | "java" | "fabricloader" | "forge" | "neoforge") { continue; }
-                let possible = ids.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                budget(&mut work, possible.len() + 1)?;
-                let mut providers: Vec<_> = possible.iter().filter(|(_, version)| requirement_verdict(dep.version_range.as_deref(), *version) == modmeta::RangeMatch::Match).map(|(file, _)| *file).collect();
-                providers.sort(); providers.dedup();
-                let mut uncertain: Vec<_> = possible.iter().filter(|(_, version)| requirement_verdict(dep.version_range.as_deref(), *version) == modmeta::RangeMatch::Unknown).map(|(file, _)| *file).collect();
-                uncertain.sort(); uncertain.dedup();
-                dependencies.push(json!({"dependency":dep.mod_id,"providers":providers,"uncertain_providers":uncertain}));
-            }
-        }
-        let matches: Vec<_> = record.enrichment.file_metadata.iter().collect();
+        let matches: Vec<_> = record.enrichment.file_metadata.iter().filter(|m| m.provider == EnrichProvider::Modrinth).collect();
         let assessment = crate::mod_platform::assess(&matches, &record.hashes.sha1, &record.hashes.sha512, record.size, &record.metadata, &ctx.mc_version, ctx.loader, ctx.loader_version.as_deref());
         for dep in assessment.platform.dependencies.iter().filter(|d| d.kind == crate::mod_platform::DependencyKind::Required) {
             let key = if let Some(id) = &dep.version_id { (dep.provider.as_str(), "version", id.as_str()) }
@@ -247,7 +214,7 @@ pub(super) fn diagnostic_graph(ctx: &ModsContext, records: &[ModRecord]) -> Resu
             let possible = platform.get(&key).map(Vec::as_slice).unwrap_or(&[]);
             budget(&mut work, possible.len() + 1)?;
             let mut providers: Vec<_> = possible.iter().filter(|(_, m)| dep.project_id.as_ref().is_none_or(|id| id == &m.project_id)
-                && dep.version_id.as_ref().is_none_or(|id| m.version_id.as_ref() == Some(id) || (dep.provider == "curseforge" && m.file_id.as_ref() == Some(id)))).map(|(file, _)| *file).collect();
+                && dep.version_id.as_ref().is_none_or(|id| m.version_id.as_ref() == Some(id))).map(|(file, _)| *file).collect();
             providers.sort(); providers.dedup();
             dependencies.push(json!({"dependency":format!("{}:{}{}", dep.provider, dep.project_id.as_deref().unwrap_or("version"), dep.version_id.as_ref().map(|id| format!("@{id}")).unwrap_or_default()),"providers":providers}));
         }
@@ -265,10 +232,17 @@ pub(super) fn budget(work: &mut usize, amount: usize) -> Result<(), String> {
 
 pub(super) fn conflict(message: &str) -> ApiError { ApiError::App(AppError::Conflict(message.into())) }
 
+mod batch_coverage;
+
 fn plan(report: &Value) -> Result<Value, ApiError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let graph = report["disable_graph"].as_array().ok_or_else(|| conflict("依赖分析缺少依赖计划，请重新分析模组依赖"))?;
-    let candidates: BTreeSet<String> = report["candidates"].as_array().ok_or_else(|| conflict("依赖分析缺少停用清单"))?.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| conflict("依赖分析目标无效"))).collect::<Result<_, _>>()?;
+    let graph = report["disable_graph"].as_array().ok_or_else(|| conflict("依赖分析缺少依赖计划，请重新运行“模组信息分析”"))?;
+    // `candidates` is the automatic recommendation (it omits retained
+    // dependencies). An explicit batch starts from the entire verified side
+    // classification; the graph below must disclose every resulting cascade.
+    let candidates: BTreeSet<String> = report["mods"].as_array().ok_or_else(|| conflict("缺少模组环境，请重新运行“模组信息分析”"))?.iter()
+        .filter(|row| row["enabled"] == true && row["is_bridge"] == false && row["environment"] == "client")
+        .map(|row| row["file"].as_str().map(str::to_owned).ok_or_else(|| conflict("依赖分析目标无效"))).collect::<Result<_, _>>()?;
     if candidates.is_empty() { return Err(conflict("报告中没有可停用的客户端模组")); }
     let mut work = 0usize;
     budget(&mut work, graph.len() + candidates.len()).map_err(|e| conflict(&e))?;
@@ -296,6 +270,7 @@ fn plan(report: &Value) -> Result<Value, ApiError> {
         if next == removed { break; }
         removed = next;
     }
+    let unknown = batch_coverage::survivor_risks(report, &by_file, &candidates, &removed, &mut work)?;
     let mut files = Vec::new();
     for file in &removed {
         sanitize_file(file)?;
@@ -312,7 +287,7 @@ fn plan(report: &Value) -> Result<Value, ApiError> {
         }
         files.push(json!({"file":file,"reason":if candidates.contains(file) { "client_candidate" } else { "mandatory_dependency" },"causes":causes.into_values().collect::<Vec<_>>()}));
     }
-    Ok(json!({"report_id":report["operation_id"],"revision":report["revision"],"candidate_count":candidates.len(),"cascade_count":removed.len()-candidates.len(),"total_count":removed.len(),"files":files}))
+    Ok(json!({"requires_ack":!unknown.is_empty(),"unknown":unknown,"report_id":report["operation_id"],"revision":report["revision"],"candidate_count":candidates.len(),"cascade_count":removed.len()-candidates.len(),"total_count":removed.len(),"files":files}))
 }
 
 pub(super) fn digest(value: &[u8]) -> String {
@@ -336,7 +311,13 @@ pub(super) fn process_secret() -> Result<&'static [u8; 32], ApiError> {
     }).as_ref().map_err(|e| api_error(e.clone()))
 }
 async fn checked_plan(ctx: &ModsContext, report: &Value) -> Result<Value, ApiError> {
-    if report["instance_generation"] != generation(ctx).map_err(api_error)? { return Err(conflict("实例世代已变化，请重新分析模组依赖")); }
+    if report["graph_schema"] != impact::REQUIRED_GRAPH_SCHEMA || !report["platform_dependencies_complete"].is_boolean() {
+        return Err(conflict("依赖分析报告无效或已过期，请重新运行“模组信息分析”"));
+    }
+    if report["client_batch_scope_schema"] != CLIENT_BATCH_SCOPE_SCHEMA {
+        return Err(conflict("旧报告不包含完整的客户端停用范围，请重新运行“模组信息分析”"));
+    }
+    if report["instance_generation"] != generation(ctx).map_err(api_error)? { return Err(conflict("实例世代已变化，请重新运行“模组信息分析”")); }
     let expected: Vec<(String, String)> = report["files"].as_array().ok_or_else(|| conflict("依赖分析格式不完整"))?.iter().map(|row| {
         Ok((row["file"].as_str().ok_or_else(|| conflict("依赖分析缺少文件名"))?.into(), row["sha512"].as_str().ok_or_else(|| conflict("依赖分析缺少文件哈希"))?.into()))
     }).collect::<Result<_, ApiError>>()?;
@@ -365,26 +346,27 @@ pub(in crate::api_mods) async fn preview(State(state): State<Arc<ModsState>>, Pa
     // can perform recovery/schema writes. Read only the published snapshot;
     // checked_plan validates every physical hash rather than cache stat hints.
     let root = ctx.dir.clone();
-    let owner_id = ctx.id.clone();
+    let snapshot_ctx = ctx.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let missing = "依赖分析不存在或已过期，请重新分析模组依赖";
+        let missing = "依赖分析不存在或已过期，请重新运行“模组信息分析”";
         let metadata = Directory::instance(&root, MOD_METADATA, false).map_err(|e| e.to_string())?.ok_or(missing)?;
         let owner = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?.ok_or(missing)?;
-        if owner["instance_id"] != owner_id || owner["schema"] != 1 { return Err(missing.into()); }
+        if owner["instance_id"] != snapshot_ctx.id || owner["schema"] != 1 { return Err(missing.into()); }
         let revision = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or(missing)?;
         let diagnostics = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())?.ok_or(missing)?;
         let report = diagnostics.read::<Value>("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?.ok_or(missing)?;
-        if report["revision"] != revision["id"] { return Err(missing.into()); }
+        if !report_is_current(&report, &revision, &snapshot_ctx, &generation(&snapshot_ctx)?) { return Err(missing.into()); }
         Ok(report)
     }).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| conflict(&e))?;
     Ok(Json(checked_plan(&ctx, &report).await?))
 }
 
 #[derive(Deserialize)]
-pub(in crate::api_mods) struct ConfirmBody { confirmation_token: Option<String> }
+pub(in crate::api_mods) struct ConfirmBody { confirmation_token: Option<String>, #[serde(default)] acknowledge_incomplete: bool }
 
 pub(in crate::api_mods) async fn disable_clients(State(state): State<Arc<ModsState>>, Path(id): Path<String>, payload: Result<Json<ConfirmBody>, JsonRejection>) -> Result<Json<Value>, ApiError> {
-    let token = payload.ok().and_then(|body| body.0.confirmation_token).filter(|token| !token.is_empty()).ok_or_else(|| conflict("请先预览并确认停用计划"))?;
+    let Json(body) = payload.map_err(|_| conflict("请先预览并确认停用计划"))?;
+    let token = body.confirmation_token.filter(|token| !token.is_empty()).ok_or_else(|| conflict("请先预览并确认停用计划"))?;
     tokio::spawn(async move {
         let _admission = state.app.mod_edit_lease(&id).await?;
         let pinned = state.app.pin_mod_write_instance(&id).await?;
@@ -393,14 +375,16 @@ pub(in crate::api_mods) async fn disable_clients(State(state): State<Arc<ModsSta
             let ctx = context_from_instance(instance);
             let mut audit = audit::Audit::begin(&state.app, &id, "mod_disable_clients").await?;
             let result: Result<_, ApiError> = async {
-                let report = ops.native.diagnostic(&ctx).await.map_err(api_error)?.ok_or_else(|| conflict("依赖分析不存在或已过期，请重新分析模组依赖"))?;
+                let report = ops.native.diagnostic(&ctx).await.map_err(api_error)?.ok_or_else(|| conflict("依赖分析不存在或已过期，请重新运行“模组信息分析”"))?;
                 let plan = checked_plan(&ctx, &report).await?;
                 if plan["confirmation_token"].as_str() != Some(token.as_str()) { return Err(conflict("预览已失效，请重新预览并确认")); }
+                if plan["requires_ack"] == true && !body.acknowledge_incomplete { return Err(conflict("平台依赖信息不完整，请明确确认预览中列出的未知风险")); }
                 let mut audit_plan = plan.clone();
                 if let Some(object) = audit_plan.as_object_mut() { object.remove("confirmation_token"); }
                 let candidates: Vec<String> = plan["files"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap().to_owned()).collect();
+                audit_plan["acknowledged_incomplete"] = json!(plan["requires_ack"] == true && body.acknowledge_incomplete);
                 audit.plan(&candidates);
-                audit.start_log(&state.app, &id, &format!("按依赖分析停用 {} 个客户端模组\n", candidates.len())).await?;
+                audit.start_log(&state.app, &id, &format!("已确认停用 {} 个客户端模组，另有 {} 个必需依赖受影响的模组一并停用\n", plan["candidate_count"], plan["cascade_count"])).await?;
                 // Never persist the confirmation token in history or scan logs.
                 state.app.append_scan_log(&id, &audit.log, &[format!("已确认 {} 个文件", candidates.len())]).await?;
                 let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
@@ -408,7 +392,7 @@ pub(in crate::api_mods) async fn disable_clients(State(state): State<Arc<ModsSta
                 let mut partial_err = None;
                 for (index, source) in candidates.iter().enumerate() {
                     let cloned = ctx.clone(); let source_owned = source.clone();
-                    let reason = if report["candidates"].as_array().unwrap().iter().any(|v| v == source) { "client_only" } else { "missing_dependency" };
+                    let reason = if plan["files"][index]["reason"] == "client_candidate" { "client_only" } else { "missing_dependency" };
                     let step = tokio::task::spawn_blocking(move || change_file(&cloned, &source_owned, Action::Disable, reason)).await.map_err(|e| api_error(e.to_string())).and_then(|r| r);
                     match step {
                         Ok(change) => {
@@ -427,7 +411,7 @@ pub(in crate::api_mods) async fn disable_clients(State(state): State<Arc<ModsSta
                         }
                     }
                 }
-                let actual_cascade_count = candidates.iter().take(changed.len()).filter(|file| !report["candidates"].as_array().unwrap().iter().any(|v| v == *file)).count();
+                let actual_cascade_count = plan["files"].as_array().unwrap().iter().take(changed.len()).filter(|row| row["reason"] == "mandatory_dependency").count();
                 if state.app.record_mod_event(&id, "mod_disable_clients", format!("停用 {} 个模组（级联 {} 个）", changed.len(), actual_cascade_count), Some(audit.log.clone()), json!({"log_kind":"scan","diagnosis":report["operation_id"],"files":candidates,"plan":audit_plan,"actual_count":changed.len(),"actual_cascade_count":actual_cascade_count,"unified_operation_id":audit.id()})).await.is_err() { audit.warning("event_write_failed"); }
                 if changed.is_empty() { if let Some(error) = partial_err.take() { return Err(error); } }
                 Ok((changed, actual_cascade_count, partial_err.is_some()))
@@ -458,3 +442,7 @@ pub mod impact;
 #[cfg(test)]
 #[path = "mutations/small_mod_tests.rs"]
 mod small_mod_tests;
+
+#[cfg(test)]
+#[path = "mutations/platform_graph_tests.rs"]
+mod platform_graph_tests;

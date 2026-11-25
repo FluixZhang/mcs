@@ -26,11 +26,13 @@ export function ModCatalogDialog({
   onMinimize,
   installContext,
   mapping,
+  initialKeyword = '',
 }: {
   onClose: () => void;
   hidden?: boolean;
   onMinimize?: () => void;
   installContext?: CatalogInstallContext;
+  initialKeyword?: string;
   mapping?: { provider: CatalogProvider; file: string; chooser: VersionChooserOptions };
 }) {
   const contextKey = installContext ? `${installContext.instanceId}:${installContext.mcVersion}:${installContext.loader}:${installContext.initialProject?.provider || ''}:${installContext.initialProject?.project_id || ''}` : '';
@@ -43,8 +45,8 @@ export function ModCatalogDialog({
   ));
   const [platforms, setPlatforms] = useState(emptyPlatforms);
   const [platformGroups, setPlatformGroups] = useState<Record<CatalogProvider, CatalogGroupsValue>>({ curseforge: [], modrinth: [] });
-  const [keyword, setKeyword] = useState('');
-  const [draft, setDraft] = useState('');
+  const [keyword, setKeyword] = useState(initialKeyword);
+  const [draft, setDraft] = useState(initialKeyword);
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState(0);
   const [dictionaryRevision, setDictionaryRevision] = useState(0);
@@ -97,12 +99,12 @@ export function ModCatalogDialog({
     }
     setPlatforms(emptyPlatforms());
     setPlatformGroups({ curseforge: [], modrinth: [] });
-    setKeyword('');
-    setDraft('');
+    setKeyword(initialKeyword);
+    setDraft(initialKeyword);
     setOffset(0);
     setNotice('');
     setAdvanced(false);
-  }, [contextKey]);
+  }, [contextKey, initialKeyword]);
 
   const cf = useCatalogResource<CatalogCapabilities>(`${catalogRoot}/capabilities?provider=curseforge`, dictionaryRevision);
   const mr = useCatalogResource<CatalogCapabilities>(`${catalogRoot}/capabilities?provider=modrinth`, dictionaryRevision);

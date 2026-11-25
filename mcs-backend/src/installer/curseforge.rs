@@ -949,16 +949,8 @@ impl CurseForgePipeline {
         let server_jar_path = staging_dir.join("server.jar");
         if !server_jar_path.exists() {
             let v_meta = fetcher.resolve_vanilla_server(&mc_version).await?;
-            let is_cached = fetcher.is_cached("sha1", &v_meta.sha1).await;
             let start_t = std::time::Instant::now();
-            fetcher
-                .fetch_artifact(
-                    &v_meta.download_url,
-                    Some(("sha1", &v_meta.sha1)),
-                    "server.jar",
-                    &server_jar_path,
-                )
-                .await?;
+            let is_cached = super::vanilla::place_base(fetcher, &v_meta, &server_jar_path).await?;
             let elapsed = start_t.elapsed().as_secs_f64();
             let size_bytes = tokio::fs::metadata(&server_jar_path).await.map(|m| m.len()).unwrap_or(0);
 
@@ -1637,7 +1629,7 @@ mod tests {
         )
         .await
         .expect_err("failed loader foundation must not degrade to vanilla while claiming Fabric");
-        assert!(err.to_string().contains("vanilla fallback rejected"), "{err}");
+        assert!(matches!(err, InstallerError::FetcherError(crate::fetcher::FetcherError::ChecksumMismatch { .. })), "{err}");
     }
 
     /// Real integration sample when present; skipped otherwise.

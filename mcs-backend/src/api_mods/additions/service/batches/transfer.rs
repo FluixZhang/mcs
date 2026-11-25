@@ -54,6 +54,9 @@ where F: std::future::Future<Output = T>, L: std::future::Future<Output = ()> {
 #[derive(Default)]
 pub(super) struct LiveTransfer(Mutex<Option<(String, Weak<FileBytes>)>>);
 impl LiveTransfer {
+    pub(super) fn counters(&self) -> Option<(u64, Option<u64>)> {
+        self.0.lock().unwrap().as_ref()?.1.upgrade()?.sample().map(|s| (s.received, s.total))
+    }
     pub fn begin(&self, filename: &str) -> Arc<FileBytes> {
         let bytes = Arc::new(FileBytes::default());
         *self.0.lock().unwrap() = Some((filename.into(), Arc::downgrade(&bytes)));

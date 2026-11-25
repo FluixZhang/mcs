@@ -1,0 +1,8 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><div id="root"></div><script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { BridgeRunPanel } from '../../src/components/admin/BridgeRunPanel.tsx';
+import '../../src/index.css';
+const root = createRoot(document.getElementById('root'));
+window.updatePanel = props => root.render(React.createElement(BridgeRunPanel, props));
+</script></html>

@@ -74,6 +74,19 @@ test('backup management dialogs and protected actions', async t => {
     return {page,button,dialog,model,create,finish,begin,noInlineActivity};
   }
 
+  await t.test('live progress minimizes and restores the same operation without a second submission', async t=>{
+    const {button,dialog,model,finish,begin}=await fixture(t);
+    await begin('create'); await dialog.getByText('working',{exact:true}).waitFor();
+    assert.equal(await dialog.getByRole('button',{name:/关闭/}).count(),0);
+    await dialog.getByRole('button',{name:/^最小化/}).click();
+    await dialog.waitFor({state:'hidden'});
+    await button('备份进行中…').click();
+    await dialog.getByText('working',{exact:true}).waitFor(); finish();
+    await button('确定并关闭').waitFor();
+    assert.equal(await dialog.getByRole('button',{name:/^最小化/}).count(),0);
+    await button('确定并关闭').click();
+    assert.equal(model.writes.length,1);
+  });
   await t.test('peer rollback selects only a sibling backup and confirms against the target', async t=>{
     const {page,button,dialog,model}=await fixture(t);
     assert.equal(await button('从同整合包实例回滚').count(),0);
@@ -98,7 +111,7 @@ test('backup management dialogs and protected actions', async t => {
       if(!fast) {
         await dialog.getByText('working',{exact:true}).waitFor();
         assert.equal(await dialog.getByRole('progressbar').getAttribute('value'),'1');
-        await button('最小化').click(); await dialog.waitFor({state:'hidden'});
+        await dialog.getByRole('button',{name:/^最小化/}).click(); await dialog.waitFor({state:'hidden'});
         await noInlineActivity();
         assert.equal(await button(runningLabel).isDisabled(),false);
         assert.equal(await button('回滚').isDisabled(),true);
@@ -137,7 +150,7 @@ test('backup management dialogs and protected actions', async t => {
   await t.test('minimized completion, reload and scheduler recovery retain results without inline history', async t=>{
     const {page,button,dialog,model,create,finish,begin,noInlineActivity}=await fixture(t);
     await begin('create'); await dialog.getByText('working',{exact:true}).waitFor();
-    await button('最小化').click(); finish();
+    await dialog.getByRole('button',{name:/^最小化/}).click(); finish();
     await button('备份结果待确认').waitFor(); assert.equal(await dialog.count(),0);
     await page.reload(); await button('备份结果待确认').waitFor(); await noInlineActivity();
     await button('备份结果待确认').click(); await dialog.getByText(/final succeeded/).waitFor();
@@ -185,7 +198,7 @@ test('backup management dialogs and protected actions', async t => {
       await dialog.getByRole('heading',{name:newTitle,exact:true}).waitFor();
       await dialog.getByText('working',{exact:true}).waitFor();
       assert.equal(await dialog.getByText(/final succeeded/).count(),0);
-      await button('最小化').click(); await button(oldPending).click();
+      await dialog.getByRole('button',{name:/^最小化/}).click(); await button(oldPending).click();
       await dialog.getByRole('heading',{name:oldTitle,exact:true}).waitFor();
       finish('failed',next);
       await page.locator('.ui-page-header button').filter({hasText:'待确认结果（2）'}).waitFor();

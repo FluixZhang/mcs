@@ -1,7 +1,9 @@
+import {NO_MODRINTH_INFO} from './modAnalysis';
+import {describeVersions, safeText} from './dependencyVersions';
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, Package, ArrowRight, ArrowLeft, Filter, ExternalLink } from 'lucide-react';
 
-export type RelationSource = 'file' | 'modrinth' | 'curseforge';
+export type RelationSource = 'modrinth' | 'curseforge';
 
 export type RelationKind =
   | 'required'
@@ -12,32 +14,10 @@ export type RelationKind =
   | 'include'
   | 'unknown';
 
-type DeclaredSide = 'client' | 'server' | 'both';
-type ProviderSummary = {
-  owner: string;
-  file_count: number;
-  matching_files: number;
-  mismatching_files: number;
-  examples: { file: string; version: string | null; matches: boolean; nested: boolean }[];
-};
-type AliasSummary = {
-  primary_id: string;
-  primary_file?: string;
-  primary_version?: string;
-  alias_file_count: number;
-  examples: { file: string; owner: string; version: string | null }[];
-};
-type CheckScope = { verification_scope?: 'client_files'; client_inventory_complete?: boolean };
-export interface RelationEvidence extends CheckScope {
-  alias_summary?: AliasSummary;
-  provider_summary?: ProviderSummary;
-  declared_by?: string[];
-  declared_sides?: DeclaredSide[];
-  shared_provider?: {
-    provider_mod_id: string;
-    file_count: number;
-    nested_examples?: { file: string; version: string }[];
-  };
+export interface RelationEvidence {
+  requested_version?: string | null;
+  local_release_version?: string | null;
+  target_release_id?: string | null;
   dependency_id: string;
   source: RelationSource;
   status: string;
@@ -48,16 +28,9 @@ export interface RelationEvidence extends CheckScope {
   dependency_url?: string | null;
 }
 
-export interface Relation extends CheckScope {
-  alias_summary?: AliasSummary;
-  provider_summary?: ProviderSummary;
+export interface Relation extends RelationEvidence {
   source_file: string;
   target_file: string | null;
-  embedded_only?: boolean;
-  declared_by?: string[];
-  provided_in_source?: boolean;
-  dependency_id: string;
-  source: RelationSource;
   kind: RelationKind;
   status: string;
   status_label: string;
@@ -68,7 +41,7 @@ export interface Relation extends CheckScope {
   evidence?: RelationEvidence[];
 }
 
-export interface DependencyRelations extends CheckScope {
+export interface DependencyRelations {
   available: boolean;
   partial: boolean;
   outgoing_total: number;
@@ -80,19 +53,6 @@ export interface DependencyRelations extends CheckScope {
   outgoing_issues?: string[];
   incoming_issues?: string[];
 }
-
-export type Dependency = CheckScope & {
-  alias_summary?: AliasSummary;
-  provider_summary?: ProviderSummary;
-  mod_id: string;
-  kind: string;
-  status: string;
-  status_label: string;
-  display_status?: string;
-  version_range?: string;
-  provider_file?: string;
-  provider_version?: string | null;
-};
 
 export type Assessment = {
   auto_disable?: boolean;
@@ -118,13 +78,13 @@ export type ModItem = {
   platforms: { provider: string; project_id: string; url?: string }[];
   hashes: { sha1: string; sha512: string };
   synced_ms?: number;
+  verified_modrinth_release?: {version_number: string | null} | null;
   parse_error?: string;
   archive_kind?: 'loader_library' | 'mod' | 'unknown';
   dependency_relations?: DependencyRelations;
   diagnosis?: {
     compatible?: boolean;
     incompatible_reason?: string;
-    dependencies: Dependency[];
     metadata_assessment?: Assessment;
     dependency_relations?: DependencyRelations;
   } | null;
@@ -135,7 +95,6 @@ export interface ModDependenciesViewProps {
   allMods?: ModItem[];
   onSelectMod?: (file: string) => void;
   compact?: boolean;
-  onRescan?: () => void;
 }
 
 const ModIconSmall: React.FC<{ iconUrl?: string }> = ({ iconUrl }) => {
@@ -154,75 +113,33 @@ const kindConfig: Record<RelationKind, { label: string; badgeClass: string }> = 
   embedded: { label: '嵌入依赖', badgeClass: 'border-[#563b6d] bg-[#271933] text-[#cf9ef0]' },
   tool: { label: '工具', badgeClass: 'border-[#6b5833] bg-[#2e2617] text-[#e8c686]' },
   include: { label: '包含', badgeClass: 'border-[#35535c] bg-[#19262b] text-[#93d2df]' },
-  incompatible: { label: '冲突 / 不兼容', badgeClass: 'border-[#6d3333] bg-[#2e1717] text-[#e88686]' },
+  incompatible: { label: '声明不能一起使用', badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]' },
   unknown: { label: '未确定类型', badgeClass: 'border-[#46543b] bg-[#12170f] text-[#8e9988]' },
 };
 
 const sourceConfig: Record<RelationSource, { label: string; title: string; badgeClass: string }> = {
-  file: {
-    label: '本地声明',
-    title: 'JAR 内加载器元数据声明（本地 descriptor）',
-    badgeClass: 'border-[#46543b] bg-[#171d14] text-[#a4b59b]',
-  },
   modrinth: {
-    label: 'Modrinth 精确',
-    title: '基于文件 SHA 哈希匹配的 Modrinth 发布声明（平台关系，非加载器强制约束）',
+    label: 'Modrinth',
+    title: '基于文件 SHA 哈希匹配的 Modrinth 发布声明',
     badgeClass: 'border-[#26533a] bg-[#112319] text-[#7ce0a4]',
   },
   curseforge: {
-    label: 'CurseForge 精确',
-    title: '基于文件 SHA 哈希匹配的 CurseForge 发布声明（平台关系，非加载器强制约束）',
+    label: 'CurseForge',
+    title: '基于文件 SHA 哈希匹配的 CurseForge 发布声明',
     badgeClass: 'border-[#5c3726] bg-[#271811] text-[#f29979]',
   },
 };
 
-// This response-only override explains one dependency, not the whole diagnosis.
-const providerStatuses = new Set(['shared_provider', 'bundled_provider', 'embedded_providers', 'root_matches_nested_mismatch', 'client_candidates_mixed', 'primary_with_aliases', 'alias_only_unverified']);
-const clientStatuses = new Set([...providerStatuses, 'client_unverified', 'satisfied', 'missing', 'version_mismatch', 'conflict', 'no_problem']);
-export const dependencyDisplayStatus = (dep: Dependency, clientScope = false) => {
-  const projected = dep.display_status;
-  if (!projected) return dep.status;
-  if ((clientScope || dep.verification_scope === 'client_files') && clientStatuses.has(projected)) return projected;
-  if (dep.status === 'ambiguous_provider' && providerStatuses.has(projected)) return projected;
-  if (dep.status === 'satisfied' && ['primary_with_aliases', 'alias_only_unverified'].includes(projected)) return projected;
-  return dep.status;
-};
-
-function ProviderStatus({ status, label, embeddedOnly = false, client = false }: { status: string; label?: string; embeddedOnly?: boolean; client?: boolean }) {
-  const note = ({
-    client_unverified: '客户端文件未核验；不能据此判断依赖缺失。',
-    client_candidates_mixed: '内嵌候选版本不一：部分符合要求，部分不符；未判定实际加载的副本。',
-    primary_with_aliases: '独立文件的主 ID 和版本符合要求；别名是其他组件的声明，不代表加载了额外副本。',
-    alias_only_unverified: '仅发现别名声明；不能据此确认所需组件或版本已提供。',
-    ...(client ? { satisfied: label || '符合客户端检查要求', missing: label || '客户端文件清单未发现所需依赖', version_mismatch: label || '客户端版本不符合声明', conflict: label || '发现声明的冲突对象', no_problem: label || '未发现声明的冲突或必需依赖问题' } : {}),
-  } as Record<string, string>)[status];
-  if (note) return <span className={`inline-block max-w-xs whitespace-normal font-medium ${statusClass(status)}`}>{note}</span>;
-  if (status === 'embedded_providers') return <span className="font-medium text-[#93d2df]">仅内嵌提供 · 同一库仅以内嵌副本提供，均符合此声明；未指定独立文件。</span>;
-  if (status === 'root_matches_nested_mismatch') return <span className="inline-block max-w-xs whitespace-normal font-medium text-[#ebd29a]">版本提示：独立文件符合要求，但部分内嵌版本不符合此声明。未判定实际加载的副本。</span>;
-  // A safe nested declaration doesn't identify which copy the loader selects.
-  if (status === 'bundled_provider') {
-    return <span className="font-medium text-[#93d2df]">包内提供 · 当前文件内含符合声明的版本，未判定实际加载的副本</span>;
-  }
-  if (status === 'embedded_requirement' || (embeddedOnly && status === 'satisfied')) {
-    return <span className="font-medium text-[#93d2df]">已知提供版本均符合声明</span>;
-  }
-  const shared = status === 'shared_provider';
-  const ambiguous = status === 'ambiguous_provider';
-  return <>
-    <span className={`font-medium ${statusClass(status)}`}>{shared ? '共享库 · 版本均兼容' : ambiguous ? '依赖来源不唯一' : label || status}</span>
-    {(shared || ambiguous) && <p className="mt-1 max-w-xs whitespace-normal text-[11px] font-normal leading-4 text-[#a4b59b]">
-      {shared
-        ? '独立 JAR 与其他 JAR 的内嵌组件提供同一个库，所有候选版本均满足此依赖，不表示重复安装，也无需补装。'
-        : '多个已启用的文件提供此标识，无法确认它们都是兼容的同一个库。请核对提供者和版本要求。'}
-    </p>}
-  </>;
-}
+// Normalize these older report labels for both summary rows and individual evidence.
+const statusLabel = (ev: RelationEvidence, rel: Relation) => rel.kind === 'incompatible' && !rel.target_file && !activeConflict(rel) ? '未匹配到冲突对象，不计为问题'
+  : ev.status === 'satisfied' ? '已匹配平台文件'
+  : ev.status === 'release_id_mismatch' ? '本地文件对应的是另一个发布版本'
+  : ev.status === 'conflict' ? '已启用声明中列出的冲突模组' : ev.status_label || ev.status;
 
 const statusClass = (status: string) => {
   switch (status) {
-    case 'bundled_provider':
-    case 'shared_provider':
-      return 'text-[#93d2df]';
+    case 'project_match':
+    case 'exact_match':
     case 'satisfied':
     case 'no_problem':
       return 'text-[#94c77c]';
@@ -233,9 +150,8 @@ const statusClass = (status: string) => {
     case 'missing':
     case 'conflict':
       return 'text-[#e07a5f]';
-    case 'alias_only_unverified':
-    case 'client_candidates_mixed':
     case 'ambiguous_provider':
+    case 'release_id_mismatch':
     case 'version_mismatch':
       return 'text-[#e5c158]';
     case 'unknown':
@@ -244,35 +160,22 @@ const statusClass = (status: string) => {
   }
 };
 
-function ProviderDetails({ summary, rootFile, rootVersion }: { summary: ProviderSummary; rootFile: string | null; rootVersion?: string | null }) {
-  // Counts refer to all provider files, not just the bounded evidence examples.
-  const examples = summary.examples.filter(e => e.nested || e.file !== rootFile).slice().sort((a,b) => Number(a.matches) - Number(b.matches)).slice(0, 8);
-  return <div className="w-full min-w-0 break-all border-t border-[#263121] pt-2 text-[#a4b59b]">
-    <p>库标识：<code>{summary.owner}</code> · 共 {summary.file_count} 个提供文件（符合要求：{summary.matching_files}，版本不符：{summary.mismatching_files}）</p>
-    {rootFile && <p>符合要求的独立文件：<code>{rootFile}</code> · 声明版本：{rootVersion ?? summary.examples.find(e => !e.nested && e.file === rootFile)?.version ?? '未知'}</p>}
-    <p>候选文件示例；内嵌副本所在的 JAR 仅是载体，依赖的是库，不是这些载体模组。</p>
-    <ul className="list-inside list-disc">{examples.map(({ file, version, matches, nested }) =>
-      <li key={JSON.stringify([file, version, nested])}><code>{file}</code> · {nested ? '内嵌库版本' : '独立文件版本'}：{version || '未知'}（{matches ? '符合要求' : '版本不符'}）</li>)}</ul>
-  </div>;
+// Historical rows can mix descriptors, CurseForge and Modrinth evidence.
+// Drop other sources and recompute the verdict from the retained declarations.
+export function platformRelations(rows: Relation[]): Relation[] {
+  return rows.flatMap(row => {
+    const evidence = row.evidence ?? [];
+    const platform = evidence.filter(ev => ev.source === 'modrinth');
+    if (row.source === 'modrinth' && platform.length === evidence.length) return [row];
+    if (!platform.length) return [];
+    // Project membership is compatible with a narrower pin on the same target.
+    const specific = platform.filter(ev => ev.status !== 'project_match');
+    const result = specific[0] ?? platform[0];
+    const mixed = specific.some(ev => ev.status !== result.status);
+    return [{...platform[0], kind: row.kind, source_file: row.source_file, target_file: row.target_file,
+      status: mixed ? 'mixed' : result.status, status_label: mixed ? '各条声明需分项核对' : result.status_label, evidence: platform}];
+  });
 }
-
-function AliasDetails({ summary }: { summary: AliasSummary }) {
-  return <div className="w-full break-all border-t border-[#263121] pt-2 text-[#a4b59b]">
-    <p>所查标识：<code>{summary.primary_id}</code>{summary.primary_file && <> · 独立文件：{summary.primary_file} · 声明版本：{summary.primary_version || '未知'}</>}</p>
-    <p>含别名声明的文件：{summary.alias_file_count} 个。以下版本属于声明别名的组件。</p>
-    <ul>{summary.examples.map(e => <li key={JSON.stringify(e)}>{e.file} · {e.owner} · {e.version || '版本未知'}</li>)}</ul>
-  </div>;
-}
-
-const sideLabels = { client: '仅客户端', server: '仅服务端', both: '双端' };
-function ScopeBadges({ evidence }: { evidence: RelationEvidence[] }) {
-  const sides = new Set(evidence.filter(e => e.source === 'file').flatMap(e => e.declared_sides ?? []));
-  return <>{(['both', 'server', 'client'] as const).filter(side => sides.has(side)).map(side =>
-    <span key={side} className="ml-1 inline-block border border-[#46543b] px-1 text-[10px] text-[#b5c7ab]" title="适用侧仅来自本地描述文件，不代表平台声明或安装状态">
-      本地声明：{sideLabels[side]}
-    </span>)}</>;
-}
-
 const getRelationSources = (rel: Relation): RelationSource[] => {
   if (rel.evidence && rel.evidence.length > 0) {
     const set = new Set<RelationSource>();
@@ -281,10 +184,8 @@ const getRelationSources = (rel: Relation): RelationSource[] => {
     }
     if (set.size > 0) return Array.from(set);
   }
-  return rel.source ? [rel.source] : ['file'];
+  return [rel.source];
 };
-
-const RUNTIME_MOD_IDS = new Set(['minecraft', 'java', 'fabricloader', 'forge', 'neoforge']);
 
 /**
  * Strict validator for official upstream project URLs.
@@ -328,80 +229,6 @@ export function isTrustedProjectUrl(source: string, rawUrl?: string | null): str
   }
 }
 
-interface FormattedPlatformId {
-  title: string;
-  isPlatform: boolean;
-}
-
-export function formatFriendlyPlatformId(source: string, rawId: string): FormattedPlatformId | null {
-  if (!rawId || typeof rawId !== 'string') return null;
-
-  if (source === 'curseforge') {
-    // Case 1: version-only reference -> "curseforge:version@<file_id>"
-    const versionMatch = /^curseforge:version@([1-9]\d{0,15})$/.exec(rawId);
-    if (versionMatch) {
-      return {
-        title: `CurseForge 文件 #${versionMatch[1]}`,
-        isPlatform: true,
-      };
-    }
-
-    // Case 2: project with version -> "curseforge:<project_id>@<file_id>"
-    const projVerMatch = /^curseforge:([1-9]\d{0,15})@([1-9]\d{0,15})$/.exec(rawId);
-    if (projVerMatch) {
-      return {
-        title: `CurseForge 项目 #${projVerMatch[1]}（文件 #${projVerMatch[2]}）`,
-        isPlatform: true,
-      };
-    }
-
-    // Case 3: project-only reference -> "curseforge:<project_id>"
-    const projMatch = /^curseforge:([1-9]\d{0,15})$/.exec(rawId);
-    if (projMatch) {
-      return {
-        title: `CurseForge 项目 #${projMatch[1]}`,
-        isPlatform: true,
-      };
-    }
-
-    return null;
-  }
-
-  if (source === 'modrinth') {
-    // Case 1: version-only reference -> "modrinth:version@<version_id>"
-    const versionMatch = /^modrinth:version@([A-Za-z0-9_-]{1,64})$/.exec(rawId);
-    if (versionMatch) {
-      return {
-        title: `Modrinth 版本 ${versionMatch[1]}`,
-        isPlatform: true,
-      };
-    }
-
-    // Case 2: project with version -> "modrinth:<project_id>@<version_id>"
-    const projVerMatch = /^modrinth:([A-Za-z0-9_-]{1,64})@([A-Za-z0-9_-]{1,64})$/.exec(rawId);
-    if (projVerMatch) {
-      return {
-        title: `Modrinth 项目 ${projVerMatch[1]}（版本 ${projVerMatch[2]}）`,
-        isPlatform: true,
-      };
-    }
-
-    // Case 3: project-only reference -> "modrinth:<project_id>"
-    const projMatch = /^modrinth:([A-Za-z0-9_-]{1,64})$/.exec(rawId);
-    if (projMatch) {
-      return {
-        title: `Modrinth 项目 ${projMatch[1]}`,
-        isPlatform: true,
-      };
-    }
-
-    return null;
-  }
-
-  return null;
-}
-
-
 interface DependencyTitleInfo {
   title: string;
   hasTrustedName: boolean;
@@ -427,12 +254,9 @@ function resolveDependencyTitle(
     return { title: linkedMod.name, hasTrustedName: true, isPlatformUnresolved: false };
   }
 
-  if (rel.provided_in_source) {
-    return { title: rel.dependency_id, hasTrustedName: false, isPlatformUnresolved: false };
-  }
   // Priority 2: Trusted dependency name supplied by backend
-  if (rel.dependency_name && rel.dependency_name.trim().length > 0) {
-    return { title: rel.dependency_name.trim(), hasTrustedName: true, isPlatformUnresolved: false };
+  if (safeText(rel.dependency_name, rel)) {
+    return { title: rel.dependency_name!.trim(), hasTrustedName: true, isPlatformUnresolved: false };
   }
 
   // Priority 3: Local matched file (installed but without recognized name)
@@ -440,31 +264,9 @@ function resolveDependencyTitle(
     return { title: rel.target_file, hasTrustedName: false, isPlatformUnresolved: false };
   }
 
-  // Priority 4: Platform dependency without name -> Strict friendly platform ID + "暂无名称"
-  const friendlyPlatform = formatFriendlyPlatformId(rel.source, rel.dependency_id);
-  if (friendlyPlatform) {
-    return {
-      title: friendlyPlatform.title,
-      hasTrustedName: false,
-      isPlatformUnresolved: true,
-    };
-  }
-
-  // Priority 5: Local descriptor ID (e.g. "jei", "cloth-config")
-  return {
-    title: rel.dependency_id,
-    hasTrustedName: false,
-    isPlatformUnresolved: false,
-  };
+  return {title: rel.source === 'modrinth' ? 'Modrinth 模组' : 'CurseForge 模组', hasTrustedName: false, isPlatformUnresolved: true};
 }
 const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModItem) => {
-  if (isOutgoing && ['client_unverified','alias_only_unverified','primary_with_aliases'].includes(rel.status)) return {
-    label: rel.status === 'client_unverified' ? '尚未核验' : rel.status === 'primary_with_aliases' ? '主 ID 与别名' : '仅别名证据', badgeClass: 'border-[#46543b] text-[#b5c7ab]' };
-  if (isOutgoing && ['embedded_providers', 'client_candidates_mixed'].includes(rel.status)) return { label: '仅内嵌来源', badgeClass: 'border-[#35535c] bg-[#19262b] text-[#93d2df]' };
-  if (isOutgoing && ['shared_provider', 'root_matches_nested_mismatch'].includes(rel.status)) return { label: '独立与内嵌来源', badgeClass: 'border-[#35535c] bg-[#19262b] text-[#93d2df]' };
-  if (isOutgoing && rel.provided_in_source) {
-    return { label: '包内提供', badgeClass: 'border-[#35535c] bg-[#19262b] text-[#93d2df]' };
-  }
   if (isOutgoing) {
     if (linkedMod) {
       return {
@@ -475,30 +277,16 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
       };
     }
     if (!rel.target_file) {
-      const isFileRuntime =
-        rel.source === 'file' &&
-        RUNTIME_MOD_IDS.has(rel.dependency_id.toLowerCase()) &&
-        (rel.status === 'satisfied' || rel.status === 'no_problem');
-
-      if (isFileRuntime) {
-        return {
-          label: '运行环境',
-          badgeClass: 'border-[#33566b] bg-[#162732] text-[#86c5e8]',
-        };
-      }
-
-      if (rel.embedded_only === true) return { label: '已核对提供版本', badgeClass: 'border-[#35535c] bg-[#19262b] text-[#93d2df]' };
-
+      if (rel.kind === 'incompatible' && !activeConflict(rel)) return { label: '未匹配到冲突对象', badgeClass: 'border-[#4d5248] text-[#a1ab9a]' };
       if (rel.status === 'ambiguous_provider') return { label: '多个提供文件', badgeClass: 'border-[#5c5426] bg-[#272311] text-[#ebd29a]' };
 
       if (rel.status === 'missing') {
         return {
-          label: rel.verification_scope === 'client_files' ? '候选清单未找到' : '缺少依赖',
+          label: '未匹配到安装文件',
           badgeClass: 'border-[#6d3333] bg-[#271515] text-[#e08e8e]',
         };
       }
 
-      if (rel.provider_summary) return { label: '已发现候选文件', badgeClass: 'border-[#46543b] text-[#b5c7ab]' };
 
       if (rel.status === 'disabled') {
         return {
@@ -540,8 +328,10 @@ const getModStatusBadge = (rel: Relation, isOutgoing: boolean, linkedMod?: ModIt
   }
 };
 
+const activeConflict = (row: Relation) => row.status === 'conflict' || !!row.evidence?.some(ev => ev.status === 'conflict');
+
 const isProblemStatus = (status: string) => {
-  return ['missing', 'disabled', 'version_mismatch', 'conflict', 'ambiguous_provider', 'root_matches_nested_mismatch', 'client_candidates_mixed', 'alias_only_unverified', 'client_unverified', 'unknown', 'mixed'].includes(status);
+  return ['missing', 'disabled', 'version_mismatch', 'release_id_mismatch', 'conflict', 'ambiguous_provider', 'unknown', 'mixed'].includes(status);
 };
 
 export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
@@ -549,11 +339,9 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
   allMods = [],
   onSelectMod,
   compact = false,
-  onRescan,
 }) => {
-  const [tab, setTab] = useState<'outgoing' | 'incoming'>('outgoing');
+  const [tab, setTab] = useState<'outgoing' | 'incoming' | 'conflicts'>('outgoing');
   const [filter, setFilter] = useState<'all' | 'required' | 'problems'>('all');
-  const [showEmbedded, setShowEmbedded] = useState(false);
   const [page, setPage] = useState(0);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
   const [evidencePages, setEvidencePages] = useState<Record<string, number>>({});
@@ -569,7 +357,6 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
   }, [allMods]);
 
   useEffect(() => {
-    setShowEmbedded(false);
     setExpandedKeys(new Set());
     setEvidencePages({});
     setPage(0);
@@ -582,40 +369,46 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
     return null;
   }, [mod]);
 
-  const rawList = useMemo(() => {
-    if (!relations || !relations.available) return [];
-    return tab === 'outgoing' ? relations.outgoing : relations.incoming;
-  }, [relations, tab]);
-
-  const clientView = relations?.verification_scope === 'client_files';
-  const needsClientRescan = clientView && relations?.client_inventory_complete !== true;
-  const isOutgoing = tab === 'outgoing';
-  // The marker describes who declared the group, not where its target is provided.
-  const matchingList = useMemo(() => {
+  const outgoing = useMemo(() => platformRelations(relations?.outgoing ?? []), [relations]);
+  const incoming = useMemo(() => platformRelations(relations?.incoming ?? []), [relations]);
+  const dependencies = useMemo(() => outgoing.filter(row => row.kind !== 'incompatible'), [outgoing]);
+  const conflicts = useMemo(() => outgoing.filter(row => row.kind === 'incompatible'), [outgoing]);
+  const isOutgoing = tab !== 'incoming';
+  const rawList = tab === 'conflicts' ? conflicts : isOutgoing ? dependencies : incoming;
+  const filteredList = useMemo(() => {
     return rawList.filter(item => {
       if (filter === 'required') {
         return item.kind === 'required';
       }
       if (filter === 'problems') {
-        if (isOutgoing && item.embedded_only === true) return false;
+        if (item.kind === 'incompatible') return activeConflict(item);
         if (isProblemStatus(item.status)) return true;
         if (item.evidence && item.evidence.some(e => isProblemStatus(e.status))) return true;
         return false;
       }
       return true;
     });
-  }, [rawList, filter, isOutgoing]);
-  const embeddedCount = isOutgoing ? matchingList.filter(item => item.embedded_only === true).length : 0;
-  const filteredList = !showEmbedded && embeddedCount > 0
-    ? matchingList.filter(item => item.embedded_only !== true)
-    : matchingList;
+  }, [rawList, filter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredList.length / pageSize));
   const currentPage = Math.min(page, totalPages - 1);
   const visibleList = filteredList.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
 
-  const outgoingTotal = relations?.available ? (relations.outgoing_total ?? relations.outgoing.length) : 0;
-  const incomingTotal = relations?.available ? (relations.incoming_total ?? relations.incoming.length) : 0;
+  const rows = visibleList.map((rel, index) => {
+    const rowKey = `${rel.source_file}:${rel.target_file}:${rel.kind}:${rel.dependency_id}:${index}`;
+    const declarations = rel.evidence?.length ? rel.evidence : [rel];
+    const totalEvidence = declarations.length;
+    const totalEvidencePages = Math.ceil(totalEvidence / evidencePageSize);
+    const currentEvidencePage = Math.min(evidencePages[rowKey] ?? 0, totalEvidencePages - 1);
+    const isExpanded = expandedKeys.has(rowKey);
+    const visibleEvidence = totalEvidence === 1 || isExpanded
+      ? declarations.slice(currentEvidencePage * evidencePageSize, (currentEvidencePage + 1) * evidencePageSize) : [];
+    return {rel, rowKey, isExpanded, totalEvidence, totalEvidencePages, currentEvidencePage, visibleEvidence};
+  });
+  const versionDetails = (ev: RelationEvidence, targetFile: string | null) => {
+    const {scope, localNumber} = describeVersions(ev, targetFile);
+    return <><span>{scope}</span>{localNumber && <span>本地版本：{localNumber}</span>}</>;
+  };
 
   const currentPartial = isOutgoing
     ? (relations?.outgoing_partial ?? relations?.partial ?? false)
@@ -660,7 +453,11 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
             className={`mc-btn gap-2 !px-3 !py-1.5 !text-[11px] ${tab === 'outgoing' ? '!border-[#87cf69] !text-[#c8edb6]' : 'mc-btn-gray'}`}
           >
             <ArrowRight size={13} className="shrink-0" />
-            依赖项 ({outgoingTotal} 条关系)
+            依赖项 ({dependencies.length} 条关系)
+          </button>
+          <button type="button" aria-pressed={tab === 'conflicts'} onClick={() => { setTab('conflicts'); setFilter('all'); }}
+            className={`mc-btn gap-2 !px-3 !py-1.5 !text-[11px] ${tab === 'conflicts' ? '!border-[#87cf69] !text-[#c8edb6]' : 'mc-btn-gray'}`}>
+            冲突项检测 ({conflicts.filter(activeConflict).length} 项冲突 / {conflicts.length} 条声明)
           </button>
           <button
             type="button"
@@ -669,7 +466,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
             className={`mc-btn gap-2 !px-3 !py-1.5 !text-[11px] ${tab === 'incoming' ? '!border-[#87cf69] !text-[#c8edb6]' : 'mc-btn-gray'}`}
           >
             <ArrowLeft size={13} className="shrink-0" />
-            被依赖 / 反向关系 ({incomingTotal} 条关系)
+            被依赖 / 反向关系 ({incoming.length} 条关系)
           </button>
         </div>
 
@@ -681,19 +478,12 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
             aria-label="筛选依赖"
             className="border-2 border-[#46543b] bg-[#12170f] px-2 py-1 text-[11px] text-[#b4c5aa]"
           >
-            <option value="all">全部关系 ({rawList.length} 条)</option>
-            <option value="required">仅必需依赖</option>
-            <option value="problems">异常 / 待确认 / 分歧</option>
+            <option value="all">{tab === 'conflicts' ? '全部冲突声明' : '全部关系'} ({rawList.length} 条)</option>
+            {tab !== 'conflicts' && <option value="required">仅必需依赖</option>}
+            <option value="problems">{tab === 'conflicts' ? '仅已发现的冲突' : '需核对的声明'}</option>
           </select>
         </div>
       </div>
-
-      {isOutgoing && clientView && <div className="space-y-1 border border-[#43543c] p-3 text-xs text-[#bdc7b7]">
-        <strong>客户端文件检查</strong>
-        <p>仅核对实例中的候选文件及其声明版本，不代表客户端实际加载结果，也不改变服务端停用策略。</p>
-        {needsClientRescan && <><p>这份报告没有完整的客户端文件清单。请点击「检查模组」重新扫描；未核验不等于缺少依赖。</p>
-          {onRescan && <button className="ui-btn ui-btn-sm" onClick={onRescan}>重新检查模组</button>}</>}
-      </div>}
 
       {/* Direction-specific partial warning and issues */}
       {relations?.available && currentPartial && (
@@ -701,7 +491,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
           <AlertTriangle size={15} className="mt-0.5 shrink-0 text-[#f2bf79]" />
           <div className="min-w-0 flex-1 leading-5">
             <p className="font-medium text-[#f2c779]">
-              {isOutgoing ? '正向依赖关系未完整收录' : '反向关系未完整收录'}
+              {tab === 'conflicts' ? '冲突声明未完整收录' : isOutgoing ? '正向依赖关系未完整收录' : '反向关系未完整收录'}
             </p>
             {currentIssues.length > 0 ? (
               <ul className="mt-1 list-disc pl-4 space-y-0.5 text-[11px] text-[#dec38c]">
@@ -726,80 +516,47 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
         </div>
       )}
 
-      {embeddedCount > 0 && (
-        <button type="button" aria-expanded={showEmbedded}
-          onClick={() => { setShowEmbedded(!showEmbedded); setPage(0); }}
-          className="mc-btn mc-btn-gray gap-1 !px-3 !py-1.5 !text-[11px]">
-          {showEmbedded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          仅由内嵌组件声明的依赖（{embeddedCount} 条）
-        </button>
-      )}
 
       {/* List content */}
       {!relations || !relations.available ? (
         <div className="border border-dashed border-[#46543b] p-6 text-center text-xs text-[#86947b]">
-          {tab === 'outgoing'
+          {isOutgoing
             ? mod.diagnosis
-              ? '依赖关系投影暂不可用，请重新点击「检查模组」以生成双向关系。'
-              : '尚无依赖检查结果，请先点击「检查模组」。'
-            : '未生成反向关系数据；既有报告请重新点击「检查模组」以生成双向关系投影。'}
-          {isOutgoing && mod.diagnosis?.dependencies?.map((dep, i) => {
-            const status = dependencyDisplayStatus(dep, clientView);
-            if (!clientView && dep.verification_scope !== 'client_files' && !isProblemStatus(status) && !providerStatuses.has(status)) return null;
-            if (filter === 'problems' && !isProblemStatus(status)) return null;
-            if (filter === 'required' && dep.kind !== 'depends' && dep.kind !== 'required') return null;
-            return <div key={`${dep.mod_id}:${i}`} className="mt-2 text-left"><code>{dep.mod_id}</code> · <ProviderStatus client={dep.verification_scope === 'client_files' || clientView && !!dep.display_status} status={status} label={status === dep.status ? dep.status_label : undefined} />{dep.alias_summary && <AliasDetails summary={dep.alias_summary} />}{dep.provider_summary && <ProviderDetails summary={dep.provider_summary} rootFile={null} />}</div>;
-          })}
+              ? '依赖关系暂不可用，请重新运行“模组信息分析”。'
+              : '尚无依赖检查结果，请先点击「模组信息分析」。'
+            : '暂无反向关系数据，请运行“模组信息分析”。'}
         </div>
       ) : filteredList.length === 0 ? (
         <div className="border border-dashed border-[#46543b] p-6 text-center text-xs text-[#86947b]">
-          {embeddedCount > 0 ? '当前筛选下的依赖均已折叠，可展开查看。' : tab === 'outgoing'
-            ? filter === 'all'
-              ? '本模组未声明或匹配到正向依赖关系。'
-              : '无符合当前筛选条件的正向依赖关系。'
-            : filter === 'all'
-            ? '未发现引用本模组的反向关系。'
-            : '无符合当前筛选条件的反向关系。'}
+          {isOutgoing && !mod.verified_modrinth_release && !outgoing.length
+            ? NO_MODRINTH_INFO
+            : filter !== 'all'
+            ? tab === 'conflicts' ? '已收录的声明中未发现启用的冲突对象。' : isOutgoing ? '无符合当前筛选条件的正向依赖关系。' : '无符合当前筛选条件的反向关系。'
+            : !isOutgoing ? '已收录的 Modrinth 声明中未发现指向本文件的反向关系。'
+            : currentPartial ? '依赖信息不完整，暂无可显示的结果。'
+            : tab === 'conflicts' ? '此版本未列出冲突模组。' : '此版本未列出依赖。'}
         </div>
       ) : (
         <div className="overflow-x-auto border-2 border-black">
           <table className="w-full min-w-[540px] text-left text-xs">
             <thead className="bg-[#1a1e18] text-[#8ea083]">
               <tr>
-                <th className="p-2.5">{tab === 'outgoing' ? '依赖目标' : '关系声明发起方（来源模组）'}</th>
+                <th className="p-2.5">{isOutgoing ? tab === 'conflicts' ? '冲突模组' : '依赖的模组' : '来源模组'}</th>
                 <th className="p-2.5">关系类型</th>
                 <th className="p-2.5">声明来源</th>
-                <th className="p-2.5">检查状态</th>
+                <th className="p-2.5">检查结果</th>
               </tr>
             </thead>
             <tbody>
-              {visibleList.map((rel, index) => {
-                const embeddedOnly = isOutgoing && rel.embedded_only === true;
-                const showMixed = !embeddedOnly && rel.status === 'mixed';
-                const mixedScopes = showMixed && rel.evidence?.some(e => e.source !== 'file') &&
-                  rel.evidence.some(e => e.source === 'file' && (e.verification_scope === 'client_files' || clientView && isOutgoing));
+              {rows.map(({rel, rowKey, isExpanded, totalEvidence, totalEvidencePages, currentEvidencePage, visibleEvidence}) => {
+                const showMixed = rel.status === 'mixed';
                 const fileRef = isOutgoing ? rel.target_file : rel.source_file;
-                const linkedMod = fileRef && !(isOutgoing && rel.provided_in_source) ? modsByFile.get(fileRef) : undefined;
+                const linkedMod = fileRef ? modsByFile.get(fileRef) : undefined;
                 const titleInfo = resolveDependencyTitle(rel, isOutgoing, linkedMod);
                 const trustedUrl = isOutgoing ? isTrustedProjectUrl(rel.source, rel.dependency_url) : null;
                 const kindMeta = kindConfig[rel.kind] || kindConfig.unknown;
                 const statusBadge = getModStatusBadge(rel, isOutgoing, linkedMod);
                 const sources = getRelationSources(rel);
-                const rowKey = `${rel.source_file}:${rel.target_file ?? 'null'}:${rel.kind}:${rel.dependency_id}:${index}`;
-                const isExpanded = expandedKeys.has(rowKey);
-                const hasEvidence = Boolean(rel.evidence && rel.evidence.length > 0);
-                // A shared edge points to the standalone archive for navigation, not to a runtime winner.
-                const hasStandaloneProvider = [rel, ...(rel.evidence ?? [])].some(ev => ['shared_provider','root_matches_nested_mismatch','primary_with_aliases'].includes(ev.status));
-                // The containing JAR's version is not the version of its nested provider.
-                const targetVersion = rel.target_version ?? (embeddedOnly || hasStandaloneProvider ? undefined : linkedMod?.version);
-
-                const totalEvidence = rel.evidence?.length ?? 0;
-                const totalEvidencePages = Math.max(1, Math.ceil(totalEvidence / evidencePageSize));
-                const currentEvidencePage = Math.min(evidencePages[rowKey] ?? 0, totalEvidencePages - 1);
-                const visibleEvidence = hasEvidence
-                  ? rel.evidence!.slice(currentEvidencePage * evidencePageSize, (currentEvidencePage + 1) * evidencePageSize)
-                  : [];
-
                 return (
                   <React.Fragment key={rowKey}>
                     <tr className="border-t border-black hover:bg-[#1f261c]/80 text-[#9cae91]">
@@ -842,32 +599,9 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                               </span>
                             </div>
                             <div className="mt-0.5 break-all font-mono-code text-[10px] text-[#7b8a72]">
-                              {isOutgoing ? (
-                                rel.target_file ? (
-                                  <>
-                                    {hasStandaloneProvider ? '独立文件：' : '文件：'}{rel.target_file}
-                                    {rel.version_range ? ` · 要求：${rel.version_range}` : ''}
-                                    {targetVersion ? ` · ${hasStandaloneProvider ? '独立文件版本' : rel.provided_in_source ? '包内版本' : embeddedOnly ? '提供版本' : '文件版本'}：${targetVersion}` : ''}
-                                  </>
-                                ) : (
-                                  <>
-                                    标识：{rel.dependency_id}
-                                    {rel.version_range ? ` · 要求：${rel.version_range}` : ''}
-                                    {rel.target_version ? ` · ${rel.provided_in_source ? '包内版本' : '核对版本'}：${rel.target_version}` : ''}
-                                  </>
-                                )
-                              ) : (
-                                <>
-                                  来源文件：{rel.source_file}
-                                  {linkedMod?.version ? ` · 版本：${linkedMod.version}` : ''}
-                                  {rel.dependency_id ? ` · 引用目标：${rel.dependency_id}` : ''}
-                                  {rel.version_range ? ` · 约束要求：${rel.version_range}` : ''}
-                                </>
-                              )}
+                              {isOutgoing ? (rel.target_file && `文件：${rel.target_file}`) : `来源文件：${rel.source_file}`}
                             </div>
-                            {embeddedOnly && <div className="text-[11px] text-[#cf9ef0]">仅由内嵌组件声明</div>}
-                            {!!rel.declared_by?.length && <div className="break-all text-[11px] text-[#a4b59b]">声明者：{rel.declared_by.join('、')}</div>}
-                            {hasEvidence && (
+                            {totalEvidence > 1 && (
                               <button
                                 type="button"
                                 onClick={() => toggleExpand(rowKey)}
@@ -876,7 +610,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                               >
                                 {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                                 来源证据（{rel.evidence!.length} 条）
-                                {showMixed && <span className="text-[#e5c158]">（状态分歧）</span>}
+                                {showMixed && <span className="text-[#e5c158]">（请分项核对）</span>}
                               </button>
                             )}
                           </div>
@@ -886,12 +620,12 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                         <span className={`inline-block px-2 py-0.5 border text-[10px] ${kindMeta.badgeClass}`}>
                           {kindMeta.label}
                         </span>
-                        <ScopeBadges evidence={rel.evidence ?? []} />
+                        <div className="mt-1 flex flex-col text-[10px] text-[#a4b59b]">{totalEvidence === 1 ? versionDetails(visibleEvidence[0], rel.target_file) : '各项声明见来源证据'}</div>
                       </td>
                       <td className="p-2.5">
                         <div className="flex flex-wrap gap-1">
                           {sources.map(src => {
-                            const meta = sourceConfig[src] || sourceConfig.file;
+                            const meta = sourceConfig[src];
                             return (
                               <span
                                 key={src}
@@ -905,11 +639,10 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                         </div>
                       </td>
                       <td className="p-2.5 whitespace-nowrap">
-                        <ProviderStatus client={rel.source === 'file' && ((isOutgoing && clientView) || rel.verification_scope === 'client_files')} embeddedOnly={embeddedOnly} status={rel.status} label={rel.status_label} />
-                        {mixedScopes && <p className="mt-1 max-w-xs whitespace-normal text-[11px] text-[#ebd29a]">本地声明核对的是客户端候选文件，平台声明核对的是对应发布；两者结果不同。</p>}
+                        <span className={`font-medium ${statusClass(rel.status)}`}>{statusLabel(rel, rel)}</span>
                       </td>
                     </tr>
-                    {isExpanded && hasEvidence && (
+                    {isExpanded && totalEvidence > 1 && (
                       <tr className="border-t border-[#263121] bg-[#141812]/95">
                         <td colSpan={4} className="p-3">
                           <div className="rounded border border-[#35402e] bg-[#0f130e] p-2.5 space-y-2">
@@ -919,14 +652,14 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                               </span>
                               {showMixed && (
                                 <span className="text-[#e5c158] font-mono-code text-[10px]">
-                                  ⚠️ 不同平台/来源声明的检查结果存在分歧，请核实版本
+                                  各条声明的核对结果不同，请分别查看声明范围与本地文件。
                                 </span>
                               )}
                             </div>
                             <div className="space-y-1.5">
                               {visibleEvidence.map((ev, evIdx) => {
                                 const globalIdx = currentEvidencePage * evidencePageSize + evIdx;
-                                const evSrcMeta = sourceConfig[ev.source] || sourceConfig.file;
+                                const evSrcMeta = sourceConfig[ev.source];
                                 const evTrustedUrl = isTrustedProjectUrl(ev.source, ev.dependency_url);
                                 return (
                                   <div
@@ -940,24 +673,7 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                                       >
                                         {evSrcMeta.label}
                                       </span>
-                                      <ScopeBadges evidence={[ev]} />
-                                      {ev.source === 'file' && (ev.verification_scope === 'client_files' || clientView && isOutgoing) && <span className="text-[#93d2df]">客户端文件检查</span>}
-                                      {ev.source !== 'file' && <span className="text-[#a4b59b]">平台发布关系</span>}
-                                      {!!ev.declared_by?.length && <span className="break-all text-[#a4b59b]">声明者：{ev.declared_by.join('、')}</span>}
-                                      {ev.dependency_name ? (
-                                        <>
-                                          <span className="font-medium text-[#cad8c2]">
-                                            {ev.dependency_name}
-                                          </span>
-                                          <span className="font-mono-code text-[#7b8a72] text-[10px]">
-                                            ({ev.dependency_id})
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <span className="font-mono-code text-[#cad8c2] break-all">
-                                          {ev.dependency_id}
-                                        </span>
-                                      )}
+                                      {safeText(ev.dependency_name, ev) && <span className="font-medium text-[#cad8c2]">{ev.dependency_name}</span>}
                                       {evTrustedUrl && (
                                         <a
                                           href={evTrustedUrl}
@@ -970,35 +686,11 @@ export const ModDependenciesView: React.FC<ModDependenciesViewProps> = ({
                                           <span>官方项目页</span>
                                         </a>
                                       )}
-                                      {ev.version_range && (
-                                        <span className="font-mono-code text-[#8e9988]">
-                                          约束：{ev.version_range}
-                                        </span>
-                                      )}
-                                      {ev.target_version && !(ev.status === 'shared_provider' && ev.shared_provider) && !(ev.status === 'root_matches_nested_mismatch' && ev.provider_summary) && (
-                                        <span className="font-mono-code text-[#8e9988]">
-                                          {['shared_provider', 'root_matches_nested_mismatch'].includes(ev.status) ? '独立文件版本：' : '版本：'}{ev.target_version}
-                                        </span>
-                                      )}
+                                      {versionDetails(ev, rel.target_file)}
                                     </div>
                                     <div className="whitespace-nowrap font-medium">
-                                      <ProviderStatus client={ev.source === 'file' && ((isOutgoing && clientView) || ev.verification_scope === 'client_files')} embeddedOnly={embeddedOnly} status={ev.status} label={ev.status_label} />
+                                      <span className={statusClass(ev.status)}>{statusLabel(ev, rel)}</span>
                                     </div>
-                                    {ev.alias_summary && <AliasDetails summary={ev.alias_summary} />}
-                                    {ev.provider_summary &&
-                                      <ProviderDetails summary={ev.provider_summary} rootFile={ev.status === 'root_matches_nested_mismatch' ? rel.target_file : null} rootVersion={ev.target_version} />}
-                                    {ev.status === 'shared_provider' && ev.shared_provider && (
-                                      <div className="w-full min-w-0 break-all border-t border-[#263121] pt-2 text-[#a4b59b]">
-                                        <p>库标识：<code>{ev.shared_provider.provider_mod_id}</code> · 共 {ev.shared_provider.file_count} 个提供文件</p>
-                                        <p>独立文件：<code>{rel.target_file}</code>{ev.target_version && ` · 声明版本：${ev.target_version}`}</p>
-                                        {Boolean(ev.shared_provider.nested_examples?.length) && <>
-                                          <p>含内嵌副本的文件（示例）：</p>
-                                          <ul className="list-inside list-disc">{ev.shared_provider.nested_examples?.map(({ file, version }) => (
-                                            <li key={JSON.stringify([file, version])}><code>{file}</code> · 内嵌库版本：{version}</li>
-                                          ))}</ul>
-                                        </>}
-                                      </div>
-                                    )}
                                   </div>
                                 );
                               })}

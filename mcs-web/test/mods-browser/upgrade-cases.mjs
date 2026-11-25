@@ -2,6 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 export function upgradeCases(fixture, mod, base) {
+  test('status stream: a remote upgrade locks editing and an open progress dialog receives its final changed files', async t => {
+    let upgrade=null;
+    const {page,stream,mutations}=await fixture(t,{respond:url=>url.pathname === base+'/upgrades' ? upgrade : undefined});
+    await page.waitForLoadState('networkidle');
+    upgrade={id:'remote-u',instance_id:'fixture',file:'example.jar',revision:1,target:{provider:'mr',project_id:'remote',version_id:'two'},phase:'executing',analysis:null,edits:[],changed_files:[],accepted:[],message:null};
+    stream.change('fixture','upgrade');
+    await page.getByRole('button',{name:/^继续升级/}).click();
+    assert.ok(await page.getByRole('button',{name:'添加模组',exact:true}).isDisabled());
+    upgrade={...upgrade,phase:'completed',revision:2,changed_files:['remote-two.jar']};
+    stream.change('fixture','upgrade','inventory');
+    const dialog=page.getByRole('dialog',{name:'模组升级',exact:true});
+    await dialog.getByText('remote-two.jar',{exact:true}).waitFor();
+    await dialog.getByRole('button',{name:'完成',exact:true}).click();
+    assert.ok(await page.getByRole('button',{name:'添加模组',exact:true}).isEnabled());
+    assert.deepEqual(mutations,[]);
+  });
   for (const hinted of [false, true]) test(`${hinted ? 'display association' : 'unlinked file'} requires explicit project confirmation before posting`, async t => {
     const target={project_id:'manual-project',name:'Chosen project',categories:[],authors:[]};
     const pagination={offset:0,limit:16,returned:1,total:1,has_more:false,max_reachable:null};
@@ -27,14 +43,14 @@ export function upgradeCases(fixture, mod, base) {
     await page.getByRole('button',{name:'使用此版本升级'}).click();
     const posted=page.waitForRequest(r=>r.url().endsWith('/mods/upgrades') && r.method()==='POST');
     await confirm.getByRole('button',{name:'确认并升级'}).click();
-    assert.deepEqual((await posted).postDataJSON(),{file:'example.jar',sha512:'def',provider:'mr',project_id:'manual-project',version_id:'chosen',manual_project:true});
+    assert.deepEqual((await posted).postDataJSON(),{file:'example.jar',sha512:'def',provider:hinted ? 'mr' : 'cf',project_id:'manual-project',version_id:'chosen',manual_project:true});
   });
   test('upgrade review persists individual decisions, retargets the main version and resumes without replay', async t => {
     const root = mod({platforms:[{provider:'modrinth',project_id:'project',version_id:'two'}],upgrade_projects:[{provider:'modrinth',project_id:'project'}]});
     const lib = mod({file:'lib.jar.disabled',enabled:false,name:'Library',mod_id:'lib',upgrade_projects:[{provider:'modrinth',project_id:'lib-project'}],platforms:[{provider:'modrinth',project_id:'lib-project',version_id:'lib1'}]});
     const pin = {provider:'mr',project_id:'project',version_id:'two'};
     const rootDestination = 'example-2.jar', nextDestination = 'example-3.jar', libDestination = 'library-2.jar.disabled';
-    const issue = {id:'risk',code:'version_mismatch',direction:'reverse',file:rootDestination,dependency:'library',range:'<2',providers:[{file:lib.file,version:'2'}],message:'依赖要求 Example < 2'};
+    const issue = {id:'risk',code:'platform_version_mismatch',direction:'reverse',file:rootDestination,dependency:'modrinth:library',range:'6IzdThGc',providers:[{file:lib.file,version:'2'}],message:'已启用文件与指定发布 ID 不符'};
     let current = null;
     const initial = {id:'u1',instance_id:'fixture',file:root.file,revision:2,target:pin,phase:'review',edits:[{file:root.file,destination:rootDestination,target:pin,sha512:'candidate'}],changed_files:[],accepted:[],message:null,
       analysis:{changes:[{source:root.file,file:rootDestination,old_version:'2',version:'2',enabled:true}],issues:[issue],baseline:[],resolved:[],relations:[],cycles:[],required_acceptances:['risk']}};
@@ -58,7 +74,7 @@ export function upgradeCases(fixture, mod, base) {
             edits.push({file:lib.file,destination:libDestination,target:{provider:'mr',project_id:'lib-project',version_id:linked.version_id},sha512:'lib-new'});
             changes.push({source:lib.file,file:libDestination,old_version:'1',version:'2',enabled:false});
           }
-          current={...current,edits,target:edits[0].target,revision:current.revision+1,accepted:[],analysis:{...current.analysis,changes,issues:[linked ? {...issue,file:nextDestination,providers:[{file:libDestination,version:'2'}]} : {...issue,file:nextDestination,code:'missing_required',providers:[],previous_providers:[{file:lib.file,version:'1'}]}]}};
+          current={...current,edits,target:edits[0].target,revision:current.revision+1,accepted:[],analysis:{...current.analysis,changes,issues:[linked ? {...issue,file:nextDestination,providers:[{file:libDestination,version:'2'}]} : {...issue,file:nextDestination,code:'platform_missing_required',providers:[],previous_providers:[{file:lib.file,version:'1'}]}]}};
         }
         else if(path.endsWith('/decisions')) current={...current,revision:current.revision+1,accepted:body.accepted};
         else if(path.endsWith('/confirm')) current={...current,revision:current.revision+1,phase:'completed',changed_files:[nextDestination]};
@@ -76,7 +92,7 @@ export function upgradeCases(fixture, mod, base) {
     assert.deepEqual(posts[0],{path:base+'/upgrades',body:{file:root.file,sha512:root.hashes.sha512,...pin}});
     assert.ok(await dialog.getByRole('button',{name:'还有 1 项待决定'}).isDisabled());
     assert.equal(await dialog.getByRole('combobox').count(),0);
-    await dialog.getByText('要求：<2',{exact:true}).waitFor();
+    await dialog.getByText('指定发布 ID：6IzdThGc',{exact:true}).waitFor();
     await revise.click();
     await page.getByRole('button',{name:'更新升级计划',exact:true}).nth(1).click();
     await page.getByRole('dialog',{name:'改选主版本',exact:true}).waitFor({state:'hidden'});
@@ -93,6 +109,7 @@ export function upgradeCases(fixture, mod, base) {
     await dialog.getByRole('button',{name:'接受此风险'}).click();
     await dialog.getByRole('button',{name:'撤回接受'}).waitFor();
     assert.deepEqual(posts[4],{path:base+'/upgrades/u1/decisions',body:{revision:5,accepted:['risk']}});
+    assert.equal(await dialog.getByRole('button',{name:/^关闭|稍后查看/}).count(),0);
     await dialog.getByRole('button',{name:'最小化模组升级'}).click();
     assert.ok(await page.getByRole('button',{name:'添加模组',exact:true}).isDisabled());
     await page.reload(); await page.getByRole('button',{name:/继续升级/}).click();
@@ -107,7 +124,7 @@ export function upgradeCases(fixture, mod, base) {
   for (const uncertain of [false,true]) test(`direct dependencies in review: ${uncertain ? 'uncertainty is not a linked upgrade' : 'no decision required'}`, async t => {
     const root=mod(), fabric=mod({name:'Fabric API',file:'fabric.jar'}), pin={provider:'mr',project_id:'project',version_id:'two'};
     const provider={file:fabric.file,version:'1',sha512:'lib'};
-    const relation={file:root.file,dependency:'fabric-api',range:'*',kind:'required',providers:[provider]};
+    const relation={file:root.file,dependency:'modrinth:fabric-api',range:'*',kind:'required',providers:[provider]};
     const issue={id:'unknown',code:'platform_declarations_unknown',direction:'reverse',file:root.file,dependency:'',range:'',providers:[provider],message:'无法核实此平台版本的依赖声明'};
     const view={id:'clean',instance_id:'fixture',file:root.file,revision:1,target:pin,phase:'review',edits:[{file:root.file,destination:root.file,target:pin,sha512:'new'}],changed_files:[],accepted:[],message:null,
       analysis:{changes:[{source:root.file,file:root.file,old_version:'1',version:'2',enabled:true}],issues:uncertain?[issue]:[],baseline:[],resolved:[],cycles:[],required_acceptances:uncertain?[issue.id]:[],relations:[relation,
@@ -115,7 +132,8 @@ export function upgradeCases(fixture, mod, base) {
     const {page}=await fixture(t,{mods:[root,fabric],respond:url=>url.pathname===base+'/upgrades' || url.pathname===base+'/upgrades/clean' ? view : undefined});
     await page.getByRole('button',{name:/继续升级/}).click();
     const dialog=page.getByRole('dialog',{name:'模组升级',exact:true});
-    await dialog.getByText('已满足的直接依赖 · 1').waitFor();
+    await dialog.getByText('已静态匹配的直接依赖 · 1').click();
+    await dialog.getByText(/modrinth:fabric-api · 仅指定项目，未限定版本/).waitFor();
     assert.equal(await dialog.getByRole('combobox').count(),0);
     assert.equal(await dialog.getByRole('button',{name:/调整 .* 的版本/}).count(),0);
     assert.equal(await dialog.getByText(/internal-module|transitive|optional-mod/).count(),0);

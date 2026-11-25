@@ -10,7 +10,15 @@ pub fn router(app: Arc<Application>, authenticator: Arc<SessionAuth>, origin: St
     Router::new()
         .merge(auth::session_routes(authenticator.clone(), origin.clone()))
         .route("/api/health", get(health_handler))
-        .merge(auth::protected_router(mcs_backend::api_modpack::router(mcs_backend::api_modpack::ModpackApiState::new(app.config_store())), authenticator.clone(), origin.clone()))
+        .merge(auth::protected_router(
+            mcs_backend::api_modpack::router(
+                mcs_backend::api_modpack::ModpackApiState::new(app.config_store())
+                    .with_server_versions(app.server_versions()),
+            ),
+            authenticator.clone(),
+            origin.clone(),
+        ))
+        .merge(mcs_backend::api_server_metadata::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api::router(app.clone(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_catalog::router(app.config_store(), authenticator.clone(), origin.clone()))
         .merge(mcs_backend::api_imports::router(app.clone(), authenticator.clone(), origin.clone()))

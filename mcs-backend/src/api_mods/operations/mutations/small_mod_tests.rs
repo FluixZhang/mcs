@@ -107,6 +107,11 @@ async fn small_mod_bulk_partial_records_changed_failed_skipped_once_without_conf
     for suffix in ["a", "b", "c"] {
         jar(&ctx, &format!("client-{suffix}.jar"), json!({"schemaVersion":1,"id":format!("client{suffix}"),"version":"1","environment":"client"}));
     }
+    crate::api_mods::operations::tests::install_platform_transport(&app, &ctx, json!({
+        "client-a.jar":{"environment":"client_only"},
+        "client-b.jar":{"environment":"client_only"},
+        "client-c.jar":{"environment":"client_only"}
+    })).await;
     diagnose(&app).await;
     let (status, preview) = call(&base, Method::GET, "/disable-clients/preview", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
@@ -166,6 +171,9 @@ async fn small_mod_impact_cascade_is_one_operation_and_stale_confirmation_is_ter
     let (base, app, _temp, ctx) = fixture().await;
     jar(&ctx, "library-extra.jar", json!({"schemaVersion":1,"id":"libraryextra","version":"1","environment":"*"}));
     jar(&ctx, "dependent-extra.jar", json!({"schemaVersion":1,"id":"dependentextra","version":"1","environment":"*","depends":{"libraryextra":"*"}}));
+    crate::api_mods::operations::tests::install_platform_transport(&app, &ctx, json!({
+        "dependent-extra.jar":{"dependencies":[{"project_id":"library-extra","dependency_type":"required"}]}
+    })).await;
     diagnose(&app).await;
     let request = json!({"action":"disable","file":"library-extra.jar","cascade_files":["dependent-extra.jar"]});
     let (status, preview) = call(&base, Method::POST, "/impact/preview", request.clone()).await;

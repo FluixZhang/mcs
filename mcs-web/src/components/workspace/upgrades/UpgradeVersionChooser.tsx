@@ -1,14 +1,25 @@
+import { installedVersion } from '../modAnalysis';
 import { useState } from 'react';
 import { WorkspaceDialog } from '../WorkspaceDialog';
 import { ModCatalogDialog } from '../../catalog/ModCatalogDialog';
 import { CatalogDetail } from '../../catalog/CatalogDetail';
 import { catalogButton, platformLabel } from '../../catalog/CatalogUi';
-import type { CatalogHit, CatalogProvider } from '../../catalog/catalog-api';
+import { directCatalogHit, type CatalogProjectRef, type CatalogProvider } from '../../catalog/catalog-api';
 
 export type Release = { provider: CatalogProvider; project_id: string; version_id: string; manual_project?: true };
 export type UpgradeProject = { provider: string; project_id: string; version_id?: string | null; file_id?: string | null };
-export type UpgradeMod = { file: string; name?: string; version?: string; mod_id?: string; hashes: { sha512: string }; platforms: UpgradeProject[]; upgrade_projects?: UpgradeProject[] };
+export type UpgradeMod = { file: string; name?: string; version?: string; mod_id?: string; hashes: { sha512: string }; catalog_projects?: CatalogProjectRef[]; platforms: UpgradeProject[]; upgrade_projects?: UpgradeProject[] };
 const sources: CatalogProvider[] = ['modrinth', 'curseforge'];
+
+export const catalogHint = (mod: UpgradeMod, provider?: CatalogProvider) => mod.catalog_projects?.find(
+  project => project.project_id && sources.includes(project.provider) && (!provider || project.provider === provider),
+);
+
+export function projectProviders(mod: UpgradeMod): CatalogProvider[] {
+  // Prefer a verified project, then a display association. Never infer a project ID from the file name.
+  return [...new Set([mod.upgrade_projects ?? [], mod.platforms].flatMap(projects =>
+    sources.filter(p => projects.some(project => project.provider === p && !!project.project_id))))];
+}
 
 /** Display associations can suggest a project, but only verified file facts authorize an automatic mapping. */
 export function UpgradeVersionChooser({ instanceId, mod, mcVersion, loader, disabled, error, onSelect, onClose, mode = 'create' }: {
@@ -20,10 +31,11 @@ export function UpgradeVersionChooser({ instanceId, mod, mcVersion, loader, disa
     const ids = verifiedIds(p);
     const verified = mod.upgrade_projects?.find(s => s.provider === p && s.project_id);
     return (ids.size === 1 ? mod.platforms.find(s => s.provider === p && s.project_id === verified?.project_id) || verified : undefined)
-      || mod.platforms.find(s => s.provider === p && !!s.project_id);
+      || mod.platforms.find(s => s.provider === p && !!s.project_id)
+      || catalogHint(mod, p);
   };
   const isVerified = (p: CatalogProvider, project: string) => { const ids = verifiedIds(p); return ids.size === 1 && ids.has(project); };
-  const [provider, setProvider] = useState<CatalogProvider>(() => sources.find(p => association(p)) || 'modrinth');
+  const [provider, setProvider] = useState<CatalogProvider>(() => projectProviders(mod)[0] ?? catalogHint(mod)?.provider ?? 'curseforge');
   const selected = association(provider);
   const title = mode === 'linked' ? '选择联动版本' : mode === 'root' ? '改选主版本' : '版本升级';
   const context = { instanceId, mcVersion, loader, onSelectVersion: (release: Release) => {
@@ -32,7 +44,8 @@ export function UpgradeVersionChooser({ instanceId, mod, mcVersion, loader, disa
   const [mapping, setMapping] = useState<Release | null>(null);
   const [manual, setManual] = useState<CatalogProvider | null>(null);
   const back = mode === 'create' ? '返回模组详情' : '返回升级计划';
-  const fileInfo = <span className="break-all text-xs text-[#b6cbaa]">{mod.file}{mod.version && ` · ${mod.version}`}</span>;
+  const version = installedVersion(mod);
+  const fileInfo = <span className="break-all text-xs text-[#b6cbaa]">{mod.file}{version && ` · ${version}`}</span>;
   const note = error && <p role="alert" className="text-xs text-[#edb49a]">{error}</p>;
   const chooser = { title, label: mode === 'create' ? '使用此版本升级' : '更新升级计划', back, disabled, header: <div className="space-y-2 px-4 py-3">{fileInfo}{note}</div> };
   const confirmation = mapping && <WorkspaceDialog title="确认对应项目" compact onClose={() => setMapping(null)} footer={<>
@@ -42,11 +55,11 @@ export function UpgradeVersionChooser({ instanceId, mod, mcVersion, loader, disa
       <p className="mt-3 text-xs text-[#d8bd92]">{verifiedIds(mapping.provider).size ? '与已核实的项目不符' : !mod.mod_id ? '无法核实模组标识' : '仅在新旧文件的模组标识一致时升级。'}</p>{note}
     </WorkspaceDialog>;
   if (manual || !selected) return <>
-    <ModCatalogDialog key={manual || provider} hidden={!!mapping} installContext={context} mapping={{ provider: manual || provider, file: mod.file, chooser }}
+    <ModCatalogDialog key={manual || provider} hidden={!!mapping} initialKeyword={mod.name || mod.mod_id || ''} installContext={context} mapping={{ provider: manual || provider, file: mod.file, chooser }}
       onClose={() => { if (manual && selected) setManual(null); else onClose(); }} />
     {confirmation}
   </>;
-  const hit: CatalogHit = { project_id: selected.project_id, name: mod.name || mod.file, slug: null, summary: null, authors: null, icon_url: null, categories: [], downloads: null, updated_at: null, project_environments: null, compatibility: 'unknown' };
+  const hit = directCatalogHit(selected.project_id, mod.name || mod.file);
   return <><CatalogDetail initialTab="versions" hidden={!!mapping} key={`${provider}:${hit.project_id}`} provider={provider} hit={hit} dictionaries={null}
     initialGames={[mcVersion]} initialLoaders={[loader]} installContext={context} onClose={onClose}
     chooser={{ ...chooser, installed: isVerified(provider, selected.project_id) ? selected.version_id || selected.file_id : null, header: <div className="space-y-2 border-b border-black bg-[#1a2017] px-4 py-3 sm:px-6">

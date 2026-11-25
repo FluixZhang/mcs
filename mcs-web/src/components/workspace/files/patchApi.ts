@@ -1,6 +1,6 @@
 export const patchPhases: Record<string,string> = {
   uploading: '上传文件', extracting: '解压文件', analyzing: '分析冲突', awaiting_confirmation: '待确认',
-  copying: '复制文件', reanalyzing: '依赖分析', cleaning: '清理工作区', succeeded: '已完成', failed: '失败', cancelled: '已取消',
+  copying: '复制文件', reanalyzing: '模组信息分析', cleaning: '清理工作区', succeeded: '已完成', failed: '失败', cancelled: '已取消',
 };
 export type PatchItem = {path:string; size:number; conflict:boolean};
 export type PatchTask = {operation_id:string; filename:string; phase:string; completed:number; total:number|null; items?:PatchItem[]; error?:string};

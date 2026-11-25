@@ -209,7 +209,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::String,
         default: "",
-        important: true,
+        important: false,
         requires_restart: true,
         since: "1.7.10",
         sensitive: false,
@@ -224,7 +224,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::Int,
         default: "256",
-        important: true,
+        important: false,
         requires_restart: true,
         // 网络压缩大约随 1.8 引入；此处取 1.8，若确有更早版本可下调。
         since: "1.8",
@@ -240,7 +240,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::Bool,
         default: "false",
-        important: true,
+        important: false,
         requires_restart: true,
         // Query 协议引入版本存疑，保守使用平台基线。
         since: "1.7.10",
@@ -256,7 +256,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::Int,
         default: "25565",
-        important: true,
+        important: false,
         requires_restart: true,
         since: "1.7.10",
         sensitive: false,
@@ -271,7 +271,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::Bool,
         default: "false",
-        important: true,
+        important: false,
         requires_restart: true,
         // RCON 引入版本存疑，保守使用平台基线。
         since: "1.7.10",
@@ -287,7 +287,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::Int,
         default: "25575",
-        important: true,
+        important: false,
         requires_restart: true,
         since: "1.7.10",
         sensitive: false,
@@ -302,7 +302,7 @@ pub static SCHEMA: &[PropertySpec] = &[
         group: PropertyGroup::Network,
         ty: PropertyType::String,
         default: "",
-        important: true,
+        important: false,
         requires_restart: true,
         since: "1.7.10",
         sensitive: true,
@@ -1246,7 +1246,6 @@ mod tests {
             "enforce-whitelist",
             "allow-flight",
             "enable-command-block",
-            "server-ip",
             "view-distance",
             "level-name",
             "level-seed",
@@ -1262,16 +1261,13 @@ mod tests {
             "hide-online-players",
             "enforce-secure-profile",
             "pause-when-empty-seconds",
-            "rcon.port",
-            "rcon.password",
-            "enable-rcon",
-            "query.port",
-            "enable-query",
-            "network-compression-threshold",
             "sync-chunk-writes",
         ] {
             let spec = find_spec(required).unwrap_or_else(|| panic!("missing required key {required}"));
             assert!(spec.important, "{required} must be important");
+        }
+        for key in ["server-ip", "network-compression-threshold", "enable-query", "query.port", "enable-rcon", "rcon.port", "rcon.password"] {
+            assert!(!find_spec(key).unwrap().important, "{key} must not appear in common settings");
         }
     }
 

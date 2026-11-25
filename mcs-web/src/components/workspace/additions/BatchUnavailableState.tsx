@@ -104,7 +104,7 @@ export const BatchUnavailableState: React.FC<BatchUnavailableStateProps> = ({
               {batch.refresh_error}
             </p>
             <p className="text-[10px] text-[#8e9988]">
-              文件已写入但后续分析异常，可稍后在模组管理点击“检查模组”，请勿重复安装。
+              文件已写入但后续分析异常，可稍后在模组管理点击“模组信息分析”，请勿重复安装。
             </p>
           </div>
         )}
@@ -132,7 +132,7 @@ export function BatchUnavailableFooter({ batch, onReset, onClose }: {
   const shouldBlockReinstall = batch.phase === 'recovery_required' ||
     Boolean(batch.changed_files?.length || batch.refresh_error || batch.execution_task_id);
   return (
-      <div className="flex flex-wrap gap-2">
+      <div className="flex justify-end flex-wrap gap-2">
         {shouldBlockReinstall ? (
           <button
               type="button"

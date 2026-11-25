@@ -1,7 +1,7 @@
-# The runtime image only consumes the prebuilt, frontend-embedded binary.
+# Only send the backend executable and the standalone player build inputs.
 **
 !Dockerfile
-!mcs-backend/
-!mcs-backend/target/
-!mcs-backend/target/release/
 !mcs-backend/target/release/mcs-backend
+!tools/fake_player/Cargo.toml
+!tools/fake_player/Cargo.lock
+!tools/fake_player/src/**

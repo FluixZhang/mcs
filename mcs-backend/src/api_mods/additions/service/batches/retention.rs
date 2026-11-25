@@ -226,7 +226,7 @@ mod tests {
         let instance=app.get("instance").await.unwrap();let root=crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).unwrap();
         let dir=StorageDir::open_with_root(&root,false).unwrap().unwrap();let plan_name=format!("plan-{plan_id}.json");
         let mut plan=dir.read_json::<InternalPlan>(&plan_name,512*1024).unwrap().unwrap();plan.plan.expires_at_ms=0;dir.write_json(&plan_name,&plan,512*1024).unwrap();
-        let journal=CommitJournal {task_id:"retirement-fixture".into(),plan_id:plan_id.clone(),started_ms:0,finished_ms:None,in_progress:true,
+        let journal=CommitJournal { includes_squaremap_config: false,task_id:"retirement-fixture".into(),plan_id:plan_id.clone(),started_ms:0,finished_ms:None,in_progress:true,
             planned_files:vec!["root.jar".into()],changed_files:vec![],failed_files:vec![],refresh_error:None};
         additions::storage::save_commit_journal_with_root(&root,&journal).unwrap();
         let mut state=svc.batches.retention.lock().unwrap();let ledger=state.as_mut().unwrap();ledger.entries[0].keep_until_ms=0;

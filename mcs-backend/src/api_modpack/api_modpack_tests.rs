@@ -225,7 +225,7 @@ async fn test_loader_body_failures_are_502_not_empty_success() {
             });
             let state = configured_state(&[(sources::FORGE,url.clone()),(sources::NEO,url.clone()),(sources::FABRIC,url)]).await;
             state.fetcher.store().set("fetcher", "request_timeout_secs", crate::config::ConfigValue::Integer(3)).await.unwrap();
-            let response = get_loader_versions_handler(State(state), Path((loader.into(), "1.20.4".into()))).await;
+            let response = get_loader_versions_handler(State(state), Path((loader.into(), "1.20.4".into())), Query(Default::default())).await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{loader}, stall={stall}");
             let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();

@@ -4,6 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use std::time::Duration;
 
+#[path = "tests/platform_fixtures.rs"]
+mod platform_fixtures;
+#[path = "tests/client_batch.rs"]
+mod client_batch;
+pub(in crate::api_mods) use platform_fixtures::install_platform_transport;
 #[test]
 fn client_inventory_does_not_displace_server_diagnosis_at_size_limit() {
     let temp = tempfile::tempdir().unwrap();
@@ -44,7 +49,13 @@ impl HttpTransport for Transport {
         Ok(HttpResponse { status: if is_cf && self.fail_cf.load(Ordering::SeqCst) { 503 } else { 200 }, headers: Vec::new(),
             body: serde_json::to_vec(&if is_cf { json!({"data":{"exactMatches":[]}}) } else { json!({}) }).unwrap() })
     }
-    async fn get(&self, _url: &str, _headers: &[(String, String)], _cap: u64) -> Result<HttpResponse, TransportError> {
+    async fn get(&self, url: &str, _headers: &[(String, String)], _cap: u64) -> Result<HttpResponse, TransportError> {
+        if url.contains("/mods/search?") && url.contains("searchFilter=Expanded+Delight") {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            return Ok(HttpResponse { status: 200, headers: vec![], body: serde_json::to_vec(&json!({
+                "pagination":{"index":0,"resultCount":1,"totalCount":1},"data":[{"gameId":432,"classId":6,"id":620770,"name":"Expanded Delight",
+                "slug":"expanded-delight","authors":[{"name":"ianm1647"}],"links":{"sourceUrl":"https://github.com/ianm1647/expandeddelight"}}]})).unwrap() });
+        }
         Err(TransportError::Network("unexpected detail or dependency request".into()))
     }
 }
@@ -84,6 +95,53 @@ async fn info(base: &str) -> Value {
     reqwest::Client::new().get(format!("{base}/api/instances/inst/mods/information")).header("Cookie", "mcs_session=test").send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
 }
 
+#[tokio::test]
+async fn platform_diagnostic_rejects_legacy_context_generation_and_inventory_reports() {
+    let (base, app, _temp, transport, ctx) = fixture().await;
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap();
+    idle(&app).await;
+    let ops = app.mod_operations();
+    let task = ops.tasks.current("inst", Kind::Diagnose).unwrap();
+    assert_eq!(task.status, Status::Succeeded, "{task:?}");
+    let original = ops.native.diagnostic(&ctx).await.unwrap().unwrap();
+    assert_eq!(original["graph_schema"], 4);
+    let requests = transport.requests.load(Ordering::SeqCst);
+    let dir = Directory::instance(&ctx.dir, MOD_DIAGNOSTICS, false).unwrap().unwrap();
+    for (key, stale) in [
+        ("graph_schema", json!(3)), ("graph_schema", json!(2)), ("graph_schema", Value::Null), ("schema", json!(0)),
+        ("revision", Value::Null), ("operation_id", json!("")),
+        ("instance_generation", json!({"device":0,"inode":0})),
+        ("facts_context", json!({})), ("facts_parser_version", json!(0)),
+        ("files", json!([])),
+    ] {
+        let mut report = original.clone(); report[key] = stale;
+        dir.write("latest.json", &report, REPORT_CAP).unwrap();
+        assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none(), "accepted stale {key}");
+    }
+    let mut legacy = original.clone();
+    legacy["graph_schema"] = json!(3);
+    legacy["platform_dependencies_complete"] = json!(true);
+    legacy["disable_graph"] = json!([{"file":"plain.jar","dependencies":[{"dependency":"curseforge:42","providers":[]}]}]);
+    dir.write("latest.json", &legacy, REPORT_CAP).unwrap();
+    let body = info(&base).await;
+    assert!(body["diagnostic"].is_null());
+    assert!(body["mods"].as_array().unwrap().iter().all(|row| row["diagnosis"].is_null()
+        && row["dependency_relations"]["available"] == false));
+    assert_eq!(preview_response(&base).await.status(), reqwest::StatusCode::CONFLICT);
+    let mut duplicate = original.clone();
+    duplicate["files"][1] = duplicate["files"][0].clone();
+    dir.write("latest.json", &duplicate, REPORT_CAP).unwrap();
+    assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none(), "duplicate report inventory");
+    let mut wrong_hash = original.clone(); wrong_hash["files"][0]["sha512"] = json!("f".repeat(128));
+    dir.write("latest.json", &wrong_hash, REPORT_CAP).unwrap();
+    assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none(), "stale report hashes");
+    dir.write("latest.json", &original, REPORT_CAP).unwrap();
+    assert!(ops.native.diagnostic(&ctx).await.unwrap().is_some());
+    let mut changed_context = ctx.clone(); changed_context.mc_version = "different".into();
+    assert!(ops.native.diagnostic(&changed_context).await.unwrap().is_none());
+    assert_eq!(transport.requests.load(Ordering::SeqCst), requests, "report reads must remain local");
+    app.shutdown().await.unwrap();
+}
 #[tokio::test]
 async fn mod_upgrade_interlock_denies_both_directions() {
     let (base, app, _temp, _, _) = fixture().await;
@@ -145,6 +203,39 @@ async fn real_adapter_checks_each_hash_without_requerying_unchanged_files() {
     idle(&app).await;
     assert_eq!(transport.requests.load(Ordering::SeqCst), 8, "only the changed hash needs both provider lookups");
     assert_eq!(info(&base).await["counts"]["pending"], 0);
+}
+
+#[tokio::test]
+async fn catalog_project_backfills_homestead_without_promoting_changed_bytes() {
+    let (base, app, _temp, transport, ctx) = fixture().await;
+    let file = "expandeddelight-0.3.2.jar";
+    add_jar(&ctx, file, br#"{"schemaVersion":1,"id":"expandeddelight","version":"0.3.2","name":"Expanded Delight","authors":["ianm1647"],"contact":{"sources":"https://github.com/ianm1647/expandeddelight","issues":"https://github.com/ianm1647/expandeddelight/issues"}}"#, None);
+    app.request_mod_operation("inst", Kind::Sync, "test").await.unwrap(); idle(&app).await;
+    // Legacy snapshot: already checked, with neither the new descriptor evidence nor a catalog association.
+    let db = rusqlite::Connection::open(ctx.dir.join(".mcs/mod-metadata/index.sqlite3")).unwrap();
+    assert_eq!(db.execute("UPDATE mod_file SET parser_version=8, enrichment_json=json_remove(enrichment_json,'$.catalog_projects'), metadata_json=json_remove(metadata_json,'$.declared_title','$.project_links') WHERE path=?1", [file]).unwrap(), 1);
+    drop(db);
+    let target = |body: Value| body["mods"].as_array().unwrap().iter().find(|m| m["file"] == file).cloned();
+    let before = transport.requests.load(Ordering::SeqCst);
+    assert_eq!(target(info(&base).await).unwrap()["catalog_projects"], json!([]));
+    assert_eq!(before, transport.requests.load(Ordering::SeqCst));
+    app.request_mod_operation("inst", Kind::Sync, "backfill").await.unwrap(); idle(&app).await;
+    let wanted = json!([{"provider":"curseforge","project_id":"620770"}]);
+    let after = transport.requests.load(Ordering::SeqCst);
+    let row = target(info(&base).await).unwrap();
+    assert_eq!(row["catalog_projects"], wanted);
+    for k in ["platforms", "upgrade_projects", "dependencies"] { assert_eq!(row[k], json!([])); }
+    let cached = app.mod_operations().native.records(&ctx).await.unwrap().into_iter().find(|r| r.file == file).unwrap();
+    assert!(cached.enrichment.file_metadata.is_empty());
+    assert_eq!(description_project(&cached, Some("curseforge")).unwrap(), (EnrichProvider::CurseForge,"620770"));
+    assert!(description_project(&cached, Some("modrinth")).is_err());
+    app.request_mod_operation("inst", Kind::Sync, "cache").await.unwrap(); idle(&app).await;
+    assert_eq!(target(info(&base).await).unwrap()["catalog_projects"], wanted);
+    assert_eq!(after, transport.requests.load(Ordering::SeqCst));
+    add_jar(&ctx, file, br#"{"schemaVersion":1,"id":"expandeddelight","name":"Expanded Delight","version":"different"}"#, None);
+    assert!(target(info(&base).await).is_none());
+    app.request_mod_operation("inst", Kind::Sync, "replace").await.unwrap(); idle(&app).await;
+    assert_eq!(target(info(&base).await).unwrap()["catalog_projects"], json!([]));
 }
 
 #[tokio::test]
@@ -297,15 +388,18 @@ async fn information_exposes_symmetric_readonly_dependency_views_without_network
     let requester = mods.iter().find(|r|r["file"]=="requester.jar").unwrap();
     let library = mods.iter().find(|r|r["file"]=="library.jar").unwrap();
     assert_eq!(requester["dependency_relations"]["available"],true);
-    assert_eq!(requester["dependency_relations"]["outgoing_partial"],false);
+    assert_eq!(requester["dependency_relations"]["outgoing_partial"],true);
     let report=Directory::instance(&ctx.dir,"mod-diagnostics",false).unwrap().unwrap()
         .read::<Value>("latest.json",REPORT_CAP as u64).unwrap().unwrap();
     let facts=report["local_facts"].as_array().unwrap();
     let facts=facts.iter().find(|f|f["file"]=="requester.jar").unwrap();
     assert_eq!(facts["complete"],true);
-    assert!(facts["dependencies"].as_array().unwrap().iter().any(|d|d["mod_id"]=="library"));
-    let edge = requester["dependency_relations"]["outgoing"].as_array().unwrap().iter().find(|e|e["target_file"]=="library.jar").unwrap();
-    assert!(library["dependency_relations"]["incoming"].as_array().unwrap().contains(edge));
+    assert!(facts.get("dependencies").is_none(), "local dependency declarations are not report evidence");
+    assert!(requester["dependency_relations"]["outgoing"].as_array().unwrap().is_empty());
+    assert!(library["dependency_relations"]["incoming"].as_array().unwrap().is_empty());
+    assert_eq!(requester["compatible"], true);
+    assert_eq!(requester["environment"], "both");
+    assert_eq!(report["graph_schema"], 4);
     assert_eq!(transport.requests.load(Ordering::SeqCst),requests,"GET cannot fetch or sync dependencies");
     assert_eq!(physical_names(&ctx.mods_dir()).unwrap(),names,"display cannot toggle any mod");
     app.shutdown().await.unwrap();
@@ -328,6 +422,7 @@ async fn bulk_disable_requires_current_diagnosis_and_records_single_and_batch_lo
     let (base, app, _temp, _transport, ctx) = fixture().await;
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
     assert_eq!(post(&base, "/disable-clients", json!({})).await.status(), reqwest::StatusCode::CONFLICT);
+    install_platform_transport(&app, &ctx, json!({"client-extra.jar":{"environment":"client_only"}})).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let ops = app.mod_operations();
     let diagnostic = ops.tasks.current("inst", Kind::Diagnose).unwrap();
@@ -364,6 +459,7 @@ async fn bulk_disable_requires_current_diagnosis_and_records_single_and_batch_lo
 async fn changed_files_invalidate_diagnosis_before_any_bulk_mutation() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    install_platform_transport(&app, &ctx, json!({"client-extra.jar":{"environment":"client_only"}})).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let preview = preview_body(&base).await;
     let path = ctx.mods_dir().join("client-extra.jar");
@@ -477,6 +573,7 @@ async fn preview_is_read_only_and_report_inventory_and_plan_changes_expire_confi
     assert_eq!(preview_response(&base).await.status(), reqwest::StatusCode::CONFLICT);
     assert!(!ctx.dir.join(".mcs/mod-diagnostics").exists());
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
+    install_platform_transport(&app, &ctx, json!({"client-extra.jar":{"environment":"client_only"}})).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let before = physical_names(&ctx.mods_dir()).unwrap();
     let report_path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
@@ -506,30 +603,36 @@ async fn preview_is_read_only_and_report_inventory_and_plan_changes_expire_confi
 }
 
 #[tokio::test]
-async fn bulk_cascades_mandatory_recursively_but_not_optional_or_alternative_providers() {
+async fn explicit_impact_cascades_platform_required_but_not_optional_or_local_aliases() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
-    // Client-only descriptor is not server loadable, so existing required_by
-    // policy does not retain it. Every server root must instead be previewed.
+    // The platform declares this file client-only. Descriptor aliases must not
+    // create extra providers or override its explicit platform dependencies.
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client","provides":["shared"]}"#, None);
     add_jar(&ctx, "dependent.jar", br#"{"schemaVersion":1,"id":"dependent","version":"1","depends":{"clientextra":"*"}}"#, None);
     add_jar(&ctx, "recursive.jar", br#"{"schemaVersion":1,"id":"recursive","version":"1","depends":{"dependent":"*"}}"#, None);
     add_jar(&ctx, "optional.jar", br#"{"schemaVersion":1,"id":"optional","version":"1","recommends":{"clientextra":"*"}}"#, None);
     add_jar(&ctx, "alternate.jar", br#"{"schemaVersion":1,"id":"alternate","version":"1","provides":["shared"]}"#, None);
     add_jar(&ctx, "survivor.jar", br#"{"schemaVersion":1,"id":"survivor","version":"1","depends":{"shared":"*"}}"#, None);
+    install_platform_transport(&app, &ctx, json!({
+        "client-extra.jar":{"environment":"client_only"},
+        "dependent.jar":{"dependencies":[{"project_id":"client-extra","dependency_type":"required"}]},
+        "recursive.jar":{"dependencies":[{"project_id":"dependent","dependency_type":"required"}]},
+        "optional.jar":{"dependencies":[{"project_id":"client-extra","dependency_type":"optional"}]},
+        "survivor.jar":{"dependencies":[{"project_id":"alternate","dependency_type":"required"}]}
+    })).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let preview = preview_body(&base).await;
-    assert_eq!(preview["candidate_count"], 1); assert_eq!(preview["cascade_count"], 2);
-    let files: Vec<_> = preview["files"].as_array().unwrap().iter().map(|r| r["file"].as_str().unwrap()).collect();
-    assert_eq!(files, ["client-extra.jar", "dependent.jar", "recursive.jar"]);
-    assert_eq!(preview["files"][1]["causes"], json!([{"file":"client-extra.jar","dependency":"clientextra"}]));
-    let response = post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await;
+    let request = json!({"action":"disable","file":"client-extra.jar"});
+    let response = post(&base, "/impact/preview", request).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let preview: Value = response.json().await.unwrap();
+    assert_eq!(preview["cascade_files"], json!(["dependent.jar", "recursive.jar"]));
+    let response = post(&base, "/impact/commit", json!({"action":"disable","file":"client-extra.jar",
+        "cascade_files":preview["cascade_files"],"confirmation_token":preview["confirmation_token"],"acknowledge_risks":true})).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
-    for file in files { assert!(ctx.mods_dir().join(format!("{file}.disabled")).exists()); }
+    for file in ["client-extra.jar", "dependent.jar", "recursive.jar"] { assert!(ctx.mods_dir().join(format!("{file}.disabled")).exists()); }
     for file in ["optional.jar", "alternate.jar", "survivor.jar", BRIDGE_COMPANION] { assert!(ctx.mods_dir().join(file).exists()); }
     let events = app.events("inst", 100).await.unwrap();
-    let event = events.iter().find(|e| e.kind == "mod_disable_clients").unwrap();
-    assert_eq!(event.details["actual_cascade_count"], 2);
-    assert_eq!(event.details["plan"]["cascade_count"], 2);
+    assert_eq!(events.iter().filter(|e| e.kind == "mod_impact_disable").count(), 1);
 }
 
 #[tokio::test]
@@ -537,8 +640,12 @@ async fn bridge_in_reverse_dependency_chain_refuses_entire_batch() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
     add_jar(&ctx, BRIDGE_COMPANION, br#"{"schemaVersion":1,"id":"mcsbridge","version":"1","depends":{"clientextra":"*"}}"#, None);
+    install_platform_transport(&app, &ctx, json!({
+        "client-extra.jar":{"environment":"client_only"},
+        (BRIDGE_COMPANION):{"dependencies":[{"project_id":"client-extra","dependency_type":"required"}]}
+    })).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let response = preview_response(&base).await;
+    let response = post(&base, "/impact/preview", json!({"action":"disable","file":"client-extra.jar"})).await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":"anything"})).await.status(), reqwest::StatusCode::CONFLICT);
     assert!(ctx.mods_dir().join("client-extra.jar").exists()); assert!(ctx.mods_dir().join(BRIDGE_COMPANION).exists());
@@ -548,20 +655,12 @@ async fn bridge_in_reverse_dependency_chain_refuses_entire_batch() {
 async fn selected_java_probe_diagnoses_environment_versions_without_game() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     let java = app.get("inst").await.unwrap().metadata.launch_spec.java_path;
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(&java, "#!/bin/sh\n[ \"$1\" = '-Xmx64M' ] && [ \"$2\" = '-version' ] || exit 97\necho 'openjdk version \"21.0.6\"' >&2\n").unwrap();
-    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o700)).unwrap();
     add_jar(&ctx, "environment.jar", br#"{"schemaVersion":1,"id":"environment","version":"1","depends":{"java":">=17","minecraft":">=1.20","fabricloader":">=0.15"}}"#, None);
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let body = info(&base).await;
     let row = body["mods"].as_array().unwrap().iter().find(|r| r["file"] == "environment.jar").unwrap();
-    let java_dep = row["dependencies"].as_array().unwrap().iter().find(|d| d["mod_id"] == "java").unwrap();
-    assert_eq!(java_dep["status"], "satisfied"); assert_eq!(java_dep["provider_version"], "21.0.6");
-    std::fs::write(&java, "#!/bin/sh\nexit 1\n").unwrap();
-    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let body = info(&base).await;
-    let row = body["mods"].as_array().unwrap().iter().find(|r| r["file"] == "environment.jar").unwrap();
-    assert_eq!(row["dependencies"].as_array().unwrap().iter().find(|d| d["mod_id"] == "java").unwrap()["status"], "unknown");
+    assert_eq!(row["dependencies"], json!([]));
 }
 
 #[tokio::test]
@@ -570,48 +669,60 @@ async fn reverse_dependency_cycle_terminates_and_is_deterministic() {
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
     add_jar(&ctx, "cycle-a.jar", br#"{"schemaVersion":1,"id":"cyclea","version":"1","depends":{"clientextra":"*","cycleb":"*"}}"#, None);
     add_jar(&ctx, "cycle-b.jar", br#"{"schemaVersion":1,"id":"cycleb","version":"1","depends":{"cyclea":"*"}}"#, None);
+    install_platform_transport(&app, &ctx, json!({
+        "client-extra.jar":{"environment":"client_only"},
+        "cycle-a.jar":{"dependencies":[{"project_id":"client-extra","dependency_type":"required"},{"project_id":"cycle-b","dependency_type":"required"}]},
+        "cycle-b.jar":{"dependencies":[{"project_id":"cycle-a","dependency_type":"required"}]}
+    })).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let preview = preview_body(&base).await;
-    assert_eq!(preview["cascade_count"], 2); assert_eq!(preview, preview_body(&base).await);
-    let response = post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await;
+    let request = json!({"action":"disable","file":"client-extra.jar"});
+    let response = post(&base, "/impact/preview", request.clone()).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let preview: Value = response.json().await.unwrap();
+    assert_eq!(preview["cascade_files"], json!(["cycle-a.jar", "cycle-b.jar"]));
+    assert_eq!(preview, post(&base, "/impact/preview", request).await.json::<Value>().await.unwrap());
+    let response = post(&base, "/impact/commit", json!({"action":"disable","file":"client-extra.jar",
+        "cascade_files":preview["cascade_files"],"confirmation_token":preview["confirmation_token"],"acknowledge_risks":true})).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     for file in ["client-extra.jar", "cycle-a.jar", "cycle-b.jar"] { assert!(ctx.mods_dir().join(format!("{file}.disabled")).exists()); }
 }
 
 #[tokio::test]
-async fn unknown_provider_version_refuses_preview_and_generation_change_expires_token() {
+async fn unknown_platform_dependencies_require_explicit_ack_and_generation_change_expires_token() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"unparseable","environment":"client"}"#, None);
     add_jar(&ctx, "consumer.jar", br#"{"schemaVersion":1,"id":"consumer","version":"1","depends":{"clientextra":">=1"}}"#, None);
-    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let response = preview_response(&base).await;
-    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-    let body: Value = response.json().await.unwrap();
-    assert!(body["message"].as_str().unwrap().contains("不确定"), "{body}");
-    assert!(ctx.mods_dir().join("client-extra.jar").exists());
-    std::fs::remove_file(ctx.mods_dir().join("consumer.jar")).unwrap();
+    install_platform_transport(&app, &ctx, json!({
+        "client-extra.jar":{"environment":"client_only"},
+        "consumer.jar":{"dependencies":null}
+    })).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let preview = preview_body(&base).await;
+    assert_eq!(preview["requires_ack"], true);
+    let unknown = preview["unknown"].as_array().unwrap();
+    assert_eq!(unknown.len(), 1);
+    assert!(unknown[0].as_str().unwrap().contains("consumer.jar"));
+    let token = &preview["confirmation_token"];
+    for rejected in [json!({"confirmation_token":token}), json!({"confirmation_token":token,"acknowledge_incomplete":false}),
+        json!({"confirmation_token":token,"acknowledge_incomplete":"true"})] {
+        assert_eq!(post(&base, "/disable-clients", rejected).await.status(), reqwest::StatusCode::CONFLICT);
+        assert!(ctx.mods_dir().join("client-extra.jar").exists());
+    }
     let path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
     let mut report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let current = report.clone();
+    let confirmed = json!({"confirmation_token":token,"acknowledge_incomplete":true});
     report["instance_generation"]["inode"] = json!(0);
     std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
-    assert_eq!(post(&base, "/disable-clients", json!({"confirmation_token":preview["confirmation_token"]})).await.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(post(&base, "/disable-clients", confirmed.clone()).await.status(), reqwest::StatusCode::CONFLICT);
     assert!(ctx.mods_dir().join("client-extra.jar").exists());
+    std::fs::write(&path, serde_json::to_vec(&current).unwrap()).unwrap();
+    assert_eq!(post(&base, "/disable-clients", confirmed).await.status(), reqwest::StatusCode::OK);
+    assert!(ctx.mods_dir().join("client-extra.jar.disabled").exists());
+    assert!(ctx.mods_dir().join("consumer.jar").exists());
+    idle(&app).await;
 }
 
-#[test]
-fn environment_providers_do_not_invent_foreign_loader_or_unknown_java() {
-    let versions = InstanceVersions { mc_version:"1.20.1", loader:Some(ModLoaderType::Fabric), loader_version:Some("0.16.10"), java_version:Some("21.0.6") };
-    for (id, range) in [("java", ">=17"), ("minecraft", ">=1.20"), ("fabricloader", ">=0.15")] {
-        assert!(resolve_builtin(id, id, Some(range), &versions).unwrap().satisfied);
-    }
-    assert_eq!(resolve_builtin("java", "java", Some(">=22"), &versions).unwrap().status, "version_mismatch");
-    assert_eq!(resolve_builtin("forge", "forge", Some("*"), &versions).unwrap().status, "missing");
-    let unknown = InstanceVersions { java_version:None, loader_version:None, ..versions };
-    assert_eq!(resolve_builtin("java", "java", Some("*"), &unknown).unwrap().status, "unknown");
-    assert_eq!(resolve_builtin("fabricloader", "fabricloader", Some(">=0.15"), &unknown).unwrap().status, "unknown");
-}
 
 // Preserve the actual endpoint as well as the error body: single_mutation may
 // return a rejected preview without ever sending the mutation. Task snapshots
@@ -710,9 +821,25 @@ async fn single_mutations_round_trip_index_state_and_invalidate_diagnosis() {
 }
 
 #[tokio::test]
+async fn client_only_descriptor_still_requires_force_independently_of_ignored_dependencies() {
+    let _fixture_guard = mutations::impact::lock_impact_http_fixture().await;
+    let (base, app, _temp, _transport, ctx) = fixture().await;
+    add_jar(&ctx, "local-client.jar.disabled", br#"{"schemaVersion":1,"id":"localclient","version":"1","environment":"client","depends":{"minecraft":">=99.0"}}"#, None);
+    app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap();
+    idle(&app).await;
+    let response = single_mutation(&base, &app, "local-client.jar.disabled", "enable", false).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT, "{}", response.text().await.unwrap());
+    assert!(ctx.mods_dir().join("local-client.jar.disabled").exists());
+    assert!(!ctx.mods_dir().join("local-client.jar").exists());
+    idle(&app).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn incompatible_diagnosis_requires_explicit_force_on_current_handler() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     add_jar(&ctx, "newmod.jar.disabled", br#"{"schemaVersion":1,"id":"newmod","version":"1","depends":{"minecraft":">=99.0"}}"#, None);
+    install_platform_transport(&app, &ctx, json!({"newmod.jar.disabled":{"game_versions":["99.0"]}})).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let response = single_mutation(&base, &app, "newmod.jar.disabled", "enable", false).await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);

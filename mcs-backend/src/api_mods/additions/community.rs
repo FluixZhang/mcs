@@ -204,13 +204,24 @@ pub fn selected_artifacts(plan: &InternalPlan) -> Vec<InternalArtifact> {
     plan.artifacts.iter().filter(|a| !a.is_dependency || plan.plan.include_dependencies).cloned().collect()
 }
 
-fn environment_key(ctx: &crate::api_mods::ModsContext, java_path: &Path, runtime: &str) -> Result<String, String> {
-    serde_json::to_string(&(&ctx.mc_version, ctx.loader, &ctx.loader_version, &ctx.java_version, java_path, runtime)).map_err(|e| e.to_string())
+// Bind confirmation to the pinned instance and launch settings, not to JARs,
+// classpaths, argument-file contents or inferred language providers.
+fn environment_key(ctx: &crate::api_mods::ModsContext, instance: &StoredInstance, root: &std::fs::File) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    use sha2::{Digest, Sha256};
+    let current = crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir)
+        .and_then(|directory| directory.metadata()).map_err(|e| e.to_string())?;
+    let pinned = root.metadata().map_err(|e| e.to_string())?;
+    if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) { return Err("运行环境原目录已变化".into()); }
+    let spec = &instance.metadata.launch_spec;
+    let env: std::collections::BTreeMap<_, _> = spec.env.iter().collect();
+    let settings = serde_json::to_vec(&(pinned.dev(), pinned.ino(), &spec.java_path, &spec.working_dir, &spec.jvm_args, env)).map_err(|e| e.to_string())?;
+    // Deliberately a different tuple from old plans. Never carry acknowledgements across schemas.
+    serde_json::to_string(&(&ctx.mc_version, ctx.loader, &ctx.loader_version, &ctx.java_version, format!("{:x}", Sha256::digest(settings)))).map_err(|e| e.to_string())
 }
 
 pub fn environment_fingerprint(instance: &StoredInstance, root: &std::fs::File) -> Result<String, String> {
-    let runtime = super::language_runtime::collect(instance, root)?;
-    environment_key(&crate::api_mods::context_from_instance(instance.clone()), &instance.metadata.launch_spec.java_path, &runtime.fingerprint)
+    environment_key(&crate::api_mods::context_from_instance(instance.clone()), instance, root)
 }
 
 pub(super) fn validator_capacity() -> Arc<tokio::sync::Semaphore> {
@@ -238,14 +249,11 @@ pub async fn validate_staged<T: Send + 'static>(
         let _keep_alive = keep_alive;
         let _permit = permit;
         let ctx = crate::api_mods::context_from_instance(instance.clone());
-        let runtime = super::language_runtime::collect(&instance, &root)?;
-        if environment_key(&ctx, &instance.metadata.launch_spec.java_path, &runtime.fingerprint)? != expected_environment { return Err("确认环境已变化，请重新准备".into()); }
+        if environment_key(&ctx, &instance, &root)? != expected_environment { return Err("确认环境已变化，请重新准备".into()); }
         let paths: Vec<_> = artifacts.iter().map(|a| PathBuf::from(format!("/proc/self/fd/{}", staging.as_raw_fd())).join(&a.file_name)).collect();
         let inputs: Vec<_> = artifacts.iter().zip(&paths).map(|(a, path)| JarArtifact { path, file_name: &a.file_name }).collect();
         let results = validate_jar_batch(&inputs, ValidationEnvironment {
-            mc_version: &ctx.mc_version, loader: ctx.loader, loader_version: ctx.loader_version.as_deref(), java_version: ctx.java_version.as_deref(),
-            language_versions: &runtime.versions,
-            language_providers_ambiguous: false,
+            mc_version: &ctx.mc_version, loader: ctx.loader,
         }, &records)?;
         for (artifact, result) in artifacts.iter().zip(&results) {
             // Even a malformed archive must not permit a changed staged payload to be confirmed.
@@ -385,8 +393,8 @@ pub async fn run_community_prepare(
     let warnings = resolved.warnings;
     let environment_fingerprint = environment_fingerprint(&instance, pinned_root)?;
     let mut plan = InternalPlan {
-        source_batch_id: None, source_task_id:None,
-        plan: Plan { plan_id: plan_id.clone(), confirmation_token: super::types::secure_random_token(), expires_at_ms: now_ms() + 600_000,
+        squaremap_config_revision: None, source_batch_id: None, source_task_id:None,
+        plan: Plan { squaremap_config: None, plan_id: plan_id.clone(), confirmation_token: super::types::secure_random_token(), expires_at_ms: now_ms() + 600_000,
             include_dependencies: req.include_dependencies, target_mod: target, install_items: Vec::new(), dependencies: resolved.dependencies,
             risks: Vec::new(), warnings, blockers: Vec::new() },
         artifacts, instance_id: instance_id.clone(), instance_dev: 0, instance_ino: 0,
@@ -437,6 +445,10 @@ pub async fn run_community_install(
         let staging_dir = upload_staging.ok_or("准备期暂存租约已失效，请重新准备")?;
         let selected = selected_artifacts(&plan);
         let results = validate_staged(pinned_root.try_clone().map_err(|e| e.to_string())?, staging_dir.descriptor().map_err(|e| e.to_string())?, selected.clone(), instance.clone(), records, plan.environment_fingerprint.clone(), ()).await?;
+        if plan.plan.squaremap_config.is_some() != plan.squaremap_config_revision.is_some()
+            || (plan.squaremap_config_revision.is_some() && !super::terrain::authorized(&plan, &results)) {
+            return Err("地形底图安装与所选制品不匹配，请重新准备".into());
+        }
         let mut rechecked = plan.clone();
         apply_validation(&mut rechecked, &results);
         let risk_map = |risks: &[RiskView]| -> std::collections::BTreeMap<String, String> { risks.iter().map(|r| (r.code.clone(), r.message.clone())).collect() };
@@ -483,7 +495,9 @@ pub async fn run_community_install(
         app.append_scan_log(&instance_id, &log_id, &lines).await
     }).await;
 
+    let config_revision = plan.squaremap_config_revision.clone();
     let mut journal = CommitJournal {
+        includes_squaremap_config: config_revision.is_some(),
         task_id: task_id.clone(), plan_id: plan.plan.plan_id.clone(),
         started_ms: now_ms(), finished_ms: None, in_progress: true,
         planned_files: staged_files.iter().map(|(name, _)| name.clone()).collect(),
@@ -520,6 +534,11 @@ pub async fn run_community_install(
                 if super::inventory::from_directory(&staging_fd).map_err(AppError::Invalid)? != expected_staged {
                     return Err(AppError::Conflict("暂存文件在检验后发生变化，拒绝发布".into()));
                 }
+                if let Some(expected) = &config_revision {
+                    if super::terrain::preview(&root_for_commit).map_err(AppError::Invalid)?.revision != *expected {
+                        return Err(AppError::Conflict("地图配置已变化，请重新准备".into()));
+                    }
+                }
                 let mods_name = CString::new("mods").unwrap();
                 if unsafe { libc::mkdirat(root_for_commit.as_raw_fd(), mods_name.as_ptr(), 0o755) } != 0 {
                     let error = std::io::Error::last_os_error();
@@ -530,56 +549,58 @@ pub async fn run_community_install(
                     .map_err(|e| AppError::Invalid(e.to_string()))?;
                 // Durable intent precedes the first publication. Failure is not ignorable.
                 storage::save_commit_journal_with_root(&root_for_commit, &commit_journal).map_err(AppError::Invalid)?;
-                for (name, _) in staged_files {
-                    if *cancel_rx_gate.borrow() { return Err(AppError::Conflict("发布期间任务被取消，请核对未完成记录".into())); }
-                    *attempted_in_worker.lock().unwrap() = Some(name.clone());
-                    validate_mod_file_name(&name).map_err(AppError::Invalid)?;
-                    for candidate in [name.clone(), format!("{name}.disabled"), format!("{name}.client-only-disabled")] {
-                        match open_relative(&mods_fd, candidate.as_ref(), flags) {
-                            Ok(_) => return Err(AppError::Conflict(format!("目标或停用变体已存在：{candidate}"))),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                            Err(e) => return Err(AppError::Invalid(e.to_string())),
+                super::terrain::publish(&root_for_commit, config_revision.as_deref(), || {
+                    for (name, _) in staged_files {
+                        if *cancel_rx_gate.borrow() { return Err(AppError::Conflict("发布期间任务被取消，请核对未完成记录".into())); }
+                        *attempted_in_worker.lock().unwrap() = Some(name.clone());
+                        validate_mod_file_name(&name).map_err(AppError::Invalid)?;
+                        for candidate in [name.clone(), format!("{name}.disabled"), format!("{name}.client-only-disabled")] {
+                            match open_relative(&mods_fd, candidate.as_ref(), flags) {
+                                Ok(_) => return Err(AppError::Conflict(format!("目标或停用变体已存在：{candidate}"))),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                                Err(e) => return Err(AppError::Invalid(e.to_string())),
+                            }
                         }
+                        let source = open_relative(&staging_fd, name.as_ref(), flags).map_err(|e| AppError::Invalid(e.to_string()))?;
+                        require_single_link_regular(&source).map_err(|e| AppError::Invalid(e.to_string()))?;
+                        let source_meta = source.metadata().map_err(|e| AppError::Invalid(e.to_string()))?;
+                        let leaf = CString::new(name.as_str()).map_err(|e| AppError::Invalid(e.to_string()))?;
+                        let result = unsafe { libc::renameat2(staging_fd.as_raw_fd(), leaf.as_ptr(), mods_fd.as_raw_fd(), leaf.as_ptr(), libc::RENAME_NOREPLACE) };
+                        if result != 0 {
+                            let error = std::io::Error::last_os_error();
+                            return Err(AppError::Invalid(if error.raw_os_error() == Some(libc::EXDEV) {
+                                "不支持跨文件系统发布；未复制半成品到 mods".into()
+                            } else { format!("发布 {name:?} 失败：{error}") }));
+                        }
+                        // Record the actual rename immediately, including later fsync/audit failures.
+                        installed_for_closure.lock().unwrap().push(name.clone());
+                        commit_journal.changed_files.push(name.clone());
+                        mods_fd.sync_all().map_err(|e| AppError::Invalid(e.to_string()))?;
+                        staging_fd.sync_all().map_err(|e| AppError::Invalid(e.to_string()))?;
+                        storage::save_commit_journal_with_root(&root_for_commit, &commit_journal).map_err(AppError::Invalid)?;
+                        let published = open_relative(&mods_fd, name.as_ref(), flags).map_err(|e| AppError::Invalid(e.to_string()))?;
+                        require_single_link_regular(&published).map_err(|e| AppError::Invalid(e.to_string()))?;
+                        let after = published.metadata().map_err(|e| AppError::Invalid(e.to_string()))?;
+                        if (after.dev(), after.ino(), after.len(), after.mtime(), after.mtime_nsec())
+                            != (source_meta.dev(), source_meta.ino(), source_meta.len(), source_meta.mtime(), source_meta.mtime_nsec()) {
+                            return Err(AppError::Conflict("发布期间源文件被替换，保留未完成记录等待核对".into()));
+                        }
+                        *attempted_in_worker.lock().unwrap() = None;
                     }
-                    let source = open_relative(&staging_fd, name.as_ref(), flags).map_err(|e| AppError::Invalid(e.to_string()))?;
-                    require_single_link_regular(&source).map_err(|e| AppError::Invalid(e.to_string()))?;
-                    let source_meta = source.metadata().map_err(|e| AppError::Invalid(e.to_string()))?;
-                    let leaf = CString::new(name.as_str()).map_err(|e| AppError::Invalid(e.to_string()))?;
-                    let result = unsafe { libc::renameat2(staging_fd.as_raw_fd(), leaf.as_ptr(), mods_fd.as_raw_fd(), leaf.as_ptr(), libc::RENAME_NOREPLACE) };
-                    if result != 0 {
-                        let error = std::io::Error::last_os_error();
-                        return Err(AppError::Invalid(if error.raw_os_error() == Some(libc::EXDEV) {
-                            "不支持跨文件系统发布；未复制半成品到 mods".into()
-                        } else { format!("发布 {name:?} 失败：{error}") }));
+                    let mut expected_final = expected_hashes.clone();
+                    for name in &commit_journal.changed_files {
+                        let hash = expected_staged.get(name).ok_or_else(|| AppError::Invalid("已发布文件缺少已确认哈希".into()))?;
+                        expected_final.insert(name.clone(), hash.clone());
                     }
-                    // Record the actual rename immediately, including later fsync/audit failures.
-                    installed_for_closure.lock().unwrap().push(name.clone());
-                    commit_journal.changed_files.push(name.clone());
-                    mods_fd.sync_all().map_err(|e| AppError::Invalid(e.to_string()))?;
-                    staging_fd.sync_all().map_err(|e| AppError::Invalid(e.to_string()))?;
+                    let final_inventory = super::inventory::at_root(&root_for_commit).map_err(AppError::Invalid)?;
+                    if final_inventory != expected_final {
+                        return Err(AppError::Conflict("发布后真实文件清单或 SHA-512 不匹配，保留未完成记录等待核对".into()));
+                    }
+                    commit_journal.in_progress = false;
+                    commit_journal.finished_ms = Some(now_ms());
                     storage::save_commit_journal_with_root(&root_for_commit, &commit_journal).map_err(AppError::Invalid)?;
-                    let published = open_relative(&mods_fd, name.as_ref(), flags).map_err(|e| AppError::Invalid(e.to_string()))?;
-                    require_single_link_regular(&published).map_err(|e| AppError::Invalid(e.to_string()))?;
-                    let after = published.metadata().map_err(|e| AppError::Invalid(e.to_string()))?;
-                    if (after.dev(), after.ino(), after.len(), after.mtime(), after.mtime_nsec())
-                        != (source_meta.dev(), source_meta.ino(), source_meta.len(), source_meta.mtime(), source_meta.mtime_nsec()) {
-                        return Err(AppError::Conflict("发布期间源文件被替换，保留未完成记录等待核对".into()));
-                    }
-                    *attempted_in_worker.lock().unwrap() = None;
-                }
-                let mut expected_final = expected_hashes.clone();
-                for name in &commit_journal.changed_files {
-                    let hash = expected_staged.get(name).ok_or_else(|| AppError::Invalid("已发布文件缺少已确认哈希".into()))?;
-                    expected_final.insert(name.clone(), hash.clone());
-                }
-                let final_inventory = super::inventory::at_root(&root_for_commit).map_err(AppError::Invalid)?;
-                if final_inventory != expected_final {
-                    return Err(AppError::Conflict("发布后真实文件清单或 SHA-512 不匹配，保留未完成记录等待核对".into()));
-                }
-                commit_journal.in_progress = false;
-                commit_journal.finished_ms = Some(now_ms());
-                storage::save_commit_journal_with_root(&root_for_commit, &commit_journal).map_err(AppError::Invalid)?;
-                Ok(commit_journal.changed_files)
+                    Ok(commit_journal.changed_files)
+                })
             }).await.map_err(|e| AppError::Invalid(format!("发布工作线程退出：{e}")))?
         }).await.map_err(|e| (installed_tracker.lock().unwrap().clone(), e.to_string()));
 
@@ -599,6 +620,7 @@ pub async fn run_community_install(
     match commit_result {
         Ok(installed) => {
             let mut lines: Vec<_> = installed.iter().map(|name| format!("已写入：{name}")).collect();
+            if journal.includes_squaremap_config { lines.push("已确认地形底图配置：squaremap/config.yml".into()); }
             if refresh_error.is_some() { lines.push("依赖缓存未能刷新".into()); }
             lines.push(format!("模组安装完成，共写入 {} 个文件", installed.len()));
             let _ = app.mod_task_admission(&instance_id, pinned_root, |_| async {
@@ -611,6 +633,7 @@ pub async fn run_community_install(
                     Some(log_id.clone()),
                     json!({
                         "installed_files": installed,
+                        "squaremap_config": plan.plan.squaremap_config,
                         "refresh_error": refresh_error,
                     }),
                 )

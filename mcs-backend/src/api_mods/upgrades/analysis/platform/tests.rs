@@ -14,10 +14,10 @@ fn release(project: &str, v: &str, deps: Option<Vec<PlatformDependency>>) -> Rel
 #[test]
 fn release_only_requirement_is_never_silently_applied_or_satisfied_by_jar_id() {
     let rows = [
-        item("root.jar", "root", "1", &[]),
-        item("lib.jar", "LIB_PROJECT", "1", &[]),
+        item("root.jar", "root", "1"),
+        item("lib.jar", "LIB_PROJECT", "1"),
     ];
-    let mut edit = item("root.jar", "root", "2", &[]);
+    let mut edit = item("root.jar", "root", "2");
     edit.releases = vec![release(
         "ROOT",
         "v2",
@@ -25,8 +25,7 @@ fn release_only_requirement_is_never_silently_applied_or_satisfied_by_jar_id() {
     )];
     let p = plan(&rows, &[edit.clone()]);
     assert!(p.requires_review);
-    assert_eq!(p.issues[0].code, "platform_required_unknown");
-    assert_eq!(p.issues[0].direction, "forward");
+    assert!(p.issues.iter().any(|i| i.code == "platform_required_unknown" && i.direction == "forward"));
     let mut verified = rows.clone();
     verified[1]
         .releases
@@ -38,16 +37,16 @@ fn release_only_requirement_is_never_silently_applied_or_satisfied_by_jar_id() {
 }
 #[test]
 fn verified_installed_exact_reverse_constraint_tracks_candidate_release() {
-    let mut root = item("root", "a", "1", &[]);
+    let mut root = item("root", "a", "1");
     root.releases.push(release("A", "a1", Some(vec![])));
-    let mut consumer = item("app", "app", "1", &[]);
+    let mut consumer = item("app", "app", "1");
     consumer.releases.push(release(
         "APP",
         "app1",
         Some(vec![rel("A", Some("a1"), DependencyKind::Required)]),
     ));
     let rows = [root, consumer];
-    let mut edit = item("root", "a", "2", &[]);
+    let mut edit = item("root", "a", "2");
     edit.releases.push(release("A", "a2", Some(vec![])));
     let p = plan(&rows, &[edit.clone()]);
     assert!(p.requires_review);
@@ -61,7 +60,7 @@ fn verified_installed_exact_reverse_constraint_tracks_candidate_release() {
 }
 #[test]
 fn unknown_direct_and_unverified_reverse_are_pinned_even_for_identical_release_bytes() {
-    let mut unverified = item("cached", "cached", "1", &[]);
+    let mut unverified = item("cached", "cached", "1");
     let mut hint = release(
         "cached_project",
         "cached1",
@@ -69,8 +68,8 @@ fn unknown_direct_and_unverified_reverse_are_pinned_even_for_identical_release_b
     );
     hint.verified = false;
     unverified.releases.push(hint);
-    let rows = [item("root", "a", "1", &[]), unverified];
-    let mut edit = item("root", "a", "2", &[]);
+    let rows = [item("root", "a", "1"), unverified];
+    let mut edit = item("root", "a", "2");
     edit.releases = vec![release("ROOT", "r2", None)];
     let p = plan(&rows, &[edit.clone()]);
     assert!(p
@@ -80,7 +79,7 @@ fn unknown_direct_and_unverified_reverse_are_pinned_even_for_identical_release_b
     let reverse = p
         .issues
         .iter()
-        .find(|i| i.direction == "reverse" && i.code == "platform_relation_unknown")
+        .find(|i| i.direction == "reverse" && i.code == "platform_declarations_unknown")
         .unwrap();
     assert_eq!(
         reverse.providers[0].version.as_deref(),
@@ -100,7 +99,7 @@ fn installed_matches_require_exact_size_and_hash_and_never_equate_provider_names
         mod_platform::ExactFileMetadata,
         mod_scanner::ModHashes,
     };
-    let mut r = item("dep.jar", "lib", "1", &[]);
+    let mut r = item("dep.jar", "lib", "1");
     let digest = "c".repeat(128);
     let mut row = CachedFile {
         file: r.file.clone(),
@@ -145,8 +144,8 @@ fn installed_matches_require_exact_size_and_hash_and_never_equate_provider_names
         .size = Some(64);
     r.releases = installed(&row);
     assert!(r.releases[0].verified);
-    let rows = [item("root.jar", "root", "1", &[]), r];
-    let mut a = item("root.jar", "root", "2", &[]);
+    let rows = [item("root.jar", "root", "1"), r];
+    let mut a = item("root.jar", "root", "2");
     a.releases.push(release(
         "ROOT",
         "r2",
@@ -161,14 +160,14 @@ fn installed_matches_require_exact_size_and_hash_and_never_equate_provider_names
 
 #[test]
 fn verified_project_graph_cycle_and_explicit_empty_vs_absent() {
-    let mut b = item("b", "b", "1", &[]);
+    let mut b = item("b", "b", "1");
     b.releases.push(release(
         "B",
         "bv",
         Some(vec![rel("A", None, DependencyKind::Required)]),
     ));
-    let rows = [item("a", "a", "1", &[]), b];
-    let mut a = item("a", "a", "2", &[]);
+    let rows = [item("a", "a", "1"), b];
+    let mut a = item("a", "a", "2");
     a.releases = vec![release(
         "A",
         "av",
@@ -186,8 +185,8 @@ fn verified_project_graph_cycle_and_explicit_empty_vs_absent() {
 
 #[test]
 fn exact_bundled_platform_declaration_is_not_an_external_install_or_self_cycle() {
-    let rows = [item("root", "a", "1", &[])];
-    let mut edit = item("root", "a", "2", &[]);
+    let rows = [item("root", "a", "1")];
+    let mut edit = item("root", "a", "2");
     edit.releases.push(release(
         "A",
         "a2",
@@ -199,7 +198,7 @@ fn exact_bundled_platform_declaration_is_not_an_external_install_or_self_cycle()
     let p = plan(&rows, &[edit.clone()]);
     assert!(!p.requires_review);
     assert!(p.relations.is_empty() && p.cycles.is_empty());
-    let mut separate = item("other", "other", "1", &[]);
+    let mut separate = item("other", "other", "1");
     separate
         .releases
         .push(release("embedded-project", "v", Some(vec![])));

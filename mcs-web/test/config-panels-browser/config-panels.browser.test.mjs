@@ -25,7 +25,7 @@ async function openPanels({ state = 'STOPPED', viewport } = {}) {
     requests.push({ path: url.pathname, method: request.method(), body });
     let json;
     if (url.pathname.endsWith('/properties')) {
-      json = { instance_id: 'test-instance', mc_version: '1.20.1', widget_support: { supported: true, reason: '' }, file: { exists: true, size: 1741, modified_ms: 1700000000000 }, entries: [], unknown_keys: [] };
+      json = { instance_id: 'test-instance', mc_version: '1.20.1', widget_support: { supported: true, reason: '' }, file: { exists: true, size: 1741, modified_ms: 1700000000000 }, entries: [{ key: 'motd', label: '服务器简介', description: 'Server list description', value: 'Fixture' }], unknown_keys: [] };
     } else if (url.pathname.endsWith('/java-runtime')) {
       json = { actual_major: 17, recommended_major: 17, source: 'mojang', warnings: [] };
     } else if (url.pathname.endsWith('/launch-parameters')) {
@@ -48,13 +48,30 @@ async function openPanels({ state = 'STOPPED', viewport } = {}) {
   return { ...session, requests };
 }
 
-test('service header contains only icon/title and medium refresh; JVM refresh is icon-only', async () => {
+test('service header groups the view switcher with refresh; JVM refresh is icon-only', async () => {
   const session = await openPanels();
   try {
     const { page } = session;
     const header = page.getByTestId('service-config-panel').locator('.mc-section-header');
     assert.equal(await header.getByRole('heading').innerText(), '服务配置');
     assert.doesNotMatch(await header.innerText(), /server\.properties|MC 版本|KB|修改于|1\.20\.1/);
+    const tabs = header.getByRole('tablist');
+    assert.deepEqual(await tabs.getByRole('tab').allTextContents(), ['常用配置', '全部配置', '原始文件']);
+    await tabs.getByRole('tab', { name: '全部配置' }).click();
+    assert.equal(await tabs.getByRole('tab', { selected: true }).innerText(), '全部配置');
+    const description = page.getByText('Server list description', { exact: true });
+    await description.scrollIntoViewIfNeeded();
+    const rect = await description.evaluate(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const { x, y, width, height } = range.getBoundingClientRect();
+      return { x, y: y + height / 2, width };
+    });
+    await page.mouse.move(rect.x, rect.y);
+    await page.mouse.down();
+    await page.mouse.move(rect.x + rect.width, rect.y, { steps: 8 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString()), 'Server list description');
     const serviceRefresh = header.getByRole('button', { name: '刷新', exact: true });
     assert.ok(await serviceRefresh.evaluate(el => el.classList.contains('ui-btn')));
     assert.equal(await serviceRefresh.evaluate(el => el.getBoundingClientRect().height), 32);

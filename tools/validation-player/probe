@@ -1,0 +1,5 @@
+#!/bin/sh
+# Checkout-only convenience; Docker installs the Rust executable at the probe path.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../fake_player" && pwd)
+exec "${MCS_FAKE_PLAYER_BIN:-$root/target/debug/fake_player}" "$@"

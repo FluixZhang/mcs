@@ -213,10 +213,10 @@ fn simulate<'a>(
             let mut i = issue.clone();
             if matches!(
                 i.code.as_str(),
-                "missing_required" | "platform_required_unknown" | "platform_missing_required"
+                "platform_required_unknown" | "platform_missing_required"
             ) {
-                // A disappearing alias has no provider in the new graph. Bind
-                // consent to the replacement(s) responsible, not just the old
+                // A disappearing platform release has no provider in the new graph.
+                // Bind consent to the replacement(s) responsible, not just the old
                 // consumer, so picking another version prompts a fresh decision.
                 let before_file = replacements
                     .iter()
@@ -285,12 +285,8 @@ fn simulate<'a>(
                 .map_or(i.file.as_str(), |e| e.file.as_str());
             relevant(i)
                 && !new.issues.contains_key(*id)
-                && !after.get(after_file).is_some_and(|jar| {
-                    jar.enabled
-                        && (!jar.meta.server_facts_complete
-                            || jar.meta.server_dependencies.is_none()
-                            || jar.meta.parse_error.is_some())
-                })
+                && !new.issues.values().any(|issue| issue.file == after_file
+                    && issue.code == "platform_declarations_unknown")
         })
         .map(|(_, i)| i.clone())
         .collect();
@@ -374,7 +370,6 @@ fn inspect(inv: &Inventory<'_>, runtime: &Runtime) -> Result<Snapshot, String> {
     // Preserve the declaring module until ambiguity has been checked.
     let mut by_id: BTreeMap<String, BTreeSet<(Provider, &str)>> = BTreeMap::new();
     let active = || inv.iter().filter(|(_, j)| j.enabled);
-    let ambiguous_languages = active().any(|(_, j)| j.meta.server_has_language_providers);
     let loader = [
         ("forge", crate::modpack::ModLoaderType::Forge),
         ("neoforge", crate::modpack::ModLoaderType::NeoForge),
@@ -404,9 +399,7 @@ fn inspect(inv: &Inventory<'_>, runtime: &Runtime) -> Result<Snapshot, String> {
             version: j.meta.version.clone(),
         });
         if !j.meta.server_facts_complete
-            || j.meta.server_dependencies.is_none()
             || j.meta.server_provided.is_none()
-            || j.meta.server_language_requirements.is_none()
             || j.meta.parse_error.is_some()
             || !j.meta.server_fact_issues.is_empty()
         {
@@ -417,7 +410,7 @@ fn inspect(inv: &Inventory<'_>, runtime: &Runtime) -> Result<Snapshot, String> {
                 "",
                 "",
                 &[],
-                "依赖元数据不完整",
+                "模组元数据不完整",
             );
         }
         if j.meta.environment == Some(ModEnvironment::Client) {
@@ -439,47 +432,11 @@ fn inspect(inv: &Inventory<'_>, runtime: &Runtime) -> Result<Snapshot, String> {
             );
             continue;
         }
-        for (language, range) in j.meta.server_language_requirements.iter().flatten() {
-            charge(1)?;
-            let key = format!("language:{language}");
-            let actual = if ambiguous_languages {
-                None
-            } else {
-                runtime
-                    .get(&key)
-                    .or_else(|| {
-                        matches!(language.as_str(), "javafml" | "lowcodefml")
-                            .then(|| runtime.get("forge"))
-                            .flatten()
-                    })
-                    .and_then(Option::as_ref)
-            };
-            let verdict = actual
-                .map(|v| version_range_verdict(range, v))
-                .unwrap_or(RangeMatch::Unknown);
+        if let Some(range) = &j.meta.mc_range {
+            let verdict = runtime.get("minecraft").and_then(Option::as_deref)
+                .map(|v| version_range_verdict(range, v)).unwrap_or(RangeMatch::Unknown);
             if verdict != RangeMatch::Match {
-                let ps: Vec<_> = actual
-                    .into_iter()
-                    .map(|version| Provider {
-                        file: key.clone(),
-                        sha512: String::new(),
-                        version: Some(version.clone()),
-                    })
-                    .collect();
-                let code = if verdict == RangeMatch::Unknown {
-                    "language_unknown"
-                } else {
-                    "language_mismatch"
-                };
-                out.issue(
-                    file,
-                    j.sha,
-                    code,
-                    language,
-                    range,
-                    &ps,
-                    "无法确认满足语言加载器约束",
-                );
+                out.issue(file, j.sha, "minecraft_version_unverified", "minecraft", range, &[], "无法确认满足游戏版本要求");
             }
         }
         for p in j.meta.server_provided.iter().flatten() {
@@ -519,119 +476,6 @@ fn inspect(inv: &Inventory<'_>, runtime: &Runtime) -> Result<Snapshot, String> {
                 &providers,
                 "多个启用模块提供",
             );
-        }
-    }
-    for (&file, j) in active().filter(|(_, j)| j.meta.environment != Some(ModEnvironment::Client)) {
-        let mut declarations = BTreeSet::new();
-        for (kind, deps) in [
-            (
-                "required",
-                j.meta
-                    .server_dependencies
-                    .as_deref()
-                    .unwrap_or(&j.meta.depends),
-            ),
-            ("incompatible", j.meta.breaks.as_slice()),
-            ("optional", j.meta.recommends.as_slice()),
-        ] {
-            for dep in deps {
-                charge(1)?;
-                declarations.insert((
-                    kind,
-                    dep.mod_id.to_ascii_lowercase(),
-                    dep.version_range.as_deref().unwrap_or("*"),
-                ));
-            }
-        }
-        // mcmod.info records its Minecraft requirement separately; Forge TOML's
-        // summary range may instead be optional/incompatible and isn't authoritative.
-        if j.meta.descriptor.as_deref() == Some("mcmod.info") {
-            if let Some(range) = j.meta.mc_range.as_deref() {
-                declarations.insert(("required", "minecraft".to_owned(), range));
-            }
-        }
-        for (kind, id, range) in declarations {
-            let builtin = matches!(
-                id.as_str(),
-                "java"
-                    | "minecraft"
-                    | "forge"
-                    | "neoforge"
-                    | "fabricloader"
-                    | "fabric-loader"
-                    | "quilt_loader"
-                    | "quiltloader"
-            );
-            let env = runtime.get(&id).or_else(|| match id.as_str() {
-                "fabricloader" | "fabric-loader" => runtime
-                    .get("fabricloader")
-                    .or_else(|| runtime.get("fabric")),
-                "quiltloader" | "quilt_loader" => runtime.get("quilt"),
-                // A running Minecraft installation has these even when the version is unknown.
-                "java" | "minecraft" => Some(&None),
-                _ => None,
-            });
-            let ps = by_id.get(&id);
-            charge(ps.map_or(0, |ps| ps.len()))?;
-            let providers: Vec<_> = if builtin {
-                env.into_iter()
-                    .map(|v| Provider {
-                        file: id.clone(),
-                        sha512: String::new(),
-                        version: v.clone(),
-                    })
-                    .collect()
-            } else {
-                ps.into_iter().flatten().map(|(p, _)| p.clone()).collect()
-            };
-            let verdict = |p: &Provider| {
-                if range == "*" {
-                    RangeMatch::Match
-                } else {
-                    p.version
-                        .as_deref()
-                        .map(|v| version_range_verdict(range, v))
-                        .unwrap_or(RangeMatch::Unknown)
-                }
-            };
-            let duplicate = providers.len() > 1;
-            let reason = match kind {
-                "required" if providers.is_empty() => Some(("missing_required", "缺少必需依赖")),
-                "required" if duplicate => Some(("ambiguous_provider", "有多个可能的提供者")),
-                "required" if verdict(&providers[0]) == RangeMatch::Unknown => {
-                    Some(("version_unknown", "无法核对依赖版本"))
-                }
-                "required" if verdict(&providers[0]) == RangeMatch::NoMatch => {
-                    Some(("version_mismatch", "不满足依赖版本"))
-                }
-                "incompatible" if providers.iter().any(|p| verdict(p) == RangeMatch::Match) => {
-                    Some(("incompatible", "声明不兼容"))
-                }
-                "incompatible" if providers.iter().any(|p| verdict(p) == RangeMatch::Unknown) => {
-                    Some(("conflict_unknown", "无法核对不兼容声明"))
-                }
-                _ => None,
-            };
-            if let Some((code, label)) = reason {
-                out.issue(file, j.sha, code, &id, range, &providers, label);
-            }
-            // The physical file (not the root mod ID/version) owns nested aliases.
-            // A negative constraint is satisfied only on a definite non-match.
-            let internal = matches!(providers.as_slice(), [p] if p.file == file &&
-                matches!((kind, verdict(p)), ("required" | "optional", RangeMatch::Match)
-                    | ("incompatible", RangeMatch::NoMatch)));
-            if !builtin {
-                out.relation(
-                    internal,
-                    Relation {
-                        file: file.into(),
-                        dependency: id,
-                        range: range.into(),
-                        kind: kind.into(),
-                        providers,
-                    },
-                );
-            }
         }
     }
     Ok(out)

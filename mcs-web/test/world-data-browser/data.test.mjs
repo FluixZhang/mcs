@@ -107,8 +107,8 @@ test('non-stopped and recovering instances cannot start editing', async t => {
 test('selected map chunk edits its scoped snapshot in the dialog', async t => {
   const { page, writes, requests } = await fixture(t, { map: true });
   await page.getByLabel('维度地图').press('Enter');
-  await page.getByRole('button', { name: '查看 NBT' }).click();
-  const detail = page.getByRole('dialog', { name: '区块 NBT · 0, 0' });
+  await page.getByRole('button', { name: '查看地形 NBT' }).click();
+  const detail = page.getByRole('dialog', { name: /地形 NBT/ });
   await chooseNodeAction(detail, 'Time (Int)', '编辑值');
   await page.getByLabel('新值').fill('5');
   await page.getByRole('button', { name: '保存', exact: true }).click();

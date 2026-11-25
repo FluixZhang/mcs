@@ -25,10 +25,10 @@ fn fixture() -> (tempfile::TempDir, ModsContext, CachedFile, Value, HashMap<Stri
         missing_ms:None, first_seen_ms:0, last_seen_ms:0, parser_version:crate::mod_scanner::PARSER_VERSION, last_generation:1 };
     let metadata = modmeta::read_mod_metadata_for_loader(&path, ctx.loader);
     assert!(metadata.server_facts_complete);
-    let report = json!({"schema":1,"facts_schema":1,"facts_parser_version":crate::mod_scanner::PARSER_VERSION,
+    let report = json!({"schema":1,"graph_schema":mutations::impact::REQUIRED_GRAPH_SCHEMA,"facts_schema":1,"facts_parser_version":crate::mod_scanner::PARSER_VERSION,
         "operation_id":"diagnose-test","revision":"sync-test","facts_context":context_key(&ctx),
         "instance_generation":mutations::generation(&ctx).unwrap(),"files":[{"file":row.file,"sha512":row.hashes.sha512}],
-        "local_facts":[{"file":row.file,"complete":metadata.server_facts_complete,"dependencies":metadata.server_dependencies,
+        "local_facts":[{"file":row.file,"complete":metadata.server_facts_complete,
             "provided":metadata.server_provided,"issues":metadata.server_fact_issues,"parse_error":metadata.parse_error,"metadata":metadata}]});
     let physical = HashMap::from([(row.file.clone(), row.hashes.sha512.clone())]);
     (temp, ctx, row, report, physical)
@@ -39,7 +39,7 @@ fn restored(ctx: &ModsContext, row: &CachedFile, report: &Value, physical: &Hash
 }
 
 #[test]
-fn restores_actual_nested_versions_dependencies_and_root_breaks_not_info_only_or_display_data() {
+fn restores_nested_provider_identity_without_jar_dependencies() {
     let (_temp, ctx, row, mut report, physical) = fixture();
     assert!(!row.metadata.server_facts_complete);
     assert!(row.metadata.server_provided.is_none());
@@ -47,8 +47,9 @@ fn restores_actual_nested_versions_dependencies_and_root_breaks_not_info_only_or
     let result = restored(&ctx, &row, &report, &physical).unwrap().remove(0);
     assert_eq!(json!(result.metadata), report["local_facts"][0]["metadata"]);
     assert!(result.provided.iter().any(|p| p.id == "nested_alias" && p.provider_version.as_deref() == Some("2.3.4")));
-    assert!(result.metadata.server_dependencies.unwrap().iter().any(|d| d.mod_id == "needed" && d.version_range.as_deref() == Some(">=2")));
-    assert!(result.metadata.breaks.iter().any(|d| d.mod_id == "incompatible"));
+    // Nested provider identity survives, but neither the child dependency nor the root conflict is restored.
+    assert!(!serde_json::to_string(&result.metadata).unwrap().contains("\"incompatible\""));
+    assert!(!serde_json::to_string(&result.metadata).unwrap().contains("\"needed\""));
     assert!(!row.metadata.server_facts_complete, "the info-only sync cache is not mutated");
 }
 
@@ -73,10 +74,7 @@ fn rejects_stale_missing_malformed_or_differently_bound_facts() {
         Box::new(|r| r["local_facts"][0]["file"] = json!("other.jar")),
         Box::new(|r| r["local_facts"][0].as_object_mut().unwrap().remove("metadata").map(|_| ()).unwrap()),
         Box::new(|r| r["local_facts"][0]["metadata"].as_object_mut().unwrap().remove("server_provided").map(|_| ()).unwrap()),
-        Box::new(|r| r["local_facts"][0]["metadata"].as_object_mut().unwrap().remove("language_requirements").map(|_| ()).unwrap()),
-        Box::new(|r| r["local_facts"][0]["metadata"].as_object_mut().unwrap().remove("server_language_requirements").map(|_| ()).unwrap()),
-        Box::new(|r| r["local_facts"][0]["metadata"]["server_language_requirements"] = Value::Null),
-        Box::new(|r| r["local_facts"][0]["dependencies"] = json!([])),
+        Box::new(|r| r["graph_schema"] = json!(3)),
         Box::new(|r| { r["local_facts"][0]["complete"] = json!(false); r["local_facts"][0]["metadata"]["server_facts_complete"] = json!(false); }),
     ];
     for (index, mutate) in mutations.iter().enumerate() {

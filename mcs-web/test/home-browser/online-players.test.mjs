@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { workspaceSnapshot } from '../workspace-snapshot.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +24,7 @@ test('home displays player latency and degrades gracefully for old metrics or un
   await page.routeWebSocket('**/api/**', () => {});
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
-    if (path === '/api/instances') return route.fulfill({ json: [{ metadata: { id: 'fixture', name: 'Fixture', state: 'running', loader: 'fabric' } }] });
+    if (path === '/api/workspace/snapshot') return route.fulfill({ json: workspaceSnapshot([{ metadata: { id: 'fixture', name: 'Fixture', state: 'running', loader: 'fabric' } }]) });
     if (path === `${base}/metrics`) return route.fulfill({ json: { telemetry, bridge: { stale, connected: !stale } } });
     if (path.endsWith('/avatar')) {
       requests.push(path);

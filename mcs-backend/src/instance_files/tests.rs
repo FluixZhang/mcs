@@ -173,7 +173,7 @@ fn operations_and_conflicts() {
     assert!(!t.path().join("config/b").exists());
 }
 #[test]
-fn protection_and_empty_only() {
+fn protection_and_recursive_directory_delete() {
     let (t, r) = root();
     for (name, reason) in READ_ONLY_PATHS {
         assert!(protected(name));
@@ -191,8 +191,41 @@ fn protection_and_empty_only() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(r.delete("config/sub", &e).unwrap_err().0, 409);
+    r.delete("config/sub", &e).unwrap();
+    assert!(!t.path().join("config/sub").exists());
 }
+#[test]
+fn recursive_delete_preflights_all_descendants_and_preserves_siblings() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for unsafe_kind in ["symlink", "hardlink", "fifo", "special_permissions"] {
+        let (temp, root) = root();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("sentinel");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let tree = temp.path().join("config");
+        std::fs::create_dir_all(tree.join("nested/deeper")).unwrap();
+        std::fs::write(tree.join("ordinary"), "keep").unwrap();
+        let unsafe_entry = tree.join("nested/deeper/blocked");
+        match unsafe_kind {
+            "symlink" => symlink(outside.path(), &unsafe_entry).unwrap(),
+            "hardlink" => std::fs::hard_link(&sentinel, &unsafe_entry).unwrap(),
+            "fifo" => {
+                let name = CString::new(unsafe_entry.to_str().unwrap()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
+            _ => {
+                std::fs::write(&unsafe_entry, "keep").unwrap();
+                std::fs::set_permissions(&unsafe_entry, std::fs::Permissions::from_mode(0o4600)).unwrap();
+            }
+        }
+        let revision = root.entry("config", true)["revision"].as_str().unwrap().to_owned();
+        assert_eq!(root.delete("config", &revision).unwrap_err().0, 403, "{unsafe_kind}");
+        assert!(tree.join("ordinary").is_file());
+        assert!(unsafe_entry.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+    }
+}
+
 #[test]
 fn root_identity_and_text_limits() {
     let (_t, r) = root();
@@ -213,7 +246,7 @@ fn root_identity_and_text_limits() {
 }
 
 #[test]
-fn executable_sources_and_root_destinations_are_allowed_but_nonempty_directories_are_not() {
+fn executable_sources_and_root_destinations_are_allowed_but_invalid_names_block_deletion() {
     use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
     let (temp, root) = root();
     let path = temp.path().join("config/helper");

@@ -131,6 +131,7 @@ impl UnifiedArtifactFetcher {
     pub(super) async fn download_artifact(
         &self, url: &str, expected_hash: Option<(&str, &str)>, name: &str, dest: &Path,
         progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>, options: ArtifactDownloadOptions,
+        mod_cache: bool,
     ) -> Result<PathBuf, FetcherError> {
         if cancelled(&options) { return Err(error(url, "下载已取消")) }
         if let Some(origin) = options.official_origin {
@@ -143,7 +144,8 @@ impl UnifiedArtifactFetcher {
             }
         }
         let strategy = self.get_delivery_strategy().await;
-        if let (Some((algo, hash)), Some(cache)) = (expected_hash, &self.cache_store) {
+        let cache_store = self.cache_store.as_ref().filter(|_| mod_cache);
+        if let (Some((algo, hash)), Some(cache)) = (expected_hash, cache_store) {
             let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
             if let Some(path) = cache.get(&key).await? {
                 let size = tokio::fs::metadata(&path).await?.len();
@@ -164,7 +166,7 @@ impl UnifiedArtifactFetcher {
         if cancelled(&options) { return Err(error(url, "下载已取消")) }
         emit(&options, if expected_hash.is_some() { format!("完整文件校验通过：{name}，提交缓存并交付分析") }
             else { format!("文件完整接收：{name}（平台未提供校验哈希），继续格式检查") });
-        if let (Some((algo, hash)), Some(cache)) = (expected_hash, &self.cache_store) {
+        if let (Some((algo, hash)), Some(cache)) = (expected_hash, cache_store) {
             let key = format!("{}:{}", algo.to_lowercase(), hash.to_lowercase());
             let quota_gb = self.config_store.get("fetcher", "cache_max_size_gb").await.ok()
                 .and_then(|v| v.as_u64()).filter(|v| (1..=2000).contains(v))
@@ -230,7 +232,27 @@ async fn transfer(
             if status.as_u16() == 429 || status.as_u16() == 408 || status.is_server_error() {
                 last_error = format!("服务器暂时返回 HTTP {status}"); continue
             }
-            return Err(FetcherError::HttpStatusError { url: url.into(), status: status.as_u16(), body: String::new() });
+            // Fabric Meta distinguishes an unsupported unattended install from a bad
+            // coordinate using its HTTP 400 body. Bound both the bytes and the wait.
+            let body = if status == reqwest::StatusCode::BAD_REQUEST {
+                let read = async {
+                    let mut response = response;
+                    let mut bytes = Vec::new();
+                    loop {
+                        match response.chunk().await {
+                            Ok(Some(chunk)) if chunk.len() <= 1024 - bytes.len() => bytes.extend_from_slice(&chunk),
+                            Ok(None) => return String::from_utf8(bytes).unwrap_or_default()
+                                .chars().filter(|c| !c.is_control()).collect(),
+                            _ => return String::new(),
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = &mut interrupt => return Err(error(url, "下载已取消")),
+                    reason = tokio::time::timeout(Duration::from_secs(2), read) => reason.unwrap_or_default(),
+                }
+            } else { String::new() };
+            return Err(FetcherError::HttpStatusError { url: url.into(), status: status.as_u16(), body });
         }
         let total = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             response.headers().get(CONTENT_RANGE).and_then(|h| h.to_str().ok()).and_then(|v| range_total(v, if resume { offset } else { 0 }))
@@ -302,6 +324,20 @@ mod tests {
     }
     fn hash(bytes: &[u8]) -> String { format!("{:x}", sha1::Sha1::digest(bytes)) }
     fn policy() -> TransferPolicy { TransferPolicy { idle: Duration::from_secs(2), retries: 1 } }
+
+    #[tokio::test]
+    async fn fabric_http_reason_is_bounded_and_preserved() {
+        for (body, expected) in [("full installer".into(), "full installer"), ("x".repeat(1025), "")] {
+            let (url, server) = serve(Router::new().route("/", get(move || async move {
+                (axum::http::StatusCode::BAD_REQUEST, body)
+            }))).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let error = transfer(&reqwest::Client::new(), &url, &tmp.path().join("jar"), None, None,
+                &Default::default(), policy(), "fixture").await.unwrap_err();
+            assert!(matches!(error, FetcherError::HttpStatusError { status: 400, body, .. } if body == expected));
+            server.abort();
+        }
+    }
 
     fn parsed(url: &str) -> reqwest::Url { reqwest::Url::parse(url).unwrap() }
 
