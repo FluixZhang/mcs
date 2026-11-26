@@ -183,28 +183,57 @@ fn optional_child(parent: &File, name: &str) -> io::Result<Option<File>> {
     }
 }
 
+fn unlink_owned_log(root: &File, dirs: &[&str], name: &str) -> io::Result<()> {
+    let mut current: Option<File> = None;
+    for dir_name in dirs {
+        let parent = current.as_ref().unwrap_or(root);
+        let Some(next) = optional_child(parent, dir_name)? else { return Ok(()); };
+        current = Some(next);
+    }
+    let parent = current.as_ref().unwrap_or(root);
+    let file = match open_relative(parent, name.as_ref(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    require_single_link_regular(&file)?;
+    let cname = CString::new(name).map_err(io::Error::other)?;
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::NotFound { return Err(e); }
+    }
+    parent.sync_all()
+}
+
 fn cleanup_owned(instance: &Path, workspaces: &Path, operation: &Operation) -> io::Result<()> {
     let root = open_directory_nofollow(instance)?;
     for log in operation.logs.iter().filter(|log| log.owned) {
-        let (first,second,valid) = match log.kind.as_str() {
-            "run" => (".mcs","runs",crate::instance::manager::valid_run_log_id(&log.id)),
-            "scan" => (".mcs","scan-logs",crate::application::model::valid_scan_log_id(&log.id)),
+        let name = format!("{}.log", log.id);
+        match log.kind.as_str() {
+            "run" => {
+                if !crate::instance::manager::valid_run_log_id(&log.id) {
+                    return Err(io::Error::other("invalid owned log ID"));
+                }
+                unlink_owned_log(&root, &[".mcs", "runs"], &name)?;
+            }
+            "scan" => {
+                if !crate::application::model::valid_scan_log_id(&log.id) {
+                    return Err(io::Error::other("invalid owned log ID"));
+                }
+                let category = crate::application::model::operation_log_subdir(&log.id);
+                unlink_owned_log(
+                    &root,
+                    &[crate::application::model::SCAN_LOG_DIR, crate::application::model::OPERATIONS_SUBDIR, category],
+                    &name,
+                )?;
+                unlink_owned_log(
+                    &root,
+                    &[crate::application::model::SCAN_LOG_DIR, crate::application::model::LEGACY_SCAN_LOG_SUBDIR],
+                    &name,
+                )?;
+            }
             _ => return Err(io::Error::other("unsupported owned log")),
-        };
-        if !valid { return Err(io::Error::other("invalid owned log ID")); }
-        let Some(parent)=optional_child(&root,first)? else { continue; };
-        let Some(parent)=optional_child(&parent,second)? else { continue; };
-        let name=format!("{}.log",log.id);
-        let file=match open_relative(&parent,name.as_ref(),libc::O_RDONLY|libc::O_NONBLOCK|libc::O_NOFOLLOW) {
-            Ok(file)=>file, Err(e) if e.kind()==io::ErrorKind::NotFound=>continue, Err(e)=>return Err(e),
-        };
-        require_single_link_regular(&file)?;
-        let name=CString::new(name).map_err(io::Error::other)?;
-        if unsafe { libc::unlinkat(parent.as_raw_fd(),name.as_ptr(),0) } != 0 {
-            let e=io::Error::last_os_error();
-            if e.kind()!=io::ErrorKind::NotFound { return Err(e); }
         }
-        parent.sync_all()?;
     }
     // The ONLY workspace namespace admitted by this API. Legacy/shared staging
     // is intentionally not recursively deleted; adapters must migrate ownership.
@@ -248,11 +277,11 @@ mod tests {
     fn operation_cleanup_removes_only_owned_resources() {
         let root=tempfile::tempdir().unwrap();
         let workspace=tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join(".mcs/scan-logs")).unwrap();
+        std::fs::create_dir_all(root.path().join(".mcs/operations/sync")).unwrap();
         std::fs::create_dir_all(root.path().join("mods")).unwrap();
         std::fs::write(root.path().join("mods/installed.jar"),b"keep").unwrap();
-        let owned=root.path().join(".mcs/scan-logs/modsync-1-1.log");
-        let shared=root.path().join(".mcs/scan-logs/modsync-1-2.log");
+        let owned=root.path().join(".mcs/operations/sync/modsync-1-1.log");
+        let shared=root.path().join(".mcs/operations/sync/modsync-1-2.log");
         std::fs::write(&owned,b"log").unwrap(); std::fs::write(&shared,b"keep").unwrap();
         let mut op=Operation::new("one","sync","task","sync","1");
         op.finish("succeeded",json!({}),"2");
@@ -270,13 +299,13 @@ mod tests {
         let root=tempfile::tempdir().unwrap(); let outside=tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("modsync-1-1.log"),b"keep").unwrap();
         std::fs::create_dir(root.path().join(".mcs")).unwrap();
-        symlink(outside.path(),root.path().join(".mcs/scan-logs")).unwrap();
+        symlink(outside.path(),root.path().join(".mcs/operations")).unwrap();
         let mut op=Operation::new("one","sync","task","sync","1");
         op.finish("succeeded",json!({}),"2");
         op.logs.push(OperationLog{kind:"scan".into(),id:"modsync-1-1".into(),owned:true});
         assert!(cleanup_owned(root.path(),&root.path().join("missing"),&op).is_err());
         assert_eq!(std::fs::read(outside.path().join("modsync-1-1.log")).unwrap(),b"keep");
-        std::fs::remove_file(root.path().join(".mcs/scan-logs")).unwrap();
+        std::fs::remove_file(root.path().join(".mcs/operations")).unwrap();
         cleanup_owned(root.path(),&root.path().join("missing"),&op).unwrap();
     }
 }

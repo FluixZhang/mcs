@@ -365,23 +365,20 @@ export const BatchAwaitingFilesStage: React.FC<BatchAwaitingFilesStageProps> = (
         </div>
       )}
 
-      {/* Cancel Footer Notice */}
-      <div className="flex items-center justify-between text-[11px] text-[#8e9988] pt-2 border-t border-[#2b3b23]">
-        <span>待补齐项清空后将自动进行结构检查；关闭弹窗不取消添加。</span>
-        {batch.capabilities.can_cancel && footerTarget && createPortal(
-          <button
-            type="button"
-            disabled={isCancelling || unknownPostLocked}
-            onClick={() => {
-              cancelRequestedLocalRef.current = true;
-              onCancel();
-            }}
-            className="ui-btn mc-btn mc-btn-gray text-[#e07a5f] hover:text-white"
-          >
-            {isCancelling ? '正在取消…' : '取消添加'}
-          </button>
-        , footerTarget)}
-      </div>
+      {/* Cancel Footer Action */}
+      {batch.capabilities.can_cancel && footerTarget && createPortal(
+        <button
+          type="button"
+          disabled={isCancelling || unknownPostLocked}
+          onClick={() => {
+            cancelRequestedLocalRef.current = true;
+            onCancel();
+          }}
+          className="ui-btn mc-btn mc-btn-gray text-[#e07a5f] hover:text-white"
+        >
+          {isCancelling ? '正在取消…' : '取消添加'}
+        </button>
+      , footerTarget)}
     </div>
   );
 };

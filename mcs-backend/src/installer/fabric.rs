@@ -41,6 +41,7 @@ pub(super) async fn install(
         maven,
         timeout,
         log,
+        None,
     )
     .await
 }
@@ -57,6 +58,7 @@ pub(super) async fn install_with_known_sha256(
     maven: String,
     timeout: Duration,
     log: Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>,
+    progress_tx: Option<super::types::ProgressSender>,
 ) -> Result<(), InstallerError> {
     // Private workspace prevents collisions with pack files; never commit the installer.
     let work = tempfile::tempdir_in(staging.canonicalize()?)?;
@@ -94,11 +96,16 @@ pub(super) async fn install_with_known_sha256(
         parsed
     };
     let jar = work.path().join(&name);
+    let installer_label = format!("fabric/installer/{name}");
     let root = fetcher.foundation_data_root().map(Path::to_path_buf);
     let hit = if let Some(root) = root.clone() {
-        let (hash, jar) = (hash.clone(), jar.clone());
+        let (hash, jar, lbl) = (hash.clone(), jar.clone(), installer_label.clone());
         match tokio::task::spawn_blocking(move || {
-            crate::foundation_cache::copy_sha256(&root, &hash, None, &jar)
+            let hit = crate::foundation_cache::copy_sha256(&root, &hash, None, &jar)?;
+            if hit.is_some() {
+                let _ = crate::foundation_cache::set_label_by_sha256(&root, &hash, &lbl);
+            }
+            Ok::<Option<u64>, std::io::Error>(hit)
         })
         .await
         {
@@ -147,20 +154,33 @@ pub(super) async fn install_with_known_sha256(
             if let Some(root) = root.clone() {
                 let jar_c = jar.clone();
                 let hash_c = hash.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::foundation_cache::store_verified(&root, &jar_c, "sha256", &hash_c)
+                let lbl_c = installer_label.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::foundation_cache::store_verified_labeled(
+                        &root,
+                        &jar_c,
+                        "sha256",
+                        &hash_c,
+                        Some(&lbl_c),
+                    )
                 })
                 .await
-                .map_err(|e| {
-                    InstallerError::ExecutionFailed(format!(
-                        "Foundation cache write task panicked: {e}"
-                    ))
-                })?
-                .map_err(|e| {
-                    InstallerError::ExecutionFailed(format!(
-                        "Failed to store verified Fabric installer in foundation cache: {e}"
-                    ))
-                })?;
+                {
+                    Ok(Ok(())) => (),
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        tracing::warn!(error = %e, "Foundation cache busy during Fabric installer write-back; continuing with verified local file");
+                    }
+                    Ok(Err(e)) => {
+                        return Err(InstallerError::ExecutionFailed(format!(
+                            "Failed to store verified Fabric installer in foundation cache: {e}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(InstallerError::ExecutionFailed(format!(
+                            "Foundation cache write task panicked: {e}"
+                        )));
+                    }
+                }
             }
             Ok::<(), InstallerError>(())
         })
@@ -199,6 +219,21 @@ pub(super) async fn install_with_known_sha256(
                 }
             }
         }
+    }
+
+    let installer_size = tokio::fs::metadata(&jar).await.map(|m| m.len()).unwrap_or(0);
+    if let Some(ref tx) = progress_tx {
+        let _ = tx.send(super::types::InstallProgressEvent {
+            stage: "resolve_loader".into(),
+            resource_name: name.clone(),
+            current: 1,
+            total: 1,
+            size_bytes: installer_size,
+            is_cache_hit: hit,
+            elapsed_secs: 0.0,
+            is_done: true,
+            message: None,
+        });
     }
 
     let private = work.path().join("server");
@@ -407,6 +442,7 @@ pub(super) async fn install_with_catalog(
                     fabric_maven_base.to_string(),
                     timeout,
                     log.clone(),
+                    progress_tx.clone(),
                 )
                 .await
                 {

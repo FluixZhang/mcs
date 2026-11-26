@@ -1,10 +1,24 @@
 // 服务端版本元数据接口客户端（后端是唯一口径，不再进行浏览器直连上游降级）
+import type {
+  McPolicySummary,
+  McSupportTier,
+  McVersionPolicyEvaluation,
+} from '../utils/mc-version-policy';
 
 export interface RemoteGameVersion {
   id: string;
   type: 'release' | 'snapshot' | string;
   url: string;
   recommendedJava?: number;
+  supported?: boolean;
+  support_tier?: McSupportTier;
+  bridge_supported?: boolean;
+}
+
+export interface OfficialMcVersionsResponse {
+  items: RemoteGameVersion[];
+  policy?: McPolicySummary;
+  historical_count?: number;
 }
 
 export type VersionChannel = 'release' | 'preview' | 'unknown';
@@ -22,6 +36,10 @@ export interface ServerMcItem {
   has_server_download: boolean;
   detail_status: string;
   mojang_detail_url?: string | null;
+  supported?: boolean;
+  support_tier?: McSupportTier;
+  bridge_supported?: boolean;
+  unsupported_reason?: string | null;
 }
 
 export interface ServerMcPage {
@@ -29,6 +47,8 @@ export interface ServerMcPage {
   total: number;
   items: ServerMcItem[];
   next_cursor?: string | null;
+  policy?: McPolicySummary;
+  historical_count?: number;
 }
 
 export interface ServerLoaderItem {
@@ -54,6 +74,7 @@ export interface ServerLoadersMeta {
   excluded_missing_time_count: number;
   excluded_before_cutoff_count: number;
   fabric_answer_status?: string | null;
+  mc_policy?: McVersionPolicyEvaluation;
 }
 
 export interface ServerLoadersPage {
@@ -89,12 +110,14 @@ async function parseError(res: Response, fallback: string): Promise<ServerVersio
  */
 export async function fetchServerMcVersions(options: {
   releaseOnly?: boolean;
+  includeHistorical?: boolean;
   limit?: number;
   cursor?: string | null;
   signal?: AbortSignal;
 } = {}): Promise<ServerMcPage> {
   const params = new URLSearchParams();
   params.set('release_only', String(options.releaseOnly ?? true));
+  params.set('include_historical', String(options.includeHistorical ?? false));
   if (options.limit != null) params.set('limit', String(options.limit));
   if (options.cursor) params.set('cursor', options.cursor);
 
@@ -152,16 +175,54 @@ export async function fetchServerLoaderVersions(options: {
 
 const recommendedJavaCache: Record<string, number> = {};
 
-// 兼容 ModpackPicker 等旧调用方：仅调用后端 `/api/mc/versions`，不再直连 Mojang。
-export async function fetchOfficialMcVersions(signal?: AbortSignal): Promise<RemoteGameVersion[]> {
+// 兼容 ModpackPicker 等调用方：仅调用后端 `/api/mc/versions`，支持返回数组或带 policy 元数据的对象。
+export async function fetchOfficialMcVersionsWithMeta(options: {
+  includeHistorical?: boolean;
+  signal?: AbortSignal;
+} = {}): Promise<OfficialMcVersionsResponse> {
   try {
-    const res = await fetch('/api/mc/versions', { credentials: 'include', signal });
-    if (!res.ok) return [];
+    const params = new URLSearchParams();
+    params.set('include_historical', String(options.includeHistorical ?? false));
+    const res = await fetch(`/api/mc/versions?${params.toString()}`, {
+      credentials: 'include',
+      signal: options.signal,
+    });
+    if (!res.ok) return { items: [] };
     const data = await res.json();
-    return Array.isArray(data) ? data : [];
+    if (Array.isArray(data)) {
+      return { items: data as RemoteGameVersion[] };
+    }
+    if (data && typeof data === 'object') {
+      const record = data as Record<string, unknown>;
+      const rawItems = Array.isArray(record.items)
+        ? record.items
+        : Array.isArray(record.versions)
+          ? record.versions
+          : [];
+      return {
+        items: rawItems as RemoteGameVersion[],
+        policy: record.policy as McPolicySummary | undefined,
+        historical_count:
+          typeof record.historical_count === 'number' && Number.isFinite(record.historical_count)
+            ? record.historical_count
+            : undefined,
+      };
+    }
+    return { items: [] };
   } catch {
-    return [];
+    return { items: [] };
   }
+}
+
+export async function fetchOfficialMcVersions(
+  signal?: AbortSignal,
+  options?: { includeHistorical?: boolean },
+): Promise<RemoteGameVersion[]> {
+  const { items } = await fetchOfficialMcVersionsWithMeta({
+    includeHistorical: options?.includeHistorical ?? false,
+    signal,
+  });
+  return items;
 }
 
 // 从后端接口 GET /api/mc/versions/:id/java 获取该 MC 版本对应的 Java 主版本。

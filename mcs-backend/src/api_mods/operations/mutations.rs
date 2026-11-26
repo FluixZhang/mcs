@@ -1,5 +1,5 @@
 //! Explicit user mutations: lifecycle-guarded, audited and diagnosis-invalidating.
-use crate::instance::paths::{MOD_DIAGNOSTICS, MOD_METADATA};
+use crate::instance::paths::{operation_dir, DIAGNOSTIC_REPORT, MOD_METADATA};
 use super::*;
 use std::os::fd::AsRawFd;
 
@@ -59,7 +59,7 @@ pub(super) fn change_file(ctx: &ModsContext, file: &str, action: Action, reason:
 
 pub(super) async fn invalidate(ctx: &ModsContext) -> Result<(), ApiError> {
     let root = ctx.dir.clone();
-    tokio::task::spawn_blocking(move || Directory::clear(&root, MOD_DIAGNOSTICS)).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| api_error(e.to_string()))
+    tokio::task::spawn_blocking(move || Directory::clear_diagnostic_report(&root)).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| api_error(e.to_string()))
 }
 
 pub(super) async fn note(cache: Option<&Arc<Cache>>, ctx: &ModsContext, from: &str, to: &str, action: Action) -> Result<(), ApiError> {
@@ -353,8 +353,8 @@ pub(in crate::api_mods) async fn preview(State(state): State<Arc<ModsState>>, Pa
         let owner = metadata.read::<Value>("owner.json", 4096).map_err(|e| e.to_string())?.ok_or(missing)?;
         if owner["instance_id"] != snapshot_ctx.id || owner["schema"] != 1 { return Err(missing.into()); }
         let revision = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())?.ok_or(missing)?;
-        let diagnostics = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())?.ok_or(missing)?;
-        let report = diagnostics.read::<Value>("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?.ok_or(missing)?;
+        let diagnostics = Directory::operation(&root, operation_dir::DIAGNOSE, false).map_err(|e| e.to_string())?.ok_or(missing)?;
+        let report = diagnostics.read::<Value>(DIAGNOSTIC_REPORT, REPORT_CAP as u64).map_err(|e| e.to_string())?.ok_or(missing)?;
         if !report_is_current(&report, &revision, &snapshot_ctx, &generation(&snapshot_ctx)?) { return Err(missing.into()); }
         Ok(report)
     }).await.map_err(|e| api_error(e.to_string()))?.map_err(|e| conflict(&e))?;

@@ -95,12 +95,12 @@ async fn mods_status_handshake_frames_and_detail_only_change() {
         .instance_dir;
     std::fs::write(dir.join("mods/new.jar"), b"not a jar; never parsed").unwrap();
     assert_eq!(frame!()["revisions"]["inventory"], 1);
-    let cache = Directory::instance(&dir, MOD_OPERATIONS, true)
+    let upgrade_dir = Directory::operation(&dir, operation_dir::UPGRADE, true)
         .unwrap()
         .unwrap();
-    cache
+    upgrade_dir
         .write(
-            UPGRADE_LATEST,
+            OPERATION_LATEST,
             &json!({"id":"test-status","analysis":"do not expose"}),
             4096,
         )
@@ -108,8 +108,11 @@ async fn mods_status_handshake_frames_and_detail_only_change() {
     let upgrade = frame!();
     assert_eq!(upgrade["revisions"]["upgrade"], 1);
     assert!(!upgrade.to_string().contains("do not expose"));
-    cache
-        .write("latest-sync.json", &json!({"phase":"test"}), 4096)
+    let sync_dir = Directory::operation(&dir, operation_dir::SYNC, true)
+        .unwrap()
+        .unwrap();
+    sync_dir
+        .write(OPERATION_LATEST, &json!({"phase":"test"}), 4096)
         .unwrap();
     assert_eq!(frame!()["revisions"]["sync"], 1);
     drop(socket);

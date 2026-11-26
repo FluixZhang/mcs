@@ -142,7 +142,9 @@ pub(crate) struct ImportStats {
     objects: Vec<(String, String, bool)>, // (CAS address, manifest SHA-1, verified hit)
     pub(crate) bytes: u64,
     pub(crate) created: usize,
+    pub(crate) created_bytes: u64,
     pub(crate) hits: usize,
+    pub(crate) hit_bytes: u64,
 }
 
 struct Budget {
@@ -183,8 +185,10 @@ fn walk(src: &File, cache: &File, dst: &Path, depth: usize, budget: &mut Budget)
             budget.stats.objects.push((key, sha1, !created));
             if created {
                 budget.stats.created += 1;
+                budget.stats.created_bytes += len;
             } else {
                 budget.stats.hits += 1;
+                budget.stats.hit_bytes += len;
             }
             budget.stats.bytes += len;
         } else {
@@ -196,6 +200,35 @@ fn walk(src: &File, cache: &File, dst: &Path, depth: usize, budget: &mut Budget)
     File::open(dst)?.sync_all()
 }
 
+fn verify_existing_object(dst: &Path, len: u64, expected_sha256: &str) -> io::Result<()> {
+    let pinned = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(dst)?;
+    let m = pinned.metadata()?;
+    if !m.is_file()
+        || m.len() != len
+        || m.mode() & 0o7777 != 0o444
+        || m.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(invalid("invalid immutable library object"));
+    }
+    let mut existing = File::open(fdpath(&pinned))?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        existing.read_exact(&mut buf[..n])?;
+        hash.update(&buf[..n]);
+        left -= n as u64;
+    }
+    if existing.read(&mut buf[..1])? != 0 || format!("{:x}", hash.finalize()) != expected_sha256 {
+        return Err(invalid("library cache collision or corruption"));
+    }
+    Ok(())
+}
+
 pub(super) fn import_file(
     mut src: File,
     len: u64,
@@ -203,19 +236,27 @@ pub(super) fn import_file(
     dst: &Path,
     expected: Option<(&str, &str)>,
 ) -> io::Result<(bool, String, String)> {
-    // Import from a private copy, not a hardlink to installer output. Derive
-    // the address from precisely the bytes written (bounded even if src grows).
-    let mut tmp = tempfile::NamedTempFile::new_in(fdpath(cache))?;
+    use io::Seek;
+    // Hash `src` first so cache hits avoid creating, writing, and fsyncing a temp file.
+    // Keep small files (<= 4 MiB) buffered in memory so a cache miss doesn't re-read `src`.
     let mut hash = Sha256::new();
     let mut manifest = sha1::Sha1::new();
     let mut buf = vec![0; 64 * 1024];
+    let keep_in_mem = len <= (4 << 20);
+    let mut mem = if keep_in_mem {
+        Vec::with_capacity(len as usize)
+    } else {
+        Vec::new()
+    };
     let mut left = len;
     while left > 0 {
         let n = left.min(buf.len() as u64) as usize;
         src.read_exact(&mut buf[..n])?;
-        tmp.write_all(&buf[..n])?;
         hash.update(&buf[..n]);
         manifest.update(&buf[..n]);
+        if keep_in_mem {
+            mem.extend_from_slice(&buf[..n]);
+        }
         left -= n as u64;
     }
     if src.read(&mut buf[..1])? != 0 {
@@ -233,24 +274,10 @@ pub(super) fn import_file(
         }
     }
     let object = fdpath(cache).join(&key);
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o444))?;
-    tmp.as_file().sync_all()?;
-    // Complete immutable objects only, never replace an existing address. Any
-    // process that loses the publication race validates the winning bytes.
-    // Close our writable descriptor before any other call can see this inode.
-    let tmp = tmp.into_temp_path();
-    let created = match fs::hard_link(&tmp, &object) {
-        Ok(()) => fs::hard_link(&tmp, dst).map(|()| true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fs::hard_link(&object, dst)?;
-            // Check the actual link we will publish, not an earlier observation
-            // of the cache path. Do not follow a malicious pre-existing symlink.
-            let pinned = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-                .open(dst)?;
-            let m = pinned.metadata()?;
+    // Fast path: if the immutable CAS object already exists, hard-link it directly
+    // and verify the linked inode's permissions and SHA-256 without any temp write/fsync.
+    match fs::symlink_metadata(&object) {
+        Ok(m) => {
             if !m.is_file()
                 || m.len() != len
                 || m.mode() & 0o7777 != 0o444
@@ -258,19 +285,43 @@ pub(super) fn import_file(
             {
                 return Err(invalid("invalid immutable library object"));
             }
-            let mut existing = File::open(fdpath(&pinned))?;
-            let mut candidate = File::open(&tmp)?;
-            let mut other = vec![0; buf.len()];
-            let mut left = len;
-            while left > 0 {
-                let n = left.min(buf.len() as u64) as usize;
-                existing.read_exact(&mut other[..n])?;
-                candidate.read_exact(&mut buf[..n])?;
-                if buf[..n] != other[..n] {
-                    return Err(invalid("library cache collision or corruption"));
-                }
-                left -= n as u64;
-            }
+            fs::hard_link(&object, dst)?;
+            verify_existing_object(dst, len, &key)?;
+            return Ok((false, key, weak));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+
+    // Cache miss: write a fresh private temp file inside `cache`, make it read-only,
+    // fsync, close the writable descriptor, and publish via atomic hard_link.
+    let mut tmp = tempfile::NamedTempFile::new_in(fdpath(cache))?;
+    if keep_in_mem {
+        tmp.write_all(&mem)?;
+    } else {
+        src.seek(io::SeekFrom::Start(0))?;
+        let mut rehash = Sha256::new();
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            src.read_exact(&mut buf[..n])?;
+            tmp.write_all(&buf[..n])?;
+            rehash.update(&buf[..n]);
+            left -= n as u64;
+        }
+        if src.read(&mut buf[..1])? != 0 || format!("{:x}", rehash.finalize()) != key {
+            return Err(invalid("library changed during import"));
+        }
+    }
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o444))?;
+    tmp.as_file().sync_all()?;
+    let tmp = tmp.into_temp_path();
+    let created = match fs::hard_link(&tmp, &object) {
+        Ok(()) => fs::hard_link(&tmp, dst).map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::hard_link(&object, dst)?;
+            verify_existing_object(dst, len, &key)?;
             Ok(false)
         }
         Err(e) => Err(e),

@@ -1,6 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ModpackItem, ModpackSourceProvider } from '../../types/installer';
-import { fetchOfficialMcVersions, RemoteGameVersion } from '../../data/remote-versions';
+import { fetchOfficialMcVersionsWithMeta, RemoteGameVersion } from '../../data/remote-versions';
+import {
+  MIN_SUPPORTED_MC_VERSION,
+  isSupportedMcVersion,
+  partitionMcVersions,
+} from '../../utils/mc-version-policy';
 import { formatVersionRange, formatLoaderRange } from '../../utils/version-range';
 import { Search, Download, Globe, Box, Check, RefreshCw, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 import { ModpackDetailModal } from './ModpackDetailModal';
@@ -48,30 +53,55 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
   const [searchResults, setSearchResults] = useState<ModpackItem[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [availableMcVersions, setAvailableMcVersions] = useState<RemoteGameVersion[]>([]);
+  const [historicalMcCount, setHistoricalMcCount] = useState<number | null>(null);
+  const [showHistoricalMc, setShowHistoricalMc] = useState(false);
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [detailModpack, setDetailModpack] = useState<ModpackItem | null>(null);
   const [isDetailOpen, setIsDetailOpen] = useState(false);
 
-  // 打开对话框时实时从后端接口拉取官方发布的正式 MC 版本
+  // 打开对话框或切换历史版本开关时，从后端接口拉取官方发布的正式 MC 版本
   React.useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoadingVersions(true);
-    fetchOfficialMcVersions()
-      .then((releases) => {
-        if (!active) return;
-        setAvailableMcVersions(releases);
+    fetchOfficialMcVersionsWithMeta({
+      includeHistorical: showHistoricalMc,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setAvailableMcVersions(res.items);
+        if (typeof res.historical_count === 'number') {
+          setHistoricalMcCount(res.historical_count);
+        }
       })
       .catch((e) => {
-        console.error('Failed to load MC versions for modpack picker:', e);
+        if (!controller.signal.aborted) {
+          console.error('Failed to load MC versions for modpack picker:', e);
+        }
       })
       .finally(() => {
-        if (active) setLoadingVersions(false);
+        if (!controller.signal.aborted) setLoadingVersions(false);
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, []);
+  }, [showHistoricalMc]);
+
+  const { visibleMcVersions, hiddenHistoricalCount } = useMemo(() => {
+    const { supported, historical } = partitionMcVersions(
+      availableMcVersions,
+      (v) => v.id,
+      (v) => v.supported,
+    );
+    if (showHistoricalMc) {
+      return { visibleMcVersions: availableMcVersions, hiddenHistoricalCount: 0 };
+    }
+    return {
+      visibleMcVersions: supported,
+      hiddenHistoricalCount: Math.max(historicalMcCount ?? 0, historical.length),
+    };
+  }, [availableMcVersions, showHistoricalMc, historicalMcCount]);
   // 打开整合包选择页面时，自动执行一次首屏实时拉取（按综合热度）
   React.useEffect(() => {
     void handlePerformSearch(searchQuery, 0);
@@ -202,7 +232,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
                 value={searchQuery}
                 onKeyDown={(e) => { if (e.key === 'Enter') handlePerformSearch(searchQuery, 0); }}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-3 py-2 text-sm bg-[#151813] border-2 border-black text-[#e8ece1] placeholder-[#5f6958] font-mono-code focus:outline-none focus:border-[#55ff55]"
+                className="w-full pl-8 pr-3 py-2 text-sm bg-[#151813] border-2 border-black text-[#e8ece1] placeholder-[#5f6958] font-mono-code focus:outline-none focus:border-[#5fd4f0]"
               />
             </div>
             <button
@@ -238,12 +268,42 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
                 <option value="all">
                   {loadingVersions ? '正在获取版本…' : '全部版本'}
                 </option>
-                {availableMcVersions.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.id}
+                {mcVersionFilter !== 'all' && !visibleMcVersions.some((v) => v.id === mcVersionFilter) && (
+                  <option value={mcVersionFilter}>
+                    {mcVersionFilter} [历史]
                   </option>
-                ))}
+                )}
+                {visibleMcVersions.map((v) => {
+                  const historical = !isSupportedMcVersion(v.id, v.supported);
+                  return (
+                    <option key={v.id} value={v.id}>
+                      {v.id}{historical ? ' [历史]' : ''}
+                    </option>
+                  );
+                })}
               </select>
+              <label
+                className="flex items-center gap-1 px-1.5 py-1 bg-[#121411] border border-[#2b3327] text-[11px] text-[#b4bdb0] cursor-pointer select-none"
+                title={`默认仅列出 >= ${MIN_SUPPORTED_MC_VERSION} / 26.x+ 版本`}
+              >
+                <input
+                  type="checkbox"
+                  checked={showHistoricalMc}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setShowHistoricalMc(next);
+                    if (!next && mcVersionFilter !== 'all' && !isSupportedMcVersion(mcVersionFilter)) {
+                      setMcVersionFilter('all');
+                      void handlePerformSearch(searchQuery, 0, { mcVersion: 'all' });
+                    }
+                  }}
+                  className="accent-[#e5c158]"
+                />
+                <span>历史版本</span>
+                {!showHistoricalMc && hiddenHistoricalCount > 0 && (
+                  <span className="text-[10px] text-[#e5c158]">+{hiddenHistoricalCount}</span>
+                )}
+              </label>
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -317,7 +377,7 @@ export const ModpackPicker: React.FC<ModpackPickerProps> = ({ selectedModpack, s
       {/* 结果渲染区域 */}
       {isLoading ? (
         <div role="status" className="flex-1 content-center bg-[#171a15] border-2 border-black p-12 text-center text-xs text-[#a4ad9f] font-mono-code space-y-2">
-          <RefreshCw size={24} className="mx-auto animate-spin text-[#55ff55]" />
+          <RefreshCw size={24} className="mx-auto animate-spin text-[#5fd4f0]" />
           <div>正在搜索 {provider === 'curseforge' ? 'CurseForge' : 'Modrinth'}…</div>
         </div>
       ) : searchResults.length > 0 ? (

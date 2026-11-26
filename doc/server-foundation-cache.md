@@ -1,6 +1,6 @@
 # 服务端基础缓存与 Fabric 安装回退
 
-系统管理 → **服务端基础缓存** 用于浏览按 SHA-256 去重的服务端基础文件；它与「数据管理」下的模组/整合包下载缓存不是同一存储。列表中的字节是唯一对象的逻辑大小，引用数指已索引的验证 seed 路径，不是下载次数或已安装实例数量。
+系统管理 → **服务端基础缓存** 用于浏览按 SHA-256 去重的服务端基础文件；它与「数据管理」下的模组/整合包下载缓存不是同一存储。列表中的字节是唯一对象的逻辑大小，引用数指已索引的验证 seed 路径与受管实例实际使用的基础文件引用总数，不是下载次数。
 
 - 普通实例和整合包安装从 Mojang 元数据取得原版服务端的 SHA-1 和大小，优先从全局基础缓存生成私有副本；未命中时校验下载并尝试写回。不会按文件名或相似游戏版本猜测可用构件。
 - Fabric 首选 Meta 的现成 server launcher。只有官方能力拒绝（不支持 unattended server install）才运行完整安装器，沿用用户指定的游戏和 Loader 版本。安装器 JAR 按官方 SHA-256 验证，可以从基础缓存复用。坐标不存在、超时、限流不代表应该切换安装方式。
@@ -26,5 +26,5 @@
 
 ## 系统 API
 
-- `GET /api/system/foundation-cache?offset=0&limit=50`：需要已认证的管理会话；`limit` 为 1–200。返回 `object_count`、`total_bytes`、`reference_count`、`indexed_at_ms`、`offset`、`limit` 及 `entries`（按 SHA-256 排序）。每项包括 `sha256`、`sha1`、`size`、`reference_count` 和可空的 `example_path`；后者从索引取一个相对 seed `libraries/` 的展示路径，不提供文件读取接口。
+- `GET /api/system/foundation-cache?offset=0&limit=50&q=...`：需要已认证的管理会话；`limit` 为 1–200，`q` 为可选的全库搜索关键字（按名称/路径/SHA-256/SHA-1/实例 ID 模糊匹配）。返回 `object_count`、`matched_count`、`total_bytes`、`reference_count`、`indexed_at_ms`、`offset`、`limit` 及 `entries`（按 SHA-256 排序）。每项包括 `sha256`、`sha1`、`size`、`reference_count` 和可空的 `example_path`；后者优先取验证 seed 路径，其次取缓存对象记录的展示标签（如 `vanilla/1.21.1/server.jar`、`fabric/installer/...`）或实例相对路径，不提供文件读取接口。
 - `POST /api/system/foundation-cache/clear`：需要同源写入请求头和 JSON `{"confirm":true}`，不接受要删除的路径。成功返回 `removed_objects`、`removed_bytes`；`409` 表示写锁正被占用，`503` 表示缓存尚未就绪或不可用。

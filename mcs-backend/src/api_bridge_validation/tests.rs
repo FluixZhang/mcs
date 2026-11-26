@@ -7,16 +7,22 @@ use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
 mod auto_jobs;
+mod lab_management;
 mod sync_jobs;
 mod seed_smoke;
 
 #[test]
-fn validation_catalog_admits_exact_releases_without_a_version_cutoff() {
-    for mc in ["1.9", "1.19.4", "1.20", "1.20.1", "1.20.10", "1.21", "26.1"] {
-        assert!(validate_line("fabric", mc).is_ok());
+fn validation_catalog_enforces_minimum_mc_1_20_and_calendar_26_x() {
+    for mc in ["1.20", "1.20.1", "1.20.2", "1.20.4", "1.20.10", "1.21", "26.1", "26.1.2"] {
+        assert!(validate_line("fabric", mc).is_ok(), "{mc}");
+    }
+    for old in ["1.9", "1.19.4", "1.19", "1.12.2"] {
+        let err = validate_line("fabric", old).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{old}");
+        assert_eq!(err.1 .0["error"], "unsupported_mc_version", "{old}");
     }
     for bad in ["../1.20", "1..20", "01.20", "26.3-rc1", "26.3.2.0", "*"] {
-        assert!(validate_line("fabric", bad).is_err());
+        assert!(validate_line("fabric", bad).is_err(), "{bad}");
     }
 }
 struct Admin;
@@ -82,7 +88,7 @@ async fn artifact_target_api_uses_live_links_not_obsolete_run_history() {
     assert!(run.fully_verified());
     run.checks[0].revision+=1; assert!(!run.fully_verified()); run.checks[0].revision-=1;
     run.checks[0].status="skipped".into(); assert!(!run.fully_verified());
-    let edge=crate::bridge::artifact::VerifiedTarget{loader:t.loader,loader_version:t.loader_version,mc_version:t.mc_version};
+    let edge=crate::bridge::artifact::VerifiedTarget::direct(t.mc_version,t.loader,t.loader_version);
     app.bridge_store().record_evidence(&id,&run.sha256,&edge,true).unwrap();
     let router=router(app.clone(),Arc::new(Admin),"http://localhost:3000".into());
     let path="/artifacts/observed/targets";
@@ -451,7 +457,7 @@ async fn assert_live_failure(
     fs::write(module.join("unix_args.txt"), "fixture").unwrap();
     let release = seed.join("release");
     let java = seed.join("java");
-    fs::write(&java, format!("#!/bin/sh\necho before-flood\ni=0; while [ $i -lt 600 ]; do echo 123456789; i=$((i+1)); done\necho real-loader-error >&2\nwhile [ ! -e '{}' ]; do /bin/sleep .1; done\necho final-output\nexit 3\n", release.display())).unwrap();
+    fs::write(&java, format!("#!/bin/sh\necho before-flood\ni=0; while [ $i -lt 1200 ]; do echo 123456789; i=$((i+1)); done\necho real-loader-error >&2\nwhile [ ! -e '{}' ]; do /bin/sleep .1; done\necho final-output\nexit 3\n", release.display())).unwrap();
     fs::set_permissions(java, fs::Permissions::from_mode(0o700)).unwrap();
     let selection = json!({"loader":target.loader,"mc_version":target.mc_version,"loader_version":target.loader_version,"artifact_id":"demo","accept_eula":false});
     let (status, run) = request(router, "/verify", Some(selection.clone()), true, true).await;
@@ -488,7 +494,7 @@ async fn assert_live_failure(
             assert!(stages.last().unwrap()["lines"].as_array().unwrap().contains(&row["summary"]));
         }
         let log = row["log_tail"].as_str().unwrap();
-        assert!(!log.contains("before-flood") && log.len() < 2200);
+        assert!(!log.contains("before-flood") && log.len() <= 8400);
         if active {
             assert_eq!(row["phase"], "waiting_for_bridge");
             assert!(row["finished_at_ms"].is_null());
@@ -591,9 +597,18 @@ async fn lab_only_import_is_addressable_but_never_selected_in_production() {
     fs::write(seed.join("java"), b"").unwrap();
     fs::write(seed.join("eula.txt"), b"eula=false\n").unwrap();
     assert_eq!(
-        input(root, &target, &selected).unwrap().bridge_jar,
+        input(root, &target, &selected, false).unwrap().bridge_jar,
         lab_path.join(format!("objects/{}.jar", demo.sha256))
     );
+    // Keep seed across this run so we can verify eula.txt rewrite in place.
+    app.config_store()
+        .set(
+            "bridge_validation",
+            "seed_cleanup_policy",
+            crate::config::ConfigValue::String("retain".into()),
+        )
+        .await
+        .unwrap();
     // Use the real owner/checkpoint loop, but a controlled failing child rather
     // than claiming bridge compatibility from a fixture.
     assert_live_failure(&router, &app, &seed, &target).await;
@@ -613,4 +628,146 @@ async fn lab_only_import_is_addressable_but_never_selected_in_production() {
         assert_eq!(status, 409);
         assert_eq!(body["error"], "duplicate_validation_artifact_id");
     }
+}
+
+#[tokio::test]
+async fn bundle_export_returns_zip_and_import_requires_synced_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = ApplicationConfig::from_data_root(temp.path()).unwrap();
+    let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+    let app = Application::initialize(config, store).await.unwrap();
+    let router = router(app, Arc::new(Admin), "http://localhost:3000".into());
+
+    // Export succeeds even on an empty store and uses the required filename format.
+    let export_req = Request::builder()
+        .method("GET")
+        .uri("/api/admin/bridge-validation/bundle/export")
+        .header("cookie", "mcs_session=fixture")
+        .body(Body::empty())
+        .unwrap();
+    let export_resp = router.clone().oneshot(export_req).await.unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    assert_eq!(
+        export_resp.headers().get("content-type").unwrap(),
+        "application/zip"
+    );
+    let disp = export_resp
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        disp.contains("bridge_artifacts_with_verification_") && disp.contains(".zip"),
+        "unexpected disposition: {disp}"
+    );
+    let zip_bytes = axum::body::to_bytes(export_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(!zip_bytes.is_empty());
+
+    // Import must be rejected when server metadata catalog has not been synced.
+    let import_req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/bridge-validation/bundle/import")
+        .header("cookie", "mcs_session=fixture")
+        .header("origin", "http://localhost:3000")
+        .header("x-mcs-request", "1")
+        .header("content-type", "application/zip")
+        .body(Body::from(zip_bytes))
+        .unwrap();
+    let import_resp = router.oneshot(import_req).await.unwrap();
+    assert_eq!(import_resp.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(import_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"], "metadata_catalog_not_synced");
+}
+
+#[tokio::test]
+async fn auto_match_with_sync_catalog_first_returns_waiting_for_sync_immediately() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = ApplicationConfig::from_data_root(temp.path()).unwrap();
+    let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+    let app = Application::initialize(config, store).await.unwrap();
+    let router = router(app, Arc::new(Admin), "http://localhost:3000".into());
+
+    let (status, job) = request(
+        &router,
+        "/auto-match",
+        Some(json!({
+            "scope": "line",
+            "mc_version": "1.20.4",
+            "loader": "neoforge",
+            "sync_catalog_first": true
+        })),
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(status, 202, "{job}");
+    assert_eq!(job["status"], "waiting_for_sync");
+    let sync_id = job["sync_job_id"].as_str().unwrap_or_default();
+    assert!(
+        sync_id.starts_with("bridge-sync-"),
+        "expected linked sync_job_id, got: {job}"
+    );
+
+    // Cancelling while waiting_for_sync succeeds cleanly.
+    let job_id = job["id"].as_str().unwrap();
+    let (cancel_status, cancelled) = request(
+        &router,
+        &format!("/auto-match/{job_id}/cancel"),
+        Some(json!({})),
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(cancel_status, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn auto_match_for_unsynced_single_mc_1_20_1_auto_syncs_instead_of_unknown_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = ApplicationConfig::from_data_root(temp.path()).unwrap();
+    let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+    let app = Application::initialize(config, store).await.unwrap();
+    let router = router(app, Arc::new(Admin), "http://localhost:3000".into());
+
+    let (status, job) = request(
+        &router,
+        "/auto-match",
+        Some(json!({
+            "scope": "mc",
+            "mc_version": "1.20.1",
+            "sync_catalog_first": false
+        })),
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(status, 202, "{job}");
+    assert_eq!(job["status"], "waiting_for_sync");
+    assert_eq!(job["mc_version"], "1.20.1");
+    let sync_id = job["sync_job_id"].as_str().unwrap_or_default();
+    assert!(
+        sync_id.starts_with("bridge-sync-"),
+        "expected linked sync_job_id, got: {job}"
+    );
+
+    let job_id = job["id"].as_str().unwrap();
+    let (cancel_status, cancelled) = request(
+        &router,
+        &format!("/auto-match/{job_id}/cancel"),
+        Some(json!({})),
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(cancel_status, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
 }

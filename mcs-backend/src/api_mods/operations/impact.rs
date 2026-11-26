@@ -1,5 +1,5 @@
 //! Plan-to-confirm mod impact analysis and audited cascading mutation.
-use crate::instance::paths::{MOD_DIAGNOSTICS, MOD_METADATA};
+use crate::instance::paths::{operation_dir, DIAGNOSTIC_REPORT, MOD_METADATA};
 use super::*;
 use super::mutations::{
     budget, change_file, conflict, digest,
@@ -175,10 +175,10 @@ async fn load_diagnostic_snapshot(ctx: &ModsContext) -> Result<Option<Value>, Ap
         let Some(revision) = metadata.read::<Value>("revision.json", 4096).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let Some(diagnostics) = Directory::instance(&root, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else {
+        let Some(diagnostics) = Directory::operation(&root, operation_dir::DIAGNOSE, false).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let Some(report) = diagnostics.read::<Value>("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())? else {
+        let Some(report) = diagnostics.read::<Value>(DIAGNOSTIC_REPORT, REPORT_CAP as u64).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         if report["revision"] != revision["id"] {

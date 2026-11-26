@@ -887,9 +887,23 @@ impl Coordinator {
             };
 
             let staging_server_jar = staging_dir.join("server.jar");
-            crate::installer::vanilla::place_base(self.fetcher.as_ref(), &v_meta, &staging_server_jar)
+            let base_hit = crate::installer::vanilla::place_base(self.fetcher.as_ref(), &v_meta, &staging_server_jar)
                 .await
                 .map_err(|e| format!("Failed to place vanilla server.jar: {e}"))?;
+            let base_size = tokio::fs::metadata(&staging_server_jar)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            self.log(
+                install_id,
+                "download_server_jar",
+                45.0,
+                &format!(
+                    "server.jar ready ({}, cache_hit: {})",
+                    crate::foundation_cache::format_bytes(base_size),
+                    base_hit
+                ),
+            )?;
 
             if request.agree_eula {
                 tokio::fs::write(
@@ -918,6 +932,8 @@ impl Coordinator {
                     let _ = coordinator.log(&install_id, stage, 78.0, message);
                 }) as Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>
             };
+            let (loader_tx, mut loader_rx) =
+                tokio::sync::mpsc::unbounded_channel::<InstallProgressEvent>();
             let launch_config = LoaderInstaller::ensure_loader_dependencies_with_catalog(
                 staging_dir,
                 &mc_version,
@@ -925,12 +941,42 @@ impl Coordinator {
                 &java_path,
                 self.fetcher.as_ref(),
                 log,
-                None,
+                Some(loader_tx),
                 Some(self.config_store.as_ref()),
                 Some(versions_svc.clone()),
             )
             .await
             .map_err(|error| format!("Loader installation failed: {error}"))?;
+            let mut hit_bytes = if base_hit { base_size } else { 0 };
+            let mut total_bytes = base_size;
+            let mut hit_files = usize::from(base_hit && base_size > 0);
+            let mut total_files = usize::from(base_size > 0);
+            while let Ok(ev) = loader_rx.try_recv() {
+                if ev.is_done && ev.size_bytes > 0 {
+                    total_bytes += ev.size_bytes;
+                    total_files += 1;
+                    if ev.is_cache_hit {
+                        hit_bytes += ev.size_bytes;
+                        hit_files += 1;
+                    }
+                }
+            }
+            if total_bytes > 0 {
+                let pct = (hit_bytes as f64 / total_bytes as f64) * 100.0;
+                self.log(
+                    install_id,
+                    "finalize_commit",
+                    90.0,
+                    &format!(
+                        "Cache hit summary: {} / {} ({:.1}%, {}/{} files)",
+                        crate::foundation_cache::format_bytes(hit_bytes),
+                        crate::foundation_cache::format_bytes(total_bytes),
+                        pct,
+                        hit_files,
+                        total_files,
+                    ),
+                )?;
+            }
 
             self.log(install_id, "finalize_commit", 92.0, "Committing verified base + loader installation atomically")?;
             crate::installer::staging::finalize_unlink_and_commit(staging_dir, &target_dir, false)
@@ -1130,7 +1176,19 @@ async fn forward_progress(
 ) {
     let mut last_flush: HashMap<String, Instant> = HashMap::new();
     let mut pending: HashMap<String, InstallProgressEvent> = HashMap::new();
+    let mut hit_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut hit_files: usize = 0;
+    let mut total_files: usize = 0;
     while let Some(event) = rx.recv().await {
+        if event.is_done && event.size_bytes > 0 {
+            total_bytes += event.size_bytes;
+            total_files += 1;
+            if event.is_cache_hit {
+                hit_bytes += event.size_bytes;
+                hit_files += 1;
+            }
+        }
         let stage = event.stage.clone();
         // Installer messages and file completions are durable audit records, not
         // high-frequency progress samples. Never coalesce them away (including
@@ -1156,6 +1214,22 @@ async fn forward_progress(
     for event in pending.into_values() {
         log_progress(&coordinator, &install_id, &event);
     }
+    if total_bytes > 0 {
+        let pct = (hit_bytes as f64 / total_bytes as f64) * 100.0;
+        let _ = coordinator.log(
+            &install_id,
+            "finalize_commit",
+            92.0,
+            &format!(
+                "Cache hit summary: {} / {} ({:.1}%, {}/{} files)",
+                crate::foundation_cache::format_bytes(hit_bytes),
+                crate::foundation_cache::format_bytes(total_bytes),
+                pct,
+                hit_files,
+                total_files,
+            ),
+        );
+    }
 }
 
 fn log_progress(coordinator: &Coordinator, install_id: &str, event: &InstallProgressEvent) {
@@ -1163,11 +1237,11 @@ fn log_progress(coordinator: &Coordinator, install_id: &str, event: &InstallProg
         message.clone()
     } else if event.total > 0 {
         format!(
-            "[{}/{}] {} ({:.1} KB{})",
+            "[{}/{}] {} ({}{})",
             event.current,
             event.total,
             event.resource_name,
-            event.size_bytes as f64 / 1024.0,
+            crate::foundation_cache::format_bytes(event.size_bytes),
             if event.is_cache_hit { ", cache hit" } else { "" }
         )
     } else {

@@ -15,14 +15,8 @@ impl<'a> ForgeRelease<'a> {
                 && (p == "0" || !p.starts_with('0'))
                 && p.bytes().all(|b| b.is_ascii_digit())
         }
-        if mc.len() > 32 || !mc.split('.').all(number) {
-            return Err("Expected an exact Minecraft release");
-        }
-        let parts: Vec<_> = mc.split('.').collect();
-        if !matches!(parts.as_slice(), ["1", "20" | "21", ..] | ["26", _, ..])
-            || !(2..=3).contains(&parts.len())
-        {
-            return Err("Forge live validation supports Minecraft 1.20.x, 1.21.x and 26.x; legacy launch layouts are unsupported");
+        if !crate::server_versions::policy::is_validation_mc_supported(mc) {
+            return Err("Forge live validation supports Minecraft >= 1.20 and 26.x+; legacy versions are unsupported");
         }
         if build.len() > 32
             || build.split('.').count() != 3

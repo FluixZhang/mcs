@@ -24,14 +24,22 @@ pub(crate) struct Stats {
 }
 impl fmt::Display for Stats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "global CAS: {} verified hits ({} bytes; {} private reflinks, {} private copies), {} misses ({} known requested bytes)",self.hits,self.hit_bytes,self.reflinks,self.copies,self.misses,self.miss_bytes)
+        write!(
+            f,
+            "global CAS: {} verified hits ({}; {} private reflinks, {} private copies), {} misses ({} known requested)",
+            self.hits,
+            super::format_bytes(self.hit_bytes),
+            self.reflinks,
+            self.copies,
+            self.misses,
+            super::format_bytes(self.miss_bytes),
+        )
     }
 }
 impl Stats {
     pub(crate) fn merge(&mut self, other: &Self) {
         self.hits += other.hits;
         self.misses += other.misses;
-        self.miss_bytes += other.miss_bytes;
         self.hit_bytes += other.hit_bytes;
         self.miss_bytes += other.miss_bytes;
         self.reflinks += other.reflinks;

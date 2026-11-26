@@ -510,10 +510,10 @@ async fn recovery_refuses_active_job_and_requires_audit_before_clearing_journal(
     assert!(pending_commit(&dir).unwrap());
     drop(admission);
     let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), dir.join(".mcs/scan-logs")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.join(".mcs/operations")).unwrap();
     assert!(svc.confirm_recovery("instance", req.clone(), Some("owner".into())).await.is_err());
     assert!(pending_commit(&dir).unwrap(), "failed audit must not clear intent");
-    std::fs::remove_file(dir.join(".mcs/scan-logs")).unwrap();
+    std::fs::remove_file(dir.join(".mcs/operations")).unwrap();
     let outcome = svc.confirm_recovery("instance", req, Some("owner".into())).await.unwrap();
     assert!(outcome.cleared_journal);
     assert!(!pending_commit(&dir).unwrap());

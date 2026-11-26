@@ -45,7 +45,16 @@ fn valid_target(loader: &str, mc: &str, build: &str) -> bool {
         && crate::bridge::manual_validation::valid_build(build)
 }
 impl LibraryIndex {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reconcile(&self, seed_lab: &Path) -> io::Result<()> {
+        let default_instances = seed_lab.parent().map(|p| p.join("instances"));
+        self.reconcile_with_instances(seed_lab, default_instances.as_deref())
+    }
+    pub(crate) fn reconcile_with_instances(
+        &self,
+        seed_lab: &Path,
+        instances_root: Option<&Path>,
+    ) -> io::Result<()> {
         let mut con = self.connect()?;
         let mut entries = MAX_ENTRIES;
         let mut bytes = MAX_HASH_BYTES;
@@ -165,9 +174,198 @@ impl LibraryIndex {
                 .map_err(db)?;
             }
         }
+        tx.commit().map_err(db)?;
+
+        if let Some(instances_dir) = instances_root {
+            self.reconcile_instances_conn(&mut con, instances_dir, &mut entries, &mut bytes)?;
+        }
+
+        let tx = con.transaction().map_err(db)?;
         tx.execute(
             "UPDATE totals SET indexed_at_ms=?",
             [crate::operation_id::now_ms()],
+        )
+        .map_err(db)?;
+        tx.commit().map_err(db)
+    }
+    pub(crate) fn record_instance(
+        &self,
+        instance_id: &str,
+        instance_dir: &Path,
+        mc_version: Option<&str>,
+    ) -> io::Result<()> {
+        if instance_id.is_empty() || instance_id.len() > 256 || !safe_label(instance_id) {
+            return Err(io::Error::other("unexpected instance id"));
+        }
+        let dir = open_directory_nofollow(instance_dir)?;
+        if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::other("untrusted instance directory owner"));
+        }
+        let mut con = self.connect()?;
+        let mut entries = 40_000;
+        let mut bytes = 2 << 30;
+        self.replace_instance_refs(
+            &mut con,
+            instance_id,
+            &dir,
+            mc_version,
+            &mut entries,
+            &mut bytes,
+        )
+    }
+    fn reconcile_instances_conn(
+        &self,
+        con: &mut Connection,
+        instances_root: &Path,
+        entries: &mut usize,
+        bytes: &mut u64,
+    ) -> io::Result<()> {
+        let mut active = HashSet::new();
+        match open_directory_nofollow(instances_root) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+            Ok(rootdir) => {
+                if rootdir.metadata()?.uid() == unsafe { libc::geteuid() } {
+                    for id in directories(&rootdir, entries, |s| {
+                        !s.starts_with('.') && s.len() <= 256 && safe_label(s)
+                    })? {
+                        match owned_directory(&rootdir, &id) {
+                            Ok(dir) => {
+                                self.replace_instance_refs(con, &id, &dir, None, entries, bytes)?;
+                                active.insert(id);
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        let old = con
+            .prepare("SELECT DISTINCT instance_id FROM instance_refs LIMIT 500001")
+            .map_err(db)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(db)?;
+        if old.len() > MAX_ENTRIES {
+            return Err(io::Error::other("too many indexed instances"));
+        }
+        let tx = con.transaction().map_err(db)?;
+        for id in old {
+            if !active.contains(&id) {
+                tx.execute("DELETE FROM instance_refs WHERE instance_id=?", [id])
+                    .map_err(db)?;
+            }
+        }
+        tx.commit().map_err(db)
+    }
+    fn replace_instance_refs(
+        &self,
+        con: &mut Connection,
+        instance_id: &str,
+        dir: &File,
+        mc_version: Option<&str>,
+        entries: &mut usize,
+        bytes: &mut u64,
+    ) -> io::Result<()> {
+        let tx = con.transaction().map_err(db)?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS next_instance_refs(path TEXT PRIMARY KEY,sha256 TEXT,dev INTEGER,ino INTEGER,ctime INTEGER,ns INTEGER); DELETE FROM next_instance_refs;",
+        )
+        .map_err(db)?;
+
+        let mut match_file = |path: &str, pinned: &File, m: &Metadata, label_hint: Option<&str>| -> io::Result<()> {
+            let (dev, ino) = (m.dev() as i64, m.ino() as i64);
+            let known = tx
+                .query_row(
+                    "SELECT sha256 FROM instance_refs WHERE instance_id=? AND path=? AND dev=? AND ino=? AND ctime=? AND ns=?",
+                    params![instance_id, path, dev, ino, m.ctime(), m.ctime_nsec()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(db)?;
+            let key = if known.is_some() {
+                known
+            } else if tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE size=?)",
+                    [m.len()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db)?
+            {
+                *bytes = bytes
+                    .checked_sub(m.len() + 1)
+                    .ok_or(io::Error::other("instance ref hash budget exceeded"))?;
+                let (n, _, key) = digests(pinned, m.len())?;
+                if n == m.len() { Some(key) } else { None }
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO next_instance_refs SELECT ?,sha256,?,?,?,? FROM objects WHERE sha256=? AND size=?",
+                        params![path, dev, ino, m.ctime(), m.ctime_nsec(), key, m.len()],
+                    )
+                    .map_err(db)?;
+                if inserted > 0 {
+                    if let Some(lbl) = label_hint {
+                        set_label_if_better(&tx, &key, lbl)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        // 1. Check top-level `server.jar` (vanilla base jar used by bare/fabric/pack instances)
+        if let Ok(pinned) = open_relative(dir, "server.jar".as_ref(), libc::O_PATH) {
+            if let Ok(m) = pinned.metadata() {
+                if m.uid() == unsafe { libc::geteuid() } && m.is_file() && m.len() <= MAX_FILE {
+                    charge(entries)?;
+                    let label = mc_version
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| format!("vanilla/{v}/server.jar"))
+                        .filter(|l| safe_label(l))
+                        .unwrap_or_else(|| "vanilla/server.jar".to_string());
+                    match_file("server.jar", &pinned, &m, Some(&label))?;
+                }
+            }
+        }
+
+        // 2. Check `libraries/` tree if present
+        if let Ok(libs) = owned_directory(dir, "libraries") {
+            visit(&libs, Path::new("libraries"), 0, entries, &mut |rel, pinned, m| {
+                let Some(path) = rel.to_str() else {
+                    return Ok(());
+                };
+                let lib_label = path.strip_prefix("libraries/").unwrap_or(path);
+                let hint = safe_label(lib_label).then_some(lib_label);
+                match_file(path, pinned, m, hint)
+            })?;
+        }
+
+        tx.execute(
+            "DELETE FROM instance_refs WHERE instance_id=?",
+            params![instance_id],
+        )
+        .map_err(db)?;
+        tx.execute(
+            "INSERT INTO instance_refs SELECT ?,next_instance_refs.* FROM next_instance_refs",
+            params![instance_id],
         )
         .map_err(db)?;
         tx.commit().map_err(db)
@@ -262,6 +460,9 @@ impl LibraryIndex {
             };
             if let Some(key) = key {
                 tx.execute("INSERT INTO next_refs SELECT ?,sha256,?,?,?,? FROM objects WHERE sha256=? AND size=?",params![path,dev,ino,m.ctime(),m.ctime_nsec(),key,m.len()]).map_err(db)?;
+                if safe_label(path) {
+                    set_label_if_better(&tx, &key, path)?;
+                }
             }
             Ok(())
         })?;

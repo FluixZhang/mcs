@@ -10,6 +10,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::watch;
 type Error = (StatusCode, Json<Value>);
 fn failure(code: StatusCode, key: &str) -> Error {
@@ -19,8 +20,22 @@ fn failure(code: StatusCode, key: &str) -> Error {
 struct CacheApi {
     data_root: PathBuf,
     cache_ready: watch::Receiver<bool>,
+    system_tasks: Arc<crate::system_tasks::SystemTaskHub>,
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn routes(data_root: PathBuf, cache_ready: watch::Receiver<bool>) -> Router {
+    routes_with_tasks(
+        data_root,
+        cache_ready,
+        crate::system_tasks::SystemTaskHub::new(),
+    )
+}
+
+pub(crate) fn routes_with_tasks(
+    data_root: PathBuf,
+    cache_ready: watch::Receiver<bool>,
+    system_tasks: Arc<crate::system_tasks::SystemTaskHub>,
+) -> Router {
     Router::new()
         .route("/api/system/foundation-cache", get(browse))
         .route("/api/system/foundation-cache/clear", post(clear))
@@ -28,6 +43,7 @@ pub(crate) fn routes(data_root: PathBuf, cache_ready: watch::Receiver<bool>) -> 
         .with_state(CacheApi {
             data_root,
             cache_ready,
+            system_tasks,
         })
 }
 use axum::extract::Query;
@@ -38,6 +54,7 @@ use std::io;
 struct Page {
     offset: Option<u32>,
     limit: Option<u32>,
+    q: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,12 +84,21 @@ async fn browse(State(s): State<CacheApi>, Query(p): Query<Page>) -> Result<Resp
     if !(1..=200).contains(&limit) {
         return Err(failure(StatusCode::BAD_REQUEST, "invalid_page_limit"));
     }
+    let query = p
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
+    if query.as_ref().is_some_and(|q| q.len() > 200) {
+        return Err(failure(StatusCode::BAD_REQUEST, "invalid_search_query"));
+    }
     if !*s.cache_ready.borrow() {
         return Err(unavailable());
     }
     let root = s.data_root.join(ROOT);
     tokio::task::spawn_blocking(move || {
-        library_index::LibraryIndex::open(&root)?.browse(offset, limit)
+        library_index::LibraryIndex::open(&root)?.browse(offset, limit, query.as_deref())
     })
     .await
     .map_err(|_| unavailable())?
@@ -104,5 +130,15 @@ async fn clear(
     .await
     .map_err(|_| unavailable())?
     .map_err(map_io)?;
-    Ok(Json(json!({"removed_objects":count,"removed_bytes":bytes})))
+    let payload = json!({"removed_objects":count,"removed_bytes":bytes});
+    s.system_tasks.record_short(
+        "foundation_cache_clear",
+        "清空服务端基础缓存",
+        "succeeded",
+        "completed",
+        Some(payload.clone()),
+        None,
+        format!("已移除 {count} 个缓存对象（{bytes} 字节）"),
+    );
+    Ok(Json(payload))
 }

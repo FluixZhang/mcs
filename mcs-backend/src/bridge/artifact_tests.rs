@@ -95,7 +95,7 @@ fn digest_pinned_relations_rank_install_revoke_and_delete_bidirectionally() {
         loader_versions: vec![">=20.4.237 <=20.4.240".into()], ..older.clone() };
     f.rewrite_manifest(&newer); fs::write(&f.jar_path,bytes).unwrap(); f.import();
     let m=&f.manager;
-    let exact=|build:&str| VerifiedTarget { mc_version:"1.20.4".into(),loader:"neoforge".into(),loader_version:build.into() };
+    let exact=|build:&str| VerifiedTarget::direct("1.20.4", "neoforge", build);
     let t=BridgeCompatibility{loader_version:"20.4.238".into(),..f.target.clone()};
     let evidence=|a:&BridgeArtifactManifest,t:&VerifiedTarget,passed| m.record_evidence(&a.artifact_id,&a.sha256,t,passed).unwrap();
     assert_eq!(m.select_preferred(&t).unwrap(),newer);
@@ -147,7 +147,7 @@ fn validation_only_is_ranked_but_requires_exact_current_pass_for_install_and_reb
     assert!(store.install_selected(&f.instance, &m.artifact_id, 17).is_err());
     assert_eq!(store.select_preferred(&f.target).unwrap(), f.manifest);
     assert_eq!(installation_catalog(store.list().unwrap()), vec![f.manifest.clone()]);
-    let exact = VerifiedTarget { mc_version:t.mc_version.clone(),loader:m.loader.clone(),loader_version:t.loader_version.clone() };
+    let exact = VerifiedTarget::direct(&t.mc_version, &m.loader, &t.loader_version);
     store.record_evidence(&m.artifact_id, &"0".repeat(64), &exact, true).unwrap();
     assert!(store.select_preferred(&t).is_err());
     store.record_evidence(&m.artifact_id, &m.sha256, &exact, true).unwrap();
@@ -180,7 +180,7 @@ fn wildcard_release_trials_are_broad_but_installations_are_exact() {
         assert!(store.select(&t).is_err() && store.select_preferred(&t).is_err());
     }
     let t = &f.target;
-    let edge = VerifiedTarget { loader: m.loader.clone(), loader_version: t.loader_version.clone(), mc_version: t.mc_version.clone() };
+    let edge = VerifiedTarget::direct(&t.mc_version, &m.loader, &t.loader_version);
     let manual = || store.selected_with_policy(&f.instance, &m.artifact_id, t.java_major,
         BridgeWritePolicy::Allow, Some(SelectionCheck::Manual(t)));
     assert!(manual().is_err());
@@ -219,11 +219,7 @@ fn optimistic_catalog_admits_unlisted_build_without_manufacturing_evidence() {
         loader_version: "20.4.9999".into(),
         ..f.target.clone()
     };
-    let edge = VerifiedTarget {
-        mc_version: t.mc_version.clone(),
-        loader: m.loader.clone(),
-        loader_version: t.loader_version.clone(),
-    };
+    let edge = VerifiedTarget::direct(&t.mc_version, &m.loader, &t.loader_version);
     assert_eq!(store.select(&t).unwrap(), m);
     assert_eq!(store.select_preferred(&t).unwrap(), m);
     let row = store.ranked_files(&t).unwrap().pop().unwrap();
@@ -420,11 +416,7 @@ fn schema3_qualified_neoforge_is_literal_and_subject_to_exact_evidence() {
             ..t.clone()
         }));
     }
-    let edge = VerifiedTarget {
-        mc_version: t.mc_version.clone(),
-        loader: m.loader.clone(),
-        loader_version: pin.into(),
-    };
+    let edge = VerifiedTarget::direct(&t.mc_version, &m.loader, pin);
     f.manager
         .record_evidence(&m.artifact_id, &m.sha256, &edge, false)
         .unwrap();
@@ -1282,5 +1274,172 @@ fn remove_rejects_unsafe_artifact_ids() {
             .unwrap()
             .count(),
         0
+    );
+}
+
+#[test]
+fn optimistic_evidence_ranks_below_direct_never_overwrites_direct_and_supports_legacy_db() {
+    let f = Fixture::new();
+    let older = BridgeArtifactManifest {
+        schema: 4,
+        artifact_id: "bridge-old".into(),
+        bridge_version: "0.1.0".into(),
+        loader_versions: vec!["*".into()],
+        ..f.manifest.clone()
+    };
+    let old_bytes = jar("0.1.0");
+    let older = BridgeArtifactManifest {
+        sha256: format!("{:x}", Sha256::digest(&old_bytes)),
+        size: old_bytes.len() as u64,
+        ..older
+    };
+    f.rewrite_manifest(&older);
+    fs::write(&f.jar_path, &old_bytes).unwrap();
+    f.import();
+
+    let new_bytes = jar("0.2.0");
+    let newer = BridgeArtifactManifest {
+        schema: 4,
+        artifact_id: "bridge-new".into(),
+        bridge_version: "0.2.0".into(),
+        sha256: format!("{:x}", Sha256::digest(&new_bytes)),
+        size: new_bytes.len() as u64,
+        loader_versions: vec!["*".into()],
+        ..f.manifest.clone()
+    };
+    f.rewrite_manifest(&newer);
+    fs::write(&f.jar_path, &new_bytes).unwrap();
+    f.import();
+
+    let store = &f.manager;
+    // Direct fail on 20.4.238 for bridge-new must NEVER be overwritten by optimistic pass.
+    let mid_fail = VerifiedTarget::direct("1.20.4", "neoforge", "20.4.238");
+    let mid_ok = VerifiedTarget::direct("1.20.4", "neoforge", "20.4.239");
+    store
+        .record_evidence(&newer.artifact_id, &newer.sha256, &mid_fail, false)
+        .unwrap();
+    assert!(store
+        .has_direct_evidence(&newer.artifact_id, &newer.sha256, "1.20.4", "neoforge", "20.4.238")
+        .unwrap());
+    assert!(!store
+        .has_direct_evidence(&newer.artifact_id, &newer.sha256, "1.20.4", "neoforge", "20.4.239")
+        .unwrap());
+
+    let inserted = store
+        .record_optimistic_evidence(
+            &newer.artifact_id,
+            &newer.sha256,
+            &[mid_fail.clone(), mid_ok.clone()],
+            "20.4.237",
+            "20.4.240",
+        )
+        .unwrap();
+    assert_eq!(inserted, 1, "direct failure must block optimistic overwrite");
+
+    // On 20.4.239, bridge-new is optimistically verified and selectable automatically.
+    let t239 = BridgeCompatibility {
+        loader_version: "20.4.239".into(),
+        ..f.target.clone()
+    };
+    let ranked = store.ranked_files(&t239).unwrap();
+    assert_eq!(ranked[0].manifest.artifact_id, "bridge-new");
+    assert!(!ranked[0].verified);
+    assert!(ranked[0].optimistic_verified);
+    assert_eq!(ranked[0].basis, "optimistic_verified");
+    assert_eq!(ranked[0].verification_kind, Some(EvidenceKind::Optimistic));
+    assert_eq!(
+        ranked[0].optimistic_bounds,
+        Some(OptimisticBounds {
+            low: "20.4.237".into(),
+            high: "20.4.240".into()
+        })
+    );
+    assert_eq!(store.select_preferred(&t239).unwrap().artifact_id, "bridge-new");
+    // Optimistic pass does NOT count as direct_verified_artifact.
+    assert_eq!(
+        store.direct_verified_artifact("1.20.4", "neoforge", "20.4.239").unwrap(),
+        None
+    );
+
+    // Direct verification on bridge-old outranks optimistic bridge-new!
+    store
+        .record_evidence(&older.artifact_id, &older.sha256, &mid_ok, true)
+        .unwrap();
+    let ranked = store.ranked_files(&t239).unwrap();
+    assert_eq!(ranked[0].manifest.artifact_id, "bridge-old");
+    assert!(ranked[0].verified);
+    assert!(!ranked[0].optimistic_verified);
+    assert_eq!(ranked[0].basis, "verified");
+    assert_eq!(
+        store.direct_verified_artifact("1.20.4", "neoforge", "20.4.239").unwrap(),
+        Some((older.artifact_id.clone(), older.sha256.clone()))
+    );
+
+    // catalog_links_with_kind distinguishes direct vs optimistic; legacy catalog_links returns only direct.
+    let pins: std::collections::HashSet<(String, String)> = [
+        (older.artifact_id.clone(), older.sha256.clone()),
+        (newer.artifact_id.clone(), newer.sha256.clone()),
+    ]
+    .into_iter()
+    .collect();
+    let links_with_kind = store.catalog_links_with_kind(&pins).unwrap();
+    let entries = &links_with_kind[&("1.20.4".into(), "neoforge".into(), "20.4.239".into())];
+    assert!(entries.iter().any(|e| e.artifact_id == "bridge-old" && e.kind == EvidenceKind::Direct));
+    assert!(entries.iter().any(|e| e.artifact_id == "bridge-new"
+        && e.kind == EvidenceKind::Optimistic
+        && e.optimistic_bounds.as_ref().map(|b| (&b.low[..], &b.high[..])) == Some(("20.4.237", "20.4.240"))));
+    let direct_only = store.catalog_links(&pins).unwrap();
+    assert_eq!(direct_only.len(), 1);
+    assert_eq!(direct_only[0].1, "bridge-old");
+
+    // verified_targets carries verification_kind + optimistic_bounds.
+    let new_targets = store.verified_targets(&newer).unwrap();
+    assert_eq!(new_targets.len(), 1);
+    assert_eq!(new_targets[0].verification_kind, EvidenceKind::Optimistic);
+    assert_eq!(
+        new_targets[0].optimistic_bounds,
+        Some(OptimisticBounds {
+            low: "20.4.237".into(),
+            high: "20.4.240".into()
+        })
+    );
+
+    // Promoting optimistic -> direct supersedes optimistic cleanly.
+    store
+        .record_evidence(&newer.artifact_id, &newer.sha256, &mid_ok, true)
+        .unwrap();
+    let promoted = store.verified_targets(&newer).unwrap();
+    assert_eq!(promoted[0].verification_kind, EvidenceKind::Direct);
+    assert_eq!(promoted[0].optimistic_bounds, None);
+
+    // Legacy DB without kind/source_low/source_high columns still reads cleanly as Direct.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_store =
+        BridgeArtifactManager::new(BridgeArtifactConfig::new(legacy_dir.path().join("cas"))).unwrap();
+    let m_path = legacy_dir.path().join("m.json");
+    let j_path = legacy_dir.path().join(&older.file);
+    fs::write(&m_path, serde_json::to_vec(&older).unwrap()).unwrap();
+    fs::write(&j_path, &old_bytes).unwrap();
+    legacy_store.import(&m_path, &j_path).unwrap();
+    let db = rusqlite::Connection::open(legacy_store.config.store_dir.join("compatibility.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE evidence(id TEXT NOT NULL, sha TEXT NOT NULL, mc TEXT NOT NULL, loader TEXT NOT NULL, build TEXT NOT NULL, criteria TEXT NOT NULL, passed INTEGER NOT NULL, PRIMARY KEY(id,sha,mc,loader,build));"
+    ).unwrap();
+    let crit = crate::bridge::validation_capabilities::catalog()
+        .iter()
+        .map(|c| format!("{}:{}", c.id, c.revision))
+        .collect::<Vec<_>>()
+        .join(";");
+    db.execute(
+        "INSERT INTO evidence VALUES(?,?,?,?,?,?,1)",
+        rusqlite::params![&older.artifact_id, &older.sha256, "1.20.4", "neoforge", "20.4.237", crit],
+    ).unwrap();
+    drop(db);
+    let legacy_targets = legacy_store.verified_targets(&older).unwrap();
+    assert_eq!(legacy_targets.len(), 1);
+    assert_eq!(legacy_targets[0].verification_kind, EvidenceKind::Direct);
+    assert_eq!(
+        legacy_store.direct_verified_artifact("1.20.4", "neoforge", "20.4.237").unwrap(),
+        Some((older.artifact_id.clone(), older.sha256.clone()))
     );
 }

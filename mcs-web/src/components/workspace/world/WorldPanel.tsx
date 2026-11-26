@@ -44,6 +44,7 @@ function DimensionView({
   onClose,
   toolsHost,
   tileEpoch,
+  onTilesUpdated,
   stopped,
   renderInstanceId,
 }: {
@@ -56,6 +57,7 @@ function DimensionView({
   onClose: () => void;
   toolsHost: HTMLDivElement | null;
   tileEpoch: number;
+  onTilesUpdated: () => void;
   stopped: boolean;
   renderInstanceId?: string;
 }) {
@@ -86,13 +88,14 @@ function DimensionView({
   return (
     <>
       {(settings.error || (raw !== undefined && !meta)) && (
-        <p role="alert">
-          {settings.error || '地图元数据无效'} <button onClick={settings.retry}>重试</button>
+        <p role="alert" className="mx-3 mt-2 flex items-center gap-2 border border-[#684333] bg-[#2b211a] px-3 py-1.5 text-xs text-[#edb49a]">
+          {settings.error || '地图元数据无效'}
+          <button type="button" className="ui-btn ui-btn-sm" onClick={settings.retry}>重试</button>
         </p>
       )}
       <div className="world-map-layout">
         {map && raw === undefined && !settings.error ? (
-          <p role="status">读取地图…</p>
+          <div className="world-empty" role="status">读取地图…</div>
         ) : (
           <WorldMap
             key={JSON.stringify(meta)}
@@ -112,8 +115,8 @@ function DimensionView({
           <ChunkDetails
             stopped={stopped}
             renderAction={renderInstanceId && (dim.disk_path
-              ? <ChunkRenderAction instanceId={renderInstanceId} dimension={dim.id} cx={c.cx} cz={c.cz} />
-              : <button type="button" className="mc-btn mc-btn-gray" disabled title="此地图未关联到已知存档维度">重新渲染区块</button>)}
+              ? <ChunkRenderAction instanceId={renderInstanceId} dimension={dim.id} cx={c.cx} cz={c.cz} onRendered={onTilesUpdated} />
+              : <button type="button" className="ui-btn ui-btn-sm" disabled title="此地图未关联到已知存档维度">重新渲染区块</button>)}
             base={base}
             key={`${c.cx}:${c.cz}`}
             files={files}
@@ -123,7 +126,9 @@ function DimensionView({
           />
         ) : (
           <section className="world-detail mc-panel-sub" aria-label="区块详情">
-            <h3 className="font-pixel">区块详情</h3>
+            <header>
+              <h3 className="text-sm font-bold text-[#e5c158]">区块详情</h3>
+            </header>
             <div className="world-detail-empty world-empty" role="status">
               <Box aria-hidden="true" size={24} />
               <span>尚未选择区块</span>
@@ -190,11 +195,11 @@ function Workspace({
           世界管理
         </h2>
         {page === 'map' && dim && (
-          <label className="world-dimension">
-            维度{' '}
+          <label className="world-dimension" title={dim.id}>
+            <span className="text-xs text-[#9aa695]">维度</span>
             <select
               aria-label="维度"
-              className="mc-input"
+              className="mc-select"
               value={dim.id}
               onChange={(e) => {
                 const id = e.target.value;
@@ -207,7 +212,6 @@ function Workspace({
                 </option>
               ))}
             </select>
-            <code title={dim.id}>{dim.id}</code>
           </label>
         )}
         <div className="world-actions">
@@ -287,6 +291,10 @@ function Workspace({
             onClose={() => select(null)}
             toolsHost={toolsHost}
             tileEpoch={tileEpoch}
+            onTilesUpdated={() => {
+              status.retry();
+              refreshTiles(Date.now());
+            }}
             stopped={stopped}
             renderInstanceId={!recoveryNeeded && !status.error && runtime === '运行中' ? instanceId : undefined}
             live={runtime === '运行中' || runtime === '本次已发布'}

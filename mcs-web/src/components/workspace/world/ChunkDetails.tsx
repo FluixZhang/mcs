@@ -131,7 +131,7 @@ export function ChunkDetails(props: Props) {
     <button
       key={s}
       type="button"
-      className="mc-btn mc-btn-gray"
+      className={`ui-btn ui-btn-sm ${inDialog && opened === s ? 'mc-btn-toggle-active' : ''}`}
       disabled={
         !dim.disk_path || (s === 'region' && terrain.row?.valid !== true) || (inDialog && opened === s)
       }
@@ -141,21 +141,20 @@ export function ChunkDetails(props: Props) {
     </button>
   );
   return (
-    <section className="world-detail mc-panel-sub" aria-label="区块详情">
+    <section className="world-detail mc-panel-sub mc-fade-in" aria-label="区块详情">
       <header>
-        <h3 className="font-pixel">区块详情</h3>
+        <h3 className="text-sm font-bold text-[#e5c158]">区块详情</h3>
         <div className="world-detail-actions">
-          {props.renderAction}
-          <button type="button" className="mc-btn mc-btn-gray" aria-label="关闭区块详情" onClick={() => leave(onClose)}>
+          <button type="button" className="ui-btn ui-btn-sm" aria-label="关闭区块详情" onClick={() => leave(onClose)}>
             关闭
           </button>
         </div>
       </header>
-      <dl className="flex flex-col gap-2">
+      <dl className="world-detail-grid">
         <div>
           <dt>区块坐标</dt>
           <dd>
-            <code>
+            <code className="font-mono-code text-[#e8ece1]">
               {c.cx}, {c.cz}
             </code>
           </dd>
@@ -163,18 +162,18 @@ export function ChunkDetails(props: Props) {
         <div>
           <dt>地形区域文件</dt>
           <dd>
-            <code>{terrain.name}</code>
+            <code className="font-mono-code text-[#cad8c2]">{terrain.name}</code>
           </dd>
         </div>
         <div>
           <dt>槽位</dt>
           <dd>
-            <code>{c.slot}</code>
+            <code className="font-mono-code text-[#cad8c2]">{c.slot}</code>
           </dd>
         </div>
         <div>
           <dt>更新时间</dt>
-          <dd>
+          <dd className="text-xs text-[#cad8c2]">
             {terrain.row?.timestamp ? (
               <time>{new Date(terrain.row.timestamp * 1000).toLocaleString()}</time>
             ) : (
@@ -184,13 +183,16 @@ export function ChunkDetails(props: Props) {
         </div>
         <div>
           <dt>地形状态</dt>
-          <dd>
-            <span role={terrain.error ? 'alert' : 'status'}>{terrain.state}</span>
-            {terrain.error && <button onClick={terrain.retry}>重试</button>}
+          <dd className="flex items-center gap-2 text-xs">
+            <span role={terrain.error ? 'alert' : 'status'} className={terrain.error ? 'text-[#ff8888]' : 'text-[#9bd983]'}>{terrain.state}</span>
+            {terrain.error && <button type="button" className="ui-btn ui-btn-sm" onClick={terrain.retry}>重试</button>}
           </dd>
         </div>
       </dl>
-      <div className="flex flex-wrap gap-2">{storages.map((s) => button(s, false))}</div>
+      <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[#2b3327]">
+        {props.renderAction}
+        {storages.map((s) => button(s, false))}
+      </div>
       {opened && (
         <WorkspaceDialog
           wide

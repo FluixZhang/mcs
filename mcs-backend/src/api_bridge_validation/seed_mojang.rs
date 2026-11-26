@@ -34,11 +34,56 @@ struct Game {
 struct Downloads {
     server: Artifact,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Artifact {
     url: String,
     sha1: String,
     size: u64,
+}
+
+async fn resolve_artifact(mc: &str) -> Result<(Artifact, bool)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Artifact)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((at, art)) = cache.lock().unwrap().get(mc).cloned() {
+        if at.elapsed() < Duration::from_secs(1800) {
+            return Ok((art, true));
+        }
+    }
+    let c = download::client(&["piston-meta.mojang.com"])?;
+    let index: Manifest = serde_json::from_slice(
+        &bytes(
+            &c,
+            &format!("{META}/mc/game/version_manifest_v2.json"),
+            4 << 20,
+        )
+        .await?,
+    )?;
+    let v = index
+        .versions
+        .into_iter()
+        .find(|v| v.id == *mc && v.kind == "release")
+        .ok_or("No exact official Minecraft release")?;
+    if !digest(&v.sha1) || v.url != format!("{META}/v1/packages/{}/{mc}.json", v.sha1) {
+        return Err("Invalid official Minecraft release metadata URL".into());
+    }
+    let doc = bytes(&c, &v.url, 2 << 20).await?;
+    if format!("{:x}", Sha1::digest(&doc)) != v.sha1 {
+        return Err("Minecraft version digest mismatch".into());
+    }
+    let game: Game = serde_json::from_slice(&doc)?;
+    if game.id != *mc {
+        return Err("Wrong Minecraft server release".into());
+    }
+    let a = game.downloads.server;
+    a.check()?;
+    cache
+        .lock()
+        .unwrap()
+        .insert(mc.to_owned(), (Instant::now(), a.clone()));
+    Ok((a, false))
 }
 fn digest(s: &str) -> bool {
     s.len() == 40
@@ -143,35 +188,19 @@ pub(super) async fn stage(
 ) -> Result<seed_prefill::Stats> {
     let w = work.path();
     progress.phase("preparing_vanilla");
-    progress.log("Resolving exact vanilla bundle from official version metadata");
     let mc = &t.mc_version;
-    let c = download::client(&["piston-meta.mojang.com"])?;
-    let index: Manifest = serde_json::from_slice(
-        &bytes(
-            &c,
-            &format!("{META}/mc/game/version_manifest_v2.json"),
-            4 << 20,
+    let (a, meta_cached) = resolve_artifact(mc).await?;
+    progress.log(if meta_cached {
+        format!(
+            "Resolved exact vanilla bundle for MC {mc} from in-memory metadata cache ({})",
+            crate::foundation_cache::format_bytes(a.size)
         )
-        .await?,
-    )?;
-    let v = index
-        .versions
-        .into_iter()
-        .find(|v| v.id == *mc && v.kind == "release")
-        .ok_or("No exact official Minecraft release")?;
-    if !digest(&v.sha1) || v.url != format!("{META}/v1/packages/{}/{mc}.json", v.sha1) {
-        return Err("Invalid official Minecraft release metadata URL".into());
-    }
-    let doc = bytes(&c, &v.url, 2 << 20).await?;
-    if format!("{:x}", Sha1::digest(&doc)) != v.sha1 {
-        return Err("Minecraft version digest mismatch".into());
-    }
-    let game: Game = serde_json::from_slice(&doc)?;
-    if game.id != *mc {
-        return Err("Wrong Minecraft server release".into());
-    }
-    let a = game.downloads.server;
-    a.check()?;
+    } else {
+        format!(
+            "Resolved exact vanilla bundle for MC {mc} from official Mojang metadata ({})",
+            crate::foundation_cache::format_bytes(a.size)
+        )
+    });
     let dest = w.join(rel);
     tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
     let (hit, stats) = tokio::task::spawn_blocking({
@@ -192,39 +221,80 @@ pub(super) async fn stage(
         return Ok(stats);
     }
     if reuse(w, t, &a, rel, &dest).await? {
-        progress.log(format!("Reused 1 verified vanilla bundle from a sibling seed ({} bytes); private copy, no game download", a.size));
+        progress.log(format!(
+            "Reused 1 verified vanilla bundle from a sibling seed ({}); private copy, no game download",
+            crate::foundation_cache::format_bytes(a.size)
+        ));
         return Ok(stats);
     }
     progress.log(format!(
-        "No matching vanilla bundle; downloading {} bytes from Mojang",
-        a.size
+        "No matching vanilla bundle; downloading {} from Mojang",
+        crate::foundation_cache::format_bytes(a.size)
     ));
     let c = download::client(&["piston-data.mojang.com"])?;
-    let mut resp = c.get(&a.url).send().await?.error_for_status()?;
-    if resp.content_length().is_some_and(|n| n != a.size) {
-        return Err("Unexpected Mojang server download length".into());
-    }
-    let mut file = tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(dest)
-        .await?;
-    let mut n = 0;
-    let mut hash = Sha1::new();
-    while let Some(chunk) = resp.chunk().await? {
-        n += chunk.len() as u64;
-        if n > a.size {
-            return Err("Minecraft server download too large".into());
+    for attempt in 1..=3u32 {
+        let mut resp = match c.get(&a.url).send().await.and_then(|r| r.error_for_status()) {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt < 3 && (e.is_timeout() || e.is_connect() || e.status().is_some_and(|s| s.is_server_error())) {
+                    tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
+                    continue;
+                }
+                return Err(e.into());
+            }
+        };
+        if resp.content_length().is_some_and(|n| n != a.size) {
+            return Err("Unexpected Mojang server download length".into());
         }
-        hash.update(&chunk);
-        file.write_all(&chunk).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&dest)
+            .await?;
+        let mut n = 0;
+        let mut hash = Sha1::new();
+        let mut interrupted = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    n += chunk.len() as u64;
+                    if n > a.size {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        return Err("Minecraft server download too large".into());
+                    }
+                    hash.update(&chunk);
+                    file.write_all(&chunk).await?;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    interrupted = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = interrupted {
+            drop(file);
+            let _ = tokio::fs::remove_file(&dest).await;
+            if attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
+                continue;
+            }
+            return Err(e.into());
+        }
+        file.flush().await?;
+        if n != a.size || format!("{:x}", hash.finalize()) != a.sha1 {
+            drop(file);
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err("Minecraft server digest or size mismatch".into());
+        }
+        progress.log(format!(
+            "Verified 1 vanilla bundle download ({})",
+            crate::foundation_cache::format_bytes(n)
+        ));
+        return Ok(stats);
     }
-    file.flush().await?;
-    if n != a.size || format!("{:x}", hash.finalize()) != a.sha1 {
-        return Err("Minecraft server digest or size mismatch".into());
-    }
-    progress.log(format!("Verified 1 vanilla bundle download ({n} bytes)"));
-    Ok(stats)
+    Err("Minecraft server download failed".into())
 }
 #[cfg(test)]
 mod tests {

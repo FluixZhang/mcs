@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
-import { ArrowLeft, Database, HardDrive, Layers, LogOut, Settings, Wrench } from 'lucide-react';
+import { ArrowLeft, Database, HardDrive, Layers, ListChecks, LogOut, Settings, Wrench } from 'lucide-react';
 
 import type { TaskRecord } from '../tasks/taskTypes';
-import { normalizePhase } from '../tasks/taskStatus';
+import { isActivePhase, normalizePhase } from '../tasks/taskStatus';
 import { ConfigSection } from '../workspace/ConfigPanel';
 import { CompatibilitySection } from './CompatibilitySection';
 import { DataAdminSection } from './DataAdminSection';
@@ -14,6 +14,9 @@ interface SystemAdminPageProps {
   onLogout: () => void;
   loggingOut: boolean;
   tasks?: readonly TaskRecord[];
+  activeTaskCount?: number;
+  isTaskDrawerOpen?: boolean;
+  onToggleTaskDrawer?: () => void;
 }
 
 export type AdminSectionId = 'config' | 'metadata' | 'bridge' | 'foundation' | 'data';
@@ -63,12 +66,26 @@ export function SystemAdminPage({
   onLogout,
   loggingOut,
   tasks = [],
+  activeTaskCount = 0,
+  isTaskDrawerOpen = false,
+  onToggleTaskDrawer,
 }: SystemAdminPageProps) {
   const [activeSection, setActiveSection] = useState<AdminSectionId>('config');
   const [configFilter, setConfigFilter] = useState<string>('');
 
   const metadataSyncing = useMemo(
-    () => tasks.some((t) => t.kind === 'server_metadata_sync' && normalizePhase(t.status) === 'running'),
+    () => tasks.some((t) => t.kind === 'server_metadata_sync' && isActivePhase(normalizePhase(t.status))),
+    [tasks],
+  );
+  const bridgeTaskActive = useMemo(
+    () =>
+      tasks.some(
+        (t) =>
+          (t.kind === 'bridge_validation_sync' ||
+            t.kind === 'bridge_auto_match' ||
+            t.kind === 'bridge_verify_run') &&
+          isActivePhase(normalizePhase(t.status)),
+      ),
     [tasks],
   );
 
@@ -81,7 +98,7 @@ export function SystemAdminPage({
     <div className="flex-1 min-h-0 flex flex-col bg-[#121411] text-[#e8ece1] overflow-hidden select-text">
       <header className="mc-page-header border-b-4 border-[#10120f] shadow-md">
         <div className="flex items-center gap-3">
-          <div className="w-8 h-8 bg-[#447a32] border-2 border-black flex items-center justify-center shadow-inner text-white">
+          <div className="w-8 h-8 bg-[#1f292b] border-2 border-black flex items-center justify-center shadow-inner text-[#e5c158]">
             <Settings size={18} />
           </div>
           <div>
@@ -92,20 +109,40 @@ export function SystemAdminPage({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onLogout}
-          disabled={loggingOut}
-          className="ui-btn ml-auto shrink-0"
-          aria-label="退出登录"
-          title="退出登录"
-        >
-          <LogOut size={14} />
-          <span className="workspace-action-label">退出登录</span>
-        </button>
-        <button type="button" onClick={onBack} className="ui-btn shrink-0" title="返回工作区">
-          <ArrowLeft size={14} /> 返回
-        </button>
+        <div className="ml-auto flex items-center gap-2 shrink-0">
+          {onToggleTaskDrawer && (
+            <button
+              type="button"
+              onClick={onToggleTaskDrawer}
+              className={`ui-btn shrink-0 ${isTaskDrawerOpen ? 'mc-btn-toggle-active' : ''}`}
+              aria-expanded={isTaskDrawerOpen}
+              aria-controls="task-drawer"
+              title="切换全局任务面板"
+            >
+              <ListChecks size={14} />
+              <span className="workspace-action-label">任务</span>
+              {activeTaskCount > 0 && (
+                <span className="workspace-task-count" aria-label={`${activeTaskCount} 个进行中的任务`}>
+                  {activeTaskCount}
+                </span>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onLogout}
+            disabled={loggingOut}
+            className="ui-btn shrink-0"
+            aria-label="退出登录"
+            title="退出登录"
+          >
+            <LogOut size={14} />
+            <span className="workspace-action-label">退出登录</span>
+          </button>
+          <button type="button" onClick={onBack} className="ui-btn shrink-0" title="返回工作区">
+            <ArrowLeft size={14} /> 返回
+          </button>
+        </div>
       </header>
 
       {/* 页面主体：左侧子菜单 + 右侧内容区（内容区独立滚动） */}
@@ -117,7 +154,11 @@ export function SystemAdminPage({
           {ADMIN_SECTIONS.map((section) => {
             const Icon = section.icon;
             const isActive = activeSection === section.id;
-            const showPulse = section.id === 'metadata' && metadataSyncing;
+            const showPulse =
+              (section.id === 'metadata' && metadataSyncing) ||
+              (section.id === 'bridge' && bridgeTaskActive);
+            const pulseTitle =
+              section.id === 'metadata' ? '元数据同步进行中' : 'Bridge 验证任务进行中';
             return (
               <button
                 key={section.id}
@@ -129,18 +170,18 @@ export function SystemAdminPage({
                 aria-current={isActive ? 'page' : undefined}
                 className={`flex shrink-0 items-center gap-2.5 px-3 py-2.5 text-left border-l-4 whitespace-nowrap min-[900px]:whitespace-normal transition-colors ${
                   isActive
-                    ? 'border-[#55ff55] bg-[#20241e] text-[#55ff55]'
+                    ? 'border-[#e5c158] bg-[#20241e] text-[#f1f3ec]'
                     : 'border-transparent text-[#a4ad9f] hover:text-white hover:bg-[#20241e]'
                 }`}
               >
-                <Icon size={16} className="shrink-0" />
+                <Icon size={16} className={`shrink-0 ${isActive ? 'text-[#e5c158]' : ''}`} />
                 <span className="flex flex-col min-w-0 flex-1">
                   <span className="font-semibold text-[13px] flex items-center gap-1.5">
                     <span>{section.label}</span>
                     {showPulse && (
                       <span
-                        className="w-2 h-2 rounded-full bg-[#55ff55] animate-pulse shrink-0"
-                        title="元数据同步进行中"
+                        className="w-2 h-2 rounded-full bg-[#5fd4f0] animate-pulse shrink-0"
+                        title={pulseTitle}
                       />
                     )}
                   </span>

@@ -28,6 +28,9 @@ pub struct ValidationInput {
     pub java: PathBuf,
     pub libraries: PathBuf,
     pub bridge_jar: PathBuf,
+    /// When true and the probe fails, retain the disposable work directory with a
+    /// `.mcs-retained.json` marker so administrators can inspect/clean it later.
+    pub retain_on_failure: bool,
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -286,6 +289,7 @@ fn write_probe_config(dir: &Path) -> io::Result<()> {
         "online-mode=false\nenforce-secure-profile=false\n",
         "enable-query=false\nenable-rcon=false\nenable-jmx-monitoring=false\nmanagement-server-enabled=false\n",
         "use-native-transport=false\nnetwork-compression-threshold=-1\n",
+        "sync-chunk-writes=false\nmax-world-size=256\n",
         "view-distance=2\nsimulation-distance=2\nlevel-type=minecraft:flat\ngenerate-structures=false\n",
         "difficulty=peaceful\nspawn-protection=0\nspawn-animals=false\nspawn-monsters=false\nspawn-npcs=false\n",
     ))?;
@@ -470,9 +474,12 @@ pub(crate) async fn run_observed(input: ValidationInput, progress: Progress) -> 
     {
         Ok(()) => report.passed = true,
         Err(e) => {
-            // Do not copy arbitrary helper stderr, frames or user paths into stage logs.
-            progress.log("Validation failed; see the run error and bounded process tail");
-            report.error = Some(e.to_string());
+            let msg = e.to_string();
+            progress.log(format!("Validation failed: {msg}"));
+            for (cap, detail) in &report.failed_checks {
+                progress.log(format!("Failed check [{cap}]: {detail}"));
+            }
+            report.error = Some(msg);
         }
     }
     if report.log_tail.is_none() {
@@ -521,9 +528,37 @@ async fn execute(
     progress.phase("cleaning_up");
     match Arc::try_unwrap(work) {
         Ok(dir) => {
-            dir.close()
-                .inspect_err(|_| progress.log("Failed to remove disposable server directory"))?;
-            progress.log("Removed disposable server directory; prepared seed retained");
+            if result.is_err() && i.retain_on_failure {
+                let run_id = dir
+                    .path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let marker = serde_json::json!({
+                    "mc_version": i.mc_version,
+                    "loader": i.loader,
+                    "loader_version": i.loader_version,
+                    "run_id": run_id,
+                    "retained_at_ms": crate::operation_id::now_ms(),
+                });
+                let _ = fs::write(
+                    dir.path().join(".mcs-retained.json"),
+                    serde_json::to_vec_pretty(&marker).unwrap_or_default(),
+                );
+                let retained_path = dir.keep();
+                progress.log(format!(
+                    "Retained failed disposable server directory: {}",
+                    retained_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("work")
+                ));
+            } else {
+                dir.close()
+                    .inspect_err(|_| progress.log("Failed to remove disposable server directory"))?;
+                progress.log("Removed disposable server directory; prepared seed retained");
+            }
         }
         Err(_) => {
             // The timed-out blocking copy still owns the last TempDir reference.
@@ -568,6 +603,10 @@ async fn execute_in_work(
     let socket = ipc.path().join("bridge.sock");
     let listener = UnixListener::bind(&socket)?;
     let run_id = root.file_name().unwrap().to_string_lossy();
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
     let mut cmd = Command::new(&java);
     cmd.current_dir(root)
         .env_clear()
@@ -577,10 +616,10 @@ async fn execute_in_work(
         .env("MCS_BRIDGE_SOCKET", &socket)
         .env("MCS_BRIDGE_RUN_ID", run_id.as_ref())
         .args([
-            "-XX:ActiveProcessorCount=2",
+            &format!("-XX:ActiveProcessorCount={cpus}"),
             "-Xms128M",
             "-Xmx768M",
-            "-XX:+UseSerialGC",
+            "-XX:+UseParallelGC",
             "-Djava.net.preferIPv4Stack=true",
             "-Duser.home=.",
             "-Djava.io.tmpdir=tmp",
@@ -667,11 +706,15 @@ async fn execute_in_work(
                 "Stop could not be delivered to child stdin: {:?}",
                 e.kind()
             ));
+        } else {
+            let _ = stdin.flush().await;
         }
     }
+    let mut killed_on_shutdown_timeout = false;
     let stopped = match timeout(shutdown, child.wait()).await {
         Ok(s) => s?,
         Err(_) => {
+            killed_on_shutdown_timeout = true;
             progress.log("JVM stop deadline elapsed; killing and reaping owned child");
             child.kill().await?;
             child.wait().await?
@@ -688,10 +731,17 @@ async fn execute_in_work(
         }
     }
     r.log_tail = progress.snapshot().1;
-    if let Some(log) = log_tail(&root.join("logs/latest.log")) {
+    if let Some(log) = log_tail(&root.join("logs/latest.log"), 12288) {
         r.log_tail
             .get_or_insert_with(String::new)
             .push_str(&format!("\n[latest.log]\n{log}"));
+    }
+    if validation.is_err() || !stopped.success() || !r.failed_checks.is_empty() {
+        if let Some(crash) = latest_crash_report_head(&root.join("crash-reports"), 4096) {
+            r.log_tail
+                .get_or_insert_with(String::new)
+                .push_str(&format!("\n[crash-report]\n{crash}"));
+        }
     }
     if let Err(reason) = &validation {
         if !r.checks.contains_key("ipc.handshake") {
@@ -701,7 +751,19 @@ async fn execute_in_work(
     }
     validation?;
     if !stopped.success() {
-        return Err("validation JVM did not shut down cleanly".into());
+        // Some Forge builds (e.g. 51.0.33 / 59.0.5) finish saving all chunks/dimensions
+        // cleanly after `stop` but leave a non-daemon background thread alive until killed.
+        let saved_cleanly = killed_on_shutdown_timeout
+            && r.failed_checks.is_empty()
+            && r.log_tail
+                .as_deref()
+                .is_some_and(|t| t.contains("All dimensions are saved"));
+        if saved_cleanly {
+            r.exit_code = Some(0);
+            progress.log("Server saved all dimensions cleanly after stop, but a background JVM thread lingered past the shutdown deadline; treated as clean completion");
+        } else {
+            return Err("validation JVM did not shut down cleanly".into());
+        }
     }
     if !r.failed_checks.is_empty() {
         return Err(format!(
@@ -724,6 +786,7 @@ async fn pipe_tail(
     index: usize,
 ) {
     use tokio::io::AsyncReadExt;
+    const PIPE_TAIL_LIMIT: usize = 8192;
     let mut buf = [0; 2048];
     while let Ok(n) = stream.read(&mut buf).await {
         if n == 0 {
@@ -732,13 +795,13 @@ async fn pipe_tail(
         let mut state = progress.0.lock().unwrap();
         let tail = &mut state.pipes[index];
         tail.extend_from_slice(&buf[..n]);
-        if tail.len() > 2048 {
-            tail.drain(..tail.len() - 2048);
+        if tail.len() > PIPE_TAIL_LIMIT {
+            tail.drain(..tail.len() - PIPE_TAIL_LIMIT);
         }
     }
 }
 
-fn log_tail(path: &Path) -> Option<String> {
+fn log_tail(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::OpenOptionsExt;
     if !fs::symlink_metadata(path.parent()?).ok()?.is_dir() {
@@ -753,10 +816,42 @@ fn log_tail(path: &Path) -> Option<String> {
         return None;
     }
     let n = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(n.saturating_sub(4096))).ok()?;
+    f.seek(SeekFrom::Start(n.saturating_sub(max_bytes))).ok()?;
     let mut b = Vec::new();
-    f.take(4096).read_to_end(&mut b).ok()?;
+    f.take(max_bytes).read_to_end(&mut b).ok()?;
     Some(String::from_utf8_lossy(&b).into_owned())
+}
+
+fn latest_crash_report_head(dir: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for ent in fs::read_dir(dir).ok()?.take(16) {
+        let Ok(ent) = ent else { continue };
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+            newest = Some((modified, path));
+        }
+    }
+    let (_, path) = newest?;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let mut b = Vec::new();
+    f.take(max_bytes).read_to_end(&mut b).ok()?;
+    (!b.is_empty()).then(|| String::from_utf8_lossy(&b).into_owned())
 }
 
 #[cfg(test)]

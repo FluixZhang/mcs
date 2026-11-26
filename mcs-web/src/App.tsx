@@ -304,7 +304,15 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
     <div className="workspace-shell h-screen overflow-hidden bg-[#121411] text-[#e8ece1] flex flex-col">
       {showAdmin && (
         <Suspense fallback={<p role="status" className="p-4">加载系统管理…</p>}>
-          <SystemAdminPage onBack={() => setShowAdmin(false)} onLogout={requestLogout} loggingOut={loggingOut} tasks={tasks} />
+          <SystemAdminPage
+            onBack={() => setShowAdmin(false)}
+            onLogout={requestLogout}
+            loggingOut={loggingOut}
+            tasks={tasks}
+            activeTaskCount={activeCount}
+            isTaskDrawerOpen={isTaskDrawerOpen}
+            onToggleTaskDrawer={() => setIsTaskDrawerOpen(v => !v)}
+          />
         </Suspense>
       )}
       {/* Keep workspace jobs and minimized transfers mounted while visiting system settings. */}
@@ -325,7 +333,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           <button
             type="button"
             onClick={() => setIsTaskDrawerOpen(v => !v)}
-            className="ui-btn"
+            className={`ui-btn ${isTaskDrawerOpen ? 'mc-btn-toggle-active' : ''}`}
             aria-expanded={isTaskDrawerOpen}
             aria-controls="task-drawer"
             title="切换任务面板"
@@ -371,7 +379,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                     onClick={() => { if (tab.id !== activeTab) leaveFiles(() => setActiveTab(tab.id)); }}
                     className={`px-4 py-2.5 text-xs font-mono-code flex items-center gap-2 border-b-2 transition-all cursor-pointer whitespace-nowrap ${
                       isActive
-                        ? 'border-[#55ff55] bg-[#242823] text-white font-bold'
+                        ? 'border-[#e5c158] bg-[#242823] text-[#f1f3ec] font-bold'
                         : 'border-transparent text-[#8e9988] hover:text-[#d3d9ce] hover:bg-[#20241e]'
                     }`}
                   >
@@ -381,8 +389,8 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                       <span
                         className={`px-1.5 py-0.2 text-[9px] font-pixel border border-black ${
                           instanceActivity && instanceActivity.blocked > 0
-                            ? 'bg-[#e5c158] text-[#121411]'
-                            : 'bg-[#447a32] text-white'
+                            ? 'bg-[#e8c252] text-[#121411]'
+                            : 'bg-[#1b4a5c] text-[#dff7ff]'
                         }`}
                       >
                         {eventBadgeCount}
@@ -524,7 +532,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
         ) : (
         /* 未选择实例时的优雅空状态占位 */
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-          <div className="w-16 h-16 bg-[#1f241d] border-2 border-black flex items-center justify-center text-[#55ff55] shadow-lg">
+          <div className="w-16 h-16 bg-[#1f241d] border-2 border-black flex items-center justify-center text-[#e5c158] shadow-lg">
             ⛏
           </div>
           <div className="space-y-1">
@@ -542,21 +550,24 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           </button>
         </div>
         )}
-
-        <TaskDrawer
-          isOpen={isTaskDrawerOpen}
-          onToggle={() => setIsTaskDrawerOpen((v) => !v)}
-          tasks={tasks}
-          mode={taskMode}
-          installerSession={installerSession}
-          onResumeInstaller={() => setInstallerVisibility('open')}
-        />
       </div>
       </div>
       {showCommunityCatalog && <Suspense fallback={null}>
         <ModCatalogDialog onClose={() => setShowCommunityCatalog(false)} />
       </Suspense>}
       </DialogVisibility>
+
+      <TaskDrawer
+        isOpen={isTaskDrawerOpen}
+        onToggle={() => setIsTaskDrawerOpen((v) => !v)}
+        tasks={tasks}
+        mode={taskMode}
+        installerSession={installerSession}
+        onResumeInstaller={() => {
+          setShowAdmin(false);
+          setInstallerVisibility('open');
+        }}
+      />
 
 
       {/* 确认执行对话框 */}
@@ -582,9 +593,9 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
 
       {/* MC 风格 Toast 浮窗 */}
       {toast && (
-        <div role="status" className="fixed bottom-12 right-6 z-50 mc-panel bg-[#242823] border-2 border-black p-3 flex items-center gap-2.5 shadow-2xl">
-          <Info size={16} className="shrink-0 text-[#e5c158]" />
-          <span className="font-pixel text-xs text-[#f1f3ec]">{toast}</span>
+        <div role="status" className="mc-toast-enter fixed bottom-8 right-6 z-50 mc-panel bg-[#242823] border-2 border-black px-3.5 py-2.5 flex items-center gap-2.5 shadow-2xl">
+          <Info size={15} className="shrink-0 text-[#e5c158]" />
+          <span className="text-xs font-medium text-[#f1f3ec]">{toast}</span>
         </div>
       )}
 

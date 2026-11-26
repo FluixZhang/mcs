@@ -29,9 +29,9 @@ export function stateVisual(state: string | null | undefined): StateVisual {
     case 'RUNNING':
       return {
         label: '运行中',
-        text: 'text-[#55ff55]',
-        dot: 'bg-[#55ff55]',
-        badge: 'border-[#2b5924] bg-[#183014] text-[#55ff55]',
+        text: 'text-[#7be068]',
+        dot: 'bg-[#7be068]',
+        badge: 'border-[#2d5a2b] bg-[#142614] text-[#7be068]',
         pulse: true,
       };
     case 'STARTING':

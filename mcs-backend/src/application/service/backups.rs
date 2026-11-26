@@ -301,7 +301,7 @@ impl Application {
         op.progress = Some(Progress {
             completed: step,
             total: Some(total),
-            unit: "步".into(),
+            unit: "steps".into(),
         });
         self.append_scan_log(&op.instance_id, &op.source_id, &[line.into()])
             .await?;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -15,7 +15,7 @@ import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
 const endpoint = '/api/system/foundation-cache';
 const pageSize = 50;
 type CacheObject = { sha256: string; sha1: string; size: number; reference_count: number; example_path?: string | null };
-type CachePage = { object_count: number; total_bytes: number; reference_count: number; indexed_at_ms: number | null; entries: CacheObject[]; offset: number; limit: number };
+type CachePage = { object_count: number; matched_count?: number; total_bytes: number; reference_count: number; indexed_at_ms: number | null; entries: CacheObject[]; offset: number; limit: number };
 const number = (value: number) => value.toLocaleString('zh-CN');
 
 function totalSize(bytes: number) {
@@ -55,13 +55,17 @@ export function FoundationCacheSection() {
   const read = useRef<AbortController | null>(null);
   const alive = useRef(false);
   const locked = useRef(false);
+  const filterMounted = useRef(false);
 
-  const browse = useCallback(async (offset: number) => {
+  const browse = useCallback(async (offset: number, query = '') => {
     read.current?.abort();
     const controller = new AbortController(); read.current = controller;
-    setLoading(true); setError(''); setPage(null);
+    setLoading(true); setError('');
     try {
-      const response = await fetch(`${endpoint}?offset=${offset}&limit=${pageSize}`, { credentials: 'include', cache: 'no-store', signal: controller.signal });
+      const q = query.trim();
+      const params = new URLSearchParams({ offset: String(offset), limit: String(pageSize) });
+      if (q) params.set('q', q);
+      const response = await fetch(`${endpoint}?${params.toString()}`, { credentials: 'include', cache: 'no-store', signal: controller.signal });
       await requireOk(response);
       const data: CachePage = await response.json();
       if (!Array.isArray(data.entries) || !Number.isSafeInteger(data.object_count) || !Number.isSafeInteger(data.total_bytes) || !Number.isSafeInteger(data.reference_count)) throw new Error('缓存目录格式无效。');
@@ -71,9 +75,20 @@ export function FoundationCacheSection() {
   }, []);
 
   useEffect(() => {
-    alive.current = true; void browse(0);
+    alive.current = true; void browse(0, '');
     return () => { alive.current = false; read.current?.abort(); };
   }, [browse]);
+
+  useEffect(() => {
+    if (!filterMounted.current) {
+      filterMounted.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void browse(0, filter);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [filter, browse]);
 
   async function clear() {
     if (locked.current || !confirm) return;
@@ -83,8 +98,8 @@ export function FoundationCacheSection() {
       await requireOk(response);
       const result = await response.json();
       if (alive.current) {
-        setConfirm(false); setNotice(`已移除 ${number(result.removed_objects)} 个缓存对象（${number(result.removed_bytes)} 字节）。`);
-        await browse(0);
+        setConfirm(false); setFilter(''); setNotice(`已移除 ${number(result.removed_objects)} 个缓存对象（${number(result.removed_bytes)} 字节）。`);
+        await browse(0, '');
       }
     } catch (e) { if (alive.current) setError((e as Error).message); }
     finally { locked.current = false; if (alive.current) setClearing(false); }
@@ -97,19 +112,9 @@ export function FoundationCacheSection() {
     });
   };
 
-  const visibleEntries = useMemo(() => {
-    if (!page) return [];
-    const q = filter.trim().toLowerCase();
-    if (!q) return page.entries;
-    return page.entries.filter(
-      (obj) =>
-        obj.sha256.toLowerCase().includes(q) ||
-        obj.sha1.toLowerCase().includes(q) ||
-        (obj.example_path?.toLowerCase().includes(q) ?? false),
-    );
-  }, [page, filter]);
-
-  const totalPages = page ? Math.max(1, Math.ceil(page.object_count / page.limit)) : 1;
+  const visibleEntries = page?.entries ?? [];
+  const matchedCount = page ? (page.matched_count ?? page.object_count) : 0;
+  const totalPages = page ? Math.max(1, Math.ceil(matchedCount / page.limit)) : 1;
   const currentPage = page ? Math.floor(page.offset / page.limit) + 1 : 1;
 
   return (
@@ -120,11 +125,11 @@ export function FoundationCacheSection() {
       {/* Header */}
       <header className="mc-section-header px-4 py-3 flex-wrap gap-3">
         <div className="flex items-start gap-2.5 min-w-0">
-          <Database size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
+          <Database size={18} className="shrink-0 text-[#e5c158] mt-0.5" />
           <div className="min-w-0">
             <h2 id="foundation-cache-title" className="ui-panel-title">服务端基础缓存</h2>
             <p className="mt-0.5 text-xs font-mono-code text-[#8e9988]">
-              供服务端安装与 Bridge 验证复用的全局只读基础文件（按 SHA-256 去重）。模组和整合包下载缓存由「数据管理」单独维护。
+              服务端安装与 Bridge 验证复用的全局只读基础文件（按 SHA-256 去重）。
             </p>
           </div>
         </div>
@@ -133,7 +138,8 @@ export function FoundationCacheSection() {
             type="button"
             className="mc-btn mc-btn-gray ui-btn ui-btn-sm flex items-center gap-1.5"
             disabled={loading || clearing}
-            onClick={() => void browse(0)}
+            title={loading || clearing ? '正在加载或清理缓存，请稍候' : '重新读取缓存目录'}
+            onClick={() => void browse(0, filter)}
           >
             <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
             刷新缓存目录
@@ -142,6 +148,13 @@ export function FoundationCacheSection() {
             type="button"
             className="mc-btn mc-btn-red ui-btn ui-btn-sm flex items-center gap-1.5 disabled:opacity-50"
             disabled={!page?.object_count || loading || clearing}
+            title={
+              loading || clearing
+                ? '正在加载或清理缓存，请稍候'
+                : !page?.object_count
+                  ? '当前没有可清空的基础缓存对象'
+                  : '清空全部服务端基础缓存对象'
+            }
             onClick={() => { setError(''); setNotice(''); setConfirm(true); }}
           >
             <Trash2 size={12} />
@@ -153,18 +166,18 @@ export function FoundationCacheSection() {
       <div className="p-4 space-y-4">
         {loading && (
           <div role="status" className="flex items-center justify-center gap-2 py-10 text-xs font-mono-code text-[#a4ad9f]">
-            <Loader2 size={15} className="animate-spin" /> 正在读取缓存目录…
+            <Loader2 size={15} className="animate-spin text-[#5fd4f0]" /> 正在读取缓存目录…
           </div>
         )}
         {notice && (
-          <div role="status" className="border-2 border-black bg-[#162413] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#9fdf86]">
-            <CheckCircle2 size={14} className="shrink-0 text-[#55ff55]" />
+          <div role="status" className="border-2 border-black bg-[#142614] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#7be068]">
+            <CheckCircle2 size={14} className="shrink-0 text-[#7be068]" />
             <span>{notice}</span>
           </div>
         )}
         {error && !confirm && (
-          <div role="alert" className="border-2 border-[#6b2b2b] bg-[#2a1717] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#f5b4b4]">
-            <AlertTriangle size={14} className="shrink-0 text-[#ff6b6b]" />
+          <div role="alert" className="border-2 border-[#6b2828] bg-[#2a1414] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#ff7373]">
+            <AlertTriangle size={14} className="shrink-0 text-[#ff7373]" />
             <span>{error}</span>
           </div>
         )}
@@ -175,25 +188,24 @@ export function FoundationCacheSection() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="border-2 border-black bg-[#1b1f19] p-3">
                 <div className="text-[11px] font-mono-code text-[#8e9988]">去重对象数</div>
-                <div className="mt-1 text-lg font-bold font-mono-code text-[#55ff55]">
+                <div className="mt-1 text-lg font-bold font-mono-code text-[#e8ece1] tabular-nums">
                   {number(page.object_count)}
                 </div>
               </div>
               <div className="border-2 border-black bg-[#1b1f19] p-3">
                 <div className="text-[11px] font-mono-code text-[#8e9988]">逻辑总大小</div>
-                <div className="mt-1 text-sm font-bold font-mono-code text-[#e8ece1]">
+                <div className="mt-1 text-sm font-bold font-mono-code text-[#e8ece1] tabular-nums">
                   {compactSize(page.total_bytes)}
                 </div>
                 <div className="mt-0.5 text-[11px] font-mono-code text-[#7f8a78]">
                   共 {number(page.total_bytes)} B
                 </div>
               </div>
-              <div className="border-2 border-black bg-[#1b1f19] p-3">
-                <div className="text-[11px] font-mono-code text-[#8e9988]">验证 Seed 引用数</div>
-                <div className="mt-1 text-lg font-bold font-mono-code text-[#e5c158]">
+              <div className="border-2 border-black bg-[#1b1f19] p-3" title="表示当前验证 Seed 与受管实例引用的总次数，并非下载次数">
+                <div className="text-[11px] font-mono-code text-[#8e9988]">活跃引用数</div>
+                <div className="mt-1 text-lg font-bold font-mono-code text-[#e5c158] tabular-nums">
                   {number(page.reference_count)}
                 </div>
-                <div className="mt-0.5 text-[11px] font-mono-code text-[#7f8a78]">引用数不是下载次数</div>
               </div>
               <div className="border-2 border-black bg-[#1b1f19] p-3">
                 <div className="text-[11px] font-mono-code text-[#8e9988]">最近索引时间</div>
@@ -201,7 +213,7 @@ export function FoundationCacheSection() {
                   {page.indexed_at_ms == null ? '暂无记录' : new Date(page.indexed_at_ms).toLocaleString('zh-CN')}
                 </div>
                 <div className="mt-0.5 text-[11px] font-mono-code text-[#7f8a78]">
-                  只读对象池 · server-foundation/
+                  server-foundation/
                 </div>
               </div>
             </div>
@@ -210,15 +222,17 @@ export function FoundationCacheSection() {
             <div className="border-2 border-black bg-[#1b1f19]">
               <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-mono-code text-[#a4ad9f]">
-                  去重后：{number(page.object_count)} 个对象，共 {totalSize(page.total_bytes)} · 引用数：{number(page.reference_count)}
+                  {filter.trim()
+                    ? `本页显示 ${visibleEntries.length} 条（匹配 ${number(matchedCount)} / 共 ${number(page.object_count)} 个对象）`
+                    : `本页显示 ${visibleEntries.length} 条（共 ${number(page.object_count)} 个对象）`}
                 </div>
-                <div className="relative min-w-[220px]">
+                <div className="relative min-w-[240px]">
                   <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-[#717d6b]" />
                   <input
                     type="text"
                     value={filter}
                     onChange={(e) => setFilter(e.target.value)}
-                    placeholder="过滤本页路径 / SHA-256 / SHA-1…"
+                    placeholder="搜索名称 / 路径 / SHA-256 / SHA-1…"
                     className="mc-input w-full !pl-7 !py-1 text-xs"
                   />
                 </div>
@@ -242,17 +256,21 @@ export function FoundationCacheSection() {
                           <td className="break-all px-3 py-2.5">
                             {obj.example_path && (
                               <div className="text-[#e8ece1] font-semibold mb-0.5">
-                                示例路径：<bdi>{obj.example_path}</bdi>
+                                <bdi>{obj.example_path}</bdi>
                               </div>
                             )}
-                            <div className="text-[#9ca696]">SHA-256: {obj.sha256}</div>
-                            <div className="text-[#778273]">SHA-1: {obj.sha1}</div>
+                            <div
+                              className="text-[#9ca696]"
+                              title={`SHA-256: ${obj.sha256}${obj.sha1 ? `\nSHA-1: ${obj.sha1}` : ''}`}
+                            >
+                              SHA-256: {obj.sha256.length > 12 ? `${obj.sha256.slice(0, 12)}…` : obj.sha256}
+                            </div>
                           </td>
                           <td className="px-3 py-2.5 text-right whitespace-nowrap align-top">
-                            <div className="text-[#55ff55]">{compactSize(obj.size)}</div>
-                            <div className="text-[11px] text-[#7f8a78]">{number(obj.size)}</div>
+                            <div className="text-[#e8ece1] tabular-nums">{compactSize(obj.size)}</div>
+                            <div className="text-[11px] text-[#7f8a78] tabular-nums">{number(obj.size)}</div>
                           </td>
-                          <td className="px-3 py-2.5 text-right align-top text-[#e5c158]">
+                          <td className="px-3 py-2.5 text-right align-top text-[#e5c158] tabular-nums">
                             {number(obj.reference_count)}
                           </td>
                           <td className="px-3 py-2.5 text-right align-top">
@@ -260,9 +278,9 @@ export function FoundationCacheSection() {
                               type="button"
                               onClick={() => copyHash(obj.sha256)}
                               className="mc-btn mc-btn-gray ui-btn ui-btn-sm inline-flex items-center gap-1"
-                              title="复制 SHA-256"
+                              title={`复制完整 SHA-256：${obj.sha256}`}
                             >
-                              {copiedHash === obj.sha256 ? <Check size={11} className="text-[#55ff55]" /> : <Copy size={11} />}
+                              {copiedHash === obj.sha256 ? <Check size={11} className="text-[#7be068]" /> : <Copy size={11} />}
                               {copiedHash === obj.sha256 ? '已复制' : '复制'}
                             </button>
                           </td>
@@ -274,14 +292,14 @@ export function FoundationCacheSection() {
               ) : (
                 <div className="py-10 text-center text-xs font-mono-code text-[#8e9988]">
                   {filter.trim()
-                    ? '当前页没有匹配过滤条件的缓存对象。'
+                    ? '没有匹配搜索条件的缓存对象。'
                     : page.object_count
                       ? '本页没有缓存对象。'
                       : '暂无缓存对象。'}
                 </div>
               )}
 
-              {(page.offset > 0 || page.offset + page.limit < page.object_count) && (
+              {(page.offset > 0 || page.offset + page.limit < matchedCount) && (
                 <nav
                   aria-label="缓存对象分页"
                   className="px-3 py-2 bg-[#171a15] border-t-2 border-black flex items-center justify-between gap-2 text-xs font-mono-code"
@@ -290,7 +308,7 @@ export function FoundationCacheSection() {
                     type="button"
                     className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
                     disabled={!page.offset}
-                    onClick={() => void browse(Math.max(0, page.offset - page.limit))}
+                    onClick={() => void browse(Math.max(0, page.offset - page.limit), filter)}
                   >
                     上一页
                   </button>
@@ -300,8 +318,8 @@ export function FoundationCacheSection() {
                   <button
                     type="button"
                     className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
-                    disabled={page.offset + page.limit >= page.object_count}
-                    onClick={() => void browse(page.offset + page.limit)}
+                    disabled={page.offset + page.limit >= matchedCount}
+                    onClick={() => void browse(page.offset + page.limit, filter)}
                   >
                     下一页
                   </button>

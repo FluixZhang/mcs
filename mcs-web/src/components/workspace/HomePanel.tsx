@@ -2,6 +2,11 @@ import { WorkspaceDialog } from './WorkspaceDialog';
 import { BridgeRecommendationList } from './BridgeRecommendationList';
 import { groupBridgeArtifacts } from './bridgeArtifactList';
 import { LifecycleControls } from './LifecycleControls';
+import {
+  MIN_SUPPORTED_MC_VERSION,
+  evaluateMcVersion,
+  type McVersionPolicyEvaluation,
+} from '../../utils/mc-version-policy';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
@@ -124,6 +129,11 @@ interface BridgeStatus {
   bridge_version: string | null;
   compatible: boolean;
   reason: string | null;
+  mc_supported?: boolean;
+  bridge_supported?: boolean;
+  match_basis?: string | null;
+  policy_reason?: string | null;
+  policy_reason_code?: string | null;
 }
 
 /**
@@ -143,6 +153,11 @@ function normalizeBridgeStatus(raw: unknown): BridgeStatus | null {
     bridge_version: asString(record.bridge_version),
     compatible: record.compatible === true,
     reason: asString(record.reason),
+    mc_supported: typeof record.mc_supported === 'boolean' ? record.mc_supported : undefined,
+    bridge_supported: typeof record.bridge_supported === 'boolean' ? record.bridge_supported : undefined,
+    match_basis: asString(record.match_basis),
+    policy_reason: asString(record.policy_reason),
+    policy_reason_code: asString(record.policy_reason_code),
   };
 }
 
@@ -157,6 +172,11 @@ interface BridgeArtifactItem {
   sha256: string;
   size: number;
   file: string;
+  verified?: boolean;
+  optimistic_verified?: boolean;
+  verification_kind?: 'direct' | 'optimistic' | null;
+  optimistic_bounds?: { low: string; high: string } | null;
+  basis?: string | null;
 }
 
 function normalizeBridgeArtifact(raw: unknown): BridgeArtifactItem | null {
@@ -168,6 +188,21 @@ function normalizeBridgeArtifact(raw: unknown): BridgeArtifactItem | null {
   if (!artifact_id || !bridge_version || !loader) return null;
   const asStrArray = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : [];
+  const rawBounds = r.optimistic_bounds;
+  const optimistic_bounds =
+    rawBounds &&
+    typeof rawBounds === 'object' &&
+    typeof (rawBounds as Record<string, unknown>).low === 'string' &&
+    typeof (rawBounds as Record<string, unknown>).high === 'string'
+      ? {
+          low: (rawBounds as { low: string }).low,
+          high: (rawBounds as { high: string }).high,
+        }
+      : null;
+  const verification_kind =
+    r.verification_kind === 'direct' || r.verification_kind === 'optimistic'
+      ? r.verification_kind
+      : null;
   return {
     artifact_id,
     bridge_version,
@@ -179,6 +214,11 @@ function normalizeBridgeArtifact(raw: unknown): BridgeArtifactItem | null {
     sha256: typeof r.sha256 === 'string' ? r.sha256 : '',
     size: typeof r.size === 'number' ? r.size : 0,
     file: typeof r.file === 'string' ? r.file : '',
+    verified: r.verified === true,
+    optimistic_verified: r.optimistic_verified === true,
+    verification_kind,
+    optimistic_bounds,
+    basis: typeof r.basis === 'string' ? r.basis : null,
   };
 }
 
@@ -374,7 +414,7 @@ const DimensionStats: React.FC<{ dimension: MetricsDimension }> = ({ dimension }
   <dl className="grid grid-cols-3 gap-1 text-center">
     <div className="border border-black bg-[#141711] px-1 py-1.5">
       <dt className="text-xs text-[#a4ad9f]">加载区块</dt>
-      <dd className="break-all text-sm font-mono-code tabular-nums font-bold text-[#55ff55]">
+      <dd className="break-all text-sm font-mono-code tabular-nums font-bold text-[#7be068]">
         {dimensionStat(dimension.loaded_chunks)}
       </dd>
     </div>
@@ -419,6 +459,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [bridgeDialogOpen, setBridgeDialogOpen] = useState(false);
   const [bridgeArtifacts, setBridgeArtifacts] = useState<BridgeArtifactItem[]>([]);
+  const [bridgeMcPolicy, setBridgeMcPolicy] = useState<McVersionPolicyEvaluation | null>(null);
   const [bridgeArtifactsLoading, setBridgeArtifactsLoading] = useState(false);
   const [bridgeArtifactsError, setBridgeArtifactsError] = useState('');
   const [bridgeShowAllLoaders, setBridgeShowAllLoaders] = useState(false);
@@ -437,6 +478,22 @@ export const HomePanel: React.FC<HomePanelProps> = ({
   // The bridge requires a mod loader; `null`/empty/`vanilla` all mean no loader.
   const loaderSlug = (instance.loader ?? '').trim().toLowerCase();
   const isVanilla = loaderSlug === '' || loaderSlug === 'vanilla';
+
+  const effectiveBridgePolicy = React.useMemo<McVersionPolicyEvaluation | null>(() => {
+    if (bridgeMcPolicy) return bridgeMcPolicy;
+    if (bridgeStatus && (typeof bridgeStatus.bridge_supported === 'boolean' || typeof bridgeStatus.mc_supported === 'boolean')) {
+      const supported = bridgeStatus.bridge_supported ?? bridgeStatus.mc_supported ?? true;
+      return evaluateMcVersion(instance.mc_version || '', {
+        supported,
+        bridge_supported: supported,
+        reason: bridgeStatus.policy_reason ?? null,
+        reason_code: bridgeStatus.policy_reason_code ?? null,
+      });
+    }
+    return instance.mc_version ? evaluateMcVersion(instance.mc_version) : null;
+  }, [bridgeMcPolicy, bridgeStatus, instance.mc_version]);
+
+  const isLegacyBridgeMc = Boolean(effectiveBridgePolicy && !effectiveBridgePolicy.bridge_supported);
 
   // A running / transitioning instance must be stopped before it can be deleted.
   const deleteBlocked =
@@ -521,23 +578,75 @@ export const HomePanel: React.FC<HomePanelProps> = ({
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const body = await response.json().catch(() => null);
+      const rawPolicy =
+        body && typeof body === 'object' && body.mc_policy && typeof body.mc_policy === 'object'
+          ? (body.mc_policy as McVersionPolicyEvaluation)
+          : null;
+      setBridgeMcPolicy(rawPolicy);
       const rawList =
         body && typeof body === 'object' && Array.isArray((body as { artifacts?: unknown }).artifacts)
           ? ((body as { artifacts: unknown[] }).artifacts)
           : [];
-      setBridgeArtifacts(
-        rawList.filter(row => {
+      const recommended = rawList
+        .filter((row) => {
           if (!row || typeof row !== 'object') return false;
-          const item = row as { verified?: boolean; basis?: string };
-          return item.verified === true || item.basis === 'declared' || item.basis === 'optimistic';
-        }).map(normalizeBridgeArtifact).filter((x): x is BridgeArtifactItem => x !== null),
-      );
+          const item = row as {
+            verified?: boolean;
+            optimistic_verified?: boolean;
+            verification_kind?: string | null;
+            basis?: string;
+          };
+          return (
+            item.verified === true ||
+            item.optimistic_verified === true ||
+            item.verification_kind === 'direct' ||
+            item.verification_kind === 'optimistic' ||
+            item.basis === 'verified' ||
+            item.basis === 'optimistic_verified' ||
+            item.basis === 'declared' ||
+            item.basis === 'optimistic'
+          );
+        })
+        .map(normalizeBridgeArtifact)
+        .filter((x): x is BridgeArtifactItem => x !== null);
+
+      const legacyUnsupported = rawPolicy
+        ? !rawPolicy.bridge_supported
+        : Boolean(instance.mc_version && !evaluateMcVersion(instance.mc_version).bridge_supported);
+
+      if (legacyUnsupported && recommended.length === 0) {
+        // Legacy < 1.20.2 instances fall back to the full artifact inventory so manual selection remains available.
+        const invRes = await fetch('/api/bridge/artifacts?inventory=true', {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          credentials: 'include',
+        });
+        if (invRes.ok) {
+          const invBody = await invRes.json().catch(() => null);
+          const invRaw =
+            invBody && typeof invBody === 'object' && Array.isArray((invBody as { artifacts?: unknown }).artifacts)
+              ? ((invBody as { artifacts: unknown[] }).artifacts)
+              : [];
+          const manualList = invRaw
+            .map(normalizeBridgeArtifact)
+            .filter((x): x is BridgeArtifactItem => x !== null);
+          setBridgeArtifacts(manualList);
+          const sameLoaderManual = manualList.filter((a) => a.loader === loaderSlug);
+          const grouped = groupBridgeArtifacts(sameLoaderManual, instance.mc_version || '');
+          if (grouped.current.length === 0 && grouped.other.length > 0) {
+            setBridgeShowOtherMc(true);
+          }
+          return;
+        }
+      }
+
+      setBridgeArtifacts(recommended);
     } catch (err) {
       setBridgeArtifactsError(err instanceof Error ? err.message : '加载桥接工件列表失败');
     } finally {
       setBridgeArtifactsLoading(false);
     }
-  }, [instance.id]);
+  }, [instance.id, instance.mc_version, loaderSlug]);
 
   const openBridgeSelector = useCallback(() => {
     setBridgeActionError('');
@@ -627,6 +736,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
 
   useEffect(() => {
     setBridgeDialogOpen(false);
+    setBridgeMcPolicy(null);
     setBridgeActionError('');
     setBridgeBusy(null);
   }, [instance.id]);
@@ -737,7 +847,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="font-pixel text-sm text-[#e5c158] break-words">{instance.name}</h2>
-              {instance.syncing_mod_info && <button type="button" onClick={onManageMods} className="inline-flex items-center gap-1.5 rounded border border-[#49693a] bg-[#1a2b13] px-2 py-1 text-[10px] text-[#a6d58a]"><Loader2 size={12} className="animate-spin" />正在同步模组信息</button>}
+              {instance.syncing_mod_info && <button type="button" onClick={onManageMods} className="inline-flex items-center gap-1.5 rounded border border-[#245c73] bg-[#0f232b] px-2 py-1 text-[10px] text-[#5fd4f0]"><Loader2 size={12} className="animate-spin" />正在同步模组信息</button>}
               <span className={`text-[9px] font-pixel border px-1.5 py-0.5 ${visual.badge}`}>
                 {visual.label}
               </span>
@@ -753,8 +863,8 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                   type="button"
                   onClick={onStart}
                   disabled={actionsUnavailable || !!lifecycleOperation}
-                  className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5"
-                  title="先确认崩溃进程已停止，再重新启动实例"
+                  className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
+                  title={actionsUnavailable ? '工作区暂未同步，请稍后重试' : lifecycleOperation ? '已有启停操作进行中' : '先确认崩溃进程已停止，再重新启动实例'}
                 >
                   <AlertCircle size={12} /> 确认崩溃并重启
                 </button>
@@ -763,6 +873,17 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                   type="button"
                   onClick={onStart}
                   disabled={actionsUnavailable || !!lifecycleOperation || serverState === 'STARTING' || serverState === 'STOPPING'}
+                  title={
+                    actionsUnavailable
+                      ? '工作区暂未同步，请稍后重试'
+                      : lifecycleOperation
+                        ? '已有启停操作进行中'
+                        : serverState === 'STARTING'
+                          ? '实例正在启动中'
+                          : serverState === 'STOPPING'
+                            ? '实例正在停止中'
+                            : '启动实例'
+                  }
                   className="mc-btn mc-btn-green text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <Play size={12} /> 启动
@@ -773,13 +894,9 @@ export const HomePanel: React.FC<HomePanelProps> = ({
 
               {/* 删除实例（危险操作）：运行/过渡中的实例需先停止。置于操作行最右侧。 */}
               <div className="ml-auto flex items-center gap-2 flex-wrap">
-                {deleteBlocked && (
-                  <span className="text-[10px] font-mono-code text-[#e5c158] flex items-center gap-1">
-                    <AlertCircle size={12} /> 需先停止实例才能删除
-                  </span>
-                )}
                 {!isVanilla && (
                   <button type="button" onClick={openBridgeSelector} aria-haspopup="dialog"
+                    title={isLegacyBridgeMc ? `MC ${instance.mc_version} (< ${MIN_SUPPORTED_MC_VERSION}) 仅支持手动选择桥接模组` : undefined}
                     className="mc-btn mc-btn-gray text-[10px] py-1.5 px-3 flex items-center gap-1.5">
                     <Package size={12} /> {bridgeStatus?.installed ? '管理已安装桥接模组' : '安装桥接模组'}
                   </button>
@@ -791,7 +908,15 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                     setDeleteDialogOpen(true);
                   }}
                   disabled={deleteBlocked}
-                  title={deleteBlocked ? '请先停止实例后再删除' : '删除该实例'}
+                  title={
+                    actionsUnavailable
+                      ? '工作区暂未同步，暂不可删除'
+                      : lifecycleOperation
+                        ? '已有启停操作进行中，请稍候'
+                        : deleteBlocked
+                          ? '请先停止实例后再删除'
+                          : '删除该实例'
+                  }
                   className="mc-btn mc-btn-red text-[10px] py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <Trash2 size={12} /> 删除实例
@@ -806,7 +931,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                   <div className="font-bold text-[#ff6b6b]">实例已崩溃</div>
                   <div className="mt-0.5 break-words">
                     {lastError ? lastError : '服务端进程异常退出。请确认崩溃进程已停止后重新启动。'}
-                    <div className="mt-1 text-[#d2b4a9]">控制台已保留退出前的输出；不能仅凭 ERROR 字样或退出信号推断根因。</div>
+                    <div className="mt-1 text-[#d2b4a9]">控制台已保留退出前输出。</div>
                     {onOpenLogs && <button type="button" onClick={onOpenLogs} className="mt-1 underline hover:text-white">查看运行日志与异常堆栈</button>}
                   </div>
                 </div>
@@ -831,7 +956,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
               {activity && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-code">
                   {activity.running > 0 && (
-                    <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 text-[#8fdf76]">
+                    <span className="border border-[#245c73] bg-[#0f232b] px-1.5 py-0.5 text-[#5fd4f0]">
                       进行中 {activity.running}
                     </span>
                   )}
@@ -927,7 +1052,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 <div className="mc-stat-card min-w-0">
                   <div className="flex flex-wrap items-baseline gap-2">
                     <span className="text-sm font-semibold text-[#717d6b]">TPS</span>
-                    <span className="text-xl font-mono-code tabular-nums font-bold text-[#55ff55]">{tpsText ?? '暂无'}</span>
+                    <span className="text-xl font-mono-code tabular-nums font-bold text-[#7be068]">{tpsText ?? '暂无'}</span>
                     {tpsValue !== null && (
                       <span className="text-xs text-[#8e9988]">{tpsHint(tpsValue)}</span>
                     )}
@@ -949,8 +1074,8 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                         </span>
                         <span className="text-[#8e9988]">{heapPercent.toFixed(0)}%</span>
                       </div>
-                      <div className="mt-1.5 h-2 w-full border border-black bg-[#12140f]">
-                        <div className="h-full bg-[#55ff55]" style={{ width: `${heapPercent}%` }} />
+                      <div className="mt-1.5 mc-progress-bar mc-progress-bar-sm w-full" role="progressbar" aria-label="JVM 堆内存使用率" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(heapPercent)}>
+                        <div className={heapPercent >= 90 ? 'mc-progress-fill-danger' : heapPercent >= 75 ? 'mc-progress-fill-warning' : 'mc-progress-fill-success'} style={{ width: `${heapPercent}%` }} />
                       </div>
                     </div>
                   ) : (
@@ -993,7 +1118,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                                   <BlockIcon kind={icon} />
                                 </span>
                               )}
-                              <span className="text-sm font-semibold text-[#55ff55] break-all">
+                              <span className="text-sm font-semibold text-[#e5c158] break-all">
                                 {dimensionLabel(dimension)}
                               </span>
                             </div>
@@ -1035,11 +1160,23 @@ export const HomePanel: React.FC<HomePanelProps> = ({
         <WorkspaceDialog title={bridgeStatus?.installed ? '管理已安装桥接模组' : '安装桥接模组'}
           onClose={() => setBridgeDialogOpen(false)} footer={<>
             {bridgeStatus?.installed ? (
-              <button type="button" className="ui-btn mc-btn-red" disabled={deleteBlocked || !!bridgeBusy} onClick={() => void uninstallBridge()}>
+              <button
+                type="button"
+                className="ui-btn mc-btn-red"
+                disabled={deleteBlocked || !!bridgeBusy}
+                title={bridgeBusy ? '正在处理桥接操作' : deleteBlocked ? '请先停止实例后再卸载桥接模组' : '卸载当前桥接模组'}
+                onClick={() => void uninstallBridge()}
+              >
                 {bridgeBusy === 'uninstall' ? '正在卸载…' : '卸载桥接模组'}
               </button>
             ) : bridgeStatus?.compatible && (
-              <button type="button" className="ui-btn mc-btn-green" disabled={deleteBlocked || !!bridgeBusy} onClick={() => void installBridgeArtifact()}>
+              <button
+                type="button"
+                className="ui-btn mc-btn-green"
+                disabled={deleteBlocked || !!bridgeBusy}
+                title={bridgeBusy ? '正在处理桥接操作' : deleteBlocked ? '请先停止实例后再安装桥接模组' : '安装推荐桥接版本'}
+                onClick={() => void installBridgeArtifact()}
+              >
                 {bridgeBusy === 'auto' ? '正在安装…' : '安装推荐版本'}
               </button>
             )}
@@ -1069,16 +1206,37 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 </div>
                 <div className="border border-black bg-[#151813] px-3 py-2">
                   <div className="text-[9px] text-[#717d6b]">当前桥接状态</div>
-                  <div className="font-bold text-[#8fdf76] break-words">
-                    {bridgeStatus?.installed
-                      ? [bridgeStatus.artifact_id || '已安装', bridgeStatus.bridge_version && `v${bridgeStatus.bridge_version}`].filter(Boolean).join(' · ')
-                      : bridgeStatus ? '未安装' : '暂未获取状态'}
+                  <div className="font-bold text-[#8fdf76] break-words flex flex-wrap items-center gap-1.5">
+                    <span>
+                      {bridgeStatus?.installed
+                        ? [bridgeStatus.artifact_id || '已安装', bridgeStatus.bridge_version && `v${bridgeStatus.bridge_version}`].filter(Boolean).join(' · ')
+                        : bridgeStatus ? '未安装' : '暂未获取状态'}
+                    </span>
+                    {bridgeStatus?.match_basis === 'verified' && (
+                      <span className="border border-[#2d5a2b] bg-[#142614] px-1 py-0.2 text-[9px] font-normal text-[#7be068]">
+                        ✓ 实测
+                      </span>
+                    )}
+                    {bridgeStatus?.match_basis === 'optimistic_verified' && (
+                      <span className="border border-dashed border-[#2b6a82] bg-[#10232b] px-1 py-0.2 text-[9px] font-normal text-[#6cdbf0]">
+                        ≈ 乐观
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
 
+              {isLegacyBridgeMc && (
+                <div className="border border-[#5a4a1e] bg-[#241f10] px-3 py-2 text-xs font-mono-code text-[#e5c158] flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>
+                    MC {instance.mc_version} 低于 {effectiveBridgePolicy?.min_supported_version || MIN_SUPPORTED_MC_VERSION}，不支持官方 Bridge 自动验证；可手动选择下方工件安装。
+                  </span>
+                </div>
+              )}
+
               <div className="space-y-1 text-xs text-[#a4ad9f]">
-                {bridgeStatus && !bridgeStatus.compatible && <p>{formatBridgeReason(bridgeStatus.reason, loaderSlug, instance.loader_version)}</p>}
+                {!isLegacyBridgeMc && bridgeStatus && !bridgeStatus.compatible && <p>{formatBridgeReason(bridgeStatus.reason, loaderSlug, instance.loader_version)}</p>}
                 {bridgeStatus?.installed && running && <p>遥测连接：{metrics?.bridge?.stale ? '数据已过期' : metrics?.bridge?.connected ? '已连接' : '等待连接'}</p>}
                 <p>{deleteBlocked ? '请先停止实例，再安装、更换或卸载桥接模组。' : '安装或更换的桥接模组将在实例下次启动时加载。'}</p>
               </div>
@@ -1089,7 +1247,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 </div>
               )}
 
-              {!bridgeArtifactsLoading && <BridgeRecommendationList instanceId={instance.id}/>}
+              {!bridgeArtifactsLoading && <BridgeRecommendationList instanceId={instance.id} mcVersion={instance.mc_version} />}
               {/* Filter header */}
               {(() => {
                 const matchingArtifacts = bridgeArtifacts.filter((a) => a.loader === loaderSlug);
@@ -1143,7 +1301,9 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                       </div>
                     ) : visibleArtifacts.length === 0 ? (
                       <div className="border border-black bg-[#151813] p-6 text-center text-xs font-mono-code text-[#8e9988]">
-                        此实例当前没有可安装的桥接工件。请在「Bridge 兼容性验证」里验证 MC {instance.mc_version || '未知版本'} 与此加载器的确切组合。
+                        {isLegacyBridgeMc
+                          ? `暂无可用的桥接工件。历史版本（< ${effectiveBridgePolicy?.min_supported_version || MIN_SUPPORTED_MC_VERSION}）不支持自动验证，可先导入桥接文件后手动选择。`
+                          : `此实例当前没有可安装的桥接工件。请在「Bridge 兼容性验证」里验证 MC ${instance.mc_version || '未知版本'} 与此加载器的确切组合。`}
                       </div>
                     ) : (
                       <div className="space-y-2.5">
@@ -1152,6 +1312,16 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                             bridgeStatus?.installed && bridgeStatus.artifact_id === art.artifact_id;
                           const sameLoader = art.loader === loaderSlug;
                           const isInstalling = bridgeBusy === art.artifact_id;
+                          const isDirect =
+                            art.verified === true ||
+                            art.verification_kind === 'direct' ||
+                            art.basis === 'verified';
+                          const isOptimistic =
+                            !isDirect &&
+                            (art.optimistic_verified === true ||
+                              art.verification_kind === 'optimistic' ||
+                              art.basis === 'optimistic_verified');
+                          const bounds = art.optimistic_bounds;
                           return (
                             <div
                               key={art.artifact_id}
@@ -1174,8 +1344,25 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                                   <span className="border border-[#4d4224] bg-[#231d10] px-1.5 py-0.5 font-pixel text-[8px] text-[#e5c158] uppercase">
                                     {art.loader}
                                   </span>
+                                  {isDirect && (
+                                    <span className="border border-[#2d5a2b] bg-[#142614] px-1.5 py-0.5 text-[10px] text-[#7be068]">
+                                      ✓ 实测
+                                    </span>
+                                  )}
+                                  {isOptimistic && (
+                                    <span
+                                      className="border border-dashed border-[#2b6a82] bg-[#10232b] px-1.5 py-0.5 text-[10px] text-[#6cdbf0]"
+                                      title={
+                                        bounds
+                                          ? `由边界 ${bounds.low} ↔ ${bounds.high} 实测乐观推断`
+                                          : '由同系列首尾版本实测乐观推断'
+                                      }
+                                    >
+                                      ≈ 乐观{bounds ? ` (${bounds.low}↔${bounds.high})` : ''}
+                                    </span>
+                                  )}
                                   {isCurrent && (
-                                    <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 font-pixel text-[8px] text-[#55ff55]">
+                                    <span className="border border-[#2d5a2b] bg-[#142614] px-1.5 py-0.5 font-pixel text-[8px] text-[#7be068]">
                                       当前已安装
                                     </span>
                                   )}
@@ -1305,6 +1492,7 @@ export const HomePanel: React.FC<HomePanelProps> = ({
                 type="button"
                 onClick={() => void deleteInstance()}
                 disabled={deleting || deleteBlocked}
+                title={deleting ? '正在删除实例' : deleteBlocked ? '请先停止实例后再删除' : '永久删除此实例'}
                 className="ui-btn mc-btn mc-btn-red"
               >
                 {deleting ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}

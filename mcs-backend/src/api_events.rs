@@ -76,7 +76,7 @@ impl EventView {
             }
             _ if kind.starts_with("mod_") && id.is_some_and(|id| {
                 crate::application::model::valid_scan_log_id(id)
-                    && matches!(id.split('-').next(), Some("scan" | "refresh" | "modadd" | "modupload" | "modinstall" | "modrecover" | "modsync" | "moddiagnose" | "modimpact" | "modchange" | "modclear"))
+                    && matches!(id.split('-').next(), Some("scan" | "refresh" | "modadd" | "modupload" | "modinstall" | "modrecover" | "modsync" | "moddiagnose" | "modimpact" | "modchange" | "modclear" | "moddel" | "moddis" | "modbulk" | "modenable" | "modupgrade"))
             }) => Some(log_kind::SCAN.to_owned()),
             _ => None,
         }

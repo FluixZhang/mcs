@@ -1,6 +1,7 @@
 import { lifecycleKindLabels } from './lifecyclePresentation.ts';
 import type { InstanceEvent } from './EventsPanel';
 import { generateClientRequestId } from './additions/batchTypes.ts';
+import { TONE_STYLES } from '../tasks/taskSemantics.ts';
 
 export type OperationStatus = 'running' | 'blocked' | 'finished';
 export type CleanupState = 'retained' | 'pending' | 'failed';
@@ -110,8 +111,11 @@ const KIND_LABELS: Record<string, string> = {
   backup_delete: '删除备份',
   run: '实例运行',
   install: '实例安装',
+  installation: '实例安装',
   register: '实例注册',
   instance_register: '实例注册',
+  instance_recover: '恢复实例状态',
+  world_render_chunk: '渲染世界区块',
   bridge_install: '安装 Bridge',
   bridge_replace: '更换 Bridge',
   bridge_uninstall: '卸载 Bridge',
@@ -232,7 +236,20 @@ const PHASE_LABELS: Record<string, string> = {
 };
 
 export function operationProgressUnit(unit: string): string {
-  return unit === 'files' ? '个文件' : unit === 'steps' ? '步' : unit;
+  switch ((unit || '').toLowerCase()) {
+    case 'files':
+      return '个文件';
+    case 'steps':
+      return '步';
+    case 'percent':
+      return '%';
+    case 'bytes':
+      return 'B';
+    case 'entries':
+      return '项';
+    default:
+      return unit;
+  }
 }
 
 export function operationPhaseLabel(phase: string): string {
@@ -289,23 +306,23 @@ export function operationStatusMeta(status: OperationStatus): {
     case 'running':
       return {
         label: '进行中',
-        badgeClass: 'border-[#2b5924] bg-[#183014] text-[#8fdf76]',
-        dotClass: 'bg-[#55ff55]',
+        badgeClass: TONE_STYLES.running.badge,
+        dotClass: 'bg-[#5fd4f0]',
         pulse: true,
       };
     case 'blocked':
       return {
         label: '待处理',
-        badgeClass: 'border-[#7a5a1a] bg-[#2e2410] text-[#e5c158]',
-        dotClass: 'bg-[#e5c158]',
+        badgeClass: TONE_STYLES.warning.badge,
+        dotClass: 'bg-[#e8c252]',
         pulse: true,
       };
     case 'finished':
     default:
       return {
         label: '已结束',
-        badgeClass: 'border-[#3b4238] bg-[#151813] text-[#a4ad9f]',
-        dotClass: 'bg-[#707a6b]',
+        badgeClass: TONE_STYLES.neutral.badge,
+        dotClass: 'bg-[#626c5e]',
         pulse: false,
       };
   }

@@ -320,7 +320,14 @@ impl Coordinator {
             (task_snapshots(&jobs, owner), removed)
         };
         self.publish_removed(removed);
-        tasks.extend(self.app.server_metadata_tasks().snapshot_tasks());
+        tasks.extend(
+            self.app
+                .server_metadata_tasks()
+                .snapshot_tasks()
+                .into_iter()
+                .map(enrich_metadata_task),
+        );
+        tasks.extend(self.app.system_tasks().snapshot_tasks());
         tasks.sort_by(|left, right| {
             let l_ts = left.get("created").and_then(Value::as_u64).unwrap_or(0);
             let r_ts = right.get("created").and_then(Value::as_u64).unwrap_or(0);
@@ -763,6 +770,21 @@ async fn delete_import(
     Ok(Json(snapshot))
 }
 
+fn enrich_metadata_task(mut task: Value) -> Value {
+    if let Value::Object(map) = &mut task {
+        map.entry("scope".to_string()).or_insert_with(|| json!("system"));
+        let status = map.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "running" {
+            if let Some(id) = map.get("id").and_then(Value::as_str).map(str::to_owned) {
+                map.entry("cancel_url".to_string())
+                    .or_insert_with(|| json!(format!("/api/system/server-metadata/sync/{id}/cancel")));
+                map.entry("cancel_method".to_string()).or_insert_with(|| json!("POST"));
+            }
+        }
+    }
+    task
+}
+
 /// Project one job into the task-list snapshot: the per-id shape plus `kind` and
 /// `created`. Shared by `/api/tasks`, the initial stream frame and every pushed
 /// `task` frame so all three are byte-for-byte the same shape.
@@ -770,7 +792,33 @@ fn task_snapshot(record: &Record) -> Value {
     let mut snapshot = record.snapshot.clone();
     if let Value::Object(map) = &mut snapshot {
         map.insert("kind".into(), json!(record.kind));
+        map.insert("scope".into(), json!("user"));
         map.insert("created".into(), json!(record.created));
+        if record.kind == "installation" {
+            if let Some(import_id) = map
+                .get("import_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                map.entry("depends_on".to_string())
+                    .or_insert_with(|| json!([import_id]));
+            }
+        }
+        let status = map.get("status").and_then(Value::as_str).unwrap_or("");
+        if matches!(status, "running" | "blocked") {
+            if let Some(id) = map.get("id").and_then(Value::as_str).map(str::to_owned) {
+                let cancel_url = match record.kind.as_str() {
+                    "import" if !record.in_use => Some(format!("/api/imports/{id}")),
+                    "installation" => Some(format!("/api/installations/{id}")),
+                    _ => None,
+                };
+                if let Some(url) = cancel_url {
+                    map.insert("cancel_url".into(), json!(url));
+                    map.insert("cancel_method".into(), json!("DELETE"));
+                }
+            }
+        }
     }
     snapshot
 }
@@ -824,6 +872,7 @@ async fn stream_tasks(mut socket: WebSocket, state: Arc<Coordinator>, owner: Str
     // duplicate frame is harmless because every frame is a full snapshot.
     let mut receiver = state.subscribe(&owner);
     let mut system_receiver = state.app.server_metadata_tasks().subscribe();
+    let mut hub_receiver = state.app.system_tasks().subscribe();
     let initial = match state.actor_snapshot(&owner) {
         Ok(tasks) => tasks,
         Err(_) => return,
@@ -889,6 +938,39 @@ async fn stream_tasks(mut socket: WebSocket, state: Arc<Coordinator>, owner: Str
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             sys_event = system_receiver.recv() => match sys_event {
+                Ok(value) => match value.get("type").and_then(Value::as_str) {
+                    Some("task") => {
+                        if let Some(task) = value.get("task") {
+                            let enriched = enrich_metadata_task(task.clone());
+                            if let Some(id) = enriched.get("id").and_then(Value::as_str) {
+                                pending.insert(id.to_string(), enriched);
+                                dirty = true;
+                            }
+                        }
+                    }
+                    Some("removed") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_str) {
+                            pending.remove(id);
+                            removed.push(id.to_string());
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    pending.clear();
+                    removed.clear();
+                    dirty = false;
+                    match state.actor_snapshot(&owner) {
+                        Ok(tasks) => outbox.push(Message::Text(
+                            json!({"type": "snapshot", "tasks": tasks}).to_string(),
+                        )),
+                        Err(_) => break,
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {}
+            },
+            hub_event = hub_receiver.recv() => match hub_event {
                 Ok(value) => match value.get("type").and_then(Value::as_str) {
                     Some("task") => {
                         if let Some(task) = value.get("task") {
@@ -1835,7 +1917,7 @@ mod tests {
             let install_events = state.app.events(instance_id, 100).await.unwrap();
             let event = install_events.iter().find(|event| event.kind == "installation").unwrap();
             assert_eq!(event.details["log_kind"], "scan");
-            let path = stored.metadata.instance_dir.join(".mcs/scan-logs").join(format!("{}.log", event.log_id.as_ref().unwrap()));
+            let path = stored.metadata.instance_dir.join(".mcs/operations/install").join(format!("{}.log", event.log_id.as_ref().unwrap()));
             let log = std::fs::read_to_string(path).unwrap();
             assert!(log.contains("Registering the instance durably"));
             assert!(log.contains("实例注册已完成"));
@@ -1847,7 +1929,7 @@ mod tests {
                 assert_eq!(state.app.events(instance_id, 100).await.unwrap().iter().filter(|event| event.kind == "mod_sync").count(), 1);
             } else {
                 assert!(!stored.metadata.instance_dir.join(".mcs/mod-metadata").exists());
-                assert!(!stored.metadata.instance_dir.join(".mcs/mod-diagnostics").exists());
+                assert!(!stored.metadata.instance_dir.join(".mcs/operations/diagnose/report.json").exists());
             }
         }
         let created = state.create("user:test".into(), "installation", json!({})).unwrap();

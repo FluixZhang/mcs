@@ -236,6 +236,10 @@ impl LoaderInstaller {
                 let checksum_ref = expected_digest
                     .as_ref()
                     .map(|(algo, val)| (algo.as_str(), val.as_str()));
+                let is_cached = match checksum_ref {
+                    Some((algo, val)) => fetcher.is_cached(algo, val).await,
+                    None => false,
+                };
                 let start_t = std::time::Instant::now();
                 let dl_res = fetcher
                     .fetch_artifact(&installer_url, checksum_ref, &installer_filename, &installer_path)
@@ -252,7 +256,7 @@ impl LoaderInstaller {
                                 current: 1,
                                 total: 1,
                                 size_bytes,
-                                is_cache_hit: false,
+                                is_cache_hit: is_cached,
                                 elapsed_secs: elapsed,
                                 is_done: true,
                                 message: None,

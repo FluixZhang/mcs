@@ -53,6 +53,7 @@ impl Journal {
                 tx.execute("UPDATE runs SET data=json_set(data,'$.status','interrupted','$.phase','interrupted','$.summary','Service restarted before validation finished')
                     WHERE json_extract(data,'$.status') IN ('pending','running')", []).map_err(db)?;
                 tx.execute_batch("UPDATE auto_jobs SET state=json_set(state,'$.status','cancelled','$.summary','Auto-match cancelled before restart') WHERE json_extract(state,'$.status')='cancelling';
+                    UPDATE auto_jobs SET state=json_set(state,'$.status','interrupted','$.summary','Service restarted while waiting for catalog sync') WHERE json_extract(state,'$.status')='waiting_for_sync';
                     UPDATE runs SET data=json_set(data,'$.status','cancelled','$.phase','cancelled','$.summary','Verification cancelled before restart') WHERE json_extract(data,'$.status')='cancelling';").map_err(db)?;
                 tx.commit().map_err(db)?;
                 *initialized = true;
@@ -65,6 +66,9 @@ impl Journal {
     }
 
     pub async fn sync(&self, mc: String, loader: String, builds: Vec<String>) -> Result<usize> {
+        if !crate::server_versions::policy::is_validation_mc_supported(&mc) {
+            return Err(failure(StatusCode::BAD_REQUEST, "unsupported_mc_version"));
+        }
         self.with(move |tx| {
             tx.execute(
                 "UPDATE targets SET available=0 WHERE mc=?1 AND loader=?2",
@@ -96,10 +100,33 @@ impl Journal {
             let total: usize = tx
                 .query_row("SELECT count(*) FROM targets", [], |r| r.get(0))
                 .map_err(db)?;
-            if total > 16_384 {
+            if total > 65_536 {
                 return Err(failure(StatusCode::CONFLICT, "validation_catalog_limit"));
             }
             tx.query_row("SELECT count(*) FROM targets WHERE mc=? AND loader=? AND available=1", params![mc, loader], |r| r.get(0)).map_err(db)
+        })
+        .await
+    }
+
+    pub async fn ensure_targets(&self, targets: Vec<(String, String, String)>) -> Result<usize> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        self.with(move |tx| {
+            let mut inserted = 0usize;
+            for (mc, loader, build) in targets {
+                if !crate::server_versions::policy::is_validation_mc_supported(&mc) {
+                    continue;
+                }
+                let n = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO targets(mc, loader, build, available) VALUES(?1, ?2, ?3, 1)",
+                        params![mc, loader, build],
+                    )
+                    .map_err(db)?;
+                inserted += n;
+            }
+            Ok(inserted)
         })
         .await
     }
@@ -119,6 +146,8 @@ impl Journal {
                         },
                         available: r.get(3)?,
                         verified_artifact_ids: vec![],
+                        optimistic_artifact_ids: vec![],
+                        optimistic_evidence: vec![],
                     })
                 })
                 .map_err(db)?
@@ -151,6 +180,9 @@ impl Journal {
     }
 
     pub async fn start(&self, run: Run, job: Option<super::auto_match::Job>, explicit_trial: bool) -> Result<()> {
+        if !crate::server_versions::policy::is_validation_mc_supported(&run.target.mc_version) {
+            return Err(failure(StatusCode::BAD_REQUEST, "unsupported_mc_version"));
+        }
         self.with(move |tx| {
             let t = &run.target;
             let found = tx

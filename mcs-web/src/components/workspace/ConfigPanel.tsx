@@ -412,10 +412,8 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
           />
           <div className="text-right text-xs font-mono-code text-[#a4ad9f]">
             默认 {defaultSize}{(min != null || max != null) && ` · 范围 ${min ?? '−∞'} ~ ${max ?? '+∞'}`}
+            {!disabled && ` · 支持 KB/MB/GB（无单位按 ${unit}）`}
           </div>
-          {!disabled && <div className="text-right text-xs text-[#a4ad9f]">
-            可输入 512 KB、128 MB 或 1.5 GB；按 1024 换算，无单位时按 {unit}。
-          </div>}
         </div>
       );
     }
@@ -519,16 +517,13 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
                 <Badge tone="border-[#2b4a6b] bg-[#121a24] text-[#7fb2e5]">环境变量: {entry.env_var}</Badge>
               )}
               {source === 'override' && (
-                <Badge tone="border-[#2f5623] bg-[#16220f] text-[#55ff55]">已修改</Badge>
-              )}
-              {source === 'default' && (
-                <Badge tone="border-[#3b4238] bg-[#1b1f19] text-[#8e9988]">默认</Badge>
+                <Badge tone="border-[#2d5a2b] bg-[#142614] text-[#7be068]">已修改</Badge>
               )}
               {secret && (
                 <Badge
                   tone={
                     isSecretConfigured(entry)
-                      ? 'border-[#2f5623] bg-[#16220f] text-[#55ff55]'
+                      ? 'border-[#2d5a2b] bg-[#142614] text-[#7be068]'
                       : 'border-[#3b4238] bg-[#1b1f19] text-[#8e9988]'
                   }
                 >
@@ -561,16 +556,16 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
             <div className="min-w-0">
               <h2 className="ui-panel-title"><Settings />系统配置</h2>
               <div className="mt-0.5 text-xs font-mono-code text-[#8e9988]">
-                系统 / 全局配置（服务端配置中心）· 非实例级 服务配置
+                全局服务端配置
               </div>
             </div>
           </div>
           <button
             type="button"
             onClick={() => void load()}
-            disabled={saving}
+            disabled={saving || state === 'loading'}
             className="mc-btn mc-btn-gray ui-btn ui-btn-icon"
-            title="重新读取配置"
+            title={saving ? '正在保存配置' : state === 'loading' ? '正在读取配置' : '重新读取配置'}
           >
             <RefreshCw size={14} className={state === 'loading' ? 'animate-spin' : ''} />
           </button>
@@ -593,7 +588,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
               type="checkbox"
               checked={showReadonly}
               onChange={(event) => setShowReadonly(event.target.checked)}
-              className="accent-[#55ff55]"
+              className="accent-[#5fd4f0]"
             />
             显示只读项
           </label>
@@ -602,7 +597,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
               type="checkbox"
               checked={onlyModified}
               onChange={(event) => setOnlyModified(event.target.checked)}
-              className="accent-[#55ff55]"
+              className="accent-[#5fd4f0]"
             />
             仅看已修改
           </label>
@@ -616,7 +611,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
               onClick={() => setSelectedNamespace('all')}
               className={`px-2.5 py-1 border text-xs font-mono-code transition-colors ${
                 selectedNamespace === 'all'
-                  ? 'border-[#55ff55] bg-[#1e3119] text-[#55ff55]'
+                  ? 'border-[#5fd4f0] bg-[#0f232b] text-[#5fd4f0]'
                   : 'border-black bg-[#14170f] text-[#a4ad9f] hover:text-white'
               }`}
             >
@@ -629,7 +624,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
                 onClick={() => setSelectedNamespace(g.id)}
                 className={`px-2.5 py-1 border text-xs font-mono-code transition-colors ${
                   selectedNamespace === g.id
-                    ? 'border-[#55ff55] bg-[#1e3119] text-[#55ff55]'
+                    ? 'border-[#5fd4f0] bg-[#0f232b] text-[#5fd4f0]'
                     : 'border-black bg-[#14170f] text-[#a4ad9f] hover:text-white'
                 }`}
               >
@@ -672,7 +667,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
             sections.map((namespace) => (
               <section key={namespace.id} className="border-2 border-black bg-[#1b1f19]">
                 <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
-                  <span className="w-2 h-2 bg-[#55ff55] inline-block shrink-0" />
+                  <span className="w-2 h-2 bg-[#e5c158] inline-block shrink-0" />
                   <span className="font-semibold text-[13px] text-[#f0f4ea]">{namespace.label}</span>
                   <span className="text-xs font-mono-code text-[#717d6b]">{namespace.id}</span>
                 </div>
@@ -706,7 +701,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
           )}
 
           {saveNotice && !saveError && (
-            <div className="flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-xs text-[#55ff55]">
+            <div className="flex items-center gap-2 border border-[#2d5a2b] bg-[#142614] px-2 py-1.5 text-xs text-[#7be068]">
               <CheckCircle2 size={12} className="shrink-0" />
               {saveNotice}
             </div>
@@ -725,6 +720,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
                   setSaveError('');
                 }}
                 disabled={dirtyCount === 0 || saving}
+                title={saving ? '正在保存中' : dirtyCount === 0 ? '没有未保存的修改' : '撤销所有未保存的修改'}
                 className="mc-btn mc-btn-gray ui-btn"
               >
                 撤销
@@ -733,6 +729,7 @@ export const ConfigSection: React.FC<{ initialFilter?: string }> = ({ initialFil
                 type="button"
                 onClick={() => void save()}
                 disabled={dirtyCount === 0 || saving}
+                title={saving ? '正在保存中' : dirtyCount === 0 ? '没有未保存的修改' : `保存 ${dirtyCount} 项配置修改`}
                 className="mc-btn mc-btn-green ui-btn"
               >
                 {saving ? <RefreshCw size={12} className="animate-spin" /> : <Save size={12} />}

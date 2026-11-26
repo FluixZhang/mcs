@@ -65,11 +65,19 @@ fn measure(dir: &Path, depth: u8, budget: &mut (usize, u64)) -> Result<()> {
 /// A nonzero *normal* exit after failed library fetches is retryable; kill,
 /// timeout and resource-limit failures are never mistaken for network errors.
 #[derive(Debug, thiserror::Error)]
-#[error("{name} failed ({status})")]
+#[error("{name} failed ({status}){detail}")]
 pub(super) struct ExitFailure {
     name: String,
     status: std::process::ExitStatus,
     pub(super) incomplete_download: bool,
+    detail: String,
+}
+
+pub(super) fn installer_active_processors() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
 }
 pub(super) fn reserve(work: &Path, needed: u64) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -105,8 +113,10 @@ fn report_workspace(
     }
     *last = elapsed;
     progress.log(format!(
-        "Installer attempt running ({}s): private workspace scan observed {} entries, {} logical file bytes",
-        elapsed.as_secs(), WORK_BUDGET.0 - remaining.0, WORK_BUDGET.1 - remaining.1
+        "Installer attempt running ({}s): private workspace scan observed {} entries, {} logical size",
+        elapsed.as_secs(),
+        WORK_BUDGET.0 - remaining.0,
+        crate::foundation_cache::format_bytes(WORK_BUDGET.1 - remaining.1)
     ));
 }
 
@@ -127,8 +137,9 @@ pub(super) async fn run_observed(
         .ok_or("Unsupported validation workspace path")?;
     // Include processor JVMs, not just the top-level installer. A quoted
     // option is a JVM argv token (there is no shell interpreting this string).
+    let cpus = installer_active_processors();
     let java_options = format!(
-        r#"-Xmx768M -XX:ActiveProcessorCount=2 -XX:+UseSerialGC "-Duser.home={home}" "-Djava.io.tmpdir={home}/tmp""#
+        r#"-Xmx1024M -XX:ActiveProcessorCount={cpus} -XX:+UseParallelGC "-Duser.home={home}" "-Djava.io.tmpdir={home}/tmp""#
     );
     cmd.current_dir(work)
         .env_clear()
@@ -203,22 +214,55 @@ pub(super) async fn run_observed(
     drop(group);
     if !status.success() {
         let output = format!("{out}\n{err}");
-        // Classify locally, never echo installer output (it can include private
-        // paths, JVM options and upstream URLs) into the stored run summary.
         let lower = output.to_ascii_lowercase();
+        let incomplete_download = status.code() == Some(1)
+            && [
+                "failed to download",
+                "read timed out",
+                "connection reset",
+                "connect timed out",
+                "unknownhostexception",
+            ]
+            .iter()
+            .any(|msg| lower.contains(msg));
+        // Extract up to 3 diagnostic lines (scrubbing workspace paths) so errors are actionable.
+        let summary_lines: Vec<String> = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("Picked up JAVA_TOOL_OPTIONS")
+                    && {
+                        let ll = l.to_ascii_lowercase();
+                        ll.contains("exception")
+                            || ll.contains("error")
+                            || ll.contains("failed")
+                            || ll.contains("timed out")
+                            || ll.contains("caused by")
+                    }
+            })
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|l| l.replace(home, "<work>").chars().take(240).collect())
+            .collect();
+        if let Some(progress) = progress {
+            for line in &summary_lines {
+                progress.log(format!("{name} error: {line}"));
+            }
+        }
+        let detail = if summary_lines.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", summary_lines.join(" | "))
+        };
         return Err(ExitFailure {
-            incomplete_download: status.code() == Some(1)
-                && [
-                    "failed to download",
-                    "read timed out",
-                    "connection reset",
-                    "connect timed out",
-                    "unknownhostexception",
-                ]
-                .iter()
-                .any(|msg| lower.contains(msg)),
+            incomplete_download,
             name: name.to_owned(),
             status,
+            detail,
         }
         .into());
     }
@@ -243,8 +287,8 @@ mod tests {
         }
         let (_, _, stages) = progress.diagnostics();
         assert_eq!(stages[0].lines, [
-            "Installer attempt running (30s): private workspace scan observed 2 entries, 6 logical file bytes",
-            "Installer attempt running (60s): private workspace scan observed 2 entries, 6 logical file bytes",
+            "Installer attempt running (30s): private workspace scan observed 2 entries, 6 B logical size",
+            "Installer attempt running (60s): private workspace scan observed 2 entries, 6 B logical size",
         ]);
     }
 }

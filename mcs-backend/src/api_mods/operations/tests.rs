@@ -12,17 +12,17 @@ pub(in crate::api_mods) use platform_fixtures::install_platform_transport;
 #[test]
 fn client_inventory_does_not_displace_server_diagnosis_at_size_limit() {
     let temp = tempfile::tempdir().unwrap();
-    let dir = Directory::instance(temp.path(), MOD_DIAGNOSTICS, true).unwrap().unwrap();
+    let dir = Directory::operation(temp.path(), operation_dir::DIAGNOSE, true).unwrap().unwrap();
     let baseline = json!({"local_facts":[{"metadata":{"mod_id":"a"}}], "candidates":["a.jar"]});
     let cap = serde_json::to_vec(&baseline).unwrap().len();
     let mut report = baseline.clone();
     report["local_facts"][0]["metadata"]["client_provider_inventory"] = json!({"complete":true,"provided":[]});
     publish_report(&dir, report.clone(), cap * 4).unwrap();
-    assert_eq!(dir.read::<Value>("latest.json", 4096).unwrap(), Some(report.clone()));
+    assert_eq!(dir.read::<Value>(DIAGNOSTIC_REPORT, 4096).unwrap(), Some(report.clone()));
     publish_report(&dir, report.clone(), cap).unwrap();
-    assert_eq!(dir.read::<Value>("latest.json", 4096).unwrap(), Some(baseline.clone()));
+    assert_eq!(dir.read::<Value>(DIAGNOSTIC_REPORT, 4096).unwrap(), Some(baseline.clone()));
     assert!(publish_report(&dir, report, cap - 1).is_err());
-    assert_eq!(dir.read::<Value>("latest.json", 4096).unwrap(), Some(baseline));
+    assert_eq!(dir.read::<Value>(DIAGNOSTIC_REPORT, 4096).unwrap(), Some(baseline));
 }
 
 struct Transport {
@@ -106,7 +106,7 @@ async fn platform_diagnostic_rejects_legacy_context_generation_and_inventory_rep
     let original = ops.native.diagnostic(&ctx).await.unwrap().unwrap();
     assert_eq!(original["graph_schema"], 4);
     let requests = transport.requests.load(Ordering::SeqCst);
-    let dir = Directory::instance(&ctx.dir, MOD_DIAGNOSTICS, false).unwrap().unwrap();
+    let dir = Directory::operation(&ctx.dir, operation_dir::DIAGNOSE, false).unwrap().unwrap();
     for (key, stale) in [
         ("graph_schema", json!(3)), ("graph_schema", json!(2)), ("graph_schema", Value::Null), ("schema", json!(0)),
         ("revision", Value::Null), ("operation_id", json!("")),
@@ -115,14 +115,14 @@ async fn platform_diagnostic_rejects_legacy_context_generation_and_inventory_rep
         ("files", json!([])),
     ] {
         let mut report = original.clone(); report[key] = stale;
-        dir.write("latest.json", &report, REPORT_CAP).unwrap();
+        dir.write(DIAGNOSTIC_REPORT, &report, REPORT_CAP).unwrap();
         assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none(), "accepted stale {key}");
     }
     let mut legacy = original.clone();
     legacy["graph_schema"] = json!(3);
     legacy["platform_dependencies_complete"] = json!(true);
     legacy["disable_graph"] = json!([{"file":"plain.jar","dependencies":[{"dependency":"curseforge:42","providers":[]}]}]);
-    dir.write("latest.json", &legacy, REPORT_CAP).unwrap();
+    dir.write(DIAGNOSTIC_REPORT, &legacy, REPORT_CAP).unwrap();
     let body = info(&base).await;
     assert!(body["diagnostic"].is_null());
     assert!(body["mods"].as_array().unwrap().iter().all(|row| row["diagnosis"].is_null()
@@ -130,12 +130,12 @@ async fn platform_diagnostic_rejects_legacy_context_generation_and_inventory_rep
     assert_eq!(preview_response(&base).await.status(), reqwest::StatusCode::CONFLICT);
     let mut duplicate = original.clone();
     duplicate["files"][1] = duplicate["files"][0].clone();
-    dir.write("latest.json", &duplicate, REPORT_CAP).unwrap();
+    dir.write(DIAGNOSTIC_REPORT, &duplicate, REPORT_CAP).unwrap();
     assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none(), "duplicate report inventory");
     let mut wrong_hash = original.clone(); wrong_hash["files"][0]["sha512"] = json!("f".repeat(128));
-    dir.write("latest.json", &wrong_hash, REPORT_CAP).unwrap();
+    dir.write(DIAGNOSTIC_REPORT, &wrong_hash, REPORT_CAP).unwrap();
     assert!(ops.native.diagnostic(&ctx).await.unwrap().is_none(), "stale report hashes");
-    dir.write("latest.json", &original, REPORT_CAP).unwrap();
+    dir.write(DIAGNOSTIC_REPORT, &original, REPORT_CAP).unwrap();
     assert!(ops.native.diagnostic(&ctx).await.unwrap().is_some());
     let mut changed_context = ctx.clone(); changed_context.mc_version = "different".into();
     assert!(ops.native.diagnostic(&changed_context).await.unwrap().is_none());
@@ -250,7 +250,7 @@ async fn provider_failure_remains_pending_and_stops_dependent_diagnosis() {
     assert_eq!(sync.failed, 3);
     assert_eq!(ops.tasks.current("inst", Kind::Diagnose).unwrap().status, Status::Failed);
     assert_eq!(info(&base).await["counts"]["pending"], 3);
-    assert!(!ctx.dir.join(".mcs/mod-diagnostics/latest.json").exists());
+    assert!(!ctx.dir.join(".mcs/operations/diagnose/report.json").exists());
     transport.fail_cf.store(false, Ordering::SeqCst);
     app.request_mod_operation("inst", Kind::Sync, "retry").await.unwrap();
     idle(&app).await;
@@ -339,7 +339,7 @@ async fn cancellation_drains_native_blocking_progress_before_terminal_and_lease_
     idle(&app).await;
     assert_eq!(ops.tasks.current("inst", Kind::Sync).unwrap().status, Status::Cancelled);
     assert!(!ops.tasks.busy("inst"));
-    let path = ctx.dir.join(".mcs/mod-operations/latest-sync.json");
+    let path = ctx.dir.join(".mcs/operations/sync/latest.json");
     let saved: View = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.id, task.id);
     assert_eq!(saved.status, Status::Cancelled);
@@ -389,8 +389,8 @@ async fn information_exposes_symmetric_readonly_dependency_views_without_network
     let library = mods.iter().find(|r|r["file"]=="library.jar").unwrap();
     assert_eq!(requester["dependency_relations"]["available"],true);
     assert_eq!(requester["dependency_relations"]["outgoing_partial"],true);
-    let report=Directory::instance(&ctx.dir,"mod-diagnostics",false).unwrap().unwrap()
-        .read::<Value>("latest.json",REPORT_CAP as u64).unwrap().unwrap();
+    let report=Directory::operation(&ctx.dir,operation_dir::DIAGNOSE,false).unwrap().unwrap()
+        .read::<Value>(DIAGNOSTIC_REPORT,REPORT_CAP as u64).unwrap().unwrap();
     let facts=report["local_facts"].as_array().unwrap();
     let facts=facts.iter().find(|f|f["file"]=="requester.jar").unwrap();
     assert_eq!(facts["complete"],true);
@@ -450,7 +450,13 @@ async fn bulk_disable_requires_current_diagnosis_and_records_single_and_batch_lo
     assert_eq!(events.iter().filter(|event| event.kind == "mod_enable").count(), 1);
     for event in events.iter().filter(|event| matches!(event.kind.as_str(), "mod_disable_clients" | "mod_enable")) {
         assert_eq!(event.details["log_kind"], "scan");
-        let text = std::fs::read_to_string(ctx.dir.join(".mcs/scan-logs").join(format!("{}.log", event.log_id.as_ref().unwrap()))).unwrap();
+        let log_id = event.log_id.as_ref().unwrap();
+        let text = std::fs::read_to_string(
+            ctx.dir
+                .join(".mcs/operations")
+                .join(crate::application::model::operation_log_subdir(log_id))
+                .join(format!("{log_id}.log")),
+        ).unwrap();
         assert!(text.contains("操作完成")); assert!(text.contains("client-extra.jar"));
     }
 }
@@ -571,12 +577,12 @@ async fn preview_body(base: &str) -> Value {
 async fn preview_is_read_only_and_report_inventory_and_plan_changes_expire_confirmation() {
     let (base, app, _temp, _transport, ctx) = fixture().await;
     assert_eq!(preview_response(&base).await.status(), reqwest::StatusCode::CONFLICT);
-    assert!(!ctx.dir.join(".mcs/mod-diagnostics").exists());
+    assert!(!ctx.dir.join(".mcs/operations/diagnose/report.json").exists());
     add_jar(&ctx, "client-extra.jar", br#"{"schemaVersion":1,"id":"clientextra","version":"1","environment":"client"}"#, None);
     install_platform_transport(&app, &ctx, json!({"client-extra.jar":{"environment":"client_only"}})).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
     let before = physical_names(&ctx.mods_dir()).unwrap();
-    let report_path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
+    let report_path = ctx.dir.join(".mcs/operations/diagnose/report.json");
     let bytes = std::fs::read(&report_path).unwrap();
     let events = app.events("inst", 100).await.unwrap().len();
     app.mod_operations().native.handles.lock().await.remove("inst");
@@ -708,7 +714,7 @@ async fn unknown_platform_dependencies_require_explicit_ack_and_generation_chang
         assert_eq!(post(&base, "/disable-clients", rejected).await.status(), reqwest::StatusCode::CONFLICT);
         assert!(ctx.mods_dir().join("client-extra.jar").exists());
     }
-    let path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
+    let path = ctx.dir.join(".mcs/operations/diagnose/report.json");
     let mut report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let current = report.clone();
     let confirmed = json!({"confirmation_token":token,"acknowledge_incomplete":true});

@@ -17,8 +17,12 @@ pub(in crate::api_mods) struct Audit {
 impl Audit {
     pub async fn begin(app: &Application, id: &str, kind: &'static str) -> Result<Self, AppError> {
         let prefix = match kind {
-            "mod_disable_clients" => "modbulk", "mod_impact_disable" => "moddis",
-            "mod_impact_delete" => "moddel", "mod_metadata_clear" => "modclear", _ => "modchange",
+            "mod_disable_clients" => "modbulk",
+            "mod_disable" | "mod_impact_disable" => "moddis",
+            "mod_delete" | "mod_impact_delete" => "moddel",
+            "mod_enable" => "modenable",
+            "mod_metadata_clear" => "modclear",
+            _ => "modchange",
         };
         let log = crate::mod_operations::operation_id(prefix);
         let operation = ShortOperation::begin(app, id, kind).await?;

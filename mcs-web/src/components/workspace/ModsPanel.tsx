@@ -706,40 +706,68 @@ const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terra
     setAdditionsOpen(true);
   };
 
-  return <section className="mc-panel space-y-4 p-4 sm:p-5">
+  return <section className="mc-panel mc-fade-in space-y-3 p-4 sm:p-5">
     <header className="ui-page-header -mx-4 -mt-4 sm:-mx-5 sm:-mt-5">
-      <div className="min-w-0">
-        <h2 className="ui-panel-title"><Package size={20} aria-hidden="true" />模组管理</h2>
+      <div className="flex min-w-0 items-center gap-3">
+        <h2 className="ui-panel-title"><Package size={18} aria-hidden="true" />模组管理</h2>
+        <div className="hidden sm:flex items-center gap-2 text-xs text-[#8e9988]">
+          <span className="mc-pill mc-pill-neutral">{data?.counts.total ?? '—'} 个文件</span>
+          {(data?.counts.pending || 0) > 0 && <span className="mc-pill mc-pill-warning">待完善 {data!.counts.pending}</span>}
+          {!writable && <span className="mc-pill mc-pill-warning" title={recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}>{recoveryNeeded ? '待恢复' : '运行锁定'}</span>}
+        </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        {terrainTrip && <>{terrainNotice && <small role="status">{terrainNotice}</small>}<button className="ui-btn" onClick={onBackToWorld}>返回地形地图</button></>}
-        {upgrade.creating && <button className={button} onClick={() => upgrade.setOpen(true)}><Loader2 size={16} className="animate-spin" />正在创建升级</button>}
-        {!upgrade.creating && upgrade.view && (liveUpgrade || seenUpgrade === upgrade.view.id || upgrade.open) && <button type="button" className={button} onClick={() => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(true); setLogMinimized(true); mutations.minimize(); }}><Download size={16} aria-hidden="true" />{liveUpgrade ? '继续升级' : '升级结果'} · {data?.mods.find(m => m.file === upgrade.view!.file)?.name || upgrade.view.file} · {upgradePhases[upgrade.view.phase]}</button>}
-        {candidates.size > 0 && <button type="button" className={button} disabled={!!disableClientsReason} title={disableClientsReason || `预览 ${candidates.size} 个已启用客户端模组及受影响的依赖方`} onClick={() => void fetchPreview()}><PowerOff size={16} aria-hidden="true" />禁用客户端模组</button>}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {terrainTrip && <>{terrainNotice && <small role="status" className="text-xs text-[#e5c158]">{terrainNotice}</small>}<button type="button" className="ui-btn ui-btn-sm" onClick={onBackToWorld}>返回地形地图</button></>}
+        {upgrade.creating && <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" onClick={() => upgrade.setOpen(true)}><Loader2 size={14} className="animate-spin" />正在创建升级</button>}
+        {!upgrade.creating && upgrade.view && (liveUpgrade || seenUpgrade === upgrade.view.id || upgrade.open) && <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" onClick={() => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(true); setLogMinimized(true); mutations.minimize(); }}><Download size={14} aria-hidden="true" />{liveUpgrade ? '继续升级' : '升级结果'} · {data?.mods.find(m => m.file === upgrade.view!.file)?.name || upgrade.view.file} · {upgradePhases[upgrade.view.phase]}</button>}
+        {candidates.size > 0 && <button type="button" className="ui-btn ui-btn-sm" disabled={!!disableClientsReason} title={disableClientsReason || `预览 ${candidates.size} 个已启用客户端模组及受影响的依赖方`} onClick={() => void fetchPreview()}><PowerOff size={14} aria-hidden="true" />禁用客户端模组</button>}
         {/* Single "新增模组" button */}
         <button
           type="button"
-          className="mc-btn ui-btn mc-btn-green"
+          className="mc-btn ui-btn ui-btn-sm mc-btn-green"
           disabled={upgrade.locked || (!additionsOpen && !additionTask && !pendingAddition && addDisabled)}
           title={upgrade.statusError || (liveUpgrade ? '请先结束模组升级' : undefined) || (additionsOpen || additionTask || pendingAddition ? '重新打开模组任务' : addTitle)}
           onClick={() => openAddition()}
         >
-          <Plus size={16} aria-hidden="true" />
+          <Plus size={14} aria-hidden="true" />
           添加模组{additionsOpen ? ' · 继续' : additionTask ? (active(additionTask) ? ' · 进行中' : ' · 待处理') : pendingAddition ? ' · 待核实' : ''}
         </button>
 
-        <button type="button" className={button} disabled={!syncTask && (working || busy)} title={syncTask ? '重新打开模组信息更新日志' : '仅更新模组信息，不改动模组文件'} onClick={() => syncTask ? openLog(syncTask) : void act('/sync')}><RefreshCw size={16} aria-hidden="true" />更新模组信息{syncTask ? ' · 进行中' : ''}</button>
-        <button type="button" className={button} disabled={!diagnosisTask && (working || busy)} title={diagnosisTask ? '重新打开模组信息分析日志' : '自动补齐平台信息，仅检查已安装文件对应的 Modrinth 发布依赖；不改动模组文件'} onClick={() => diagnosisTask ? openLog(diagnosisTask) : void act('/diagnostics')}><FileSearch size={16} aria-hidden="true" />模组信息分析{diagnosisTask ? ' · 进行中' : ''}</button>
-        {otherActionableTasks.map(task => <button key={task.id} type="button" className={button} onClick={() => openLog(task)}>{taskKindLabel(task.kind)} · 待处理</button>)}
-        {log && logMinimized && !logHasActionEntry && <button type="button" className={button} onClick={() => setLogMinimized(false)}>查看模组操作日志</button>}
-        <button type="button" className={button} disabled={!metadataMutation && (working || busy)} title={metadataMutation ? '查看正在执行的缓存清理' : '清除识别缓存，不删除模组文件；通常无需手动清理'} onClick={() => { if (metadataMutation) { openMutation(metadataMutation.id); return; } setMetadataError(''); setMetadataOpen(true); }}><Broom size={16} aria-hidden="true" />清除缓存{metadataMutation ? ` · ${operationStatusMeta(metadataMutation.status).label}` : ''}</button>
-        {unboundMutations.map(operation => <button key={operation.id} type="button" className={button} onClick={() => openMutation(operation.id)}>{operationKindLabel(operation.kind)} · {operationStatusMeta(operation.status).label}</button>)}
-        {mutations.selectedId && mutations.minimized && !mutations.operations.some(operation => operation.id === mutations.selectedId) && <button type="button" className={button} onClick={() => openMutation(mutations.selectedId!)}>查看模组写操作结果</button>}
+        <button
+          type="button"
+          className="ui-btn ui-btn-sm mc-btn-cyan"
+          disabled={!diagnosisTask && (working || busy)}
+          title={diagnosisTask ? '重新打开模组信息分析日志' : (working || busy) ? '请等待当前任务完成' : '自动补齐平台信息，仅检查已安装文件对应的 Modrinth 发布依赖；不改动模组文件'}
+          onClick={() => diagnosisTask ? openLog(diagnosisTask) : void act('/diagnostics')}
+        >
+          <FileSearch size={14} aria-hidden="true" />模组信息分析{diagnosisTask ? ' · 进行中' : ''}
+        </button>
+        <button
+          type="button"
+          className={`ui-btn ui-btn-sm ${syncTask ? 'mc-btn-cyan' : ''}`}
+          disabled={!syncTask && (working || busy)}
+          title={syncTask ? '重新打开模组信息更新日志' : (working || busy) ? '请等待当前任务完成' : '仅更新模组信息，不改动模组文件'}
+          onClick={() => syncTask ? openLog(syncTask) : void act('/sync')}
+        >
+          <RefreshCw size={14} aria-hidden="true" className={syncTask ? 'animate-spin' : ''} />更新模组信息{syncTask ? ' · 进行中' : ''}
+        </button>
+        {otherActionableTasks.map(task => <button key={task.id} type="button" className="ui-btn ui-btn-sm" onClick={() => openLog(task)}>{taskKindLabel(task.kind)} · 待处理</button>)}
+        {log && logMinimized && !logHasActionEntry && <button type="button" className="ui-btn ui-btn-sm" onClick={() => setLogMinimized(false)}>查看模组操作日志</button>}
+        <button
+          type="button"
+          className="ui-btn ui-btn-sm"
+          disabled={!metadataMutation && (working || busy)}
+          title={metadataMutation ? '查看正在执行的缓存清理' : (working || busy) ? '请等待当前任务完成（不删除模组文件）' : '清除识别缓存，不删除模组文件；通常无需手动清理'}
+          onClick={() => { if (metadataMutation) { openMutation(metadataMutation.id); return; } setMetadataError(''); setMetadataOpen(true); }}
+        >
+          <Broom size={14} aria-hidden="true" />清除缓存{metadataMutation ? ` · ${operationStatusMeta(metadataMutation.status).label}` : ''}
+        </button>
+        {unboundMutations.map(operation => <button key={operation.id} type="button" className="ui-btn ui-btn-sm" onClick={() => openMutation(operation.id)}>{operationKindLabel(operation.kind)} · {operationStatusMeta(operation.status).label}</button>)}
+        {mutations.selectedId && mutations.minimized && !mutations.operations.some(operation => operation.id === mutations.selectedId) && <button type="button" className="ui-btn ui-btn-sm" onClick={() => openMutation(mutations.selectedId!)}>查看模组写操作结果</button>}
       </div>
     </header>
 
-    {!hasDiagnostic && <p className="text-xs text-[#8e9988]">尚无分析结果。点击“模组信息分析”检查依赖和冲突。</p>}
-    {!writable && <div className="text-xs text-[#86947d]">{recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}</div>}
+    {!writable && <div className="sm:hidden text-xs text-[#e8c252]">{recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}</div>}
     {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
     {statusError && <p role="alert" className="text-xs text-[#edb49a]">{statusError}。已保留上次任务状态，状态核实前不会提交新任务。</p>}
     {upgrade.statusError && <p role="alert" className="flex flex-wrap items-center gap-2 text-xs text-[#edb49a]">{upgrade.statusError}<button className="ui-btn ui-btn-sm" onClick={() => void upgrade.refresh()}>重新核对</button></p>}
@@ -799,9 +827,9 @@ const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terra
             <div className="flex items-center justify-between gap-3 text-xs">
               <div className="flex min-w-0 items-center gap-2 text-[#b6caaa]">
                 {isActiveTask ? (
-                  <Loader2 size={14} className="animate-spin text-[#87cf69]" />
+                  <Loader2 size={14} className="animate-spin text-[#5fd4f0]" />
                 ) : task.status === 'succeeded' && !isStalePlan ? (
-                  <CheckCircle2 size={14} className="text-[#87cf69]" />
+                  <CheckCircle2 size={14} className="text-[#7be068]" />
                 ) : (
                   <AlertCircle size={14} className="text-[#edb49a]" />
                 )}
@@ -889,13 +917,24 @@ const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terra
             </div>
             {isActiveTask && (
               <>
-                <div className="mt-2 h-1 overflow-hidden rounded bg-[#293225]">
-                  <div
-                    className="h-full bg-[#80bf62] transition-all"
-                    style={{
-                      width: `${task.total ? Math.min(100, Math.round((task.completed / task.total) * 100)) : 0}%`,
-                    }}
-                  />
+                <div
+                  className="mt-2 mc-progress-bar w-full"
+                  role="progressbar"
+                  aria-label="模组任务进度"
+                  aria-valuemin={0}
+                  aria-valuemax={task.total || undefined}
+                  aria-valuenow={task.total ? task.completed : undefined}
+                >
+                  {task.total ? (
+                    <div
+                      className="mc-progress-fill-running"
+                      style={{
+                        width: `${Math.min(100, Math.round((task.completed / task.total) * 100))}%`,
+                      }}
+                    />
+                  ) : (
+                    <div className="mc-progress-fill-running mc-progress-fill-indeterminate" />
+                  )}
                 </div>
                 <div className="mt-2 flex gap-3 text-[11px] text-[#8c9c83]">
                   <span>{task.completed} / {task.total}</span>
@@ -971,23 +1010,32 @@ const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terra
       </WorkspaceDialog>
     )}
 
-        <div className="mt-1 text-xs text-[#8e9988]">
-          模组文件 {data?.counts.total ?? '—'}
-          {(data?.counts.pending || 0) > 0 && <span className="ml-3 text-[#c3ba84]">信息待完善 {data!.counts.pending}</span>}
-          {mcVersion && <span className="ml-3 font-mono-code text-[#96a58c]">MC {mcVersion} · {loader}</span>}
-        </div>
-    <div className="flex flex-wrap items-center gap-3"><label className="flex flex-1 items-center gap-2 border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-[#87997b]"><Search size={14} /><input aria-label="搜索模组" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称、文件或 ID" className="w-full bg-transparent text-xs text-[#c4d2bd] outline-none" /></label><select aria-label="筛选模组" value={filter} onChange={event => setFilter(event.target.value)} className="border-2 border-[#46543b] bg-[#12170f] px-3 py-2 text-xs text-[#b4c5aa]"><option value="all">全部</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="problems">模组信息分析问题</option></select></div>
-    {!data ? <div className="p-10 text-center text-sm text-[#86947b]">正在读取…</div> : !rows.length ? <div className="border-2 border-dashed border-[#46543b] p-10 text-center text-sm text-[#86947b]">{data.counts.pending ? '等待更新模组信息' : data.counts.total ? '没有匹配的模组' : '暂无模组文件'}</div> : (
+    <div className="flex flex-wrap items-center gap-2">
+      <label className="mc-input flex flex-1 min-w-[200px] items-center gap-2 !py-1.5 !px-2.5 text-[#87997b]">
+        <Search size={14} className="shrink-0" />
+        <input aria-label="搜索模组" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称、文件或 ID" className="w-full bg-transparent text-xs text-[#e8ece1] outline-none placeholder-[#6f7b69]" />
+      </label>
+      <select aria-label="筛选模组" value={filter} onChange={event => setFilter(event.target.value)} className="mc-select !py-1.5">
+        <option value="all">全部 ({data?.counts.total ?? 0})</option>
+        <option value="enabled">已启用</option>
+        <option value="disabled">已停用</option>
+        <option value="problems">模组信息分析问题</option>
+      </select>
+      {!hasDiagnostic && (
+        <span className="mc-pill mc-pill-neutral" title="点击上方“模组信息分析”检查依赖和冲突">尚未分析</span>
+      )}
+    </div>
+    {!data ? <div className="mc-empty-state">正在读取…</div> : !rows.length ? <div className="mc-empty-state border-2 border-dashed border-[#343d30]">{data.counts.pending ? '等待更新模组信息' : data.counts.total ? '没有匹配的模组' : '暂无模组文件'}</div> : (
       <div className="overflow-x-auto border-2 border-black">
         <table className="w-full min-w-[58rem] table-auto text-left text-xs">
-          <colgroup><col className="w-[26%]" /><col className="w-16" /><col className="w-40" /><col /><col className="w-px" /></colgroup>
-          <thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">模组</th><th className="p-3">状态</th><th className="p-3">环境</th><th className="p-3">模组信息分析</th><th className="p-3 text-right">操作</th></tr></thead>
+          <colgroup><col className="w-[26%]" /><col className="w-20" /><col className="w-40" /><col /><col className="w-px" /></colgroup>
+          <thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="px-3 py-2.5">模组</th><th className="px-3 py-2.5">状态</th><th className="px-3 py-2.5">环境</th><th className="px-3 py-2.5">模组信息分析</th><th className="px-3 py-2.5 text-right">操作</th></tr></thead>
           <tbody>{visible.map(mod => {
             const lockedReason = working || busy ? '请等待当前任务完成' : !writable ? recoveryNeeded ? '需先解决实例恢复状态' : '需先停止实例' : '';
             const toggleMutation = mutationForFile(mod.file, ['mod_enable', 'mod_disable', 'mod_impact_disable', 'mod_disable_clients']);
             const deleteMutation = mutationForFile(mod.file, ['mod_delete', 'mod_impact_delete']);
             const toggleLabel = mod.enabled ? '停用' : '启用';
-            return <tr key={mod.file} className={`border-t border-black ${mod.enabled ? 'hover:bg-[#1a1e18]/70' : 'bg-[#302b22] hover:bg-[#3a3328]'}`}>
+            return <tr key={mod.file} className={`border-t border-black transition-colors ${mod.enabled ? 'hover:bg-[#1f261c]' : 'bg-[#2a251d] hover:bg-[#352f24]'}`}>
               <td className="max-w-sm p-3">
                 <button type="button" className="group flex w-full items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-[#87cf69]" aria-label={`查看 ${mod.name || mod.file} 的详细介绍与依赖分析`} title="点击查看详细介绍与依赖分析" onClick={() => setSelected(mod.file)}>
                   <ModIcon mod={mod} />
@@ -1290,37 +1338,37 @@ const ModDetails: React.FC<{
       }
     >
     <section className="border-2 border-black bg-[#1d231b] p-4 sm:p-5"><ModHeading mod={mod} /></section>
-    <section className="mt-5 border-2 border-black bg-[#1a2017] p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h4 className="font-pixel text-xs text-[#e5c158]">本地模组信息</h4>
-        {mod.archive_kind === 'loader_library' && (
-          <span
-            className="border border-[#35535c] bg-[#19262b] px-2 py-0.5 font-mono-code text-[10px] text-[#93d2df] cursor-help"
-            title="由归档内 FMLModType 声明识别，不是普通 mods.toml 模组"
-          >
-            加载器运行库
-          </span>
-        )}
-      </div>
-      <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_auto]">{[['文件', mod.file], ['本地描述符版本', mod.version || '未声明'], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供'], ['大小', `${(mod.size / 1024 / 1024).toFixed(2)} MiB`]].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-1 break-all leading-6 text-[#c8d6bf]">{value}</dd></div>)}</dl>
-    </section>
-    <ArchiveIdentities fact={fact} />
-    {groups.length > 0 && <section className="mt-4 space-y-3 border border-[#665638] bg-[#231f18] p-4 text-xs"><h4 className="font-bold text-[#e5c158]">重复安装的文件或顶层模组</h4>
-      {groups.map(group => <details key={`${group.kind}:${group.key}`}><summary className="cursor-pointer break-all">{group.kind === 'sha512' ? '文件内容相同（SHA-512）' : `顶层模组 ID 相同 · ${group.key}`} · {group.files.length} 份（{group.enabled_count} 份已启用）</summary>
-        <ul className="mt-2 space-y-1">{group.files.map(file => { const member = allMods.find(m => m.file === file); return <li key={file}><button className="break-all text-left text-[#bdc7b7] underline disabled:no-underline" disabled={!member || file === mod.file} onClick={() => handleSelectMod(file)}>{file}{member && ` · ${installedVersion(member) || '版本未知'} · ${member.enabled ? '已启用' : '已停用'}`}</button></li>; })}</ul>
+    <div className="mt-4 flex flex-wrap items-center gap-2">
+      <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" title={!providers.length && !catalogProject ? '在 CurseForge 搜索模组介绍' : undefined} onClick={() => { if (!providers.length) setBrowseCatalog(true); else { setProvider(providers[0]); setRetry(value => value + 1); } }}>
+        <BookOpen size={14} />模组详细介绍
+      </button>
+      <button type="button" className="ui-btn ui-btn-sm" disabled={!!upgradeBlocked || (!providers.length && !mod.mod_id && !mod.upgrade_projects?.length)} title={upgradeBlocked || (!providers.length ? (mod.mod_id ? '手动选择对应项目' : '无法核实模组标识') : undefined)} onClick={onUpgrade}><Download size={14} />版本升级</button>
+    </div>
+    {groups.length > 0 && <section className="mt-4 space-y-2.5 border border-[#665638] bg-[#231f18] p-3.5 text-xs"><h4 className="font-bold text-[#e5c158]">重复安装的文件或顶层模组</h4>
+      {groups.map(group => <details key={`${group.kind}:${group.key}`} className="mc-disclosure"><summary className="break-all">{group.kind === 'sha512' ? '文件内容相同（SHA-512）' : `顶层模组 ID 相同 · ${group.key}`} · {group.files.length} 份（{group.enabled_count} 份已启用）</summary>
+        <ul className="mt-2 space-y-1 pl-3">{group.files.map(file => { const member = allMods.find(m => m.file === file); return <li key={file}><button className="break-all text-left text-[#bdc7b7] underline disabled:no-underline" disabled={!member || file === mod.file} onClick={() => handleSelectMod(file)}>{file}{member && ` · ${installedVersion(member) || '版本未知'} · ${member.enabled ? '已启用' : '已停用'}`}</button></li>; })}</ul>
       </details>)}
     </section>}
-    <div className="mt-5 flex flex-wrap gap-2">
-      <button className={button} title={!providers.length && !catalogProject ? '在 CurseForge 搜索模组介绍' : undefined} onClick={() => { if (!providers.length) setBrowseCatalog(true); else { setProvider(providers[0]); setRetry(value => value + 1); } }}>
-        <BookOpen size={16} />模组详细介绍
-      </button>
-      <button type="button" className={button} disabled={!!upgradeBlocked || (!providers.length && !mod.mod_id && !mod.upgrade_projects?.length)} title={upgradeBlocked || (!providers.length ? (mod.mod_id ? '手动选择对应项目' : '无法核实模组标识') : undefined)} onClick={onUpgrade}><Download size={16} />版本升级</button>
-    </div>
-    <section className="mt-5 border-2 border-black bg-[#1a2017] p-4">
-      {issues.length > 0 && <div className="mb-4"><AnalysisFindings issues={issues} /></div>}
+    <section className="mt-4 border-2 border-black bg-[#1a2017] p-4">
+      {issues.length > 0 && <div className="mb-3"><AnalysisFindings issues={issues} /></div>}
       <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
     </section>
-    <details className="mt-5 border-t border-[#2b3b23] pt-3 text-xs text-[#829577]"><summary className="cursor-pointer">文件校验信息</summary><div className="mt-2 break-all font-mono-code">SHA-1: {mod.hashes.sha1}</div><div className="mt-2 break-all font-mono-code">SHA-512: {mod.hashes.sha512}</div>{mod.synced_ms && <div className="mt-2">同步时间：{new Date(mod.synced_ms).toLocaleString()}</div>}{mod.parse_error && <div className="mt-2 text-[#c5ad88]">{mod.parse_error}</div>}</details>
+    <details className="mc-disclosure mt-4 border border-[#2b3b23] bg-[#161a14] p-3 text-xs">
+      <summary className="font-medium text-[#cdd6c6] hover:text-white">
+        <span>本地文件与校验信息</span>
+        <span className="ml-auto font-mono-code text-[11px] text-[#8e9988]">{(mod.size / 1024 / 1024).toFixed(2)} MiB</span>
+      </summary>
+      <div className="mt-3 space-y-3">
+        <dl className="grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-4">{[['文件', mod.file], ['本地描述符版本', mod.version || '未声明'], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供']].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-0.5 break-all text-[#c8d6bf]">{value}</dd></div>)}</dl>
+        <ArchiveIdentities fact={fact} />
+        <div className="border-t border-[#2b3b23] pt-2.5 space-y-1 font-mono-code text-[11px] text-[#829577]">
+          <div className="break-all">SHA-1: {mod.hashes.sha1}</div>
+          <div className="break-all">SHA-512: {mod.hashes.sha512}</div>
+          {mod.synced_ms && <div>同步时间：{new Date(mod.synced_ms).toLocaleString()}</div>}
+          {mod.parse_error && <div className="text-[#c5ad88]">{mod.parse_error}</div>}
+        </div>
+      </div>
+    </details>
     </WorkspaceDialog>
     {browseCatalog && (catalogProject ? <CatalogDetail provider={catalogProject.provider} hit={directCatalogHit(catalogProject.project_id, mod.name || mod.file)} dictionaries={null}
       initialGames={[]} initialLoaders={[]} backLabel="返回模组信息" onClose={() => setBrowseCatalog(false)} /> : <ModCatalogDialog initialKeyword={mod.name || mod.mod_id || ''} onClose={() => setBrowseCatalog(false)} />)}

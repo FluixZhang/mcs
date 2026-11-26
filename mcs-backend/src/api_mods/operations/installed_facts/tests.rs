@@ -102,8 +102,8 @@ async fn pinned_snapshot_requires_published_report_and_reads_original_root_after
     let metadata = Directory::instance_with_root(&root,"mod-metadata",true).unwrap().unwrap();
     metadata.write("owner.json", &json!({"schema":1,"instance_id":ctx.id}),4096).unwrap();
     metadata.write("revision.json", &json!({"id":"sync-test"}),4096).unwrap();
-    let diagnostics = Directory::instance_with_root(&root,"mod-diagnostics",true).unwrap().unwrap();
-    diagnostics.write("latest.json", &report,REPORT_CAP).unwrap();
+    let diagnostics = Directory::operation_with_root(&root, operation_dir::DIAGNOSE, true).unwrap().unwrap();
+    diagnostics.write(DIAGNOSTIC_REPORT, &report, REPORT_CAP).unwrap();
     let container = tempfile::tempdir().unwrap();
     std::fs::rename(temp.path(),container.path().join("original")).unwrap();
     std::fs::create_dir(temp.path()).unwrap();

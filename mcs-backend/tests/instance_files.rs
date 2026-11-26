@@ -126,7 +126,7 @@ async fn patch_http_mod_resource_triggers_dependency_report() {
     patch_request(&f, "POST", &format!("{PATCHES}/{id}/confirm"), json!({"decisions":[]})).await;
     wait_patch(&f, &id, "succeeded").await;
     assert_eq!(fs::read(f.dir.join("mods/resources/zh_cn.json")).unwrap(), b"{}");
-    assert!(f.dir.join(".mcs/mod-diagnostics/latest.json").is_file(), "a committed mods change must refresh diagnostics");
+    assert!(f.dir.join(".mcs/operations/diagnose/report.json").is_file(), "a committed mods change must refresh diagnostics");
 }
 
 #[tokio::test]

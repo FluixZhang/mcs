@@ -83,7 +83,7 @@ fn no_cookie(id: i32, mut data: &[u8]) -> io::Result<Event> {
 impl Version {
     pub fn from_release(s: &str) -> Option<Self> {
         Some(Self(match s {
-            "1.20.1" => 763,
+            "1.20" | "1.20.1" => 763,
             "1.20.2" => 764,
             "1.20.3" | "1.20.4" => 765,
             "1.20.5" | "1.20.6" => 766,

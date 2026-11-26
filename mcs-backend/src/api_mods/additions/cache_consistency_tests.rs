@@ -78,7 +78,7 @@ async fn cache_consistency_sync_only_and_stale_facts_require_diagnosis() {
     let error = community::verified_snapshot(&app, "instance", &pinned).await.unwrap_err();
     assert!(error.contains("完整已安装事实"), "{error}");
     prepare(&app, &pinned).await.unwrap();
-    let report_path = root.join(".mcs/mod-diagnostics/latest.json");
+    let report_path = root.join(".mcs/operations/diagnose/report.json");
     let mut report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
     report["facts_parser_version"] = json!(0);
     std::fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
@@ -194,10 +194,10 @@ async fn cache_consistency_neoforge_legacy_report_one_upload_migrates_without_re
     let sync = app.request_mod_operation("instance", Kind::Sync, "fixture-previous-sync").await.unwrap();
     app.mod_operations().tasks.wait_idle().await;
     assert_eq!(app.mod_operations().tasks.current("instance", Kind::Sync).unwrap().status, Status::Succeeded);
-    let diagnostic_dir = root.join(".mcs/mod-diagnostics");
+    let diagnostic_dir = root.join(".mcs/operations/diagnose");
     std::fs::create_dir_all(&diagnostic_dir).unwrap();
     let physical = community::scan_physical_inventory(&root.join("mods")).unwrap();
-    std::fs::write(diagnostic_dir.join("latest.json"), serde_json::to_vec(&json!({
+    std::fs::write(diagnostic_dir.join("report.json"), serde_json::to_vec(&json!({
         "schema":1,"revision":"before-upgrade","operation_id":"old-diagnosis",
         "files":[{"file":"base.jar","sha512":physical["base.jar"]}],"mods":[]
     })).unwrap()).unwrap();
@@ -254,8 +254,8 @@ async fn cache_consistency_pending_journal_and_replaced_root_fail_without_scanni
 async fn cache_consistency_native_audit_io_failure_is_not_success_or_empty_library() {
     let _quota = community::lock_validation_fixture().await;
     let (app, _temp, root, pinned) = fixture().await;
-    std::fs::create_dir_all(root.join(".mcs")).unwrap();
-    std::fs::write(root.join(".mcs/mod-operations"), b"not a directory").unwrap();
+    std::fs::create_dir_all(root.join(".mcs/operations")).unwrap();
+    std::fs::write(root.join(".mcs/operations/sync"), b"not a directory").unwrap();
     let error = prepare(&app, &pinned).await.unwrap_err();
     assert!(error.contains("必要模组扫描") && error.contains("未成功"), "{error}");
     assert_eq!(app.mod_operations().tasks.current("instance", Kind::Sync).unwrap().status, Status::Failed);

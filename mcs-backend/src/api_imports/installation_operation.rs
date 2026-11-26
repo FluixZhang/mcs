@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(detail.events.len(), 1);
         assert_eq!(detail.events[0].details["unified_operation_id"], operation_id);
         let directory = state.app.config().instances_root.join("retained-install");
-        let log = directory.join(".mcs/scan-logs").join(format!("{}.log", operation.logs[0].id));
+        let log = directory.join(".mcs/operations/install").join(format!("{}.log", operation.logs[0].id));
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("实例注册已完成"));
         assert!(!text.contains("DO-NOT-PUBLISH"));
@@ -143,7 +143,7 @@ mod tests {
         // Exercise the post-registration adapter with that exact returned result,
         // not a same-name lookup. Corrupt only scratch-owned log storage.
         let committed: StoredInstance = serde_json::from_value(result["instance"].clone()).unwrap();
-        let logs = committed.metadata.instance_dir.join(".mcs/scan-logs");
+        let logs = committed.metadata.instance_dir.join(".mcs/operations");
         std::fs::remove_dir_all(&logs).unwrap();
         std::fs::write(&logs, b"blocks log directory").unwrap();
         let task = state.create("user:test".into(), "installation", json!({})).unwrap();

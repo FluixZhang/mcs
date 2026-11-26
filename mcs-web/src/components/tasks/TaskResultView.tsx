@@ -177,6 +177,72 @@ export const ServerMetadataSyncResultView: React.FC<{ result: Record<string, unk
   );
 };
 
+const BridgeTaskResultView: React.FC<{ kind: string; result: Record<string, unknown> }> = ({ kind, result }) => {
+  if (!result || typeof result !== 'object') return <EmptyResult />;
+  if (kind === 'bridge_validation_sync') {
+    const completed = typeof result.mc_versions_completed === 'number' ? result.mc_versions_completed : undefined;
+    const total = typeof result.mc_versions_total === 'number' ? result.mc_versions_total : undefined;
+    return (
+      <div className="text-[11px] font-mono-code">
+        <Field label="同步范围" value={result.scope === 'all' ? '全部受支持 MC' : String(result.mc_version ?? '—')} />
+        <Field label="完成进度" value={completed !== undefined && total !== undefined ? `${completed} / ${total}` : undefined} />
+      </div>
+    );
+  }
+  if (kind === 'bridge_auto_match') {
+    return (
+      <div className="text-[11px] font-mono-code">
+        <Field label="已处理" value={typeof result.processed === 'number' && typeof result.total === 'number' ? `${result.processed} / ${result.total}` : undefined} />
+        <Field label="精确匹配" value={typeof result.matched === 'number' ? result.matched : undefined} />
+        <Field label="乐观匹配" value={typeof result.optimistic_matched === 'number' && result.optimistic_matched > 0 ? result.optimistic_matched : undefined} />
+        <Field label="跳过" value={typeof result.skipped === 'number' ? result.skipped : undefined} />
+        <Field label="摘要" value={typeof result.summary === 'string' ? result.summary : undefined} />
+      </div>
+    );
+  }
+  if (kind === 'bridge_verify_run') {
+    const passed = typeof result.passed_checks === 'number' ? result.passed_checks : undefined;
+    const total = typeof result.total_checks === 'number' ? result.total_checks : undefined;
+    return (
+      <div className="text-[11px] font-mono-code">
+        <Field label="工件" value={typeof result.file === 'string' ? result.file : typeof result.artifact_id === 'string' ? result.artifact_id : undefined} />
+        <Field label="能力检查" value={passed !== undefined && total !== undefined ? `${passed} / ${total} 通过` : undefined} />
+        <Field label="耗时" value={typeof result.elapsed_ms === 'number' ? `${(result.elapsed_ms / 1000).toFixed(1)}s` : undefined} />
+        <Field label="摘要" value={typeof result.summary === 'string' ? result.summary : undefined} />
+      </div>
+    );
+  }
+  if (kind === 'bridge_lab_cleanup') {
+    return (
+      <div className="text-[11px] font-mono-code">
+        <Field label="移除 Seed" value={typeof result.removed_seeds === 'number' ? result.removed_seeds : undefined} />
+        <Field label="移除工作目录" value={typeof result.removed_work_dirs === 'number' ? result.removed_work_dirs : undefined} />
+        <Field label="移除运行时" value={typeof result.removed_runtimes === 'number' ? result.removed_runtimes : undefined} />
+        <Field label="释放空间" value={typeof result.freed_bytes === 'number' ? formatBytes(result.freed_bytes) : undefined} />
+      </div>
+    );
+  }
+  if (kind === 'foundation_cache_clear') {
+    return (
+      <div className="text-[11px] font-mono-code">
+        <Field label="移除对象" value={typeof result.removed_objects === 'number' ? result.removed_objects : undefined} />
+        <Field label="释放空间" value={typeof result.removed_bytes === 'number' ? formatBytes(result.removed_bytes) : undefined} />
+      </div>
+    );
+  }
+  if (kind === 'data_area_clean') {
+    return (
+      <div className="text-[11px] font-mono-code">
+        <Field label="数据区域" value={typeof result.area === 'string' ? result.area : undefined} />
+        <Field label="移除条目" value={typeof result.removed_entries === 'number' ? result.removed_entries : undefined} />
+        <Field label="释放空间" value={typeof result.freed_bytes === 'number' ? formatBytes(result.freed_bytes) : undefined} />
+        <Field label="失败条目" value={typeof result.failed_entries === 'number' && result.failed_entries > 0 ? result.failed_entries : undefined} />
+      </div>
+    );
+  }
+  return <KeyValueResultView value={result} />;
+};
+
 /** Chooses the renderer by task kind; unknown kinds use the key/value list. */
 export const TaskResultView: React.FC<{ task: TaskRecord }> = ({ task }) => {
   const kind = (task.kind ?? '').toLowerCase();
@@ -185,6 +251,16 @@ export const TaskResultView: React.FC<{ task: TaskRecord }> = ({ task }) => {
   if (kind === 'installation') return <InstallationResultView result={(result ?? {}) as InstallationResult} />;
   if (kind === 'server_metadata_sync') {
     return <ServerMetadataSyncResultView result={(result ?? {}) as Record<string, unknown>} />;
+  }
+  if (
+    kind === 'bridge_validation_sync' ||
+    kind === 'bridge_auto_match' ||
+    kind === 'bridge_verify_run' ||
+    kind === 'bridge_lab_cleanup' ||
+    kind === 'foundation_cache_clear' ||
+    kind === 'data_area_clean'
+  ) {
+    return <BridgeTaskResultView kind={kind} result={(result ?? {}) as Record<string, unknown>} />;
   }
   if (hasOwn(result, 'instance')) return <InstallationResultView result={result as InstallationResult} />;
   return <KeyValueResultView value={result} />;

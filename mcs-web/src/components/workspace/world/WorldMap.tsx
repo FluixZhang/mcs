@@ -66,6 +66,9 @@ export function WorldMap({
   const [coverage, setCoverage] = useState(!map && Boolean(dim.disk_path));
   const tileBase = `${mapBase}/${encodeURIComponent(map || '')}/tiles`;
   const [missing, setMissing] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setMissing(new Set());
+  }, [tileEpoch, map]);
   const onMissing = useCallback((url: string, absent: boolean) => {
     setMissing((previous) => {
       const next = new Set(previous);
@@ -196,27 +199,33 @@ export function WorldMap({
             <MapSwitch label="网格" checked={grid} onChange={setGrid} />
             <MapSwitch label="区块分布" checked={coverage} onChange={setCoverage} />
             <button
+              type="button"
               aria-label="出生点"
-              className="mc-btn mc-btn-gray"
+              title="回到出生点"
+              className="ui-btn ui-btn-sm ui-btn-icon"
               onClick={() => setCamera(spawnCamera(size.w, size.h))}
             >
-              <Crosshair size={15} />
+              <Crosshair size={14} />
             </button>
             <button
+              type="button"
               aria-label="缩小"
-              className="mc-btn mc-btn-gray"
+              title="缩小 (-)"
+              className="ui-btn ui-btn-sm ui-btn-icon"
               disabled={camera.zoom === min}
               onClick={() => zoomBy(-1)}
             >
-              <Minus size={15} />
+              <Minus size={14} />
             </button>
             <button
+              type="button"
               aria-label="放大"
-              className="mc-btn mc-btn-gray"
+              title="放大 (+)"
+              className="ui-btn ui-btn-sm ui-btn-icon"
               disabled={camera.zoom === ceiling}
               onClick={() => zoomBy(1)}
             >
-              <Plus size={15} />
+              <Plus size={14} />
             </button>
           </div>,
           toolsHost,

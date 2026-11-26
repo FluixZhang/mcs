@@ -268,7 +268,7 @@ async fn bridge_success_detail_and_cleanup_use_exact_ids_and_preserve_artifacts(
     let foreign_id = crate::operation_id("bridge");
     f.app.begin_scan_log("test", &foreign_id, "unrelated bridge audit\n").await.unwrap();
     f.app.record_mod_event("test", "bridge_install", "unrelated", Some(foreign_id.clone()), json!({})).await.unwrap();
-    let foreign = f.dir.join(".mcs/scan-logs").join(format!("{foreign_id}.log"));
+    let foreign = f.dir.join(".mcs/operations/bridge").join(format!("{foreign_id}.log"));
     let foreign_before = std::fs::read(&foreign).unwrap();
     let mut ids = Vec::new();
     let mut logs = Vec::new();
@@ -287,7 +287,7 @@ async fn bridge_success_detail_and_cleanup_use_exact_ids_and_preserve_artifacts(
         assert_eq!(detail["events"][0]["details"]["unified_operation_id"], operation.id);
         assert_eq!(detail["events"][0]["details"]["artifact_id"], "short-test-bridge");
         assert_eq!(detail["events"][0]["log_id"], operation.logs[0].id);
-        let log = f.dir.join(".mcs/scan-logs").join(format!("{}.log", operation.logs[0].id));
+        let log = f.dir.join(".mcs/operations/bridge").join(format!("{}.log", operation.logs[0].id));
         assert!(std::fs::read_to_string(&log).unwrap().contains("操作完成"));
         ids.push(operation.id.clone());
         logs.push(log);
@@ -319,7 +319,7 @@ async fn bridge_success_detail_and_cleanup_use_exact_ids_and_preserve_artifacts(
     assert_eq!(detail["events"][0]["details"]["artifact_id"], "short-test-bridge");
     assert_eq!(uninstall.logs.len(), 1);
     assert!(uninstall.logs[0].owned);
-    let log = f.dir.join(".mcs/scan-logs").join(format!("{}.log", uninstall.logs[0].id));
+    let log = f.dir.join(".mcs/operations/bridge").join(format!("{}.log", uninstall.logs[0].id));
     assert!(log.is_file());
     let (status, _) = call(&f, "DELETE", &format!("/api/instances/test/operations/{}", uninstall.id), Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -336,8 +336,8 @@ async fn bridge_success_detail_and_cleanup_use_exact_ids_and_preserve_artifacts(
 async fn bridge_log_create_failure_keeps_committed_success_and_exact_event_without_ownership() {
     let f = fixture_with_bridge_target(true).await;
     let (manifest, object, bytes) = seed_bridge(&f);
-    std::fs::create_dir_all(f.dir.join(".mcs")).unwrap();
-    let blocker = f.dir.join(".mcs/scan-logs");
+    std::fs::create_dir_all(f.dir.join(".mcs/operations")).unwrap();
+    let blocker = f.dir.join(".mcs/operations/bridge");
     std::fs::write(&blocker, "do not remove unrelated file").unwrap();
     let receipt = ok(&f, "POST", "/api/instances/test/bridge", json!({})).await;
     assert_eq!(receipt["artifact_id"], "short-test-bridge");

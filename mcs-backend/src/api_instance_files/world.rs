@@ -159,7 +159,11 @@ async fn global(
     asset(app, id, move |r| {
         Ok(value(match kind.as_str() {
             "settings" => published(&r)?.0,
-            "players" => json_file(&r, &format!("{TILES}/players.json"), 1024 * 1024)?,
+            "players" => match json_file(&r, &format!("{TILES}/players.json"), 1024 * 1024) {
+                Ok(v) => v,
+                Err(Error(404, _)) => serde_json::json!({"players": []}),
+                Err(e) => return Err(e),
+            },
             _ => return Err(Error(404, "地图资源不存在")),
         }))
     })
@@ -176,11 +180,12 @@ async fn per_world(
             _ => return Err(Error(404, "地图资源不存在")),
         };
         require_map(&r, &map)?;
-        Ok(value(json_file(
-            &r,
-            &format!("{TILES}/{map}/{kind}.json"),
-            limit,
-        )?))
+        let data = match json_file(&r, &format!("{TILES}/{map}/{kind}.json"), limit) {
+            Ok(v) => v,
+            Err(Error(404, _)) if kind == "markers" => serde_json::json!([]),
+            Err(e) => return Err(e),
+        };
+        Ok(value(data))
     })
     .await
 }
@@ -193,7 +198,13 @@ async fn tile(
             return Err(Error(400, "地图缩放级别无效"));
         }
         require_map(&r, &map)?;
-        let (bytes, mime) = r.image(&format!("{TILES}/{map}/{zoom}/{x}_{z}.png"))?;
+        let (bytes, mime) = match r.image(&format!("{TILES}/{map}/{zoom}/{x}_{z}.png")) {
+            Ok(img) => img,
+            Err(Error(404, _)) => {
+                return Ok(reply(axum::http::StatusCode::NO_CONTENT.into_response()));
+            }
+            Err(e) => return Err(e),
+        };
         if mime != "image/png" {
             return Err(Error(415, "地图瓦片不是 PNG"));
         }

@@ -9,6 +9,7 @@ import { backupRequest, message, sizeLabel, type BackupList } from './api';
 import { useBackupOperation } from './useBackupOperation';
 import { isRealModpack, sameModpack, type InstanceSelectItem, type ModpackOriginInfo } from '../instanceTypes';
 import { PeerBackupPicker } from './PeerBackupPicker';
+import { ProgressBar } from '../../ui/ProgressBar';
 import './backups.css';
 
 type Action = {kind:'create'} | {kind:'restore'; source:'name'|'path'; peer?:InstanceSelectItem; target:string} | {kind:'delete'; target:string};
@@ -38,6 +39,19 @@ export default function BackupPanel({instanceId,state,recoveryRequired,origin,in
   const blocked = busy || !!tracked || !activity.checked || !!listError || !list || recoveryRequired;
   const canCreate = !blocked && (stopped || state === 'RUNNING');
   const canRestore = !blocked && stopped;
+  const blockedReason = busy
+    ? '正在提交备份操作'
+    : tracked
+      ? '已有备份或回滚操作进行中'
+      : recoveryRequired
+        ? '需先解决实例恢复状态'
+        : !activity.checked
+          ? '正在核对操作状态'
+          : listError || !list
+            ? '备份列表未就绪'
+            : '';
+  const createBlockedReason = blockedReason || (!stopped && state !== 'RUNNING' ? '实例处于过渡或崩溃状态，暂不可创建备份' : '');
+  const restoreBlockedReason = blockedReason || (!stopped ? '需要先停止实例' : '');
   const creating = activity.activeKind==='backup_create';
   const restoring = activity.activeKind==='backup_restore';
   const canMinimize = !!tracked && activity.inspectionId === tracked;
@@ -76,10 +90,10 @@ export default function BackupPanel({instanceId,state,recoveryRequired,origin,in
           {list && <p className="mt-1 text-xs text-[#a4b19e]">{list.items.length} 份存档 · {sizeLabel(list.total_bytes)}</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button className="ui-btn mc-btn mc-btn-gray ui-btn-icon" aria-label="刷新备份列表" onClick={refresh}><RefreshCw size={14}/></button>
-          {isRealModpack(origin) && <button className="ui-btn mc-btn mc-btn-gray" disabled={!canRestore} title={!stopped?'需要先停止实例':undefined} onClick={()=>setPeerPicker(true)}><RotateCcw size={14}/>从同整合包实例回滚</button>}
-          <button className="ui-btn mc-btn mc-btn-gray" disabled={!restoring && !canRestore} title={!restoring && !stopped?'需要先停止实例':undefined} onClick={()=>{if(restoring) activity.open(); else {setPath('');setPicker(true);}}}><RotateCcw size={14}/>{restoring?'回滚进行中…':'从文件回滚'}</button>
-          <button className="ui-btn mc-btn mc-btn-green" disabled={!creating && !canCreate} onClick={()=>creating?activity.open():ask({kind:'create'})}><Plus size={14}/>{creating?'备份进行中…':'创建备份'}</button>
+          <button className="ui-btn mc-btn mc-btn-gray ui-btn-icon" disabled={busy} aria-label="刷新备份列表" title={busy ? '正在提交操作' : '刷新备份列表'} onClick={refresh}><RefreshCw size={14}/></button>
+          {isRealModpack(origin) && <button className="ui-btn mc-btn mc-btn-gray" disabled={!canRestore} title={restoreBlockedReason || '从同整合包实例回滚'} onClick={()=>setPeerPicker(true)}><RotateCcw size={14}/>从同整合包实例回滚</button>}
+          <button className="ui-btn mc-btn mc-btn-gray" disabled={!restoring && !canRestore} title={!restoring ? restoreBlockedReason || '从文件回滚' : '查看回滚进度'} onClick={()=>{if(restoring) activity.open(); else {setPath('');setPicker(true);}}}><RotateCcw size={14}/>{restoring?'回滚进行中…':'从文件回滚'}</button>
+          <button className={`ui-btn mc-btn ${creating ? 'mc-btn-cyan' : 'mc-btn-green'}`} disabled={!creating && !canCreate} title={!creating ? createBlockedReason || '创建新备份' : '查看备份进度'} onClick={()=>creating?activity.open():ask({kind:'create'})}><Plus size={14}/>{creating?'备份进行中…':'创建备份'}</button>
         </div>
       </header>
       <div className="p-4">
@@ -91,8 +105,8 @@ export default function BackupPanel({instanceId,state,recoveryRequired,origin,in
             <tbody>{list.items.map(a=><tr key={a.name}>
               <td><div className="flex items-center gap-2"><FileArchive size={16} className="shrink-0 text-[#e5c158]"/><span className="break-all font-mono-code">{a.name}</span></div></td>
               <td>{formatOperationTimestamp(a.created_at)}</td><td>{sizeLabel(a.size_bytes)}</td>
-              <td><div className="flex justify-end gap-2"><button className="ui-btn mc-btn mc-btn-gray" disabled={!canRestore} title={!stopped?'需要先停止实例':undefined} onClick={()=>ask({kind:'restore',source:'name',target:a.name})}><RotateCcw size={13}/>回滚</button>
-                <button className="mc-btn ui-btn ui-btn-danger ui-btn-icon" disabled={blocked} aria-label={`删除 ${a.name}`} onClick={()=>ask({kind:'delete',target:a.name})}><Trash2 size={14}/></button></div></td>
+              <td><div className="flex justify-end gap-2"><button className="ui-btn mc-btn mc-btn-gray" disabled={!canRestore} title={restoreBlockedReason || `回滚到 ${a.name}`} onClick={()=>ask({kind:'restore',source:'name',target:a.name})}><RotateCcw size={13}/>回滚</button>
+                <button className="mc-btn ui-btn ui-btn-danger ui-btn-icon" disabled={blocked} aria-label={`删除 ${a.name}`} title={blockedReason || `删除 ${a.name}`} onClick={()=>ask({kind:'delete',target:a.name})}><Trash2 size={14}/></button></div></td>
             </tr>)}</tbody>
           </table>
         </div>}
@@ -113,7 +127,7 @@ export default function BackupPanel({instanceId,state,recoveryRequired,origin,in
     </WorkspaceDialog>}
     {activity.inspecting && <WorkspaceDialog title={inspectedOp ? operationKindLabel(inspectedOp.kind) : '操作进度'} wide minimizeOnly={canMinimize} onMinimize={canMinimize ? activity.minimize : undefined} onClose={activity.close} footer={inspectedOp?.status==='finished' && <button className="mc-btn mc-btn-gray" onClick={activity.close}>确定并关闭</button>}>
       <p className="mb-2" role="status">{inspectedOp ? (inspectedOp.status==='finished'?operationResultLabel(inspectedOp.result?.code || inspectedOp.phase):operationPhaseLabel(inspectedOp.phase)) : '正在读取…'}</p>
-      {inspectedOp?.progress && <div className="mb-3"><progress aria-label="操作进度" className="w-full accent-green-500" max={inspectedOp.progress.total || 1} value={inspectedOp.progress.total?inspectedOp.progress.completed:undefined}/><span>{inspectedOp.progress.completed}{inspectedOp.progress.total!==null && ` / ${inspectedOp.progress.total}`} {inspectedOp.progress.unit==='steps'?'步':inspectedOp.progress.unit}</span></div>}
+      {inspectedOp?.progress && <div className="mb-3 space-y-1.5"><ProgressBar label="操作进度" value={inspectedOp.progress.total ? inspectedOp.progress.completed : undefined} max={inspectedOp.progress.total || undefined} tone={inspectedOp.status === 'finished' ? (inspectedOp.result?.code === 'succeeded' ? 'success' : 'danger') : 'running'} /><span className="text-xs font-mono-code text-[#a4ad9f]">{inspectedOp.progress.completed}{inspectedOp.progress.total!==null && ` / ${inspectedOp.progress.total}`} {inspectedOp.progress.unit==='steps'?'步':inspectedOp.progress.unit}</span></div>}
       {inspectionFailure && <p role="alert">{inspectionFailure}</p>}
       {activity.error && <p role="alert">{activity.error}</p>}
       {log ? <OperationLog instanceId={instanceId} logId={log.id} live={!!tracked && inspectedOp?.id===tracked}/> : <p className="text-xs text-[#97a490]">{tracked && (!inspectedOp || inspectedOp.id===tracked)?'等待操作日志…':'暂无关联日志'}</p>}

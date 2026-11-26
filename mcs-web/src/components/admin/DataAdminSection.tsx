@@ -420,7 +420,7 @@ export function DataAdminSection({
                 <span className="text-[#717d6b] shrink-0 w-36 text-right">
                   {formatTime(entry.modified_ms)}
                 </span>
-                <span className="text-[#55ff55] shrink-0 w-20 text-right">
+                <span className="text-[#cad8c2] shrink-0 w-20 text-right tabular-nums">
                   {formatSize(entry.size)}
                 </span>
               </li>
@@ -433,7 +433,16 @@ export function DataAdminSection({
             <button
               type="button"
               onClick={showMore}
-              disabled={entriesState === 'loading' || entriesLimit >= MAX_ENTRIES_LIMIT}
+              disabled={entriesState === 'loading' || entriesLimit >= MAX_ENTRIES_LIMIT || entriesView.entries.length < entriesLimit}
+              title={
+                entriesState === 'loading'
+                  ? '正在加载条目…'
+                  : entriesLimit >= MAX_ENTRIES_LIMIT
+                    ? `已达到最大展示上限（${MAX_ENTRIES_LIMIT} 条）`
+                    : entriesView.entries.length < entriesLimit
+                      ? '已加载全部条目'
+                      : '加载更多条目'
+              }
               className="mc-btn mc-btn-gray ui-btn ui-btn-sm disabled:opacity-50"
             >
               {entriesState === 'loading' ? (
@@ -453,40 +462,22 @@ export function DataAdminSection({
       {/* Header */}
       <div className="mc-section-header px-4 py-3 flex-wrap gap-3">
         <div className="flex items-start gap-2.5 min-w-0 flex-1">
-          <HardDrive size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
+          <HardDrive size={18} className="shrink-0 text-[#e5c158] mt-0.5" />
           <div className="min-w-0">
             <h2 id="data-admin-title" className="ui-panel-title">
               数据管理
             </h2>
-            <p className="mt-1 text-xs font-mono-code text-[#8e9988] leading-relaxed">
-              可清理后端<b>全局</b>下载缓存、上传缓存、安装暂存和桥接运行时残留。服务端基础缓存与服务端版本元数据请前往各自子菜单维护。
-              实例级数据不在此清理，请在实例管理中处理。所有统计均为有界扫描，超出上限会如实标注“已截断”。
+            <p className="mt-0.5 text-xs font-mono-code text-[#8e9988]">
+              管理后端全局下载、上传与安装暂存缓存；实例级数据请在实例管理中处理。
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {onOpenSection && (
-            <>
-              <button
-                type="button"
-                onClick={() => onOpenSection('metadata')}
-                className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
-              >
-                版本元数据
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenSection('foundation')}
-                className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
-              >
-                服务端基础缓存
-              </button>
-            </>
-          )}
           <button
             type="button"
             onClick={() => void loadSummary()}
-            disabled={loadState === 'loading'}
+            disabled={loadState === 'loading' || anyBusy}
+            title={loadState === 'loading' || anyBusy ? '正在统计或清理数据，请稍候' : '刷新全局数据统计'}
             className="mc-btn mc-btn-gray ui-btn ui-btn-sm flex items-center gap-1.5 disabled:opacity-50"
           >
             {loadState === 'loading' ? (
@@ -503,22 +494,20 @@ export function DataAdminSection({
       <div className="px-4 pt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div className="border-2 border-black bg-[#1b1f19] p-3">
           <div className="text-[11px] font-mono-code text-[#8e9988]">受管区域合计</div>
-          <div className="mt-1 text-lg font-bold font-mono-code text-[#55ff55]">{formatSize(totalBytes)}</div>
-          <div className="text-[11px] font-mono-code text-[#6f7a68]">
-            仅统计下列受管区域{truncated ? ' · 部分已截断' : ''}
-          </div>
+          <div className="mt-1 text-lg font-bold font-mono-code text-[#e8ece1] tabular-nums">{formatSize(totalBytes)}</div>
+          {truncated && (
+            <div className="text-[11px] font-mono-code text-[#e8c252]">部分统计已截断</div>
+          )}
         </div>
         <div className="border-2 border-black bg-[#1b1f19] p-3">
           <div className="text-[11px] font-mono-code text-[#8e9988]">可清理区域占用</div>
-          <div className="mt-1 text-lg font-bold font-mono-code text-[#e5c158]">{formatSize(cleanableBytes)}</div>
-          <div className="text-[11px] font-mono-code text-[#6f7a68]">清理前强制先执行试运行预览</div>
+          <div className="mt-1 text-lg font-bold font-mono-code text-[#e5c158] tabular-nums">{formatSize(cleanableBytes)}</div>
         </div>
         <div className="border-2 border-black bg-[#1b1f19] p-3">
           <div className="text-[11px] font-mono-code text-[#8e9988]">受管目录数</div>
-          <div className="mt-1 text-lg font-bold font-mono-code text-[#e8ece1]">
+          <div className="mt-1 text-lg font-bold font-mono-code text-[#e8ece1] tabular-nums">
             {summary?.areas.length ?? 0} 个区域
           </div>
-          <div className="text-[11px] font-mono-code text-[#6f7a68]">点击「查看最大条目」直接在下方展开</div>
         </div>
       </div>
 
@@ -622,9 +611,17 @@ export function DataAdminSection({
                           <button
                             type="button"
                             onClick={() => void requestDryRun(area.key)}
-                            disabled={anyBusy || !area.exists}
+                            disabled={anyBusy || !area.exists || (area.total_bytes === 0 && area.file_count === 0)}
                             className="mc-btn mc-btn-red ui-btn ui-btn-sm flex items-center gap-1 disabled:opacity-50"
-                            title={area.exists ? undefined : '目录不存在，无可清理内容'}
+                            title={
+                              anyBusy
+                                ? '正在执行其他清理操作，请稍候'
+                                : !area.exists
+                                  ? '目录不存在，无可清理内容'
+                                  : area.total_bytes === 0 && area.file_count === 0
+                                    ? '该区域当前为空，无可清理内容'
+                                    : '试运行预览并清理该区域'
+                            }
                           >
                             {isBusy && !isPreviewing ? (
                               <Loader2 size={11} className="animate-spin" />
@@ -638,9 +635,9 @@ export function DataAdminSection({
                     </div>
 
                     {totalBytes > 0 && area.total_bytes > 0 && (
-                      <div className="mt-2 h-1.5 bg-[#10120f] border border-[#2a3124] overflow-hidden">
+                      <div className="mt-2 mc-progress-bar mc-progress-bar-sm w-full">
                         <div
-                          className={area.cleanable ? 'h-full bg-[#e5c158]' : 'h-full bg-[#4c7d3b]'}
+                          className={area.cleanable ? 'mc-progress-fill-warning' : 'mc-progress-fill-success'}
                           style={{ width: `${Math.max(2, pct)}%` }}
                         />
                       </div>
@@ -653,7 +650,7 @@ export function DataAdminSection({
                       </div>
                       <div>
                         <span className="text-[#717d6b]">大小 </span>
-                        <span className="text-[#55ff55]">{formatSize(area.total_bytes)}</span>
+                        <span className="text-[#e8ece1] tabular-nums">{formatSize(area.total_bytes)}</span>
                       </div>
                       <div>
                         <span className="text-[#717d6b]">文件数 </span>

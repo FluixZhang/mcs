@@ -21,7 +21,7 @@ async fn unified_native_cancel_contract_is_real_and_terminal_log_is_durable() {
     assert!(finished.operation.capabilities.cancel_action.is_none());
     assert_eq!(finished.operation.context["task_id"],task.id);
     assert_eq!(finished.events.len(),1); assert_eq!(finished.operation.logs.len(),1);
-    let text=std::fs::read_to_string(app.get("inst").await.unwrap().metadata.instance_dir.join(format!(".mcs/scan-logs/{}.log",task.id))).unwrap();
+    let text=std::fs::read_to_string(app.get("inst").await.unwrap().metadata.instance_dir.join(format!(".mcs/operations/sync/{}.log",task.id))).unwrap();
     assert!(text.contains("操作已取消"));
     assert_eq!(app.operations(OperationQuery::default()).await.unwrap().items.len(),1);
     app.shutdown().await.unwrap();
@@ -52,7 +52,7 @@ async fn unified_native_standalone_log_collision_never_claims_writes_or_deletes_
     let (_base,app,_temp,_transport,ctx)=fixture().await;
     let mut task=collision_view(); let native=&app.mod_operations().native;
     app.begin_scan_log("inst",&task.id,"original-not-owned\n").await.unwrap();
-    let path=ctx.dir.join(format!(".mcs/scan-logs/{}.log",task.id)); let before=std::fs::read(&path).unwrap();
+    let path=ctx.dir.join(format!(".mcs/operations/sync/{}.log",task.id)); let before=std::fs::read(&path).unwrap();
     assert!(Backend::begin(native.as_ref(),&task).await.is_err());
     assert!(Backend::progress(native.as_ref(),&task,"must-not-append").await.is_err());
     task.status=Status::Failed; task.finished_ms=Some(2); task.phase="finished".into();
@@ -75,7 +75,7 @@ async fn unified_native_batch_child_log_collision_never_claims_writes_or_deletes
     let mut task=collision_view(); let native=&app.mod_operations().native;
     native.operation_parents.lock().unwrap().insert(task.id.clone(),Some(parent.id.clone()));
     app.begin_scan_log("inst",&task.id,"original-child-collision\n").await.unwrap();
-    let path=ctx.dir.join(format!(".mcs/scan-logs/{}.log",task.id)); let before=std::fs::read(&path).unwrap();
+    let path=ctx.dir.join(format!(".mcs/operations/sync/{}.log",task.id)); let before=std::fs::read(&path).unwrap();
     assert!(Backend::begin(native.as_ref(),&task).await.is_err());
     task.status=Status::Failed; task.finished_ms=Some(2); task.phase="finished".into(); Backend::finish(native.as_ref(),&task).await.unwrap();
     assert!(app.operation("inst",&parent.id).await.unwrap().operation.logs.is_empty());

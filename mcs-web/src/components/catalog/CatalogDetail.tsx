@@ -1,10 +1,15 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
 import { catalogWebsiteBase, CatalogExternalLink, CatalogIcon, CatalogRichText, CatalogStatus, catalogButton, catalogInput, platformLabel, useCatalogResource } from './CatalogUi';
 import { CatalogPagination } from './CatalogResults';
 import { catalogDate, catalogEnvironment, catalogProjectPath, type CatalogCapabilities, type CatalogDictionaries, type CatalogHit, type CatalogProject, type CatalogProvider, type CatalogVersion, type CatalogVersions } from './catalog-api';
 import type { CatalogInstallContext } from './ModCatalogDialog';
+import {
+  MIN_SUPPORTED_MC_VERSION,
+  isSupportedMcVersion,
+  partitionMcVersions,
+} from '../../utils/mc-version-policy';
 
 export type VersionChooserOptions = { label: string; title: string; back: string; header: React.ReactNode; disabled: boolean; installed?: string | null };
 
@@ -50,6 +55,9 @@ export function CatalogDetail({
 }) {
   const [tab, setTab] = useState<'description' | 'versions'>(initialTab);
   const [game, setGame] = useState(installContext ? installContext.mcVersion : (initialGames.length === 1 ? initialGames[0] : ''));
+  const [showHistoricalGames, setShowHistoricalGames] = useState(() =>
+    Boolean(!installContext && initialGames.some((v) => !isSupportedMcVersion(v))),
+  );
   const normalizedContextLoader = installContext ? normalizeLoader(installContext.loader) : '';
   const [loader, setLoader] = useState(installContext ? normalizedContextLoader : (initialLoaders.length === 1 && (!caps?.loader_requires_game_version || initialGames.length === 1) ? initialLoaders[0] : ''));
   const [offset, setOffset] = useState(0);
@@ -78,7 +86,18 @@ export function CatalogDetail({
     else setLoader(value);
     setOffset(0); setVersionId(null);
   };
-  const gameOptions = [...new Set([...(dictionaries?.game_versions.map(option => option.id) || []), ...initialGames])];
+  const allGameOptions = useMemo(
+    () => [...new Set([...(dictionaries?.game_versions.map(option => option.id) || []), ...initialGames])],
+    [dictionaries?.game_versions, initialGames],
+  );
+  const { visibleGameOptions, historicalGameCount } = useMemo(() => {
+    const { supported, historical } = partitionMcVersions(allGameOptions, (v) => v);
+    if (showHistoricalGames) {
+      return { visibleGameOptions: allGameOptions, historicalGameCount: historical.length };
+    }
+    const visible = game && !supported.includes(game) ? [game, ...supported] : supported;
+    return { visibleGameOptions: visible, historicalGameCount: historical.length };
+  }, [allGameOptions, showHistoricalGames, game]);
   const loaderOptions = dictionaries?.loaders || caps?.loaders || [];
   return (
     <WorkspaceDialog hidden={hidden} onMinimize={onMinimize} title={chooser?.title || "模组详情"} layout="detail" fullscreen onClose={onClose} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={onClose}>{chooser?.back || backLabel}</button>}>
@@ -180,9 +199,28 @@ export function CatalogDetail({
                     <span className="shrink-0">MC 版本</span>
                     <select value={game} onChange={event => versionFilter('game', event.target.value)} className={catalogInput}>
                       <option value="">不限</option>
-                      {gameOptions.map(value => <option key={value} value={value}>{value}</option>)}
+                      {visibleGameOptions.map(value => (
+                        <option key={value} value={value}>
+                          {value}{!isSupportedMcVersion(value) ? ' [历史]' : ''}
+                        </option>
+                      ))}
                     </select>
                   </label>
+                  {historicalGameCount > 0 && (
+                    <label
+                      className="flex shrink-0 items-center gap-1 border border-[#2b3327] bg-[#121411] px-2 py-1 text-[11px] text-[#b4bdb0] cursor-pointer select-none"
+                      title={`默认仅显示 >= ${MIN_SUPPORTED_MC_VERSION} / 26.x+`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="accent-[#e5c158]"
+                        checked={showHistoricalGames}
+                        onChange={(event) => setShowHistoricalGames(event.target.checked)}
+                      />
+                      <span>历史版本</span>
+                      {!showHistoricalGames && <span className="text-[10px] text-[#e5c158]">+{historicalGameCount}</span>}
+                    </label>
+                  )}
                   <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-[#97a391]">
                     <span className="shrink-0">加载器</span>
                     <select value={loader} disabled={caps?.loader_requires_game_version && !game} onChange={event => versionFilter('loader', event.target.value)} className={catalogInput}>

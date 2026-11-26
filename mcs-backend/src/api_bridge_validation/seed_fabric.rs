@@ -37,34 +37,12 @@ fn historical_sha256(name: &str) -> Option<&'static str> {
 const HISTORIC_MAIN: &str = "net.fabricmc.loader.launch.knot.KnotServer";
 const MAVEN: &str = "https://maven.fabricmc.net/";
 const MAIN: &str = "net.fabricmc.loader.impl.launch.knot.KnotServer";
-
-fn version(v: &str) -> Option<Vec<u32>> {
-    if v.len() > 32 {
-        return None;
-    }
-    v.split('.')
-        .map(|s| {
-            if s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0')) {
-                s.parse().ok()
-            } else {
-                None
-            }
-        })
-        .collect()
-}
 pub(super) fn validate(t: &Target) -> Result<()> {
-    // The bundler layout starts in 1.18. The exact, authenticated server
-    // profile (not an inferred loader version range) selects the entry point.
     if t.loader != "fabric" {
         return Err("Expected a Fabric validation target".into());
     }
-    let mc = version(&t.mc_version).ok_or("Invalid Fabric Minecraft release")?;
-    let (major, minor) = match mc.as_slice() {
-        [major, minor] | [major, minor, _] => (*major, *minor),
-        _ => return Err("Expected Minecraft major.minor or major.minor.patch".into()),
-    };
-    if !(major == 1 && minor >= 18 || major >= 26) {
-        return Err("Fabric seed preparation requires Mojang's bundled server layout (Minecraft 1.18 or later); legacy standalone server layout is not implemented".into());
+    if !crate::server_versions::policy::is_validation_mc_supported(&t.mc_version) {
+        return Err("Fabric seed preparation requires Minecraft 1.20 or later (or 26.x+); legacy versions are unsupported".into());
     }
     crate::bridge::manual_validation::launch_argfile(&t.loader, &t.mc_version, &t.loader_version)?;
     Ok(())
@@ -186,67 +164,100 @@ pub(super) async fn stage(
     let c = download::client(&["maven.fabricmc.net"])?;
     progress.log(format!("Fabric profile declares {} libraries; using verified private copies from the seed cache where available", profile.libraries.len()));
     let mut stats = Stats::default();
-    let (mut fetched, mut fetched_bytes) = (0, 0);
-    let mut budget = 192 << 20;
-    let mut paths = Vec::new();
+    let (mut fetched, mut fetched_bytes) = (0usize, 0u64);
+    let mut budget = 192u64 << 20;
+    let mut paths = Vec::with_capacity(profile.libraries.len());
+    // Stage libraries concurrently (bounded to 4 in-flight) to cut network latency
+    // while preserving the exact profile classpath order and total byte budget.
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut tasks = Vec::with_capacity(profile.libraries.len());
     for l in &profile.libraries {
         let rel = coordinate(&l.name)?;
         let url = format!("{MAVEN}{rel}");
-        let sha = match l.sha256.as_deref().or_else(|| historical_sha256(&l.name)) {
-            Some(s) => s.to_owned(),
-            None => std::str::from_utf8(&bytes(&c, &format!("{url}.sha256"), 128).await
-                .map_err(|e| {
-                    let status = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
-                    format!("Cannot resolve official SHA-256 for {}{}", l.name,
-                        status.map(|s| format!(" (HTTP {s})")).unwrap_or_default())
-                })?)?
-                .trim()
-                .to_owned(),
-        };
         let path = format!("libraries/{rel}");
         let dest = w.join(&path);
-        tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
-        let max = budget.min(32 << 20);
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Invalid Fabric library checksum".into());
-        }
-        if l.size.is_some_and(|size| !(1..=max).contains(&size)) {
-            return Err("Fabric library exceeds profile budget".into());
-        }
-        // Cancellation cannot release the seed lock or delete the workdir
-        // underneath this blocking clone/hash operation.
-        let (next_stats, hit) = tokio::task::spawn_blocking({
-            let guards = (work.clone(), lock.clone());
-            let (cache, sha, dest, size) = (
-                cache.to_owned(),
-                sha.to_ascii_lowercase(),
-                dest.clone(),
-                l.size,
-            );
-            move || {
-                let _guards = guards;
-                let hit = by_sha256(&cache, &sha, size, max, &dest, &mut stats);
-                (stats, hit)
+        paths.push(path);
+        let sem = sem.clone();
+        let c = c.clone();
+        let work = work.clone();
+        let lock = lock.clone();
+        let cache = cache.to_owned();
+        let name = l.name.clone();
+        let declared_sha = l.sha256.clone();
+        let declared_size = l.size;
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.map_err(|_| "Fabric download semaphore closed")?;
+            let sha = match declared_sha
+                .as_deref()
+                .or_else(|| historical_sha256(&name))
+            {
+                Some(s) => s.to_owned(),
+                None => std::str::from_utf8(
+                    &bytes(&c, &format!("{url}.sha256"), 128)
+                        .await
+                        .map_err(|e| {
+                            let status =
+                                e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
+                            format!(
+                                "Cannot resolve official SHA-256 for {}{}",
+                                name,
+                                status
+                                    .map(|s| format!(" (HTTP {s})"))
+                                    .unwrap_or_else(|| format!(" ({e})"))
+                            )
+                        })?,
+                )?
+                .trim()
+                .to_owned(),
+            };
+            tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
+            let max = 32u64 << 20;
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Invalid Fabric library checksum".into());
             }
-        })
-        .await?;
-        stats = next_stats;
-        let n = if let Some(n) = hit? {
-            n
-        } else {
-            let n = download::verified(&c, &url, &sha, &dest, max).await?;
+            if declared_size.is_some_and(|size| !(1..=max).contains(&size)) {
+                return Err("Fabric library exceeds profile budget".into());
+            }
+            let (lib_stats, hit) = tokio::task::spawn_blocking({
+                let guards = (work, lock);
+                let sha = sha.to_ascii_lowercase();
+                let dest = dest.clone();
+                move || {
+                    let _guards = guards;
+                    let mut s = Stats::default();
+                    let hit = by_sha256(&cache, &sha, declared_size, max, &dest, &mut s);
+                    (s, hit)
+                }
+            })
+            .await?;
+            let (n, was_fetched) = if let Some(n) = hit? {
+                (n, false)
+            } else {
+                let n = download::verified(&c, &url, &sha, &dest, max).await?;
+                (n, true)
+            };
+            if declared_size.is_some_and(|size| size != n) {
+                return Err("Fabric library size mismatch".into());
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((lib_stats, n, was_fetched))
+        }));
+    }
+    for task in tasks {
+        let (lib_stats, n, was_fetched) = task.await??;
+        stats.merge(&lib_stats);
+        if was_fetched {
             fetched += 1;
             fetched_bytes += n;
-            n
-        };
-        if l.size.is_some_and(|size| size != n) {
-            return Err("Fabric library size mismatch".into());
         }
-        budget -= n;
-        paths.push(path);
+        budget = budget
+            .checked_sub(n)
+            .ok_or("Fabric library exceeds profile budget")?;
     }
     let game = format!("libraries/mcs/minecraft/{mc}/server.jar");
-    progress.log(format!("Fabric libraries: downloaded {fetched} ({fetched_bytes} bytes); verified private prefill: {stats}"));
+    progress.log(format!(
+        "Fabric libraries: downloaded {fetched} ({}); verified private prefill: {stats}",
+        crate::foundation_cache::format_bytes(fetched_bytes)
+    ));
     stats.merge(&mojang::stage(work, lock, t, &game, cache, progress).await?);
     paths.push(game);
     let folder = w.join(format!("libraries/mcs/fabric/{mc}/{build}"));

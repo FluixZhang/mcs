@@ -1,6 +1,6 @@
 //! HTTP endpoints for Design 2 version browsing:
-//! - `GET /api/server-versions/minecraft?release_only=true&limit=50&cursor=...`
-//! - `GET /api/server-versions/loaders?mc=1.20.1&loader=fabric&release_only=true&limit=50&cursor=...`
+//! - `GET /api/server-versions/minecraft?release_only=true&include_historical=false&limit=50&cursor=...`
+//! - `GET /api/server-versions/loaders?mc=1.20.4&loader=fabric&release_only=true&limit=50&cursor=...`
 
 use super::service::{CatalogError, ServerVersionCatalogService};
 use axum::{
@@ -19,6 +19,8 @@ use std::sync::Arc;
 struct MinecraftQuery {
     #[serde(default)]
     release_only: Option<String>,
+    #[serde(default)]
+    include_historical: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -40,13 +42,17 @@ struct LoadersQuery {
     cursor: Option<String>,
 }
 
-fn parse_bool_default_true(raw: Option<&str>) -> Result<bool, CatalogError> {
+fn parse_bool_with_default(
+    raw: Option<&str>,
+    name: &str,
+    default: bool,
+) -> Result<bool, CatalogError> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(true),
+        None | Some("") => Ok(default),
         Some("true") | Some("1") => Ok(true),
         Some("false") | Some("0") => Ok(false),
         Some(other) => Err(CatalogError::BadRequest(format!(
-            "invalid boolean value for release_only: {other}"
+            "invalid boolean value for {name}: {other}"
         ))),
     }
 }
@@ -87,11 +93,24 @@ async fn list_minecraft_handler(
         Ok(q) => q,
         Err(e) => return err_response(CatalogError::BadRequest(e.body_text())),
     };
-    let release_only = match parse_bool_default_true(q.release_only.as_deref()) {
+    let release_only = match parse_bool_with_default(q.release_only.as_deref(), "release_only", true) {
         Ok(v) => v,
         Err(e) => return err_response(e),
     };
-    match service.list_minecraft(release_only, q.limit, q.cursor.as_deref()) {
+    let include_historical = match parse_bool_with_default(
+        q.include_historical.as_deref(),
+        "include_historical",
+        false,
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_response(e),
+    };
+    match service.list_minecraft(
+        release_only,
+        include_historical,
+        q.limit,
+        q.cursor.as_deref(),
+    ) {
         Ok(page) => (
             [(axum::http::header::CACHE_CONTROL, "private, no-store")],
             Json(page),
@@ -114,7 +133,7 @@ async fn list_loaders_handler(
             "mc query parameter is required".into(),
         ));
     };
-    let release_only = match parse_bool_default_true(q.release_only.as_deref()) {
+    let release_only = match parse_bool_with_default(q.release_only.as_deref(), "release_only", true) {
         Ok(v) => v,
         Err(e) => return err_response(e),
     };

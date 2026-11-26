@@ -15,6 +15,6 @@
 .patch-list small { color: #a0ad98; white-space: nowrap; }
 .patch-unresolved { padding: 1px 5px; background: #302917; color: #f0c960; }
 .patch-pages { justify-content: center; gap: 12px; border-top: 1px solid #36432e; }
-.patch-files button:focus-visible { outline: 2px solid #90ce73; outline-offset: -2px; }
+.patch-files button:focus-visible { outline: 2px solid var(--mc-focus-ring); outline-offset: -2px; }
 .patch-files .file-transfer-action-btn.is-active-overwrite { color: #f5d18c; border-color: #9e783c; background: #352c1b; }
 @media (max-width: 480px) { .patch-file-row { flex-wrap: wrap; } .patch-file-row .patch-entry-name { flex-basis: 65%; } }

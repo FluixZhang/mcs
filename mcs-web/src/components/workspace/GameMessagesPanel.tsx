@@ -175,8 +175,8 @@ export function GameMessagesPanel({ instanceId, serverState }: { instanceId: str
       <h2 className="ui-panel-title"><MessageSquare size={18} />游戏消息</h2>
       <div className="flex items-center flex-wrap gap-2 text-xs">
         {realtime && feed.connection.startsWith('连接中断') && <span role="status" className="text-[#e5c158]">{feed.connection}</span>}
-        <button type="button" className="ui-btn ui-btn-icon" onClick={() => setRevision(value => value + 1)} aria-label="刷新游戏消息"><RefreshCw size={16} /></button>
-        <button type="button" className="ui-btn ui-btn-icon" aria-label="设置" title="设置" disabled={!config} onClick={() => setConfigOpen(true)}><Settings size={16} /></button>
+        <button type="button" className="ui-btn ui-btn-icon" onClick={() => setRevision(value => value + 1)} aria-label="刷新游戏消息" title="刷新游戏消息"><RefreshCw size={16} /></button>
+        <button type="button" className="ui-btn ui-btn-icon" aria-label="设置" title={!config ? '设置加载中或不可用' : '游戏消息设置'} disabled={!config} onClick={() => setConfigOpen(true)}><Settings size={16} /></button>
       </div>
     </header>
     <div className="flex flex-col lg:flex-row flex-1 min-h-0 min-w-0">
@@ -232,7 +232,26 @@ export function GameMessagesPanel({ instanceId, serverState }: { instanceId: str
         {realtime && <form onSubmit={send} className="p-3 border-t-2 border-black space-y-2 shrink-0">
           <div className="flex flex-wrap sm:flex-nowrap gap-2">
             <input id="game-message-input" aria-label="游戏消息内容" className="mc-input flex-1 min-w-0 w-full text-sm" value={draft} disabled={sending || !canSend} onChange={event => setDraft(event.target.value)} placeholder={canSend ? '输入游戏消息…' : '当前无法发送游戏消息'} autoComplete="off" />
-            <button type="submit" disabled={sending || !canSend || !draft.trim()} className="mc-btn mc-btn-green flex items-center gap-2 shrink-0"><Send size={14} />{sending ? '发送中…' : '发送'}</button>
+            <button
+              type="submit"
+              disabled={sending || !canSend || !draft.trim()}
+              title={
+                sending
+                  ? '正在发送消息'
+                  : !running
+                    ? '服务器未运行'
+                    : !feed.status?.connected
+                      ? 'Bridge 未连接，无法发送消息'
+                      : !serverChat || feed.status.can_send !== true
+                        ? '当前 Bridge 不支持发送游戏消息'
+                        : !draft.trim()
+                          ? '请输入消息内容'
+                          : '发送游戏消息'
+              }
+              className="mc-btn mc-btn-cyan flex items-center gap-2 shrink-0"
+            >
+              <Send size={14} />{sending ? '发送中…' : '发送'}
+            </button>
           </div>
           {running && feed.status?.connected && !serverChat && <p className="text-xs text-[#e5c158]">当前 Bridge 不支持服务器聊天，无法发送游戏消息。</p>}
           {sendError && <p role="alert" className="text-xs text-[#ff9696] break-words">{sendError}</p>}

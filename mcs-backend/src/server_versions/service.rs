@@ -5,6 +5,9 @@ use super::classify::{
     classify_release, compare_version_desc, has_prerelease_marker, is_standard_numeric_version,
     Channel, Classification,
 };
+use super::policy::{
+    self, McPolicySummary, McSupportTier, McVersionPolicyEvaluation,
+};
 use crate::jvm::{DefaultJvmRuleEngine, JvmRuleEngine};
 use crate::modpack::ModLoaderType;
 use crate::server_metadata::{
@@ -53,6 +56,10 @@ pub struct MinecraftItem {
     pub has_server_download: bool,
     pub detail_status: String,
     pub mojang_detail_url: Option<String>,
+    pub supported: bool,
+    pub support_tier: McSupportTier,
+    pub bridge_supported: bool,
+    pub unsupported_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +68,8 @@ pub struct MinecraftPage {
     pub total: usize,
     pub items: Vec<MinecraftItem>,
     pub next_cursor: Option<String>,
+    pub policy: McPolicySummary,
+    pub historical_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,6 +97,7 @@ pub struct LoadersMeta {
     pub excluded_missing_time_count: usize,
     pub excluded_before_cutoff_count: usize,
     pub fabric_answer_status: Option<String>,
+    pub mc_policy: McVersionPolicyEvaluation,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,11 +185,12 @@ impl ServerVersionCatalogService {
     pub fn list_minecraft(
         &self,
         release_only: bool,
+        include_historical: bool,
         limit: Option<usize>,
         cursor: Option<&str>,
     ) -> Result<MinecraftPage, CatalogError> {
         let limit = validate_limit(limit)?;
-        let fp = format!("mc:{release_only}");
+        let fp = format!("mc:{release_only}:{include_historical}");
 
         let (gen_info, offset) = match cursor {
             Some(raw) => {
@@ -208,6 +219,7 @@ impl ServerVersionCatalogService {
 
         let rule_engine = DefaultJvmRuleEngine::new();
         let mut items: Vec<MinecraftItem> = Vec::with_capacity(releases.len());
+        let mut historical_count: usize = 0;
 
         for rel in releases {
             let cls = classify_release(
@@ -218,6 +230,13 @@ impl ServerVersionCatalogService {
             );
             if release_only && !cls.is_release_only_eligible() {
                 continue;
+            }
+            let eval = policy::evaluate_mc_version(&rel.version);
+            if !eval.supported {
+                historical_count += 1;
+                if !include_historical {
+                    continue;
+                }
             }
             let detail = details.get(&rel.version);
             let detail_status = detail
@@ -254,6 +273,10 @@ impl ServerVersionCatalogService {
                 has_server_download: detail.is_some_and(|d| d.server_asset_id.is_some()),
                 detail_status,
                 mojang_detail_url: detail.and_then(|d| d.mojang_detail_url.clone()),
+                supported: eval.supported,
+                support_tier: eval.tier,
+                bridge_supported: eval.bridge_supported,
+                unsupported_reason: eval.reason,
             });
         }
 
@@ -277,6 +300,8 @@ impl ServerVersionCatalogService {
             total,
             items: page_slice,
             next_cursor,
+            policy: policy::summary(),
+            historical_count,
         })
     }
 
@@ -558,6 +583,7 @@ impl ServerVersionCatalogService {
                 excluded_missing_time_count,
                 excluded_before_cutoff_count,
                 fabric_answer_status,
+                mc_policy: policy::evaluate_mc_version(mc),
             },
         })
     }
@@ -702,15 +728,47 @@ impl ServerVersionCatalogService {
         }
     }
 
+    /// All supported canonical Minecraft releases (`>= 1.20.2` and `26.x+`) from
+    /// the active local catalog, ordered newest-first for Bridge Validation Lab.
+    pub fn list_supported_minecraft_for_validation(&self) -> Result<Vec<String>, CatalogError> {
+        let gen = self.metadata.active_generation().map_err(map_meta_err)?;
+        let store = self.metadata.store();
+        let releases = store
+            .list_releases_by_component(gen.id, UID_MINECRAFT)
+            .map_err(map_meta_err)?;
+        let mut versions: Vec<String> = releases
+            .into_iter()
+            .filter(|rel| {
+                let cls = classify_release(
+                    UID_MINECRAFT,
+                    &rel.version,
+                    rel.raw_type.as_deref(),
+                    rel.official_stable,
+                );
+                cls.is_release_only_eligible() && policy::is_validation_mc_supported(&rel.version)
+            })
+            .map(|rel| rel.version)
+            .collect();
+        versions.sort_by(|a, b| policy::compare_mc_desc(a, b));
+        versions.dedup();
+        Ok(versions)
+    }
+
     /// Loader builds for **Bridge Validation Lab**, strictly aligned with the
-    /// application-layer catalog rules (`release_only=true`, MC exact dependency,
-    /// Fabric 120-hour cutoff, and `installable == true`) so the validation tree
-    /// matches exactly what users can select and install.
+    /// application-layer catalog rules (`>= 1.20.2` / `26.x+`, `release_only=true`,
+    /// MC exact dependency, Fabric 120-hour cutoff, and `installable == true`) so
+    /// the validation tree matches exactly what users can select and install.
     pub async fn list_loader_builds_for_validation(
         &self,
         mc_version: &str,
         loader: &str,
     ) -> Result<Vec<String>, CatalogError> {
+        if !policy::is_validation_mc_supported(mc_version) {
+            return Err(CatalogError::BadRequest(format!(
+                "unsupported_mc_version: Minecraft {mc_version} is below minimum supported version {}",
+                policy::MIN_SUPPORTED_MC_VERSION
+            )));
+        }
         let mut builds = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -738,9 +796,10 @@ impl ServerVersionCatalogService {
 
     /// Zero-network local catalog filter for Bridge Validation target trees.
     /// Returns a parallel `Vec<bool>` indicating whether each `(mc, loader, build)`
-    /// satisfies the active catalog's application-layer constraints (standard release,
-    /// MC exact dependency for Forge/NeoForge, Fabric 120h cutoff + cached upstream list
-    /// when present, and `installable`).
+    /// satisfies the active catalog's application-layer constraints (centralized
+    /// MC `>= 1.20.2` / `26.x+` policy, standard release, MC exact dependency for
+    /// Forge/NeoForge, Fabric 120h cutoff + cached upstream list when present, and
+    /// `installable`).
     pub fn filter_validation_targets(
         &self,
         targets: &[(String, String, String)],
@@ -775,6 +834,10 @@ impl ServerVersionCatalogService {
         let mut results = Vec::with_capacity(targets.len());
 
         for (mc, loader, build) in targets {
+            if !policy::is_validation_mc_supported(mc) {
+                results.push(false);
+                continue;
+            }
             let key = (mc.clone(), loader.clone());
             let allowed = if let Some(set) = allowed_cache.get(&key) {
                 set

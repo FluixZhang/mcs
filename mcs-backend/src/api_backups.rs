@@ -48,9 +48,22 @@ async fn remove(
     State(app): State<Arc<Application>>,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    tokio::spawn(async move { app.delete_backup(&id, name).await })
-        .await
-        .map_err(|_| ApiError(AppError::Unavailable))??;
+    tokio::spawn(async move {
+        app.get(&id).await?;
+        let operation = crate::short_operation::ShortOperation::begin(&app, &id, "backup_delete").await?;
+        let target_name = name.clone();
+        let result = app.delete_backup(&id, name).await;
+        let outcome = match &result {
+            Ok(()) => crate::short_operation::Outcome::succeeded(json!({
+                "file_name": target_name,
+            })),
+            Err(error) => crate::short_operation::Outcome::app_error(error),
+        };
+        operation.finish(&app, outcome).await;
+        result
+    })
+    .await
+    .map_err(|_| ApiError(AppError::Unavailable))??;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn create(

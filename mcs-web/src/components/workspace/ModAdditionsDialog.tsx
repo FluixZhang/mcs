@@ -1249,13 +1249,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
 
           {batch && batch.phase === 'resolving_metadata' && (
             <div className="flex items-center gap-3 py-6 text-xs text-[#cad8c2]">
-              <Loader2 size={20} className="animate-spin text-[#87cf69]" />
-              <div>
-                <div className="font-bold text-sm text-[#e5c158]">正在查找前置模组…</div>
-                <div className="text-[11px] text-[#8e9988] mt-1">
-                  选好模组后才会下载文件。
-                </div>
-              </div>
+              <Loader2 size={18} className="animate-spin text-[#5fd4f0]" />
+              <span className="font-semibold text-sm text-[#e5c158]">正在查找前置模组…</span>
             </div>
           )}
 
@@ -1834,18 +1829,40 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 </div>
               </div>
 
-              {config && (
-                <section aria-label="地形底图配置" className="border border-[#46543b] bg-[#1a2017] p-3 text-xs space-y-1.5">
-                  <div className="flex flex-wrap items-baseline gap-2">
-                    <strong>{{create: '将创建', update: '将更新', unchanged: '无需修改', blocked: '无法修改'}[config.action]}</strong>
-                    <code className="break-all">{config.path}</code>
-                  </div>
-                  {config.changes.map(change => <div key={change.key} className="font-mono-code break-all">
-                    {change.key}: {change.before === null ? '未设置' : String(change.before)} → {String(change.after)}
-                  </div>)}
-                  {config.reason && <p role="alert">{config.reason}</p>}
-                </section>
-              )}
+              {config && (() => {
+                const configActionLabel = { create: '将创建', update: '将更新', unchanged: '无需修改', blocked: '无法修改' }[config.action];
+                const configKeyHints: Record<string, string> = {
+                  'settings.internal-webserver.enabled': '关闭内置网页服务（改由面板直接预览地图）',
+                  'settings.debug-mode': '关闭调试模式（减少冗余日志）',
+                  'settings.update-checker': '关闭自动更新检查',
+                };
+                return (
+                  <section aria-label="地形底图配置" className="border border-[#46543b] bg-[#1a2017] p-3 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[#e5c158]">地形底图初始化配置</span>
+                        <strong className={`mc-pill ${config.action === 'blocked' ? 'mc-pill-danger' : config.action === 'unchanged' ? 'mc-pill-neutral' : 'mc-pill-running'}`}>
+                          {configActionLabel}
+                        </strong>
+                      </div>
+                      <code className="font-mono-code text-[11px] text-[#9aa695] break-all">{config.path}</code>
+                    </div>
+                    {config.changes.length > 0 && (
+                      <ul className="space-y-1.5 border-t border-[#2b3327] pt-2">
+                        {config.changes.map(change => (
+                          <li key={change.key} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                            <span className="text-[#d7dfd1]">{configKeyHints[change.key] ?? change.key}</span>
+                            <span className="font-mono-code text-[11px] text-[#8e9988] break-all">
+                              {change.key}: {change.before === null ? '未设置' : String(change.before)} → {String(change.after)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {config.reason && <p role="alert" className="text-[#f09c9c]">{config.reason}</p>}
+                  </section>
+                );
+              })()}
 
               {/* Blockers Alert */}
               {otherBlockers.length > 0 && (
@@ -1892,8 +1909,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                         <tr>
                           <th className="p-2">依赖名称 / 文件</th>
                           <th className="p-2">类型</th>
-                          <th className="p-2">静态核对结果</th>
-                          <th className="p-2">安装时</th>
+                          <th className="p-2">当前状态</th>
+                          <th className="p-2">安装处理</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1908,13 +1925,13 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                           const stateLabel = isSatisfied
                             ? '已安装'
                             : depState === 'missing'
-                            ? '未匹配到安装文件'
+                            ? '未安装'
                             : depState === 'disabled'
                             ? '已停用'
                             : depState === 'conflict'
-                            ? '与声明不符'
+                            ? '版本冲突'
                             : depState === 'unknown'
-                            ? '未知状态'
+                            ? '未检测到'
                             : depState;
                           const canAuto = isDownloadableCandidate(dep);
 
@@ -1936,20 +1953,20 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                                 </span>
                               </td>
                               <td className="p-2 whitespace-nowrap">
-                                <span className={`font-mono-code ${isSatisfied ? 'text-[#94c77c]' : depState === 'missing' ? 'text-[#e07a5f]' : 'text-[#e5c158]'}`}>
+                                <span className={`font-mono-code ${isSatisfied ? 'text-[#94c77c]' : depState === 'missing' ? 'text-[#e07a5f]' : depState === 'unknown' ? 'text-[#8e9988]' : 'text-[#e5c158]'}`}>
                                   {stateLabel}
                                 </span>
                               </td>
                               <td className="p-2 whitespace-nowrap">
                                 {dep.will_install ? (
-                                  <span className="text-[#87cf69] font-medium">确认后安装</span>
+                                  <span className="text-[#87cf69] font-medium">将一并安装</span>
                                 ) : isSatisfied ? (
-                                  <span className="text-[#8e9988]">无需重复安装</span>
+                                  <span className="text-[#8e9988]">已满足</span>
                                 ) : isRequired ? (
                                   canAuto ? (
-                                    <span className="text-[#dec38c]">未勾选确认安装</span>
+                                    <span className="text-[#dec38c]">未勾选安装</span>
                                   ) : (
-                                    <span className="text-[#e07a5f]">缺少可信下载来源，需要手动补齐</span>
+                                    <span className="text-[#e07a5f]">需手动补齐</span>
                                   )
                                 ) : (
                                   <span className="text-[#8e9988]">不安装</span>
@@ -2171,8 +2188,8 @@ export const ModAdditionsDialog: React.FC<Props> = ({
                 <span>正在上传文件…</span>
                 <span>{uploadProgress}%</span>
               </div>
-              <div className="h-1.5 overflow-hidden rounded bg-[#293225]">
-                <div className="h-full bg-[#80bf62] transition-all" style={{ width: `${uploadProgress}%` }} />
+              <div className="mc-progress-bar w-full" role="progressbar" aria-label="上传模组进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}>
+                <div className="mc-progress-fill-running" style={{ width: `${uploadProgress}%` }} />
               </div>
             </div>
           )}

@@ -170,6 +170,12 @@ pub async fn register_default_schemas(store: &dyn ConfigStore) {
         .await;
     let _ = store
         .register_schema(
+            crate::bridge::artifact::BRIDGE_VALIDATION_NAMESPACE,
+            crate::bridge::artifact::bridge_validation_config_schema(),
+        )
+        .await;
+    let _ = store
+        .register_schema(
             crate::server_metadata::CONFIG_NAMESPACE,
             crate::server_metadata::config::schema(),
         )
@@ -288,6 +294,7 @@ fn group_label(namespace: &str) -> String {
         "installer" => "服务端安装引擎".into(),
         "bridge" => "Bridge IPC".into(),
         "bridge_artifacts" => "Bridge 制品库".into(),
+        "bridge_validation" => "Bridge 验证实验室".into(),
         "server_metadata" => "服务端版本元数据".into(),
         crate::api_mods::operations::watch::NAMESPACE => "模组目录监测".into(),
         crate::relation_settings::NAMESPACE => crate::relation_settings::LABEL.into(),
@@ -1403,7 +1410,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["application", "auth", "bridge_artifacts", "fetcher", "installer", "mod_relations", "mod_watcher", "server_metadata"]
+            vec!["application", "auth", "bridge_artifacts", "bridge_validation", "fetcher", "installer", "mod_relations", "mod_watcher", "server_metadata"]
         );
 
         // A write without the CSRF pair is forbidden.

@@ -57,6 +57,7 @@ async fn cold_seed_from_official_release() {
         bridge_version: var("MCS_SMOKE_BRIDGE"), bridge_sha256: var("MCS_SMOKE_SHA256"),
         bridge_jar: var("MCS_SMOKE_JAR").into(), java: dir.join("java"), libraries,
         work_root: temp.path().join("bridge-validation/work"),
+        retain_on_failure: false,
     }, warm.clone()).await;
     let stages = warm.diagnostics().2;
     eprintln!("Reuse & run: {}", serde_json::to_string_pretty(&stages).unwrap());

@@ -193,9 +193,9 @@ async fn bulk_clear_preserves_live_work_and_runtime_logs() {
     db.insert_instance(two).await.unwrap();
     let root = &one.metadata.instance_dir;
     std::fs::create_dir_all(root.join(".mcs/runs")).unwrap();
-    std::fs::create_dir_all(root.join(".mcs/scan-logs")).unwrap();
+    std::fs::create_dir_all(root.join(".mcs/operations/sync")).unwrap();
     let runtime = root.join(".mcs/runs/1.log");
-    let scan = root.join(".mcs/scan-logs/modsync-1-1.log");
+    let scan = root.join(".mcs/operations/sync/modsync-1-1.log");
     for path in [&runtime, &scan] { std::fs::write(path, b"contents").unwrap(); }
     let mut historical = Operation::new("one", "run", "1", "run", "1");
     historical.logs.push(OperationLog { kind:"run".into(), id:"1".into(), owned:true });

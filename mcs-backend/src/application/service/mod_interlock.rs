@@ -1,6 +1,6 @@
 //! Upgrade admission spans requests (including dependency review); neither the
 //! lifecycle lock nor the server-wide application gate may be held for that wait.
-use crate::instance::paths::{MOD_OPERATIONS, UPGRADE_LATEST};
+use crate::instance::paths::{operation_dir, OPERATION_LATEST};
 use super::{AppError, Application};
 use crate::{bridge::artifact::BridgeWritePolicy, mod_operations::storage::Directory};
 use std::{
@@ -36,12 +36,12 @@ fn launch_policy(root: &Path, id: &str) -> Result<BridgeWritePolicy, AppError> {
         phase: String,
     }
     let unreadable = || AppError::Conflict("无法确认模组升级状态，请先检查升级记录".into());
-    let Some(dir) = Directory::instance(root, MOD_OPERATIONS, false).map_err(|_| unreadable())?
+    let Some(dir) = Directory::operation(root, operation_dir::UPGRADE, false).map_err(|_| unreadable())?
     else {
         return Ok(BridgeWritePolicy::Allow);
     };
     let Some(marker) = dir
-        .read::<Marker>(UPGRADE_LATEST, 4 * 1024 * 1024)
+        .read::<Marker>(OPERATION_LATEST, 4 * 1024 * 1024)
         .map_err(|_| unreadable())?
     else {
         return Ok(BridgeWritePolicy::Allow);
@@ -144,12 +144,12 @@ mod tests {
             17,
         );
         let root = app.get("life").await.unwrap().metadata.instance_dir;
-        let dir = Directory::instance(&root, "mod-operations", true)
+        let dir = Directory::operation(&root, operation_dir::UPGRADE, true)
             .unwrap()
             .unwrap();
         for phase in ["executing", "recovery_required", "preparing", "unknown"] {
             dir.write(
-                "upgrade-latest.json",
+                OPERATION_LATEST,
                 &serde_json::json!({"instance_id":"life", "phase":phase}),
                 4096,
             )
@@ -163,7 +163,7 @@ mod tests {
                 "{phase}"
             );
         }
-        let marker = dir.path().join("upgrade-latest.json");
+        let marker = dir.path().join(OPERATION_LATEST);
         std::fs::write(&marker, b"{").unwrap();
         assert!(matches!(
             app.preflight("life").await,
@@ -177,7 +177,7 @@ mod tests {
         ));
         assert!(app.runs("life").await.unwrap().is_empty());
         dir.write(
-            "upgrade-latest.json",
+            OPERATION_LATEST,
             &serde_json::json!({"instance_id":"life", "phase":"review"}),
             4096,
         )
@@ -215,12 +215,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert!(launch_policy(temp.path(), "a").is_ok());
         assert!(!temp.path().join(".mcs").exists());
-        let dir = Directory::instance(temp.path(), "mod-operations", true)
+        let dir = Directory::operation(temp.path(), operation_dir::UPGRADE, true)
             .unwrap()
             .unwrap();
         for phase in ["preparing", "executing", "recovery_required", "future"] {
             dir.write(
-                "upgrade-latest.json",
+                OPERATION_LATEST,
                 &serde_json::json!({"instance_id":"a","phase":phase}),
                 4096,
             )
@@ -228,7 +228,7 @@ mod tests {
             assert!(launch_policy(temp.path(), "a").is_err());
         }
         dir.write(
-            "upgrade-latest.json",
+            OPERATION_LATEST,
             &serde_json::json!({"instance_id":"a","phase":"review"}),
             4096,
         )
@@ -239,7 +239,7 @@ mod tests {
         );
         for phase in ["cancelled", "completed", "failed"] {
             dir.write(
-                "upgrade-latest.json",
+                OPERATION_LATEST,
                 &serde_json::json!({"instance_id":"a","phase":phase}),
                 4096,
             )
@@ -247,7 +247,7 @@ mod tests {
             assert!(launch_policy(temp.path(), "a").is_ok());
             assert!(launch_policy(temp.path(), "b").is_err());
         }
-        std::fs::write(dir.path().join("upgrade-latest.json"), b"{").unwrap();
+        std::fs::write(dir.path().join(OPERATION_LATEST), b"{").unwrap();
         assert!(launch_policy(temp.path(), "a").is_err());
     }
 }

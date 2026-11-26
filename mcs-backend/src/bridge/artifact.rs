@@ -10,12 +10,106 @@
 //! A stale private-store operation lock after a crash requires administrator
 //! cleanup after verifying that no manager process is using the store.
 
+#[path = "bundle.rs"]
+pub mod bundle;
 #[path = "install_source.rs"]
 mod install_source;
 #[path = "relations.rs"]
-mod relations;
-pub(crate) use relations::{RankedArtifact, VerifiedTarget};
+pub mod relations;
+pub use bundle::{
+    utc_timestamp_compact, BridgeBundleManifest, BundleEvidence, BundleImportOutcome,
+    BundleImportReport,
+};
+pub use relations::{
+    EvidenceKind, OptimisticBounds, RankedArtifact, TargetRelationLink, VerifiedTarget,
+};
 pub use install_source::installation_catalog;
+
+pub const BRIDGE_VALIDATION_NAMESPACE: &str = "bridge_validation";
+
+/// Schema for the `bridge_validation` configuration namespace persisted in `ConfigStore`.
+pub fn bridge_validation_config_schema() -> Vec<ConfigFieldDef> {
+    vec![
+        ConfigFieldDef {
+            key: "optimistic_minor_match_default".into(),
+            label: "默认启用小版本乐观匹配".into(),
+            description: "自动匹配同一小版本系列（如 66.1.0..66.1.9）时默认仅实测首尾边界，边界一致则将中间补丁版本乐观标记为兼容。".into(),
+            field_type: ConfigFieldType::Boolean,
+            default_value: ConfigValue::Boolean(true),
+            requires_restart: false,
+            group: "自动匹配策略".into(),
+        },
+        ConfigFieldDef {
+            key: "stop_on_unmatched_default".into(),
+            label: "遇未匹配默认停止当前线路".into(),
+            description: "目录级自动匹配遇到首个无匹配桥接包的加载器版本时，默认停止当前线路的继续探测。".into(),
+            field_type: ConfigFieldType::Boolean,
+            default_value: ConfigValue::Boolean(true),
+            requires_restart: false,
+            group: "自动匹配策略".into(),
+        },
+        ConfigFieldDef {
+            key: "seed_cleanup_policy".into(),
+            label: "验证种子清理策略".into(),
+            description: "控制验证生成的服务端测试种子保留策略：after_target（单目标完成后清理）、after_job（整批任务完成后清理）、retain（保留复用）。公共依赖仍缓存在基础缓存中。".into(),
+            field_type: ConfigFieldType::Enum {
+                options: vec![
+                    "after_target".into(),
+                    "after_job".into(),
+                    "retain".into(),
+                ],
+            },
+            default_value: ConfigValue::String("after_target".into()),
+            requires_restart: false,
+            group: "存储与清理".into(),
+        },
+        ConfigFieldDef {
+            key: "retain_failed_work_dir".into(),
+            label: "失败时保留临时测试实例".into(),
+            description: "开启后，实测失败的临时服务端目录将被保留以供排障（受保留上限控制）。".into(),
+            field_type: ConfigFieldType::Boolean,
+            default_value: ConfigValue::Boolean(false),
+            requires_restart: false,
+            group: "存储与清理".into(),
+        },
+        ConfigFieldDef {
+            key: "max_retained_work_dirs".into(),
+            label: "失败测试实例保留上限".into(),
+            description: "开启失败保留时最多保留的临时测试目录数量（0..=50），超出后按时间顺序淘汰旧目录。".into(),
+            field_type: ConfigFieldType::Integer {
+                min: Some(0),
+                max: Some(50),
+            },
+            default_value: ConfigValue::Integer(5),
+            requires_restart: false,
+            group: "存储与清理".into(),
+        },
+        ConfigFieldDef {
+            key: "max_retained_seeds".into(),
+            label: "种子目录保留上限".into(),
+            description: "清理策略为 retain 时最多保留的验证种子数量（0 表示不限，最大 500）。".into(),
+            field_type: ConfigFieldType::Integer {
+                min: Some(0),
+                max: Some(500),
+            },
+            default_value: ConfigValue::Integer(0),
+            requires_restart: false,
+            group: "存储与清理".into(),
+        },
+        ConfigFieldDef {
+            key: "default_max_candidates".into(),
+            label: "单目标默认最大候选数".into(),
+            description: "自动匹配每个目标版本默认最多尝试验证的候选 Bridge 制品数量（1..=10）。".into(),
+            field_type: ConfigFieldType::Integer {
+                min: Some(1),
+                max: Some(10),
+            },
+            default_value: ConfigValue::Integer(2),
+            requires_restart: false,
+            group: "自动匹配策略".into(),
+        },
+    ]
+}
 
 use crate::config::traits::{ConfigStore, ConfigurableComponent};
 use crate::config::types::{ConfigError, ConfigFieldDef, ConfigFieldType, ConfigValue};
@@ -419,17 +513,34 @@ impl BridgeArtifactManager {
         }
         found.ok_or(BridgeArtifactError::Incompatible)
     }
-    /// Prefer exact validation evidence over manifest declarations. A merely
-    /// optimistic manual/lab suggestion is never automatically installed.
+    /// Prefer exact direct validation evidence, then optimistic boundary-inferred
+    /// evidence, then manifest declarations. A merely unverified validation candidate
+    /// is never automatically installed.
     pub fn select_preferred(&self, target: &BridgeCompatibility) -> Result<BridgeArtifactManifest> {
+        self.select_preferred_ranked(target).map(|r| r.manifest)
+    }
+
+    pub(crate) fn select_preferred_ranked(
+        &self,
+        target: &BridgeCompatibility,
+    ) -> Result<RankedArtifact> {
         let ranked = self.recommendations(target)?;
         let mut eligible = ranked.into_iter().filter(|r| r.automatic());
         let first = eligible.next().ok_or(BridgeArtifactError::Incompatible)?;
-        if !first.verified && eligible.next().is_some_and(|r| !r.verified && compare_bridge_versions(
-            &r.manifest.bridge_version, &first.manifest.bridge_version).is_eq()) {
-            return Err(BridgeArtifactError::Conflict("multiple compatible artifacts; select artifact_id explicitly".into()));
+        if !first.verified
+            && !first.optimistic_verified
+            && eligible.next().is_some_and(|r| {
+                !r.verified
+                    && !r.optimistic_verified
+                    && compare_bridge_versions(&r.manifest.bridge_version, &first.manifest.bridge_version)
+                        .is_eq()
+            })
+        {
+            return Err(BridgeArtifactError::Conflict(
+                "multiple compatible artifacts; select artifact_id explicitly".into(),
+            ));
         }
-        Ok(first.manifest)
+        Ok(first)
     }
     pub fn install(
         &self,

@@ -394,27 +394,63 @@ impl ModpackApiState {
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct McVersionsQuery {
+    #[serde(default)]
+    include_historical: Option<String>,
+}
+
+fn parse_include_historical(raw: Option<&str>) -> Result<bool, Response> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "message": format!("invalid boolean value for include_historical: {other}"),
+            })),
+        )
+            .into_response()),
+    }
+}
+
 /// 实时从 Mojang 官方 LauncherMeta 或本地元数据目录获取正式发行版本
 async fn get_mc_versions_handler(
     State(state): State<ModpackApiState>,
+    Query(query): Query<McVersionsQuery>,
 ) -> Response {
+    let include_historical = match parse_include_historical(query.include_historical.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let policy_summary = crate::server_versions::policy::summary();
     if let Some(svc) = &state.server_versions {
         if svc.feature_flags().await.use_local_catalog {
             let mut releases = Vec::new();
             let mut cursor: Option<String> = None;
             loop {
-                match svc.list_minecraft(true, Some(200), cursor.as_deref()) {
+                match svc.list_minecraft(true, include_historical, Some(200), cursor.as_deref()) {
                     Ok(page) => {
+                        let historical_count = page.historical_count;
                         for item in page.items {
                             releases.push(json!({
                                 "id": item.version,
                                 "type": item.raw_type.unwrap_or_else(|| "release".into()),
                                 "url": item.mojang_detail_url.unwrap_or_default(),
+                                "supported": item.supported,
+                                "support_tier": item.support_tier,
+                                "bridge_supported": item.bridge_supported,
                             }));
                         }
                         cursor = page.next_cursor;
                         if cursor.is_none() {
-                            return Json(releases).into_response();
+                            return Json(json!({
+                                "versions": releases,
+                                "policy": policy_summary,
+                                "historical_count": historical_count,
+                            }))
+                            .into_response();
                         }
                     }
                     Err(e) => {
@@ -433,20 +469,36 @@ async fn get_mc_versions_handler(
         Ok(resp) if resp.status().is_success() => {
             let data: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
             let mut releases = Vec::new();
+            let mut historical_count = 0usize;
             if let Some(arr) = data.get("versions").and_then(|v| v.as_array()) {
                 for v in arr {
                     if v.get("type").and_then(|t| t.as_str()) == Some("release") {
                         if let (Some(id), Some(url)) = (v.get("id").and_then(|i| i.as_str()), v.get("url").and_then(|u| u.as_str())) {
+                            let eval = crate::server_versions::policy::evaluate_mc_version(id);
+                            if !eval.supported {
+                                historical_count += 1;
+                                if !include_historical {
+                                    continue;
+                                }
+                            }
                             releases.push(serde_json::json!({
                                 "id": id,
                                 "type": "release",
                                 "url": url,
+                                "supported": eval.supported,
+                                "support_tier": eval.tier,
+                                "bridge_supported": eval.bridge_supported,
                             }));
                         }
                     }
                 }
             }
-            Json(releases).into_response()
+            Json(json!({
+                "versions": releases,
+                "policy": policy_summary,
+                "historical_count": historical_count,
+            }))
+            .into_response()
         }
         _ => (
             StatusCode::BAD_GATEWAY,

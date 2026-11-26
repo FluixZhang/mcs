@@ -401,12 +401,12 @@ export const ImportJobPanel: React.FC<ImportJobPanelProps> = ({
             <span className="font-bold text-white">{percent === null ? (failed ? '失败' : ready ? '100%' : '处理中') : `${percent}%`}</span>
           </span>
         </div>
-        <div className="h-4 w-full bg-[#0d0f0c] border-2 border-black p-0.5 overflow-hidden">
+        <div className="mc-progress-bar w-full" role="progressbar" aria-label="导入进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={indeterminate ? undefined : (failed ? 100 : percent ?? 100)}>
           {indeterminate ? (
-            <div className="h-full w-1/3 bg-[#55ff55] animate-pulse" />
+            <div className="mc-progress-fill-running mc-progress-fill-indeterminate" />
           ) : (
             <div
-              className={`h-full transition-all duration-300 ${failed ? 'bg-[#b83737]' : phase === 'blocked' ? 'bg-[#e5c158]' : 'bg-[#55ff55]'}`}
+              className={failed ? 'mc-progress-fill-danger' : phase === 'blocked' ? 'mc-progress-fill-warning' : phase === 'ready' ? 'mc-progress-fill-success' : 'mc-progress-fill-running'}
               style={{ width: `${failed ? 100 : percent ?? 100}%` }}
             />
           )}

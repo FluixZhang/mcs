@@ -758,7 +758,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
             <input
               aria-label="搜索文件内容"
               className="file-search-input font-mono-code"
-              placeholder="搜索文件内容（留空配合 include 搜文件/目录）… [回车]"
+              placeholder="搜索文件内容或路径… [回车]"
               value={query}
               onChange={event => {
                 cancelSearch();
@@ -810,8 +810,9 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
 
             <button
               type="button"
-              className="file-button mc-btn mc-btn-green file-search-submit"
+              className="file-button mc-btn mc-btn-cyan file-search-submit"
               disabled={!hasSearchInput || busy || searching}
+              title={searching ? '正在检索文件' : busy ? '当前有操作进行中' : !hasSearchInput ? '请输入搜索关键词或路径筛选条件' : '开始搜索'}
               onClick={() => void search()}
             >
               <Search size={12} />
@@ -873,7 +874,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
           <div className="file-search-status is-searching" role="status">
             <div className="flex items-center gap-2">
               <RefreshCw size={12} className="spin" />
-              <span className="font-mono-code">正在递归检索文件（最深32层，最多20000项或5秒）…</span>
+              <span className="font-mono-code">正在检索文件…</span>
             </div>
           </div>
         )}
@@ -1070,6 +1071,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                           type="button"
                           className="file-button mc-btn mc-btn-gray"
                           disabled={!dirty || busy}
+                          title={busy ? '正在处理中' : !dirty ? '文件未修改' : '比较当前改动'}
                           onClick={() => setCompare(true)}
                         >
                           比较改动
@@ -1078,6 +1080,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                           type="button"
                           className="file-button mc-btn mc-btn-gray"
                           disabled={busy}
+                          title={busy ? '正在处理中' : '退出编辑模式'}
                           onClick={() => guard(() => setEditing(false))}
                         >
                           放弃编辑
@@ -1086,6 +1089,17 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                           type="button"
                           className="file-button mc-btn mc-btn-green"
                           disabled={!dirty || !canEdit || busy || conflict}
+                          title={
+                            busy
+                              ? '正在保存中'
+                              : conflict
+                                ? '存在版本冲突，请先核对服务器内容'
+                                : !canEdit
+                                  ? '当前文件不可保存'
+                                  : !dirty
+                                    ? '文件未修改'
+                                    : '保存文件修改'
+                          }
                           onClick={() => void save()}
                         >
                           {busy ? '处理中…' : '保存'}
@@ -1381,6 +1395,23 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                 disabled={
                   busy || !operationAllowed || operationConflict || !!operationOutcome
                 }
+                title={
+                  busy
+                    ? '正在提交操作'
+                    : operationOutcome
+                      ? '提交结果待核对，请先刷新核对'
+                      : operationConflict
+                        ? '版本已变化，请先刷新核对'
+                        : !writable
+                          ? '请先停止实例后再执行文件修改'
+                          : !operationAllowed
+                            ? (operation.kind === 'upload'
+                                ? '请选择一个不超过 64 MiB 的文件'
+                                : operation.kind === 'rename' || operation.kind === 'move'
+                                  ? '请输入与原路径不同的有效目标'
+                                  : '请输入有效名称')
+                            : undefined
+                }
                 onClick={() => void submitOperation()}
               >
                 {busy
@@ -1522,8 +1553,8 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
                       </span>
                       <span className="text-[#7da86b] font-bold">{progress}%</span>
                     </div>
-                    <div className="file-progress-track">
-                      <div className="file-progress-fill" style={{ width: `${progress}%` }} />
+                    <div className="mc-progress-bar w-full" role="progressbar" aria-label="文件上传进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+                      <div className="mc-progress-fill-running" style={{ width: `${progress}%` }} />
                     </div>
                   </div>
                 )}
@@ -1762,7 +1793,7 @@ export function FileManager({ instanceId, serverState, recoveryNeeded, onGuard }
         >
           <div className="space-y-3">
             <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#dce8d3' }}>
-              该文件默认推荐以「<strong style={{ color: '#55ff55' }}>{VIEWER_LABELS[viewerEntry.default_viewer || 'info']}</strong>」打开。
+              该文件默认推荐以「<strong style={{ color: '#7be068' }}>{VIEWER_LABELS[viewerEntry.default_viewer || 'info']}</strong>」打开。
             </p>
             <p className="font-mono-code text-sm leading-relaxed" style={{ color: '#ffaaaa' }}>
               确定要以「<strong style={{ color: '#e5c158' }}>{VIEWER_LABELS[pendingModeConfirm.mode]}</strong>」打开吗？若文件格式不匹配可能无法正常显示。

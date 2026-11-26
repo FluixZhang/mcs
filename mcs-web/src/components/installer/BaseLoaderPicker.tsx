@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { InstallTargetType } from '../../types/installer';
 import {
   fetchRecommendedJava,
@@ -9,6 +9,11 @@ import {
   type ServerLoadersMeta,
   type ServerMcItem,
 } from '../../data/remote-versions';
+import {
+  MIN_SUPPORTED_MC_VERSION,
+  isReleaseMcVersion,
+  isSupportedMcVersion,
+} from '../../utils/mc-version-policy';
 import {
   AlertTriangle,
   Check,
@@ -40,6 +45,12 @@ function channelTag(channel: string, nonstandard: boolean, rawType?: string | nu
   };
 }
 
+function isHistoricalServerMcItem(item: ServerMcItem): boolean {
+  if (typeof item.supported === 'boolean') return !item.supported;
+  if (item.support_tier === 'historical_unsupported') return true;
+  return isReleaseMcVersion(item.version) && !isSupportedMcVersion(item.version);
+}
+
 export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
   targetType,
   mcVersion,
@@ -48,9 +59,11 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
   onChange,
 }) => {
   const [releaseOnly, setReleaseOnly] = useState(true);
+  const [showHistorical, setShowHistorical] = useState(false);
 
   const [mcItems, setMcItems] = useState<ServerMcItem[]>([]);
   const [mcTotal, setMcTotal] = useState(0);
+  const [mcHistoricalCount, setMcHistoricalCount] = useState<number | null>(null);
   const [mcNextCursor, setMcNextCursor] = useState<string | null>(null);
   const [loadingMc, setLoadingMc] = useState(false);
   const [loadingMoreMc, setLoadingMoreMc] = useState(false);
@@ -91,12 +104,16 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
       try {
         const page = await fetchServerMcVersions({
           releaseOnly,
+          includeHistorical: showHistorical,
           limit: 60,
           cursor,
           signal: ctrl.signal,
         });
         if (ctrl.signal.aborted) return;
         setMcTotal(page.total);
+        if (typeof page.historical_count === 'number' && Number.isFinite(page.historical_count)) {
+          setMcHistoricalCount(page.historical_count);
+        }
         setMcNextCursor(page.next_cursor ?? null);
         setMcItems((prev) => (append ? [...prev, ...page.items] : page.items));
       } catch (e) {
@@ -122,7 +139,7 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
         }
       }
     },
-    [releaseOnly],
+    [releaseOnly, showHistorical],
   );
 
   useEffect(() => {
@@ -240,6 +257,29 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
     return () => loaderAbortRef.current?.abort();
   }, [mcVersion, targetType, releaseOnly, refreshToken]);
 
+  const { visibleMcItems, hiddenHistoricalCount } = useMemo(() => {
+    if (showHistorical) {
+      return { visibleMcItems: mcItems, hiddenHistoricalCount: 0 };
+    }
+    const visible: ServerMcItem[] = [];
+    let filteredOut = 0;
+    for (const item of mcItems) {
+      if (isHistoricalServerMcItem(item)) filteredOut += 1;
+      else visible.push(item);
+    }
+    const serverHidden = mcHistoricalCount ?? 0;
+    return {
+      visibleMcItems: visible,
+      hiddenHistoricalCount: Math.max(serverHidden, filteredOut),
+    };
+  }, [mcItems, showHistorical, mcHistoricalCount]);
+
+  const displayedMcTotal = showHistorical
+    ? mcTotal
+    : mcHistoricalCount !== null
+      ? mcTotal
+      : Math.max(0, mcTotal - (mcItems.length - visibleMcItems.length));
+
   const handleToggleReleaseOnly = (next: boolean) => {
     setReleaseOnly(next);
     // 切换正式版开关时清空已选 Loader，避免保留被过滤掉的版本
@@ -248,16 +288,23 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
     }
   };
 
+  const handleToggleShowHistorical = (next: boolean) => {
+    setShowHistorical(next);
+    if (!next && mcVersion && isReleaseMcVersion(mcVersion) && !isSupportedMcVersion(mcVersion)) {
+      onChange({ mcVersion: '', loaderVersion: undefined });
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* 状态与筛选控制栏 */}
       <div className="bg-[#1e231c] border-2 border-[#10120f] p-3 text-xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="w-2.5 h-2.5 bg-[#55ff55] inline-block shadow-inner" />
+          <span className="w-2.5 h-2.5 bg-[#5fd4f0] inline-block shadow-inner" />
           <span className="text-[#e2e8dd] font-mono-code flex items-center gap-1.5">
-            目标架构: <strong className="text-[#55ff55] uppercase">{targetType}</strong>
+            目标架构: <strong className="text-[#e5c158] uppercase">{targetType}</strong>
             <span className="text-[10px] text-[#8e9988] bg-[#121511] px-1.5 py-0.5 border border-[#2b3327] flex items-center gap-1">
-              <Database size={11} className="text-[#55ff55]" />
+              <Database size={11} className="text-[#5fd4f0]" />
               本地服务端元数据目录校验
             </span>
           </span>
@@ -266,9 +313,24 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
               type="checkbox"
               checked={releaseOnly}
               onChange={(e) => handleToggleReleaseOnly(e.target.checked)}
-              className="accent-[#55ff55]"
+              className="accent-[#5fd4f0]"
             />
             只显示正式版
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-xs font-mono-code text-[#dce5d6] bg-[#141812] border border-[#303a2b] px-2 py-1 cursor-pointer select-none"
+            title={`默认仅显示受支持版本（>= ${MIN_SUPPORTED_MC_VERSION} / 26.x+）`}
+          >
+            <input
+              type="checkbox"
+              checked={showHistorical}
+              onChange={(e) => handleToggleShowHistorical(e.target.checked)}
+              className="accent-[#e5c158]"
+            />
+            <span>显示历史版本</span>
+            {!showHistorical && hiddenHistoricalCount > 0 && (
+              <span className="text-[10px] text-[#e5c158]">+{hiddenHistoricalCount}</span>
+            )}
           </label>
         </div>
         <div className="flex items-center gap-1.5 text-[#a8b3a0] font-mono-code text-[11px]">
@@ -276,7 +338,7 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
           <span>
             所需运行时:{' '}
             {currentJava != null ? (
-              <strong className="text-[#55ff55]">
+              <strong className="text-[#7be068]">
                 Java {currentJava}
                 {currentJavaSource === 'rule_fallback' && '（规则推断）'}
               </strong>
@@ -294,10 +356,10 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] font-pixel text-[#a4ad9f]">
             <span>
-              1. MINECRAFT 游戏版本 {mcTotal > 0 ? `（${mcTotal}）` : ''}
+              1. MINECRAFT 游戏版本 {displayedMcTotal > 0 ? `（${displayedMcTotal}）` : ''}
             </span>
             <div className="flex items-center gap-2">
-              {loadingMc && <RefreshCw size={12} className="animate-spin text-[#55ff55]" />}
+              {loadingMc && <RefreshCw size={12} className="animate-spin text-[#5fd4f0]" />}
               <button
                 type="button"
                 onClick={() => void loadMcPage(null)}
@@ -312,7 +374,7 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
           <div className="bg-[#191d17] border border-black px-2.5 py-1 text-xs font-mono-code flex items-center justify-between">
             <span className="text-[#7d8777]">当前已选 MC:</span>
             {mcVersion ? (
-              <span className="text-[#55ff55] font-bold flex items-center gap-1">
+              <span className="text-[#7be068] font-bold flex items-center gap-1">
                 <Check size={12} />
                 <span>Minecraft {mcVersion}</span>
               </span>
@@ -344,34 +406,46 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
                 重试读取
               </button>
             </div>
-          ) : loadingMc && mcItems.length === 0 ? (
+          ) : loadingMc && visibleMcItems.length === 0 ? (
             <div className="bg-[#151813] border-2 border-black p-6 flex flex-col items-center justify-center gap-2 h-[260px] text-xs text-[#8e9988] font-mono-code">
-              <RefreshCw size={20} className="animate-spin text-[#55ff55]" />
+              <RefreshCw size={20} className="animate-spin text-[#5fd4f0]" />
               <span>正在读取服务端版本目录…</span>
             </div>
-          ) : mcItems.length === 0 ? (
+          ) : visibleMcItems.length === 0 ? (
             <div className="bg-[#151813] border-2 border-black p-4 flex flex-col items-center justify-center gap-2 h-[260px] text-xs text-[#8e9988] font-mono-code text-center">
               <span>当前筛选条件下没有可列出的 Minecraft 版本。</span>
-              {releaseOnly && (
-                <button
-                  type="button"
-                  onClick={() => handleToggleReleaseOnly(false)}
-                  className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
-                >
-                  关闭“只显示正式版”查看全部
-                </button>
-              )}
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {!showHistorical && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleShowHistorical(true)}
+                    className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+                  >
+                    显示历史版本（&lt; {MIN_SUPPORTED_MC_VERSION}）
+                  </button>
+                )}
+                {releaseOnly && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleReleaseOnly(false)}
+                    className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+                  >
+                    关闭“只显示正式版”查看全部
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-1 max-h-[260px] overflow-y-auto pr-1 mc-scrollbar border-2 border-black bg-[#151813] p-1.5">
-              {mcItems.map((meta) => {
+              {visibleMcItems.map((meta) => {
                 const isSelected = meta.version === mcVersion;
                 const tag = channelTag(meta.channel, meta.nonstandard, meta.raw_type);
+                const historical = isHistoricalServerMcItem(meta);
                 return (
                   <button
                     key={meta.version}
                     type="button"
-                    title={meta.reason}
+                    title={historical ? meta.unsupported_reason || `低于 ${MIN_SUPPORTED_MC_VERSION}，不支持官方 Bridge 兼容验证` : meta.reason}
                     onClick={() =>
                       onChange({
                         mcVersion: meta.version,
@@ -386,8 +460,16 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      {isSelected ? <Check size={12} className="text-[#55ff55] shrink-0" /> : <span className="w-3 shrink-0" />}
+                      {isSelected ? <Check size={12} className="text-[#5fd4f0] shrink-0" /> : <span className="w-3 shrink-0" />}
                       <span className="truncate">Minecraft {meta.version}</span>
+                      {historical && (
+                        <span
+                          className="px-1 py-0.2 border border-[#5a4a1e] bg-[#241f10] text-[#e5c158] text-[10px] shrink-0"
+                          title={meta.unsupported_reason || `低于 ${MIN_SUPPORTED_MC_VERSION}，不支持官方 Bridge 兼容验证`}
+                        >
+                          历史
+                        </span>
+                      )}
                       {tag && (
                         <span className={`px-1 py-0.2 border text-[10px] shrink-0 ${tag.cls}`}>
                           {tag.text}
@@ -423,15 +505,15 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
               2. {targetType.toUpperCase()} 构建版本{' '}
               {targetType !== 'vanilla' && mcVersion && !loaderError ? `（${loaderTotal}）` : ''}
             </span>
-            {loadingLoader && <RefreshCw size={12} className="animate-spin text-[#55ff55]" />}
+            {loadingLoader && <RefreshCw size={12} className="animate-spin text-[#5fd4f0]" />}
           </div>
 
           <div className="bg-[#191d17] border border-black px-2.5 py-1 text-xs font-mono-code flex items-center justify-between">
             <span className="text-[#7d8777]">当前已选 Loader:</span>
             {targetType === 'vanilla' ? (
-              <span className="text-[#55ff55] font-bold">Mojang 官方 Server.jar</span>
+              <span className="text-[#7be068] font-bold">Mojang 官方 Server.jar</span>
             ) : loaderVersion ? (
-              <span className="text-[#55ff55] font-bold flex items-center gap-1">
+              <span className="text-[#7be068] font-bold flex items-center gap-1">
                 <Check size={12} />
                 <span>{loaderVersion}</span>
               </span>
@@ -450,7 +532,7 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
             </div>
           ) : targetType === 'vanilla' ? (
             <div className="bg-[#151813] border-2 border-black p-4 text-xs text-[#a2ae9d] font-mono-code flex flex-col justify-center h-[260px]">
-              <div className="text-[#55ff55] font-bold mb-1">官方正版 Mojang 原版服务端</div>
+              <div className="text-[#7be068] font-bold mb-1">官方正版 Mojang 原版服务端</div>
               <p className="text-[11px] leading-relaxed text-[#7e8a78]">
                 Minecraft {mcVersion} · {currentJava != null ? `Java ${currentJava}` : 'Java 自动选择'}
               </p>
@@ -525,7 +607,7 @@ export const BaseLoaderPicker: React.FC<BaseLoaderPickerProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      {isSelected ? <Check size={12} className="text-[#55ff55] shrink-0" /> : <span className="w-3 shrink-0" />}
+                      {isSelected ? <Check size={12} className="text-[#5fd4f0] shrink-0" /> : <span className="w-3 shrink-0" />}
                       <span className="truncate">{item.version}</span>
                       {tag && (
                         <span className={`px-1 py-0.2 border text-[10px] shrink-0 ${tag.cls}`}>

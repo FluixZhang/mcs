@@ -69,6 +69,24 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
   useEffect(() => { const controller = new AbortController(); void loadJava(controller.signal); return () => controller.abort(); }, [loadJava]);
   const editable = !!view?.editable && ['STOPPED', 'CRASHED'].includes(serverState) && !busy && !loading;
   const flagErrors = flags.map(f => rawFlagProblem(f.value));
+  const managedRows = view ? view.rows.filter(r => r.kind !== 'jvm_flag') : [];
+  const hasFlagError = flagErrors.some(Boolean);
+  const dirty = !!view && (
+    memoryPayload(xms.value, xms.unit) !== (view.xms ?? null) ||
+    memoryPayload(xmx.value, xmx.unit) !== (view.xmx ?? null) ||
+    JSON.stringify(flags.map(f => f.value.trim()).filter(Boolean)) !==
+      JSON.stringify(view.rows.filter(r => r.kind === 'jvm_flag').map(r => r.value.trim()).filter(Boolean))
+  );
+  const editBlockedReason = busy
+    ? '正在保存或切换中，请稍候'
+    : loading
+      ? '正在读取启动参数'
+      : !['STOPPED', 'CRASHED'].includes(serverState)
+        ? '请先停止实例后再编辑启动参数'
+        : !view?.editable
+          ? '请先完成实例中断恢复后再编辑参数'
+          : '';
+  const saveBlockedReason = editBlockedReason || (hasFlagError ? '请先修正标红的参数' : !dirty ? '没有未保存的修改' : '');
   const submit = async (importFile: boolean) => {
     if (!view || !editable) return;
     setBusy(true); setError(''); setNotice(''); setConfirmImport(false);
@@ -106,14 +124,21 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
     {notice && <div role="status" className="border border-[#456534] bg-[#172313] p-3 text-xs text-[#a6db8e] flex gap-2"><CheckCircle2 size={16} />{notice}</div>}
     {loading && <div className="text-xs text-[#a6b099]">正在读取实际启动配置…</div>}
     {view && <>
-      <div className="border border-[#343d2d] p-3 text-[11px] text-[#a6b099]"><div className="flex gap-2 items-center"><Lock size={12} />Java 路径</div><code className="mt-1 block break-all text-[#d8e3d0]">{view.java_path}</code></div>
-      {javaInfo && <div className="border border-[#343d2d] p-3 space-y-2 text-xs text-[#b6c6a9]">
-        <p>当前 Java：{javaInfo.actual_major ?? '未知'} · 推荐 Java：{javaInfo.recommended_major} · 来源：{javaInfo.source === 'mojang' ? 'Mojang javaVersion' : '内置规则（降级）'}</p>
+      {javaInfo ? <div className="border border-[#343d2d] p-3 space-y-2 text-xs text-[#b6c6a9]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p>当前 Java：{javaInfo.actual_major ?? '未知'} · 推荐 Java：{javaInfo.recommended_major} · 来源：{javaInfo.source === 'mojang' ? 'Mojang javaVersion' : '内置规则（降级）'}</p>
+          {javaInfo.actual_major !== javaInfo.recommended_major && <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" disabled={!editable} title={editBlockedReason || `切换到推荐 Java ${javaInfo.recommended_major}`} onClick={() => { setConfirmJava(true); setConfirmImport(false); }}>切换到推荐 Java {javaInfo.recommended_major}</button>}
+        </div>
+        <div className="flex items-center gap-1.5 text-[11px] text-[#8e9988] min-w-0">
+          <Lock size={11} className="shrink-0" />
+          <code className="truncate text-[#cad8c2]" title={view.java_path}>{view.java_path}</code>
+        </div>
         {javaInfo.warnings.map((w, i) => <p key={i} className="text-[#e5c158]">{w}</p>)}
-        {javaInfo.actual_major !== javaInfo.recommended_major && <button className="ui-btn mc-btn-gray" disabled={!editable} onClick={() => { setConfirmJava(true); setConfirmImport(false); }}>切换到推荐 Java {javaInfo.recommended_major}</button>}
-      </div>}
+      </div> : (
+        <div className="border border-[#343d2d] p-3 text-[11px] text-[#a6b099]"><div className="flex gap-2 items-center"><Lock size={12} />Java 路径</div><code className="mt-1 block break-all text-[#d8e3d0]">{view.java_path}</code></div>
+      )}
       {javaError && <p className="text-xs text-[#e5c158]">Java 版本信息暂不可用：{javaError}</p>}
-      {confirmJava && <div role="alert" className="border border-[#6e561c] p-3 space-y-3 text-xs text-[#e5c158]"><p>切换到 Java {javaInfo?.recommended_major}，缺失时下载。未保存的修改将丢弃。</p><div className="flex flex-wrap gap-2"><button disabled={!editable} className="ui-btn mc-btn mc-btn-green" onClick={() => void switchJava()}>确认切换</button><button className="ui-btn mc-btn-gray" onClick={() => setConfirmJava(false)}>取消</button></div></div>}
+      {confirmJava && <div role="alert" className="border border-[#6e561c] p-3 space-y-3 text-xs text-[#e5c158]"><p>切换到 Java {javaInfo?.recommended_major}，缺失时下载。未保存的修改将丢弃。</p><div className="flex flex-wrap gap-2"><button type="button" disabled={!editable} title={editBlockedReason || undefined} className="ui-btn mc-btn mc-btn-green" onClick={() => void switchJava()}>确认切换</button><button type="button" className="ui-btn mc-btn-gray" onClick={() => setConfirmJava(false)}>取消</button></div></div>}
       {!view.editable && <p className="text-xs text-[#e5c158]">请先停止实例并完成中断恢复，再编辑参数。</p>}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <MemoryControl label="初始堆内存 (-Xms)" memory={xms} onChange={setXms} disabled={!editable} />
@@ -122,7 +147,7 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
       <section className="space-y-3" aria-labelledby="jvm-flags-title">
         <div className="flex flex-wrap justify-between items-center gap-3">
           <h3 id="jvm-flags-title" className="text-sm text-[#e6eddf]">JVM 调优参数</h3>
-          <button type="button" className="ui-btn ui-btn-sm mc-btn-gray" disabled={!editable} onClick={() => setFlags([...flags, { value: '' }])}><Plus size={14} />添加参数</button>
+          <button type="button" className="ui-btn ui-btn-sm mc-btn-gray" disabled={!editable} title={editBlockedReason || '新增一条 JVM 调优参数'} onClick={() => setFlags([...flags, { value: '' }])}><Plus size={14} />添加参数</button>
         </div>
         <div className="overflow-x-auto border-2 border-black mc-scrollbar">
           <table className="w-full min-w-[560px] text-left text-xs" aria-label="JVM 调优参数">
@@ -134,32 +159,34 @@ export function JvmParametersPanel({ instanceId, serverState, onSaved }: { insta
                   {flagErrors[index] && <p id={`jvm-flag-error-${index}`} className="text-[10px] text-[#ff9090] mt-1">{flagErrors[index]}</p>}
                 </td>
                 <td className="p-3 break-all text-[#9cae91]">{sourceLabel(flag.origin, !!flag.origin && flag.origin.value !== flag.value)}</td>
-                <td className="p-3 text-right"><button type="button" aria-label={`删除参数 ${index + 1}`} title="移除该调优参数" className="ui-btn ui-btn-icon ui-btn-danger" disabled={!editable} onClick={() => setFlags(flags.filter((_, i) => i !== index))}><Trash2 size={16} /></button></td>
+                <td className="p-3 text-right"><button type="button" aria-label={`删除参数 ${index + 1}`} title={editBlockedReason || '移除该调优参数'} className="ui-btn ui-btn-icon ui-btn-danger" disabled={!editable} onClick={() => setFlags(flags.filter((_, i) => i !== index))}><Trash2 size={16} /></button></td>
               </tr>)}
               {flags.length === 0 && <tr className="border-t border-black"><td colSpan={3} className="p-8 text-center text-[#86947b]">暂无 JVM 调优参数</td></tr>}
             </tbody>
           </table>
         </div>
       </section>
-      <section className="space-y-3" aria-labelledby="jvm-preview-title">
-        <h3 id="jvm-preview-title" className="text-sm text-[#a6b099]">启动参数预览</h3>
-        <div className="overflow-x-auto border-2 border-black mc-scrollbar">
+      <details open={managedRows.length <= 4} className="border border-[#343d2d] bg-[#161a14]">
+        <summary id="jvm-preview-title" className="cursor-pointer select-none px-3 py-2 text-sm text-[#a6b099] hover:text-white flex items-center justify-between gap-2">
+          <span>启动参数预览（{managedRows.length} 项平台托管参数）</span>
+        </summary>
+        <div className="overflow-x-auto border-t-2 border-black mc-scrollbar">
           <table className="w-full min-w-[560px] text-left text-xs" aria-label="启动参数预览">
             <thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th scope="col" className="p-3">参数</th><th scope="col" className="w-60 p-3">来源</th></tr></thead>
             <tbody>
-              {view.rows.filter(r => r.kind !== 'jvm_flag').map(row => <tr key={row.index} className="border-t border-black hover:bg-[#1a1e18]/70">
+              {managedRows.map(row => <tr key={row.index} className="border-t border-black hover:bg-[#1a1e18]/70">
                 <td className="p-3"><code className="break-all text-[#cad8c2]">{row.value}</code>{row.lock_reason && <div className="mt-1 flex items-center gap-1 text-[10px] text-[#7b8a72]"><Lock size={12} className="shrink-0" />{row.lock_reason}</div>}</td>
                 <td className="p-3 break-all text-[#9cae91]">{sourceLabel(row)}</td>
               </tr>)}
-              {!view.rows.some(row => row.kind !== 'jvm_flag') && <tr className="border-t border-black"><td colSpan={2} className="p-8 text-center text-[#86947b]">暂无启动参数</td></tr>}
+              {managedRows.length === 0 && <tr className="border-t border-black"><td colSpan={2} className="p-8 text-center text-[#86947b]">暂无启动参数</td></tr>}
             </tbody>
           </table>
         </div>
-      </section>
+      </details>
       {view.warnings.length > 0 && <div className="border border-[#6e561c] p-3 text-[11px] text-[#e5c158] space-y-1"><strong>未导入的参数</strong>{view.warnings.map((w, i) => <p key={i}>{w}</p>)}</div>}
-      {confirmImport && <div role="alert" className="border border-[#6e561c] p-3 text-xs text-[#e5c158] space-y-3"><p>导入 user_jvm_args.txt，将替换重复参数及内存设置。未保存的修改将丢弃。</p><div className="flex flex-wrap gap-2"><button className="ui-btn mc-btn mc-btn-green" disabled={!editable} onClick={() => void submit(true)}>确认导入并校验</button><button className="ui-btn mc-btn-gray" onClick={() => setConfirmImport(false)}>取消</button></div></div>}
+      {confirmImport && <div role="alert" className="border border-[#6e561c] p-3 text-xs text-[#e5c158] space-y-3"><p>导入 user_jvm_args.txt，将替换重复参数及内存设置。未保存的修改将丢弃。</p><div className="flex flex-wrap gap-2"><button type="button" className="ui-btn mc-btn mc-btn-green" disabled={!editable} title={editBlockedReason || undefined} onClick={() => void submit(true)}>确认导入并校验</button><button type="button" className="ui-btn mc-btn-gray" onClick={() => setConfirmImport(false)}>取消</button></div></div>}
       <footer className="flex items-center justify-end gap-4 border-t border-[#343d2d] pt-4">
-        <div className="flex flex-wrap gap-2">{view.has_argfile && <button className="ui-btn mc-btn-gray" disabled={!editable} onClick={() => setConfirmImport(true)}><FileInput size={14} />从文件导入</button>}<button className="ui-btn mc-btn mc-btn-green" disabled={!editable || flagErrors.some(Boolean)} onClick={() => void submit(false)}><Save size={14} />{busy ? '校验与保存中…' : '校验并保存'}</button></div>
+        <div className="flex flex-wrap gap-2">{view.has_argfile && <button type="button" className="ui-btn mc-btn-gray" disabled={!editable} title={editBlockedReason || '从 user_jvm_args.txt 导入参数'} onClick={() => setConfirmImport(true)}><FileInput size={14} />从文件导入</button>}<button type="button" className="ui-btn mc-btn mc-btn-green" disabled={!editable || hasFlagError || !dirty} title={saveBlockedReason || '校验并保存 JVM 启动参数'} onClick={() => void submit(false)}><Save size={14} />{busy ? '校验与保存中…' : '校验并保存'}</button></div>
       </footer>
     </>}
   </section>;

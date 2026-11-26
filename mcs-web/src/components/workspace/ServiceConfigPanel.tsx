@@ -696,6 +696,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
           <select
             className="mc-select w-full !py-1 text-xs"
             value={value}
+            title={value || undefined}
             disabled={!editable}
             onChange={(event) => updateEntry(entry, event.target.value)}
           >
@@ -706,7 +707,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               </option>
             ))}
           </select>
-          {value && <div className="text-right text-xs font-mono-code text-[#a4ad9f] break-all">{value}</div>}
+          {!known && value && <div className="text-right text-xs font-mono-code text-[#a4ad9f] break-all">{value}</div>}
         </div>
       );
     }
@@ -726,9 +727,6 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
   const renderEntry = (entry: ConfigEntry) => {
     const changed = dirty.has(entry.key);
     const entryError = entryErrors.get(entry.key);
-    const value = dirty.get(entry.key) ?? (entry.value ?? '');
-    const equalsDefault =
-      entry.default !== null && entry.default !== undefined && value === String(entry.default);
     const controlWidth = entry.key === 'motd' ? 'md:w-[68%]' : 'md:w-[45%]';
 
     return (
@@ -748,11 +746,6 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               {entry.requires_restart && !entry.read_only && (
                 <Badge tone="border-[#5a4a1e] bg-[#241f10] text-[#e5c158]" title="修改后需重启服务生效">
                   <RotateCw size={9} /> 需重启
-                </Badge>
-              )}
-              {equalsDefault && (
-                <Badge tone="border-[#3b4238] bg-[#1b1f19] text-[#8e9988]" title="当前值与默认值相同">
-                  默认值
                 </Badge>
               )}
               {changed && <Badge tone="border-[#6a5320] bg-[#2a2410] text-[#f0d27a]">未保存</Badge>}
@@ -776,11 +769,6 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             )}
             {!entry.present && (
               <div className="mt-1 text-xs italic text-[#a4ad9f]">文件中未包含（使用默认值）</div>
-            )}
-            {entry.sensitive && (
-              <div className="mt-1 text-xs text-[#8e9988]">
-                敏感项：当前值不会明文显示，留空表示保持文件中的现有值。
-              </div>
             )}
           </div>
           <div className={`md:shrink-0 ${controlWidth}`}>{renderControl(entry)}</div>
@@ -914,7 +902,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             {tab === 'common' && widgetSupported && (
               <section className="border-2 border-black bg-[#1b1f19]">
                 <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
-                  <SlidersHorizontal size={13} className="text-[#55ff55]" />
+                  <SlidersHorizontal size={13} className="text-[#e5c158]" />
                   <span className="font-semibold text-sm text-[#f0f4ea]">常用配置</span>
                   <span className="text-[11px] font-mono-code text-[#717d6b]">
                     共 {commonEntries.length} 项重要配置
@@ -954,7 +942,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                   groups.map((group) => (
                     <section key={group.id} className="border-2 border-black bg-[#1b1f19]">
                       <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center gap-2">
-                        <span className="w-2 h-2 bg-[#55ff55] inline-block shrink-0" />
+                        <span className="w-2 h-2 bg-[#e5c158] inline-block shrink-0" />
                         <span className="font-semibold text-sm text-[#f0f4ea]">{group.label}</span>
                         <span className="text-[11px] font-mono-code text-[#717d6b]">
                           {group.entries.length} 项
@@ -1004,7 +992,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
               <section className="border-2 border-black bg-[#1b1f19]">
                 <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
-                    <FileText size={13} className="text-[#55ff55]" />
+                    <FileText size={13} className="text-[#e5c158]" />
                     <span className="font-semibold text-sm text-[#f0f4ea]">原始文件</span>
                     <span className="text-[11px] font-mono-code text-[#717d6b]">server.properties</span>
                   </div>
@@ -1017,6 +1005,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                       type="button"
                       onClick={() => void loadRaw()}
                       disabled={rawLoading || rawSaving}
+                      title={rawSaving ? '正在保存文件' : rawLoading ? '正在重新加载' : '重新读取 server.properties'}
                       className="ui-btn ui-btn-sm mc-btn-gray"
                     >
                       {rawLoading ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
@@ -1028,7 +1017,18 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                         setRawSaveError('');
                         setConfirmRawSave(true);
                       }}
-                      disabled={rawLoading || rawSaving || transitioning}
+                      disabled={rawLoading || rawSaving || transitioning || !rawDirty}
+                      title={
+                        rawSaving
+                          ? '正在保存中'
+                          : rawLoading
+                            ? '正在读取文件'
+                            : transitioning
+                              ? `实例正在${serverState === 'STARTING' ? '启动' : '停止'}中，暂不可写入`
+                              : !rawDirty
+                                ? '内容未修改'
+                                : '保存 server.properties'
+                      }
                       className="ui-btn ui-btn-sm mc-btn mc-btn-green"
                     >
                       {rawSaving ? <Loader2 size={11} className="animate-spin" /> : <Save size={11} />}
@@ -1045,7 +1045,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 </div>
 
                 {rawNotice && (
-                  <div className="mx-3 mt-2 flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-xs text-[#55ff55]">
+                  <div className="mx-3 mt-2 flex items-center gap-2 border border-[#2d5a2b] bg-[#142614] px-2 py-1.5 text-xs text-[#7be068]">
                     <CheckCircle2 size={12} className="shrink-0" />
                     {rawNotice}
                   </div>
@@ -1097,7 +1097,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
             </div>
           )}
           {saveNotice && !saveError && (
-            <div className="flex items-center gap-2 border border-[#2f5623] bg-[#16220f] px-2 py-1.5 text-xs text-[#55ff55]">
+            <div className="flex items-center gap-2 border border-[#2d5a2b] bg-[#142614] px-2 py-1.5 text-xs text-[#7be068]">
               <CheckCircle2 size={12} className="shrink-0" />
               {saveNotice}
             </div>
@@ -1111,6 +1111,7 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 type="button"
                 onClick={resetDirty}
                 disabled={dirty.size === 0 || saving}
+                title={saving ? '正在保存中' : dirty.size === 0 ? '没有未保存的修改' : '重置所有未保存的修改'}
                 className="ui-btn mc-btn-gray"
               >
                 <RotateCcw size={12} /> 重置
@@ -1119,6 +1120,15 @@ export const ServiceConfigPanel: React.FC<ServiceConfigPanelProps> = ({ instance
                 type="button"
                 onClick={() => void save()}
                 disabled={dirty.size === 0 || saving || transitioning}
+                title={
+                  saving
+                    ? '正在保存中'
+                    : transitioning
+                      ? `实例正在${serverState === 'STARTING' ? '启动' : '停止'}中，暂不可写入`
+                      : dirty.size === 0
+                        ? '没有未保存的修改'
+                        : `保存 ${dirty.size} 项配置修改`
+                }
                 className="ui-btn mc-btn mc-btn-green"
               >
                 {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}

@@ -1,48 +1,54 @@
 import type { TaskRecord } from './taskTypes';
+import {
+  TONE_STYLES,
+  isActiveStatus,
+  normalizeTaskStatus,
+  statusPresentation,
+  type CanonicalTaskStatus,
+} from './taskSemantics.ts';
 
 export type TaskPhase =
+  | 'queued'
   | 'running'
+  | 'cancelling'
   | 'succeeded'
+  | 'partial'
+  | 'stopped'
   | 'failed'
   | 'cancelled'
   | 'blocked'
   | 'unknown';
 
-/** Normalizes the backend's status vocabulary into a small, stable set. */
+/** Normalizes the backend's status vocabulary into a stable set. */
 export function normalizePhase(status?: string): TaskPhase {
-  switch ((status ?? '').trim().toLowerCase()) {
+  const canonical: CanonicalTaskStatus = normalizeTaskStatus(status);
+  switch (canonical) {
+    case 'queued':
+      return 'queued';
+    case 'waiting':
     case 'running':
-    case 'in_progress':
-    case 'inprogress':
-    case 'processing':
-    case 'starting':
       return 'running';
+    case 'cancelling':
+      return 'cancelling';
     case 'succeeded':
-    case 'success':
-    case 'complete':
-    case 'completed':
-    case 'ready':
       return 'succeeded';
+    case 'partial':
+      return 'partial';
+    case 'stopped':
+      return 'stopped';
     case 'failed':
-    case 'failure':
-    case 'error':
       return 'failed';
     case 'cancelled':
-    case 'canceled':
       return 'cancelled';
     case 'blocked':
-    case 'waiting':
-    case 'awaiting':
-    case 'paused':
       return 'blocked';
     default:
       return 'unknown';
   }
 }
 
-/** Non-terminal tasks keep the drawer polling. */
-export const isActivePhase = (phase: TaskPhase): boolean =>
-  phase === 'running' || phase === 'blocked';
+/** Non-terminal tasks keep the drawer active and increment the header badge. */
+export const isActivePhase = (phase: TaskPhase): boolean => isActiveStatus(phase);
 
 /** The local wizard can be active before it has a backend task, or after analysis finishes. */
 export function activeTaskCount(tasks: readonly TaskRecord[], session: { active: boolean; taskId?: string } | null): number {
@@ -52,8 +58,12 @@ export function activeTaskCount(tasks: readonly TaskRecord[], session: { active:
 }
 
 export const phaseLabel: Record<TaskPhase, string> = {
+  queued: '排队中',
   running: '进行中',
+  cancelling: '取消中',
   succeeded: '已完成',
+  partial: '部分完成',
+  stopped: '已停止',
   failed: '失败',
   cancelled: '已取消',
   blocked: '需要人工介入',
@@ -68,43 +78,34 @@ export interface PhaseStyle {
 }
 
 export const phaseStyle: Record<TaskPhase, PhaseStyle> = {
-  running: {
-    badge: 'bg-[#183014] text-[#55ff55] border-[#2b5924]',
-    dot: 'bg-[#55ff55] animate-pulse',
-    text: 'text-[#55ff55]',
-    bar: 'bg-[#55ff55]',
+  queued: TONE_STYLES.neutral,
+  running: TONE_STYLES.running,
+  cancelling: {
+    ...TONE_STYLES.warning,
+    dot: 'bg-[#e8c252] animate-pulse',
   },
-  succeeded: {
-    badge: 'bg-[#1a2118] text-[#8fdf76] border-[#2b4c24]',
-    dot: 'bg-[#8fdf76]',
-    text: 'text-[#8fdf76]',
-    bar: 'bg-[#55ff55]',
-  },
-  failed: {
-    badge: 'bg-[#291818] text-[#ff6b6b] border-[#6b2b2b]',
-    dot: 'bg-[#ff6b6b]',
-    text: 'text-[#ff6b6b]',
-    bar: 'bg-[#b83737]',
-  },
-  cancelled: {
-    badge: 'bg-[#241f18] text-[#e5c158] border-[#5a4a20]',
-    dot: 'bg-[#e5c158]',
-    text: 'text-[#e5c158]',
-    bar: 'bg-[#e5c158]',
-  },
+  succeeded: TONE_STYLES.success,
+  partial: TONE_STYLES.warning,
+  stopped: TONE_STYLES.warning,
+  failed: TONE_STYLES.danger,
+  cancelled: TONE_STYLES.warning,
   blocked: {
-    badge: 'bg-[#241f18] text-[#e5c158] border-[#5a4a20]',
-    dot: 'bg-[#e5c158] animate-pulse',
-    text: 'text-[#e5c158]',
-    bar: 'bg-[#e5c158]',
+    ...TONE_STYLES.warning,
+    dot: 'bg-[#e8c252] animate-pulse',
   },
-  unknown: {
-    badge: 'bg-[#151813] text-[#8e9988] border-[#252a21]',
-    dot: 'bg-[#707a6b]',
-    text: 'text-[#8e9988]',
-    bar: 'bg-[#707a6b]',
-  },
+  unknown: TONE_STYLES.neutral,
 };
+
+export function taskStatusPresentation(status?: string) {
+  return statusPresentation(status);
+}
+
+export function isSystemTask(task: Pick<TaskRecord, 'kind' | 'scope'>): boolean {
+  if (task.scope === 'system') return true;
+  if (task.scope === 'user') return false;
+  const kind = (task.kind ?? '').toLowerCase();
+  return kind !== 'import' && kind !== 'installation';
+}
 
 export function kindLabel(kind?: string): string {
   switch ((kind ?? '').toLowerCase()) {
@@ -114,6 +115,18 @@ export function kindLabel(kind?: string): string {
       return '安装部署';
     case 'server_metadata_sync':
       return '元数据同步';
+    case 'bridge_validation_sync':
+      return 'Bridge 目录同步';
+    case 'bridge_auto_match':
+      return 'Bridge 自动匹配';
+    case 'bridge_verify_run':
+      return 'Bridge 实测验证';
+    case 'bridge_lab_cleanup':
+      return '实验室存储清理';
+    case 'foundation_cache_clear':
+      return '基础缓存清理';
+    case 'data_area_clean':
+      return '全局数据清理';
     default:
       return kind || '任务';
   }

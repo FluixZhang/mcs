@@ -37,8 +37,9 @@ pub fn router(app: Arc<Application>, authenticator: Arc<dyn Authenticator>, orig
 /// not the owner of system maintenance or the installation artifact store.
 pub(crate) fn foundation_routes(app: Arc<Application>, auth: Arc<dyn Authenticator>, origin: String) -> Router {
     let data_root = app.config().data_root().to_owned();
-    let ready = crate::foundation_cache::startup::start(data_root.clone());
-    auth::protected_router(crate::api_foundation_cache::routes(data_root, ready.clone()),auth.clone(),origin.clone())
+    let instances_root = app.config().instances_root.clone();
+    let ready = crate::foundation_cache::startup::start_with_instances(data_root.clone(), Some(instances_root));
+    auth::protected_router(crate::api_foundation_cache::routes_with_tasks(data_root, ready.clone(), app.system_tasks()),auth.clone(),origin.clone())
         .merge(crate::api_bridge_validation::with_cache(app,auth,origin,ready))
 }
 
@@ -206,7 +207,17 @@ async fn recover(State(app): State<Arc<Application>>, Path(id): Path<String>, pa
     let Json(confirmation) = payload.map_err(|error| ApiError(AppError::Invalid(error.body_text())))?;
     if !confirmation.confirm_stopped { return Err(ApiError(AppError::Invalid("Explicit confirm_stopped=true is required".into()))); }
     let view_app = app.clone();
-    Ok(Json(displayed(&view_app, mutation(async move { app.recover(&id).await }).await?)))
+    Ok(Json(displayed(&view_app, mutation(async move {
+        app.get(&id).await?;
+        let operation = crate::short_operation::ShortOperation::begin(&app, &id, "instance_recover").await?;
+        let result = app.recover(&id).await;
+        let outcome = match &result {
+            Ok(_) => crate::short_operation::Outcome::succeeded(json!({"confirm_stopped": true})),
+            Err(error) => crate::short_operation::Outcome::app_error(error),
+        };
+        operation.finish(&app, outcome).await;
+        result
+    }).await?)))
 }
 
 /// Deletion includes the dedicated directory. Explicit false is rejected rather

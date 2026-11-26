@@ -10,6 +10,7 @@ fn fixture() -> ValidationInput {
         java: "missing".into(),
         libraries: "missing".into(),
         bridge_jar: "missing".into(),
+        retain_on_failure: false,
     }
 }
 #[tokio::test]
@@ -186,6 +187,35 @@ async fn failed_staging_reports_cause_and_cleanup_without_process_output() {
     assert!(logs.contains("Removed disposable server directory"));
     assert!(!logs.contains("object contents") && !logs.contains("launching"));
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn retain_on_failure_preserves_work_dir_with_marker_metadata() {
+    let seed = tempfile::tempdir().unwrap();
+    let i = ValidationInput {
+        java: std::env::current_exe().unwrap(),
+        work_root: seed.path().join("work"),
+        libraries: seed.path().join("libraries"),
+        bridge_jar: seed.path().join("bridge.jar"),
+        retain_on_failure: true,
+        ..fixture()
+    };
+    fs::create_dir(&i.libraries).unwrap();
+    fs::write(&i.bridge_jar, b"mismatched bytes").unwrap();
+    let root = i.work_root.clone();
+    let r = run_observed(i, Progress::default()).await;
+    assert!(!r.passed);
+    let dirs: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "failed work dir should be retained");
+    let marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(dirs[0].join(".mcs-retained.json")).unwrap()).unwrap();
+    assert_eq!(marker["mc_version"], "1.20.4");
+    assert_eq!(marker["loader"], "neoforge");
+    assert_eq!(marker["loader_version"], "20.4.237");
+    assert!(marker["retained_at_ms"].as_u64().unwrap_or(0) > 0);
 }
 
 #[tokio::test]

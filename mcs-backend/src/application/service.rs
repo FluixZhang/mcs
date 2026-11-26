@@ -33,6 +33,11 @@ pub struct BridgeStatusView {
     pub bridge_version: Option<String>,
     pub compatible: bool,
     pub reason: Option<String>,
+    pub mc_supported: bool,
+    pub bridge_supported: bool,
+    pub match_basis: Option<String>,
+    pub policy_reason: Option<String>,
+    pub policy_reason_code: Option<String>,
 }
 
 async fn build_bridge_artifacts(config: &ApplicationConfig, store: &dyn ConfigStore) -> Result<BridgeArtifactManager, AppError> {
@@ -70,6 +75,10 @@ async fn build_config_store(config: &ApplicationConfig) -> Result<Arc<dyn Config
         (
             BridgeArtifactConfig::NAMESPACE,
             BridgeArtifactConfig::schema(),
+        ),
+        (
+            crate::bridge::artifact::BRIDGE_VALIDATION_NAMESPACE,
+            crate::bridge::artifact::bridge_validation_config_schema(),
         ),
         (
             crate::server_metadata::CONFIG_NAMESPACE,
@@ -145,6 +154,7 @@ pub struct Application {
     server_metadata: Arc<crate::server_metadata::ServerMetadataService>,
     server_versions: Arc<crate::server_versions::ServerVersionCatalogService>,
     server_metadata_tasks: Arc<crate::api_server_metadata::ServerMetadataTaskHub>,
+    system_tasks: Arc<crate::system_tasks::SystemTaskHub>,
     manager: Arc<ModpackInstanceManager>,
     bridge_artifacts: Arc<BridgeArtifactManager>,
     inspector: Arc<dyn ProcessInspector>,
@@ -204,6 +214,7 @@ impl Application {
             config.data_root(),
             server_metadata.clone(),
         );
+        let system_tasks = crate::system_tasks::SystemTaskHub::new();
         // The artifact manager snapshots its validated size limit on startup.
         let bridge_artifacts = Arc::new(build_bridge_artifacts(&config, config_store.as_ref()).await?);
         store.recover_operations().await?;
@@ -236,7 +247,7 @@ impl Application {
             }
             manager.restore_instance(instance.metadata).await?;
         }
-        let app=Arc::new(Self { config, store, config_store, server_metadata, server_versions, server_metadata_tasks, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_status: Default::default(), mod_interlock: Default::default(), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
+        let app=Arc::new(Self { config, store, config_store, server_metadata, server_versions, server_metadata_tasks, system_tasks, manager, bridge_artifacts, inspector, gate: Mutex::new(()), active: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), patch_jobs: Default::default(), archive_slot: Default::default(), lifecycle_workers: Default::default(), shutdown_signal: tokio::sync::watch::channel(false).0, closing: AtomicBool::new(false), mod_status: Default::default(), mod_interlock: Default::default(), mod_operations: std::sync::OnceLock::new(), _supervisor_lock: lock, _instance_root_lock: root_lock });
         app.mod_operations(); // Revalidate already-persisted executor-owned operations.
         Ok(app)
     }
@@ -287,6 +298,10 @@ impl Application {
         &self,
     ) -> Arc<crate::api_server_metadata::ServerMetadataTaskHub> {
         self.server_metadata_tasks.clone()
+    }
+
+    pub fn system_tasks(&self) -> Arc<crate::system_tasks::SystemTaskHub> {
+        self.system_tasks.clone()
     }
 
     pub fn spawn_server_metadata_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -517,6 +532,22 @@ impl Application {
         // The process cannot start until the durable insert succeeds. Restoration
         // failure is fatal to this registration, never permission to spawn.
         self.manager.restore_instance(instance.metadata.clone()).await?;
+        {
+            let data_root = self.config.data_root().to_owned();
+            let inst_id = instance.metadata.id.clone();
+            let inst_dir = instance.metadata.instance_dir.clone();
+            let mc_ver = instance.metadata.mc_version.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::foundation_cache::record_instance(
+                    &data_root,
+                    &inst_id,
+                    &inst_dir,
+                    Some(&mc_ver),
+                ) {
+                    tracing::debug!(instance = %inst_id, error = %e, "Foundation cache instance reference update skipped");
+                }
+            });
+        }
         crate::instance::pack_icon::project(&mut instance.metadata);
         Ok(instance)
     }
@@ -759,6 +790,11 @@ impl Application {
             }
         }
         if policy == BridgeWritePolicy::VerifyOnly { return Ok(()); }
+        if let Some(inst) = self.manager.get_instance(id).await {
+            if !crate::server_versions::policy::evaluate_mc_version(&inst.mc_version).bridge_supported {
+                return Ok(());
+            }
+        }
         let target = match self.manager.resolve_bridge_target(id).await {
             Ok(target) => target,
             Err(_) => return Ok(()),
@@ -793,6 +829,15 @@ impl Application {
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
+        if let Some(inst) = self.manager.get_instance(id).await {
+            let eval = crate::server_versions::policy::evaluate_mc_version(&inst.mc_version);
+            if !eval.bridge_supported {
+                return Err(AppError::Invalid(format!(
+                    "Minecraft {} 低于 Bridge 支持的最低版本 {}（自动匹配已停用，仍可手动选择历史桥接包）",
+                    inst.mc_version, eval.min_supported_version
+                )));
+            }
+        }
         let target = self.manager.resolve_bridge_target(id).await.map_err(bridge_instance_error)?;
         let manifest = self.bridge_artifacts.select_preferred(&target).map_err(bridge_artifact_error)?;
         let receipt = self.manager
@@ -937,28 +982,41 @@ impl Application {
     /// artifact; an incompatible instance reports why instead of an error.
     pub async fn bridge_status(&self, id: &str) -> Result<BridgeStatusView, AppError> {
         let mut installation = self.manager.bridge_installation(id).await.map_err(bridge_instance_error)?;
+        let inst = self.manager.get_instance(id).await.ok_or(AppError::NotFound)?;
         if installation.is_none() {
-            if let Some(inst) = self.manager.get_instance(id).await {
-                if let Ok(Some(receipt)) = self.bridge_artifacts.inspect_installed(&inst) {
-                    installation = Some(crate::instance::BridgeInstallationStatus {
-                        artifact_id: receipt.artifact_id,
-                        bridge_version: receipt.bridge_version,
-                        enabled: true,
-                    });
-                }
+            if let Ok(Some(receipt)) = self.bridge_artifacts.inspect_installed(&inst) {
+                installation = Some(crate::instance::BridgeInstallationStatus {
+                    artifact_id: receipt.artifact_id,
+                    bridge_version: receipt.bridge_version,
+                    enabled: true,
+                });
             }
         }
-        let (compatible, reason) = match self.manager.resolve_bridge_target(id).await {
-            Ok(target) => match self.bridge_artifacts.select_preferred(&target) {
-                Ok(_) => (true, None),
-                Err(BridgeArtifactError::Incompatible) => (false, Some("无匹配的桥构建".to_string())),
-                Err(error) => {
-                    tracing::warn!(%error, "Bridge artifact selection failed");
-                    (false, Some(error.to_string()))
-                }
-            },
-            Err(InstanceError::NotFound(_)) => return Err(AppError::NotFound),
-            Err(error) => (false, Some(error.to_string())),
+        let eval = crate::server_versions::policy::evaluate_mc_version(&inst.mc_version);
+        let (compatible, match_basis, reason) = if !eval.bridge_supported {
+            (
+                false,
+                None,
+                Some(format!(
+                    "Minecraft {} 低于 Bridge 支持的最低版本 {}（自动匹配已停用，仍可手动选择历史桥接包）",
+                    inst.mc_version, eval.min_supported_version
+                )),
+            )
+        } else {
+            match self.manager.resolve_bridge_target(id).await {
+                Ok(target) => match self.bridge_artifacts.select_preferred_ranked(&target) {
+                    Ok(ranked) => (true, Some(ranked.basis.to_string()), None),
+                    Err(BridgeArtifactError::Incompatible) => {
+                        (false, None, Some("无匹配的桥构建".to_string()))
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Bridge artifact selection failed");
+                        (false, None, Some(error.to_string()))
+                    }
+                },
+                Err(InstanceError::NotFound(_)) => return Err(AppError::NotFound),
+                Err(error) => (false, None, Some(error.to_string())),
+            }
         };
         Ok(BridgeStatusView {
             installed: installation.is_some(),
@@ -967,6 +1025,11 @@ impl Application {
             bridge_version: installation.as_ref().map(|status| status.bridge_version.clone()),
             compatible,
             reason,
+            mc_supported: eval.supported,
+            bridge_supported: eval.bridge_supported,
+            match_basis,
+            policy_reason: eval.reason,
+            policy_reason_code: eval.reason_code.map(str::to_owned),
         })
     }
 
@@ -974,11 +1037,26 @@ impl Application {
         self.bridge_artifacts.clone()
     }
 
-    pub(crate) async fn bridge_recommendations(&self, id: &str) -> Result<Vec<crate::bridge::artifact::RankedArtifact>, AppError> {
-        let target = self.manager.resolve_bridge_target(id).await.map_err(bridge_instance_error)?;
+    pub(crate) async fn bridge_recommendations(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<crate::bridge::artifact::RankedArtifact>, crate::server_versions::McVersionPolicyEvaluation), AppError> {
+        let inst = self.manager.get_instance(id).await.ok_or(AppError::NotFound)?;
+        let mc_policy = crate::server_versions::policy::evaluate_mc_version(&inst.mc_version);
+        if !mc_policy.bridge_supported {
+            return Ok((Vec::new(), mc_policy));
+        }
+        let target = self
+            .manager
+            .resolve_bridge_target(id)
+            .await
+            .map_err(bridge_instance_error)?;
         let store = self.bridge_store();
-        tokio::task::spawn_blocking(move || store.ranked_files(&target)).await
-            .map_err(|_| AppError::Unavailable)?.map_err(bridge_artifact_error)
+        let artifacts = tokio::task::spawn_blocking(move || store.ranked_files(&target))
+            .await
+            .map_err(|_| AppError::Unavailable)?
+            .map_err(bridge_artifact_error)?;
+        Ok((artifacts, mc_policy))
     }
 
     /// List every valid bridge artifact in the private store, newest first.
@@ -1403,6 +1481,15 @@ impl Application {
         }
         match self.manager.remove_instance(id).await { Ok(()) | Err(InstanceError::NotFound(_)) => (), Err(error) => return Err(error.into()) }
         if !self.store.delete_instance(id).await? { return Err(AppError::NotFound) }
+        {
+            let data_root = self.config.data_root().to_owned();
+            let inst_id = id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::foundation_cache::remove_instance_refs(&data_root, &inst_id) {
+                    tracing::debug!(instance = %inst_id, error = %e, "Foundation cache instance reference cleanup skipped");
+                }
+            });
+        }
         if let Some(operations) = self.mod_operations.get() { operations.forget_instance(id).await; }
         Ok(())
     }
@@ -1512,7 +1599,7 @@ impl Application {
         mut details: serde_json::Value,
     ) -> Result<(), AppError> {
         self.store.get_instance(instance_id).await?;
-        // All logs written by these helpers live in .mcs/scan-logs, not runs.
+        // All logs written by these helpers live in .mcs/operations/<category>, not runs.
         // Persist the routing contract so new operation kinds need no UI guesses.
         if log_id.as_deref().is_some_and(model::valid_scan_log_id) {
             if let Some(fields) = details.as_object_mut() {
@@ -1532,7 +1619,7 @@ impl Application {
         Ok(())
     }
 
-    /// Create `<instance>/.mcs/scan-logs/<scan_id>.log` (mode 0600 inside a
+    /// Create `<instance>/.mcs/operations/<category>/<scan_id>.log` (mode 0600 inside a
     /// 0700 directory) and write a header. Exclusive: an existing scan id is an
     /// error, never a truncation, so a completed log can never be clobbered.
     pub async fn begin_scan_log(&self, instance_id: &str, scan_id: &str, header: &str) -> Result<(), AppError> {
@@ -1631,12 +1718,6 @@ fn encode_scan_log_lines(lines: &[String]) -> Vec<u8> {
     buffer
 }
 
-fn scan_log_dir_path(instance_dir: &Path) -> PathBuf {
-    instance_dir
-        .join(crate::application::model::SCAN_LOG_DIR)
-        .join(crate::application::model::SCAN_LOG_SUBDIR)
-}
-
 fn open_relative(dir: &File, name: &OsStr, flags: i32) -> std::io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1685,35 +1766,31 @@ fn require_single_link_regular(file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create (if absent) `<instance>/.mcs/scan-logs` with mode 0700 and return an
-/// open directory descriptor. A symlinked `.mcs` is refused, never followed.
-fn ensure_scan_log_dir(instance_dir: &Path) -> std::io::Result<File> {
+fn ensure_child_dir(parent: &File, name: &str) -> std::io::Result<File> {
     use std::os::fd::AsRawFd;
-    let dir = crate::application::model::SCAN_LOG_DIR;
-    let subdir = crate::application::model::SCAN_LOG_SUBDIR;
+    let cname = CString::new(name)?;
+    // SAFETY: `parent` is live and `cname` is NUL-terminated.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    open_relative(parent, OsStr::new(name), libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+/// Create (if absent) `<instance>/.mcs/operations/<category>` with mode 0700
+/// and return an open directory descriptor. A symlinked component is refused.
+fn ensure_scan_log_dir(instance_dir: &Path, scan_id: &str) -> std::io::Result<File> {
     let root = open_dir_nofollow(instance_dir)?;
-    let name = CString::new(dir)?;
-    // SAFETY: `root` is live and `name` is NUL-terminated.
-    if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    let inner = open_relative(&root, OsStr::new(dir), libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let name = CString::new(subdir)?;
-    // SAFETY: `inner` is live and `name` is NUL-terminated.
-    if unsafe { libc::mkdirat(inner.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    open_relative(&inner, OsStr::new(subdir), libc::O_RDONLY | libc::O_DIRECTORY)
+    let mcs = ensure_child_dir(&root, crate::application::model::SCAN_LOG_DIR)?;
+    let ops = ensure_child_dir(&mcs, crate::application::model::OPERATIONS_SUBDIR)?;
+    let category = crate::application::model::operation_log_subdir(scan_id);
+    ensure_child_dir(&ops, category)
 }
 
 fn begin_scan_log_file(instance_dir: &Path, scan_id: &str, header: &str) -> std::io::Result<()> {
-    let logs = ensure_scan_log_dir(instance_dir)?;
+    let logs = ensure_scan_log_dir(instance_dir, scan_id)?;
     let name = format!("{scan_id}.log");
     let mut file = open_relative(
         &logs,
@@ -1727,7 +1804,7 @@ fn begin_scan_log_file(instance_dir: &Path, scan_id: &str, header: &str) -> std:
 }
 
 fn append_scan_log_file(instance_dir: &Path, scan_id: &str, payload: &[u8]) -> std::io::Result<()> {
-    let logs = ensure_scan_log_dir(instance_dir)?;
+    let logs = ensure_scan_log_dir(instance_dir, scan_id)?;
     let name = format!("{scan_id}.log");
     let mut file = open_relative(
         &logs,
@@ -1764,28 +1841,56 @@ fn scan_log_order(id: &str) -> (u64, u64) {
     (started, counter)
 }
 
-/// Delete all but the newest `keep` scan logs. Only single-link regular files
-/// are ever removed; directories, symlinks and unknown names are left untouched.
+/// Delete all but the newest `keep` operation logs across `.mcs/operations/*/`.
+/// Only single-link regular `.log` files with valid IDs are ever removed;
+/// directories, symlinks, JSON records and unknown names are left untouched.
 fn prune_scan_logs(instance_dir: &Path, keep: usize) {
-    let dir = scan_log_dir_path(instance_dir);
-    let Ok(entries) = std::fs::read_dir(&dir) else { return; };
-    let mut logs: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else { continue; };
-        if !file_type.is_file() || file_type.is_symlink() {
+    use std::os::fd::AsRawFd;
+    let Ok(root) = open_dir_nofollow(instance_dir) else { return; };
+    let Ok(mcs) = open_relative(
+        &root,
+        OsStr::new(crate::application::model::SCAN_LOG_DIR),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    ) else { return; };
+    let Ok(ops) = open_relative(
+        &mcs,
+        OsStr::new(crate::application::model::OPERATIONS_SUBDIR),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    ) else { return; };
+    let mut subdirs: Vec<(&'static str, File)> = Vec::new();
+    let mut logs: Vec<(u64, u64, usize, String)> = Vec::new();
+    for &category in crate::instance::paths::operation_dir::ALL {
+        let Ok(dir) = open_relative(&ops, OsStr::new(category), libc::O_RDONLY | libc::O_DIRECTORY) else {
             continue;
+        };
+        let dir_path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let Ok(entries) = std::fs::read_dir(&dir_path) else { continue; };
+        let idx = subdirs.len();
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue; };
+            if !file_type.is_file() || file_type.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+            let Some(id) = name.strip_suffix(".log") else { continue; };
+            if !crate::application::model::valid_scan_log_id(id) {
+                continue;
+            }
+            let (started, counter) = scan_log_order(id);
+            logs.push((started, counter, idx, name));
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue; };
-        let Some(id) = name.strip_suffix(".log") else { continue; };
-        if !crate::application::model::valid_scan_log_id(id) {
-            continue;
-        }
-        let (started, counter) = scan_log_order(id);
-        logs.push((started, counter, entry.path()));
+        subdirs.push((category, dir));
     }
     logs.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
-    for (_, _, path) in logs.into_iter().skip(keep) {
-        let _ = std::fs::remove_file(path);
+    for (_, _, idx, name) in logs.into_iter().skip(keep) {
+        let (_, ref dir) = subdirs[idx];
+        if let Ok(file) = open_relative(dir, OsStr::new(&name), libc::O_RDONLY) {
+            if require_single_link_regular(&file).is_ok() {
+                if let Ok(cname) = CString::new(name) {
+                    unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0); }
+                }
+            }
+        }
     }
 }
 
@@ -2031,17 +2136,48 @@ mod tests {
     #[tokio::test]
     async fn bridge_status_reports_incompatible_with_reason_when_no_artifact_matches() {
         let (app, _temp) = application_with_bridge_instance().await;
-        let view = app.bridge_status("forge-one").await.unwrap();
-        assert!(!view.compatible);
-        assert_eq!(view.reason.as_deref(), Some("无匹配的桥构建"));
-        assert!(!view.installed);
-        assert!(!view.enabled);
-        assert!(view.artifact_id.is_none());
-        assert!(view.bridge_version.is_none());
+        // Historical 1.20.1 instance reports policy-based incompatibility clearly.
+        let legacy_view = app.bridge_status("forge-one").await.unwrap();
+        assert!(!legacy_view.compatible);
+        assert!(!legacy_view.mc_supported);
+        assert!(!legacy_view.bridge_supported);
         assert_eq!(
-            serde_json::to_string(&view).unwrap(),
-            r#"{"installed":false,"enabled":false,"artifact_id":null,"bridge_version":null,"compatible":false,"reason":"无匹配的桥构建"}"#
+            legacy_view.policy_reason_code.as_deref(),
+            Some("mc_below_min_supported")
         );
+        assert!(!legacy_view.installed);
+        assert!(!legacy_view.enabled);
+        assert!(legacy_view.artifact_id.is_none());
+        assert!(legacy_view.bridge_version.is_none());
+
+        // Supported 1.20.4 instance with no matching artifact reports "无匹配的桥构建".
+        let supported_dir = app.config().instances_root.join("forge-1204");
+        let args = "libraries/net/minecraftforge/forge/1.20.4-49.0.30/unix_args.txt";
+        std::fs::create_dir_all(supported_dir.join(args).parent().unwrap()).unwrap();
+        std::fs::write(supported_dir.join(args), "").unwrap();
+        let java = app.get("forge-one").await.unwrap().metadata.launch_spec.java_path;
+        app.register(
+            serde_json::from_value(json!({
+                "id": "forge-1204",
+                "name": "Forge 1.20.4",
+                "mc_version": "1.20.4",
+                "loader": "forge",
+                "instance_dir": supported_dir,
+                "java_path": java,
+                "entrypoint": {"kind": "args_file", "path": args}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let view = app.bridge_status("forge-1204").await.unwrap();
+        assert!(!view.compatible);
+        assert!(view.mc_supported);
+        assert!(view.bridge_supported);
+        assert_eq!(view.reason.as_deref(), Some("无匹配的桥构建"));
+        assert!(view.match_basis.is_none());
+        assert!(view.policy_reason.is_none());
+        assert!(view.policy_reason_code.is_none());
         assert!(matches!(
             app.bridge_status("ghost").await,
             Err(AppError::NotFound)
@@ -2792,10 +2928,27 @@ exit 7
 
     #[tokio::test]
     async fn start_installs_a_compatible_bridge_before_the_spawn() {
-        let (app, temp) = lifecycle_application().await;
+        let (temp, config, dir, java) = lifecycle_fixture().await;
+        let mut meta = metadata("life", &dir, &java);
+        meta.mc_version = "1.20.4".into();
+        meta.loader = Some(ModLoaderType::Forge);
+        meta.loader_version = Some("49.0.30".into());
+        let store: Arc<dyn ApplicationStore> =
+            Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        store
+            .insert_instance(StoredInstance {
+                metadata: meta,
+                last_error: None,
+                recovery_required: false,
+            })
+            .await
+            .unwrap();
+        let app = Application::initialize_with_inspector(config, store, Arc::new(NoopInspector))
+            .await
+            .unwrap();
         seed_bridge_artifact(
             &app, &temp, "forge-bridge", "0.1.0", "forge",
-            &["1.20.1"], &["47.3.0"], 17,
+            &["1.20.4"], &["49.0.30"], 17,
         );
         // `start` returns immediately after the child is spawned, so anything
         // asserted here was established before (or during) the spawn.
@@ -2815,6 +2968,35 @@ exit 7
             receipt.is_file(),
             "the durable bridge receipt must be written before the spawn"
         );
+    }
+
+    #[tokio::test]
+    async fn start_of_historical_mc_instance_skips_auto_bridge_without_failing() {
+        let (temp, config, dir, java) = lifecycle_fixture().await;
+        let mut meta = metadata("life", &dir, &java);
+        meta.mc_version = "1.19.4".into();
+        meta.loader = Some(ModLoaderType::Forge);
+        meta.loader_version = Some("45.2.0".into());
+        let store: Arc<dyn ApplicationStore> =
+            Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        store
+            .insert_instance(StoredInstance {
+                metadata: meta,
+                last_error: None,
+                recovery_required: false,
+            })
+            .await
+            .unwrap();
+        let app = Application::initialize_with_inspector(config, store, Arc::new(NoopInspector))
+            .await
+            .unwrap();
+        seed_bridge_artifact(
+            &app, &temp, "legacy-forge-bridge", "0.1.0", "forge",
+            &["1.19.4"], &["45.2.0"], 17,
+        );
+        // Historical < 1.20 instance starts normally; auto-bridge install is skipped.
+        app.start("life", "user:test").await.unwrap();
+        assert!(app.manager.bridge_installation("life").await.unwrap().is_none());
     }
 
     #[tokio::test]

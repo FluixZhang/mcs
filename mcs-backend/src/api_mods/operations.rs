@@ -1,5 +1,7 @@
 //! Production adapter for the explicit sync -> diagnose workflow.
-use crate::instance::paths::{MOD_DIAGNOSTICS, MOD_METADATA, MOD_OPERATIONS};
+use crate::instance::paths::{
+    operation_dir, DIAGNOSTIC_REPORT, MOD_METADATA, OPERATION_LATEST,
+};
 use super::*;
 pub(super) mod mutations;
 mod unified;
@@ -171,7 +173,7 @@ impl Native {
         let root = ctx.dir.clone();
         tokio::task::spawn_blocking(move || {
             Directory::clear(&root, MOD_METADATA)?;
-            Directory::clear(&root, MOD_DIAGNOSTICS)
+            Directory::clear_diagnostic_report(&root)
         }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         drop(handles);
         Ok(())
@@ -187,10 +189,10 @@ impl Native {
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             #[cfg(test)]
             if let Some(gate) = &progress_gate { gate.before_write(&view); }
-            let dir = Directory::instance(&root, MOD_OPERATIONS, true).map_err(|e| e.to_string())?.ok_or("操作目录不可用")?;
+            let category = match view.kind { Kind::Sync => operation_dir::SYNC, Kind::Diagnose => operation_dir::DIAGNOSE };
+            let dir = Directory::operation(&root, category, true).map_err(|e| e.to_string())?.ok_or("操作目录不可用")?;
             dir.write(&format!("{}.json", view.id), &view, TASK_CAP).map_err(|e| e.to_string())?;
-            let latest = match view.kind { Kind::Sync => "latest-sync.json", Kind::Diagnose => "latest-diagnose.json" };
-            dir.write(latest, &view, TASK_CAP).map_err(|e| e.to_string())?;
+            dir.write(OPERATION_LATEST, &view, TASK_CAP).map_err(|e| e.to_string())?;
             if !view.active() { dir.prune_operations(50, &format!("{}.json", view.id)).map_err(|e| e.to_string())?; }
             #[cfg(test)]
             if let Some(gate) = &progress_gate { gate.writes.lock().unwrap().push((view.id.clone(), view.status)); }
@@ -203,9 +205,9 @@ impl Native {
     pub async fn last_task(&self, ctx: &ModsContext, kind: Kind) -> Result<Option<View>, String> {
         let root = ctx.dir.clone();
         tokio::task::spawn_blocking(move || -> Result<Option<View>, String> {
-            let Some(dir) = Directory::instance(&root, MOD_OPERATIONS, false).map_err(|e| e.to_string())? else { return Ok(None); };
-            let name = match kind { Kind::Sync => "latest-sync.json", Kind::Diagnose => "latest-diagnose.json" };
-            let mut view: Option<View> = dir.read(name, TASK_CAP as u64).map_err(|e| e.to_string())?;
+            let category = match kind { Kind::Sync => operation_dir::SYNC, Kind::Diagnose => operation_dir::DIAGNOSE };
+            let Some(dir) = Directory::operation(&root, category, false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let mut view: Option<View> = dir.read(OPERATION_LATEST, TASK_CAP as u64).map_err(|e| e.to_string())?;
             // No live slot owns a record loaded through this method after a
             // restart. Never present an orphaned 'running' record as success.
             if let Some(task) = view.as_mut().filter(|task| task.active()) {
@@ -223,8 +225,8 @@ impl Native {
         let snapshot = ctx.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
             let generation = mutations::generation(&snapshot)?;
-            let Some(dir) = Directory::instance(&snapshot.dir, MOD_DIAGNOSTICS, false).map_err(|e| e.to_string())? else { return Ok(None); };
-            let report: Option<Value> = dir.read("latest.json", REPORT_CAP as u64).map_err(|e| e.to_string())?;
+            let Some(dir) = Directory::operation(&snapshot.dir, operation_dir::DIAGNOSE, false).map_err(|e| e.to_string())? else { return Ok(None); };
+            let report: Option<Value> = dir.read(DIAGNOSTIC_REPORT, REPORT_CAP as u64).map_err(|e| e.to_string())?;
             Ok(report.filter(|report| report_is_current(report, &revision, &snapshot, &generation)).map(|mut report| {
                 duplicates::refresh(&mut report);
                 report
@@ -391,7 +393,7 @@ impl Backend for Native {
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             write_context.checkpoint()?;
             let _publication = write_context.publication()?;
-            let dir = Directory::instance(&root, MOD_DIAGNOSTICS, true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?;
+            let dir = Directory::operation(&root, operation_dir::DIAGNOSE, true).map_err(|e| e.to_string())?.ok_or("依赖分析目录不可用")?;
             publish_report(&dir, report, REPORT_CAP).map_err(|e| e.to_string())
         }).await.map_err(|e| e.to_string())?
     }
@@ -400,7 +402,7 @@ impl Backend for Native {
 // Client inventory is optional display evidence. If it alone makes the report
 // too large, preserve the original server diagnosis, not a partial client index.
 fn publish_report(dir: &Directory, mut report: Value, cap: usize) -> std::io::Result<()> {
-    match dir.write("latest.json", &report, cap) {
+    match dir.write(DIAGNOSTIC_REPORT, &report, cap) {
         Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
             let mut removed = false;
             for row in report["local_facts"].as_array_mut().into_iter().flatten() {
@@ -410,7 +412,7 @@ fn publish_report(dir: &Directory, mut report: Value, cap: usize) -> std::io::Re
             }
             if !removed { return Err(error); }
             tracing::warn!("Client file inventory omitted: diagnostic report size limit");
-            dir.write("latest.json", &report, cap)
+            dir.write(DIAGNOSTIC_REPORT, &report, cap)
         }
         result => result,
     }

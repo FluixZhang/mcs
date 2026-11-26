@@ -16,7 +16,9 @@
 //! * `default` — the value a fresh vanilla server writes. Purely informational.
 //! * `important` — shown in the "常用配置" tab.
 //! * `sensitive` — the value must never be echoed back in plaintext (masked as
-//!   `value: null` + `has_value` by the API). Currently only `rcon.password`.
+//!   `value: null` + `has_value` by the API). Used for secrets such as
+//!   `rcon.password`, `management-server-secret` and
+//!   `management-server-tls-keystore-password`.
 //! * `since` — the minimum Minecraft release in which the key is meaningful.
 //!
 //! # Honesty about versions
@@ -183,6 +185,13 @@ const LEVEL_TYPE_PRESET: &[EnumOption] = &[
     EnumOption { value: "minecraft:single_biome_surface", label: "单一生物群系" },
 ];
 
+/// Region file compression algorithms for 1.20.5+ (24w04a).
+const REGION_FILE_COMPRESSION_OPTIONS: &[EnumOption] = &[
+    EnumOption { value: "deflate", label: "deflate（默认，压缩率高）" },
+    EnumOption { value: "lz4", label: "lz4（更快，占用略多空间）" },
+    EnumOption { value: "none", label: "none（不压缩）" },
+];
+
 /// The documented schema. Order is the display order within a group; the
 /// "常用配置" tab keeps the relative order of the `important` entries.
 pub static SCHEMA: &[PropertySpec] = &[
@@ -340,6 +349,174 @@ pub static SCHEMA: &[PropertySpec] = &[
         sensitive: false,
         min: None,
         max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "rate-limit",
+        label: "数据包速率限制",
+        description: "单个玩家在被踢出前允许发送的数据包速率上限；0 表示不限制。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::Int,
+        default: "0",
+        important: false,
+        requires_restart: true,
+        // 1.16.2（20w30a）引入 rate-limit。
+        since: "1.16.2",
+        sensitive: false,
+        min: Some(0),
+        max: Some(2147483647),
+        options: &[],
+    },
+    PropertySpec {
+        key: "accepts-transfers",
+        label: "接受玩家转移",
+        description: "是否接受其他服务器通过 /transfer 命令或转移数据包发来的玩家连接；关闭时会拒绝并断开转移来的客户端。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::Bool,
+        default: "false",
+        important: false,
+        requires_restart: true,
+        // 1.20.5（24w03a）引入 accepts-transfers。
+        since: "1.20.5",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-enabled",
+        label: "启用管理协议服务",
+        description: "是否启用内置的 Minecraft 服务器管理协议（JSON-RPC over WebSocket），供外部工具通过接口管理服务器。除非明确需要，否则建议保持关闭。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::Bool,
+        default: "false",
+        important: false,
+        requires_restart: true,
+        // 1.21.9（25w35a）引入服务器管理协议相关配置项。
+        since: "1.21.9",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-host",
+        label: "管理协议监听地址",
+        description: "服务器管理协议绑定的本机地址。出于安全考虑通常应保持 localhost，避免直接暴露到公网。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::String,
+        default: "localhost",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-port",
+        label: "管理协议端口",
+        description: "服务器管理协议监听的 TCP 端口；设为 0 表示启动时自动分配空闲端口。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::Int,
+        default: "0",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: false,
+        min: Some(0),
+        max: Some(65535),
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-secret",
+        label: "管理协议密钥",
+        description: "连接服务器管理协议所需的 Bearer 认证密钥（40 位字母数字）。留空时服务端启动会自动生成；该值不会在界面上明文显示。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: true,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-allowed-origins",
+        label: "管理协议允许来源",
+        description: "允许浏览器通过 WebSocket 连接管理协议的 Origin 列表（逗号分隔）。留空表示拒绝所有浏览器来源的连接。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-tls-enabled",
+        label: "管理协议启用 TLS",
+        description: "是否为服务器管理协议强制启用 TLS（WSS）加密。启用管理服务且开启 TLS 时需配置有效的 PKCS12 密钥库。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::Bool,
+        default: "true",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-tls-keystore",
+        label: "管理协议 TLS 密钥库",
+        description: "服务器管理协议使用的 PKCS12 格式 TLS 密钥库文件路径；启用 TLS 时需要填写。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "management-server-tls-keystore-password",
+        label: "管理协议密钥库密码",
+        description: "解密 management-server-tls-keystore 密钥库文件的密码；该值不会在界面上明文显示。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: true,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "status-heartbeat-interval",
+        label: "管理服务心跳间隔",
+        description: "服务器管理协议向已连接客户端发送状态心跳通知的间隔秒数；0 表示禁用心跳通知。",
+        group: PropertyGroup::Network,
+        ty: PropertyType::Int,
+        default: "0",
+        important: false,
+        requires_restart: true,
+        since: "1.21.9",
+        sensitive: false,
+        min: Some(0),
+        max: Some(2147483647),
         options: &[],
     },
     // --------------------------------------------------------------- gameplay
@@ -729,6 +906,38 @@ pub static SCHEMA: &[PropertySpec] = &[
         max: Some(2147483647),
         options: &[],
     },
+    PropertySpec {
+        key: "initial-enabled-packs",
+        label: "初始启用的数据包",
+        description: "创建新世界时默认启用的数据包列表（逗号分隔），默认仅包含 vanilla。对已存在的世界无效，需使用 /datapack 命令调整。",
+        group: PropertyGroup::World,
+        ty: PropertyType::String,
+        default: "vanilla",
+        important: false,
+        requires_restart: true,
+        // 1.19.3（22w42a）引入 initial-enabled-packs。
+        since: "1.19.3",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "initial-disabled-packs",
+        label: "初始禁用的数据包",
+        description: "创建新世界时默认禁用的数据包列表（逗号分隔），例如内置实验性数据包。仅在首次生成世界时生效。",
+        group: PropertyGroup::World,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        // 1.19.3（22w42a）引入 initial-disabled-packs。
+        since: "1.19.3",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
     // --------------------------------------------------------------- security
     PropertySpec {
         key: "online-mode",
@@ -838,6 +1047,54 @@ pub static SCHEMA: &[PropertySpec] = &[
         max: None,
         options: &[],
     },
+    PropertySpec {
+        key: "enable-code-of-conduct",
+        label: "启用行为准则",
+        description: "是否启用服务器行为准则（Code of Conduct）。开启后服务端会从 codeofconduct 目录读取对应语言的准则文件，并要求玩家同意后方可加入。",
+        group: PropertyGroup::Security,
+        ty: PropertyType::Bool,
+        default: "false",
+        important: false,
+        requires_restart: true,
+        // 1.21.9（25w34a）引入 enable-code-of-conduct。
+        since: "1.21.9",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "chat-spam-threshold-seconds",
+        label: "聊天刷屏判定阈值（秒）",
+        description: "防聊天刷屏检测的时间阈值（秒），玩家发消息过快达到阈值会被自动踢出；0 表示禁用聊天刷屏踢出。",
+        group: PropertyGroup::Security,
+        ty: PropertyType::Int,
+        default: "10",
+        important: false,
+        requires_restart: true,
+        // 26.2（Pre-Release 1）引入 chat-spam-threshold-seconds。
+        since: "26.2",
+        sensitive: false,
+        min: Some(0),
+        max: Some(2147483647),
+        options: &[],
+    },
+    PropertySpec {
+        key: "command-spam-threshold-seconds",
+        label: "命令刷屏判定阈值（秒）",
+        description: "防命令刷屏检测的时间阈值（秒），玩家执行命令过快达到阈值会被自动踢出；0 表示禁用命令刷屏踢出。",
+        group: PropertyGroup::Security,
+        ty: PropertyType::Int,
+        default: "10",
+        important: false,
+        requires_restart: true,
+        // 26.2（Pre-Release 1）引入 command-spam-threshold-seconds。
+        since: "26.2",
+        sensitive: false,
+        min: Some(0),
+        max: Some(2147483647),
+        options: &[],
+    },
     // ------------------------------------------------------------ performance
     PropertySpec {
         key: "view-distance",
@@ -918,6 +1175,54 @@ pub static SCHEMA: &[PropertySpec] = &[
         max: None,
         options: &[],
     },
+    PropertySpec {
+        key: "entity-broadcast-range-percentage",
+        label: "实体广播距离百分比",
+        description: "服务端向客户端同步实体的距离百分比（10%~1000%，默认 100%）。适当调低可减少网络带宽与客户端渲染压力。",
+        group: PropertyGroup::Performance,
+        ty: PropertyType::Int,
+        default: "100",
+        important: false,
+        requires_restart: true,
+        // 1.16（20w18a）引入 entity-broadcast-range-percentage。
+        since: "1.16",
+        sensitive: false,
+        min: Some(10),
+        max: Some(1000),
+        options: &[],
+    },
+    PropertySpec {
+        key: "max-chained-neighbor-updates",
+        label: "最大连锁邻接更新数",
+        description: "单次连锁方块邻接更新允许的最大次数，超过后将跳过后续更新以防红石循环拖垮服务器；设为负数表示不限制。",
+        group: PropertyGroup::Performance,
+        ty: PropertyType::Int,
+        default: "1000000",
+        important: false,
+        requires_restart: true,
+        // 1.19（22w19a）引入 max-chained-neighbor-updates。
+        since: "1.19",
+        sensitive: false,
+        min: Some(-2147483648),
+        max: Some(2147483647),
+        options: &[],
+    },
+    PropertySpec {
+        key: "region-file-compression",
+        label: "区块文件压缩算法",
+        description: "区块区域文件（.mca）使用的压缩算法：deflate 压缩率高但 CPU 开销较大，lz4 读写更快但占用更多磁盘空间，none 表示不压缩。",
+        group: PropertyGroup::Performance,
+        ty: PropertyType::Enum,
+        default: "deflate",
+        important: false,
+        requires_restart: true,
+        // 1.20.5（24w04a）引入 region-file-compression。
+        since: "1.20.5",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: REGION_FILE_COMPRESSION_OPTIONS,
+    },
     // ---------------------------------------------------------------- advanced
     PropertySpec {
         key: "pause-when-empty-seconds",
@@ -979,6 +1284,102 @@ pub static SCHEMA: &[PropertySpec] = &[
         sensitive: false,
         min: None,
         max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "require-resource-pack",
+        label: "强制使用资源包",
+        description: "是否强制要求客户端下载并启用服务器资源包；开启后拒绝或加载失败的玩家会被自动踢出。",
+        group: PropertyGroup::Advanced,
+        ty: PropertyType::Bool,
+        default: "false",
+        important: false,
+        requires_restart: true,
+        // 1.17（21w19a）引入 require-resource-pack。
+        since: "1.17",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "resource-pack-prompt",
+        label: "资源包提示信息",
+        description: "向玩家弹出资源包下载确认框时显示的自定义提示内容（支持纯文本或聊天组件 JSON）；留空使用客户端默认文案。",
+        group: PropertyGroup::Advanced,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        // 1.17（21w19a）引入 resource-pack-prompt。
+        since: "1.17",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "resource-pack-id",
+        label: "资源包 UUID",
+        description: "服务器资源包的可选 UUID 标识，供客户端识别和缓存对应版本的资源包；留空则由服务端按地址生成。",
+        group: PropertyGroup::Advanced,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        // 1.20.3（Pre-Release 1）引入 resource-pack-id。
+        since: "1.20.3",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "bug-report-link",
+        label: "问题反馈链接",
+        description: "显示在客户端暂停/断连界面“服务器链接”中的问题反馈网址（URL）；留空则不显示。",
+        group: PropertyGroup::Advanced,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        // 1.21（24w21b）引入 bug-report-link。
+        since: "1.21",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "text-filtering-config",
+        label: "文本过滤配置",
+        description: "外部聊天与文本过滤服务的配置字符串或路径（主要用于 Realms 或自定义审核服务）；普通服务器通常留空。",
+        group: PropertyGroup::Advanced,
+        ty: PropertyType::String,
+        default: "",
+        important: false,
+        requires_restart: true,
+        // 1.16.4（Pre-Release 1）引入 text-filtering-config。
+        since: "1.16.4",
+        sensitive: false,
+        min: None,
+        max: None,
+        options: &[],
+    },
+    PropertySpec {
+        key: "text-filtering-version",
+        label: "文本过滤配置版本",
+        description: "text-filtering-config 所使用的配置格式版本（0 或 1）；未启用外部文本过滤时保持默认 0 即可。",
+        group: PropertyGroup::Advanced,
+        ty: PropertyType::Int,
+        default: "0",
+        important: false,
+        requires_restart: true,
+        // 随文本过滤配置格式升级（v0/v1）在 1.21.2 引入；具体快照版本存疑，保守取 1.21.2。
+        since: "1.21.2",
+        sensitive: false,
+        min: Some(0),
+        max: Some(1),
         options: &[],
     },
 ];
@@ -1284,6 +1685,68 @@ mod tests {
             }
         }
         assert!(find_spec("rcon.password").unwrap().sensitive);
+        assert!(find_spec("management-server-secret").unwrap().sensitive);
+        assert!(find_spec("management-server-tls-keystore-password").unwrap().sensitive);
+    }
+
+    #[test]
+    fn extended_vanilla_keys_are_present_and_version_gated() {
+        let keys = [
+            "accepts-transfers",
+            "bug-report-link",
+            "chat-spam-threshold-seconds",
+            "command-spam-threshold-seconds",
+            "enable-code-of-conduct",
+            "entity-broadcast-range-percentage",
+            "initial-disabled-packs",
+            "initial-enabled-packs",
+            "management-server-allowed-origins",
+            "management-server-enabled",
+            "management-server-host",
+            "management-server-port",
+            "management-server-secret",
+            "management-server-tls-enabled",
+            "management-server-tls-keystore",
+            "management-server-tls-keystore-password",
+            "max-chained-neighbor-updates",
+            "rate-limit",
+            "region-file-compression",
+            "require-resource-pack",
+            "resource-pack-id",
+            "resource-pack-prompt",
+            "status-heartbeat-interval",
+            "text-filtering-config",
+            "text-filtering-version",
+        ];
+        for key in keys {
+            let spec = find_spec(key).unwrap_or_else(|| panic!("missing schema key {key}"));
+            assert!(
+                parse_version(spec.since).is_some(),
+                "{key} has invalid since {}",
+                spec.since
+            );
+            assert!(
+                key_supported(spec, (26, 2, 0)),
+                "{key} should be supported on 26.2"
+            );
+        }
+
+        let compression = find_spec("region-file-compression").unwrap();
+        assert!(!key_supported(compression, (1, 20, 4)));
+        assert!(key_supported(compression, (1, 20, 5)));
+        assert_eq!(
+            validate_enum_value(compression, (1, 20, 5), "LZ4").unwrap(),
+            "lz4"
+        );
+        assert!(validate_enum_value(compression, (1, 20, 5), "gzip").is_err());
+
+        let chat_spam = find_spec("chat-spam-threshold-seconds").unwrap();
+        assert!(!key_supported(chat_spam, (1, 21, 9)));
+        assert!(key_supported(chat_spam, (26, 2, 0)));
+
+        let mgmt = find_spec("management-server-enabled").unwrap();
+        assert!(!key_supported(mgmt, (1, 21, 8)));
+        assert!(key_supported(mgmt, (1, 21, 9)));
     }
 
     #[test]

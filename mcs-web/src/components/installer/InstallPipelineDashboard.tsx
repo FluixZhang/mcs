@@ -57,10 +57,10 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
           <div
             className={`h-full transition-all duration-300 ${
               error
-                ? 'bg-[#b83737]'
+                ? 'mc-progress-fill-danger'
                 : isComplete
-                ? 'bg-[#55ff55]'
-                : 'bg-[#55ff55] animate-pulse'
+                ? 'mc-progress-fill-success'
+                : 'mc-progress-fill-running'
             }`}
             style={{ width: `${Math.max(5, overallProgress)}%` }}
           />
@@ -69,7 +69,7 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
         {/* 性能与 CAS 缓存指示 */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-[11px] font-mono-code">
           <div className="mc-stat-card !flex-row items-center gap-2.5 border border-[#232920]">
-            <Database size={13} className="text-[#55ff55] shrink-0" />
+            <Database size={13} className="text-[#5fd4f0] shrink-0" />
             <div>
               <div className="text-[9px] text-[#717d6b]">CAS 缓存命中</div>
               <div className="text-[#f0f4ea] font-bold">{cacheHitCount} 个制品</div>
@@ -105,11 +105,11 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
           let icon = <span className="font-mono-code">{idx + 1}</span>;
 
           if (st.status === 'running') {
-            badgeColor = 'border-[#55ff55] bg-[#22311d] text-[#55ff55]';
-            icon = <Loader2 size={13} className="animate-spin text-[#55ff55]" />;
+            badgeColor = 'border-[#245c73] bg-[#0f232b] text-[#5fd4f0]';
+            icon = <Loader2 size={13} className="animate-spin text-[#5fd4f0]" />;
           } else if (st.status === 'success') {
-            badgeColor = 'border-[#3f632d] bg-[#1d2918] text-[#c4e8b7]';
-            icon = <CheckCircle2 size={13} className="text-[#55ff55]" />;
+            badgeColor = 'border-[#2d5a2b] bg-[#142614] text-[#7be068]';
+            icon = <CheckCircle2 size={13} className="text-[#7be068]" />;
           } else if (st.status === 'failed') {
             badgeColor = 'border-[#8f2b2b] bg-[#291818] text-[#e8b7b7]';
             icon = <AlertCircle size={13} className="text-[#ff5555]" />;
@@ -149,17 +149,17 @@ export const InstallPipelineDashboard: React.FC<InstallPipelineDashboardProps> =
               <span
                 className={`font-bold shrink-0 ${
                   lg.level === 'ERROR'
-                    ? 'text-[#ff5555]'
+                    ? 'text-[#ff7373]'
                     : lg.level === 'WARN'
-                    ? 'text-[#e5c158]'
-                    : 'text-[#55ff55]'
+                    ? 'text-[#e8c252]'
+                    : 'text-[#5fd4f0]'
                 }`}
               >
                 [{lg.stage}]
               </span>
               <span className="text-[#d8ded3] break-all whitespace-pre-wrap">{lg.message}</span>
               {lg.isCacheHit && (
-                <span className="text-[9px] bg-[#1a2e16] text-[#55ff55] px-1 py-0.2 border border-[#2b4c24] shrink-0">
+                <span className="text-[9px] bg-[#142614] text-[#7be068] px-1 py-0.2 border border-[#2d5a2b] shrink-0">
                   CAS-HIT
                 </span>
               )}

@@ -127,8 +127,11 @@ impl std::fmt::Display for WarmStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}; {} verified sibling copies ({} bytes); {} records skipped by I/O budget",
-            self.cas, self.siblings, self.sibling_bytes, self.skipped
+            "{}; {} verified sibling copies ({}); {} records skipped by I/O budget",
+            self.cas,
+            self.siblings,
+            crate::foundation_cache::format_bytes(self.sibling_bytes),
+            self.skipped
         )
     }
 }

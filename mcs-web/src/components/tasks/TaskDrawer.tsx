@@ -7,12 +7,14 @@ import { ManualModsPanel } from './ManualModsPanel';
 import {
   formatTaskTime,
   isActivePhase,
+  isSystemTask,
   kindLabel,
   normalizePhase,
   phaseLabel,
   phaseStyle,
   type TaskPhase,
 } from './taskStatus';
+import { isSafeInternalApiUrl, statusLabel, statusPresentation } from './taskSemantics';
 import { TaskResultView, formatProgressDetail, type ProgressDetail } from './TaskResultView';
 import type { TaskStreamMode } from './useTaskStream';
 
@@ -36,14 +38,14 @@ const logLevelClass = (level?: string): string => {
   switch ((level ?? 'info').toLowerCase()) {
     case 'error':
     case 'fatal':
-      return 'text-[#ff6b6b]';
+      return 'text-[#ff7373]';
     case 'warn':
     case 'warning':
-      return 'text-[#e5c158]';
+      return 'text-[#e8c252]';
     case 'debug':
       return 'text-[#7f8a78]';
     default:
-      return 'text-[#8fdf76]';
+      return 'text-[#b9c6b4]';
   }
 };
 
@@ -131,6 +133,29 @@ export function deriveTaskLabel(task: TaskRecord): TaskLabel {
     };
   }
 
+  if (
+    kind === 'bridge_validation_sync' ||
+    kind === 'bridge_auto_match' ||
+    kind === 'bridge_verify_run' ||
+    kind === 'bridge_lab_cleanup' ||
+    kind === 'foundation_cache_clear' ||
+    kind === 'data_area_clean'
+  ) {
+    const text = asText(task.name) ?? kindLabel(task.kind);
+    const envParts = [
+      task.mc_version ? `MC ${task.mc_version}` : null,
+      task.loader ?? null,
+      task.loader_version ?? null,
+    ].filter((part): part is string => !!part);
+    return {
+      action: kindLabel(task.kind),
+      target: text,
+      version: null,
+      environment: envParts.length > 0 ? envParts.join(' ') : null,
+      text,
+    };
+  }
+
   const target = asText(result?.name) ?? asText(task.name) ?? asText(task.filename) ?? task.id;
   return build(
     kindLabel(task.kind),
@@ -211,7 +236,7 @@ const ProgressBar: React.FC<{ phase: TaskPhase; progress?: number; detailText?: 
   const style = phaseStyle[phase];
   return (
     <div className="flex items-center gap-2">
-      <div className="h-2.5 flex-1 bg-[#0d0f0c] border border-black overflow-hidden">
+      <div className="mc-progress-bar h-2.5 flex-1">
         {percent === null ? (
           active ? <div className={`h-full w-1/3 ${style.bar} animate-pulse`} /> : null
         ) : (
@@ -228,14 +253,23 @@ const ProgressBar: React.FC<{ phase: TaskPhase; progress?: number; detailText?: 
   );
 };
 
-const TaskItem: React.FC<{ task: TaskRecord; selected: boolean; onOpen: (task: TaskRecord) => void }> = ({
-  task,
-  selected,
-  onOpen,
-}) => {
+const TaskItem: React.FC<{
+  task: TaskRecord;
+  allTasks: readonly TaskRecord[];
+  selected: boolean;
+  onOpen: (task: TaskRecord) => void;
+}> = ({ task, allTasks, selected, onOpen }) => {
   const phase = normalizePhase(task.status);
   const style = phaseStyle[phase];
   const label = deriveTaskLabel(task);
+  const badgeText =
+    task.status === 'waiting_for_sync' || task.status === 'waiting_for_prerequisite'
+      ? statusLabel(task.status)
+      : phaseLabel[phase];
+  const prereqIds = task.depends_on ?? [];
+  const parentTask = task.parent_task_id
+    ? allTasks.find((t) => t.id === task.parent_task_id) ?? null
+    : null;
   return (
     <button
       type="button"
@@ -253,7 +287,7 @@ const TaskItem: React.FC<{ task: TaskRecord; selected: boolean; onOpen: (task: T
       </div>
       <div className="mt-2 flex items-center gap-2 pl-5">
         <span className={`shrink-0 border px-1.5 py-0.5 text-xs font-mono-code ${style.badge}`}>
-          {phaseLabel[phase]}
+          {badgeText}
         </span>
         <div className="min-w-0 flex-1">
           <ProgressBar phase={phase} progress={task.progress} />
@@ -265,14 +299,66 @@ const TaskItem: React.FC<{ task: TaskRecord; selected: boolean; onOpen: (task: T
           {formatRelativeTime(task.created)}
         </span>
       </div>
-      <div className="mt-1 truncate pl-5 text-xs font-mono-code text-[#7d8777]">
-        {task.stage || task.id}
-      </div>
+      {task.waiting_reason ? (
+        <div className="mt-1 truncate pl-5 text-xs font-mono-code text-[#5fd4f0]">
+          {task.waiting_reason}
+        </div>
+      ) : (
+        <div className="mt-1 truncate pl-5 text-xs font-mono-code text-[#7d8777]">
+          {task.stage || task.id}
+        </div>
+      )}
+      {(prereqIds.length > 0 || task.parent_task_id) && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1 pl-5">
+          {prereqIds.map((depId) => {
+            const dep = allTasks.find((t) => t.id === depId);
+            const depPres = dep ? statusPresentation(dep.status) : null;
+            return (
+              <span
+                key={depId}
+                className="inline-flex items-center gap-1 max-w-full border border-[#2d362a] bg-[#141812] px-1.5 py-0.5 text-[10px] font-mono-code text-[#b9c6b4]"
+                title={dep ? `前置任务：${deriveTaskLabel(dep).text}` : `前置任务：${depId}`}
+              >
+                <span className="text-[#8e9988] shrink-0">前置任务</span>
+                <span className="truncate max-w-[140px]">
+                  {dep ? deriveTaskLabel(dep).text : depId}
+                </span>
+                {depPres && (
+                  <span className={`shrink-0 px-1 py-0 text-[9px] ${depPres.badge}`}>
+                    {depPres.label}
+                  </span>
+                )}
+              </span>
+            );
+          })}
+          {task.parent_task_id && (
+            <span
+              className="inline-flex items-center gap-1 max-w-full border border-[#2d362a] bg-[#141812] px-1.5 py-0.5 text-[10px] font-mono-code text-[#b9c6b4]"
+              title={
+                parentTask
+                  ? `所属任务：${deriveTaskLabel(parentTask).text}`
+                  : `所属任务：${task.parent_task_id}`
+              }
+            >
+              <span className="text-[#8e9988] shrink-0">所属任务</span>
+              <span className="truncate max-w-[140px]">
+                {parentTask ? deriveTaskLabel(parentTask).text : task.parent_task_id}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
     </button>
   );
 };
 
-const TaskDetailModal: React.FC<{ task: TaskRecord; visible: boolean; onMinimize: () => void }> = ({ task, visible, onMinimize }) => {
+const TaskDetailModal: React.FC<{
+  task: TaskRecord;
+  allTasks: readonly TaskRecord[];
+  visible: boolean;
+  onMinimize: () => void;
+  onSelectTask: (task: TaskRecord) => void;
+}> = ({ task, allTasks, visible, onMinimize, onSelectTask }) => {
   const panelRef = useRef<HTMLDivElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
@@ -284,27 +370,32 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; visible: boolean; onMinimize
     (task as TaskRecord & { progress_detail?: ProgressDetail }).progress_detail
   );
 
-  const [cancellingSync, setCancellingSync] = useState(false);
+  const [cancellingTask, setCancellingTask] = useState(false);
   const [cancelNotice, setCancelNotice] = useState('');
-  const canCancelSync =
-    (task.kind ?? '').toLowerCase() === 'server_metadata_sync' && phase === 'running';
+  const explicitCancelUrl = isSafeInternalApiUrl(task.cancel_url) ? task.cancel_url : null;
+  const fallbackMetadataCancelUrl =
+    !explicitCancelUrl &&
+    (task.kind ?? '').toLowerCase() === 'server_metadata_sync' &&
+    phase === 'running'
+      ? `/api/system/server-metadata/sync/${encodeURIComponent(task.id)}/cancel`
+      : null;
+  const cancelUrl = explicitCancelUrl ?? fallbackMetadataCancelUrl;
+  const cancelMethod = (task.cancel_method ?? 'POST').toUpperCase() === 'DELETE' ? 'DELETE' : 'POST';
+  const canCancelTask = Boolean(cancelUrl) && isActivePhase(phase) && phase !== 'cancelling';
 
-  const handleCancelSync = async () => {
-    if (!canCancelSync || cancellingSync) return;
-    setCancellingSync(true);
+  const handleCancelTask = async () => {
+    if (!canCancelTask || !cancelUrl || cancellingTask) return;
+    setCancellingTask(true);
     setCancelNotice('');
     try {
-      const res = await fetch(
-        `/api/system/server-metadata/sync/${encodeURIComponent(task.id)}/cancel`,
-        {
-          method: 'POST',
-          credentials: 'include',
-          headers: { Origin: window.location.origin, 'X-MCS-Request': '1' },
-        },
-      );
+      const res = await fetch(cancelUrl, {
+        method: cancelMethod,
+        credentials: 'include',
+        headers: { Origin: window.location.origin, 'X-MCS-Request': '1' },
+      });
       const body = await res.json().catch(() => null);
       if (res.status === 409) {
-        setCancelNotice(body?.message || '目录已进入提交阶段，无法取消。');
+        setCancelNotice(body?.message || '任务当前阶段无法取消。');
       } else if (!res.ok) {
         setCancelNotice(body?.message || `取消失败（HTTP ${res.status}）`);
       } else {
@@ -313,7 +404,7 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; visible: boolean; onMinimize
     } catch {
       setCancelNotice('取消请求失败，请稍后重试。');
     } finally {
-      setCancellingSync(false);
+      setCancellingTask(false);
     }
   };
 
@@ -383,23 +474,33 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; visible: boolean; onMinimize
           <div className="space-y-2 border-2 border-black bg-[#1b2118] p-3">
             <div className="flex items-center justify-between gap-2">
               <span className={`border px-1.5 py-0.5 text-xs font-mono-code ${style.badge}`}>
-                {phaseLabel[phase]}
+                {task.status === 'waiting_for_sync' || task.status === 'waiting_for_prerequisite'
+                  ? statusLabel(task.status)
+                  : phaseLabel[phase]}
               </span>
               <span className="text-xs font-mono-code text-[#8e9988]">{kindLabel(task.kind)}</span>
             </div>
             <ProgressBar phase={phase} progress={task.progress} detailText={detailText} />
-            {canCancelSync && (
+            {task.waiting_reason && (
+              <div className="border border-[#245c73] bg-[#0f232b] px-2.5 py-1.5 text-xs font-mono-code text-[#5fd4f0]">
+                {task.waiting_reason}
+              </div>
+            )}
+            {(canCancelTask || cancelNotice) && (
               <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={cancellingSync}
-                  onClick={() => void handleCancelSync()}
-                  className="mc-btn mc-btn-red ui-btn ui-btn-sm"
-                >
-                  {cancellingSync ? '正在取消…' : '取消同步'}
-                </button>
+                {canCancelTask && (
+                  <button
+                    type="button"
+                    disabled={cancellingTask}
+                    onClick={() => void handleCancelTask()}
+                    title={cancellingTask ? '正在发送取消请求' : '取消当前任务'}
+                    className="mc-btn mc-btn-red ui-btn ui-btn-sm"
+                  >
+                    {cancellingTask ? '正在取消…' : '取消任务'}
+                  </button>
+                )}
                 {cancelNotice && (
-                  <span className="text-xs font-mono-code text-[#e5c158]">{cancelNotice}</span>
+                  <span className="text-xs font-mono-code text-[#e8c252]">{cancelNotice}</span>
                 )}
               </div>
             )}
@@ -424,6 +525,113 @@ const TaskDetailModal: React.FC<{ task: TaskRecord; visible: boolean; onMinimize
               <dd className="break-all text-[#dfe7d6]">{task.id}</dd>
             </dl>
           </div>
+
+          {(() => {
+            const prereqs = task.depends_on ?? [];
+            const parentId = task.parent_task_id ?? null;
+            const parentTask = parentId ? allTasks.find((t) => t.id === parentId) ?? null : null;
+            const linkedChildren = allTasks.filter(
+              (t) =>
+                t.id !== task.id &&
+                (t.parent_task_id === task.id || (t.depends_on?.includes(task.id) ?? false)),
+            );
+            if (prereqs.length === 0 && !parentId && linkedChildren.length === 0) return null;
+            return (
+              <div className="space-y-2 border border-[#2a3124] bg-[#151913] p-2.5 text-xs font-mono-code">
+                {prereqs.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[#8e9988]">前置任务</div>
+                    <div className="flex flex-col gap-1">
+                      {prereqs.map((depId) => {
+                        const dep = allTasks.find((t) => t.id === depId);
+                        const depPres = dep ? statusPresentation(dep.status) : null;
+                        if (dep) {
+                          return (
+                            <button
+                              key={depId}
+                              type="button"
+                              onClick={() => onSelectTask(dep)}
+                              className="flex items-center justify-between gap-2 border border-[#2b3528] bg-[#1a2018] px-2 py-1 text-left hover:border-[#5fd4f0] transition-colors"
+                              title={`查看前置任务：${deriveTaskLabel(dep).text}`}
+                            >
+                              <span className="min-w-0 truncate text-[#dfe7d6]">
+                                {deriveTaskLabel(dep).text}
+                              </span>
+                              {depPres && (
+                                <span className={`shrink-0 px-1.5 py-0.5 text-[10px] ${depPres.badge}`}>
+                                  {depPres.label}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        }
+                        return (
+                          <div
+                            key={depId}
+                            className="border border-[#2b3528] bg-[#171b15] px-2 py-1 text-[#9aa695] break-all"
+                          >
+                            {depId}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {parentId && (
+                  <div className="space-y-1">
+                    <div className="text-[#8e9988]">所属任务</div>
+                    {parentTask ? (
+                      <button
+                        type="button"
+                        onClick={() => onSelectTask(parentTask)}
+                        className="flex w-full items-center justify-between gap-2 border border-[#2b3528] bg-[#1a2018] px-2 py-1 text-left hover:border-[#5fd4f0] transition-colors"
+                        title={`查看所属任务：${deriveTaskLabel(parentTask).text}`}
+                      >
+                        <span className="min-w-0 truncate text-[#dfe7d6]">
+                          {deriveTaskLabel(parentTask).text}
+                        </span>
+                        <span className={`shrink-0 px-1.5 py-0.5 text-[10px] ${statusPresentation(parentTask.status).badge}`}>
+                          {statusPresentation(parentTask.status).label}
+                        </span>
+                      </button>
+                    ) : (
+                      <div className="border border-[#2b3528] bg-[#171b15] px-2 py-1 text-[#9aa695] break-all">
+                        {parentId}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {linkedChildren.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[#8e9988]">子任务 / 后续任务（{linkedChildren.length}）</div>
+                    <div className="flex flex-col gap-1 max-h-36 overflow-y-auto mc-scrollbar">
+                      {linkedChildren.map((child) => {
+                        const childPres = statusPresentation(child.status);
+                        return (
+                          <button
+                            key={child.id}
+                            type="button"
+                            onClick={() => onSelectTask(child)}
+                            className="flex items-center justify-between gap-2 border border-[#2b3528] bg-[#1a2018] px-2 py-1 text-left hover:border-[#5fd4f0] transition-colors"
+                            title={`查看关联任务：${deriveTaskLabel(child).text}`}
+                          >
+                            <span className="min-w-0 truncate text-[#dfe7d6]">
+                              {deriveTaskLabel(child).text}
+                            </span>
+                            <span className={`shrink-0 px-1.5 py-0.5 text-[10px] ${childPres.badge}`}>
+                              {childPres.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <ManualModsPanel key={task.id} task={task} />
           {(task.error || phase === 'failed') && (
@@ -481,6 +689,8 @@ const InstallerSessionItem: React.FC<{ session: InstallerSession; task?: TaskRec
   </div>
 );
 
+type TaskDrawerFilter = 'all' | 'active' | 'system' | 'user';
+
 export const TaskDrawer: React.FC<TaskDrawerProps> = ({
   isOpen,
   onToggle,
@@ -491,11 +701,20 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
 }) => {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [filter, setFilter] = useState<TaskDrawerFilter>('all');
   const showSession = !!installerSession?.active;
   const selectedTask = selectedTaskId ? tasks.find((task) => task.id === selectedTaskId) ?? null : null;
 
   const sessionTask = showSession ? tasks.find(task => task.id === installerSession?.taskId) : undefined;
   const openDetail = (task: TaskRecord) => { setSelectedTaskId(task.id); setDetailOpen(true); };
+
+  const visibleTasks = tasks.filter((task) => {
+    if (task === sessionTask) return false;
+    if (filter === 'active') return isActivePhase(normalizePhase(task.status));
+    if (filter === 'system') return isSystemTask(task);
+    if (filter === 'user') return !isSystemTask(task);
+    return true;
+  });
 
   // Collapsing the drawer hides the list, so drop any open detail view.
   useEffect(() => {
@@ -512,7 +731,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
       <div className="workspace-panel-heading">
         <div className="ui-panel-title">
           <ListChecks size={16} />
-          <h2>任务</h2>
+          <h2>全局任务</h2>
         </div>
         <button
           type="button"
@@ -525,6 +744,29 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
         </button>
       </div>
 
+      {tasks.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-black bg-[#171a16] px-2.5 py-2 shrink-0">
+          {(
+            [
+              ['all', '全部'],
+              ['active', '进行中'],
+              ['system', '系统'],
+              ['user', '导入安装'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={filter === id}
+              onClick={() => setFilter(id)}
+              className={`mc-btn ui-btn ui-btn-sm ${filter === id ? 'mc-btn-toggle-active' : 'mc-btn-gray'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="flex-1 overflow-y-auto mc-scrollbar p-2.5 space-y-2">
         {showSession && installerSession && (
           <InstallerSessionItem session={installerSession} task={sessionTask} onResume={onResumeInstaller} onDetail={openDetail} />
@@ -533,11 +775,15 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
           <div className="flex flex-col items-center gap-2 py-10 text-center text-xs text-[#717d6b] font-mono-code">
             <PauseCircle size={20} className="text-[#5a6355]" />
             <span>暂无后台任务</span>
-            <span className="text-xs text-[#5a6355]">导入或安装任务会实时显示在这里</span>
+            <span className="text-xs text-[#5a6355]">系统同步、Bridge 验证、导入与安装任务会实时显示在这里</span>
+          </div>
+        ) : visibleTasks.length === 0 && !showSession ? (
+          <div className="py-8 text-center text-xs font-mono-code text-[#717d6b]">
+            当前筛选条件下暂无任务
           </div>
         ) : (
-          tasks.filter(task => task !== sessionTask).map((task) => (
-            <TaskItem key={task.id} task={task} selected={selectedTaskId === task.id} onOpen={openDetail} />
+          visibleTasks.map((task) => (
+            <TaskItem key={task.id} task={task} allTasks={tasks} selected={selectedTaskId === task.id} onOpen={openDetail} />
           ))
         )}
         {mode === 'polling' && tasks.length > 0 && (
@@ -551,7 +797,14 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
     </>}
     {/* Keep local manual-upload progress alive while its task is minimized. */}
     {selectedTask && (
-      <TaskDetailModal key={selectedTask.id} visible={isOpen && detailOpen} task={selectedTask} onMinimize={() => setDetailOpen(false)} />
+      <TaskDetailModal
+        key={selectedTask.id}
+        visible={isOpen && detailOpen}
+        task={selectedTask}
+        allTasks={tasks}
+        onMinimize={() => setDetailOpen(false)}
+        onSelectTask={openDetail}
+      />
     )}
     </>
   );

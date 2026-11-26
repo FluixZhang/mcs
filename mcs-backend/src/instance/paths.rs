@@ -10,10 +10,33 @@ pub(crate) const MOD_STATE: &str = "mods-state.json";
 pub(crate) const MOD_ADDITIONS: &str = "mod-additions";
 pub(crate) const ADDITIONS_STAGING: &str = "staging";
 pub(crate) const MOD_METADATA: &str = "mod-metadata";
-pub(crate) const MOD_DIAGNOSTICS: &str = "mod-diagnostics";
-pub(crate) const MOD_OPERATIONS: &str = "mod-operations";
-/// Shared by the upgrade workflow and the lifecycle admission check.
-pub(crate) const UPGRADE_LATEST: &str = "upgrade-latest.json";
+pub const OPERATIONS_DIR: &str = "operations";
+/// Operation category subdirectories under `.mcs/operations/`.
+pub(crate) mod operation_dir {
+    pub const SYNC: &str = "sync";
+    pub const DIAGNOSE: &str = "diagnose";
+    pub const ADD: &str = "add";
+    pub const DELETE: &str = "delete";
+    pub const DISABLE: &str = "disable";
+    pub const ENABLE: &str = "enable";
+    pub const CLEAR: &str = "clear";
+    pub const UPGRADE: &str = "upgrade";
+    pub const BACKUP: &str = "backup";
+    pub const PATCH: &str = "patch";
+    pub const BRIDGE: &str = "bridge";
+    pub const INSTALL: &str = "install";
+    pub const SCAN: &str = "scan";
+    pub const OTHER: &str = "other";
+
+    pub const ALL: &[&str] = &[
+        SYNC, DIAGNOSE, ADD, DELETE, DISABLE, ENABLE, CLEAR, UPGRADE, BACKUP, PATCH, BRIDGE,
+        INSTALL, SCAN, OTHER,
+    ];
+}
+/// Latest task/workflow summary file inside each `.mcs/operations/<category>/` directory.
+pub(crate) const OPERATION_LATEST: &str = "latest.json";
+/// Latest published diagnostic report inside `.mcs/operations/diagnose/`.
+pub(crate) const DIAGNOSTIC_REPORT: &str = "report.json";
 
 pub(crate) fn validate_component_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {

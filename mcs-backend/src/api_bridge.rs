@@ -85,8 +85,8 @@ fn from_app_error(error: AppError) -> ApiError {
 }
 
 async fn recommendations(State(state): State<Arc<BridgeState>>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
-    let artifacts = state.app.bridge_recommendations(&id).await.map_err(from_app_error)?;
-    Ok(Json(json!({"artifacts": artifacts})))
+    let (artifacts, mc_policy) = state.app.bridge_recommendations(&id).await.map_err(from_app_error)?;
+    Ok(Json(json!({"artifacts": artifacts, "mc_policy": mc_policy})))
 }
 
 async fn get_bridge(
@@ -441,7 +441,7 @@ mod tests {
             }
             routes.clone().oneshot(req.body(axum::body::Body::from(payload.unwrap_or_default().to_owned())).unwrap())
         };
-        let edge = crate::bridge::artifact::VerifiedTarget { mc_version:"1.20.4".into(),loader:"neoforge".into(),loader_version:build.into() };
+        let edge = crate::bridge::artifact::VerifiedTarget::direct("1.20.4", "neoforge", build);
         for state in [None, Some(true), Some(false)] {
             // Unit fixture evidence only: never exported to a release or a game store.
             if let Some(passed) = state { store.record_evidence("trial", &sha, &edge, passed).unwrap(); }
@@ -514,5 +514,203 @@ mod tests {
             let body: serde_json::Value = removed.json().await.unwrap();
             assert_eq!(body["removed"], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_mc_instance_reports_unsupported_policy_and_degrades_recommendations_gracefully() {
+        use sha2::{Digest, Sha256};
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+        use tower::ServiceExt;
+        let (app, temp) = empty_application().await;
+        // Seed newer-MC Forge & Fabric artifacts in the store to confirm recommendations do NOT
+        // leak unrelated `loader_only` artifacts for legacy < 1.20.2 instances.
+        let root = app.config().data_root().to_path_buf();
+        let manifests = root.join("bridge-artifacts/manifests");
+        fs::create_dir_all(&manifests).unwrap();
+        for (id, loader, mc, lv, fill) in [
+            ("modern-forge", "forge", "1.20.4", "49.0.30", "b"),
+            ("modern-fabric", "fabric", "1.20.4", "0.15.11", "c"),
+        ] {
+            fs::write(
+                manifests.join(format!("{id}.json")),
+                json!({
+                    "schema": 1,
+                    "artifact_id": id,
+                    "bridge_version": "1.0.0",
+                    "protocol": 1,
+                    "loader": loader,
+                    "mc_versions": [mc],
+                    "loader_versions": [lv],
+                    "java_major": 17,
+                    "sha256": fill.repeat(64),
+                    "size": 16,
+                    "file": format!("{id}.jar")
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        // Import a real historical Forge artifact so manual `POST /api/instances/:id/bridge {"artifact_id": ...}`
+        // can be verified end-to-end on the legacy < 1.20.2 instance.
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("META-INF/mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"[[mods]]\nmodId='mcs_bridge'\nversion='0.9.0'\n").unwrap();
+        let jar_bytes = zip.finish().unwrap().into_inner();
+        let sha = format!("{:x}", Sha256::digest(&jar_bytes));
+        let legacy_manifest_path = temp.path().join("legacy-forge.json");
+        let legacy_jar_path = temp.path().join("legacy-forge.jar");
+        fs::write(
+            &legacy_manifest_path,
+            json!({
+                "schema": 1,
+                "artifact_id": "legacy-forge",
+                "bridge_version": "0.9.0",
+                "protocol": 1,
+                "loader": "forge",
+                "mc_versions": ["1.19.4"],
+                "loader_versions": ["45.2.0"],
+                "java_major": 17,
+                "sha256": sha,
+                "size": jar_bytes.len(),
+                "file": "legacy-forge.jar"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&legacy_jar_path, &jar_bytes).unwrap();
+        app.bridge_store()
+            .import(legacy_manifest_path, legacy_jar_path)
+            .unwrap();
+
+        let java = app.config().java_roots[0].join("java");
+        fs::write(&java, "#!/bin/sh\necho 'openjdk version \"17.0.12\"' >&2\n").unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Register a legacy 1.19.4 Forge instance.
+        let forge_dir = app.config().instances_root.join("legacy-1194-forge");
+        let forge_args = "libraries/net/minecraftforge/forge/1.19.4-45.2.0/unix_args.txt";
+        fs::create_dir_all(forge_dir.join(forge_args).parent().unwrap()).unwrap();
+        fs::write(forge_dir.join(forge_args), "").unwrap();
+        app.register(
+            serde_json::from_value(json!({
+                "id": "legacy-1194-forge",
+                "name": "Legacy 1.19.4 Forge",
+                "mc_version": "1.19.4",
+                "loader": "forge",
+                "instance_dir": forge_dir,
+                "java_path": java,
+                "entrypoint": {"kind": "args_file", "path": forge_args}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Register a legacy 1.19.4 Fabric instance.
+        let fabric_dir = app.config().instances_root.join("legacy-1194-fabric");
+        fs::create_dir_all(&fabric_dir).unwrap();
+        fs::write(fabric_dir.join("fabric-server-launch.jar"), b"stub").unwrap();
+        app.register(
+            serde_json::from_value(json!({
+                "id": "legacy-1194-fabric",
+                "name": "Legacy 1.19.4 Fabric",
+                "mc_version": "1.19.4",
+                "loader": "fabric",
+                "instance_dir": fabric_dir,
+                "java_path": java,
+                "entrypoint": {"kind": "jar", "path": "fabric-server-launch.jar"}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let routes = router(app, Arc::new(StubAuth), "http://localhost:3000".into());
+
+        for id in ["legacy-1194-forge", "legacy-1194-fabric"] {
+            // GET /api/instances/:id/bridge exposes clear policy metadata.
+            let status_resp = routes
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(format!("/api/instances/{id}/bridge"))
+                        .header("cookie", "mcs_session=test")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status_resp.status(), StatusCode::OK);
+            let status_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(status_resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status_json["compatible"], false, "{id}: {status_json}");
+            assert_eq!(status_json["mc_supported"], false, "{id}: {status_json}");
+            assert_eq!(status_json["bridge_supported"], false, "{id}: {status_json}");
+            assert_eq!(status_json["policy_reason_code"], "mc_below_min_supported");
+
+            // GET /api/instances/:id/bridge/recommendations degrades gracefully (200 with empty artifacts + mc_policy).
+            let rec_resp = routes
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(format!("/api/instances/{id}/bridge/recommendations"))
+                        .header("cookie", "mcs_session=test")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rec_resp.status(), StatusCode::OK);
+            let rec_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(rec_resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rec_json["artifacts"], json!([]), "{id}: {rec_json}");
+            assert_eq!(rec_json["mc_policy"]["supported"], false);
+            assert_eq!(rec_json["mc_policy"]["bridge_supported"], false);
+            assert_eq!(rec_json["mc_policy"]["min_supported_version"], "1.20");
+
+            // Automatic POST /api/instances/:id/bridge {} is rejected with 422.
+            let auto_resp = routes
+                .clone()
+                .oneshot(
+                    axum::http::Request::post(format!("/api/instances/{id}/bridge"))
+                        .header("cookie", "mcs_session=test")
+                        .header("origin", "http://localhost:3000")
+                        .header("x-mcs-request", "1")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(auto_resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{id}");
+        }
+
+        // Manual POST /api/instances/:id/bridge {"artifact_id": "legacy-forge"} still works!
+        let manual_resp = routes
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/api/instances/legacy-1194-forge/bridge")
+                    .header("cookie", "mcs_session=test")
+                    .header("origin", "http://localhost:3000")
+                    .header("x-mcs-request", "1")
+                    .body(axum::body::Body::from(r#"{"artifact_id":"legacy-forge"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manual_resp.status(), StatusCode::OK);
+        let receipt_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(manual_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt_json["artifact_id"], "legacy-forge");
+        assert!(forge_dir.join("mods").join(crate::bridge::artifact::MANAGED_JAR).exists());
     }
 }

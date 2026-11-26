@@ -1,6 +1,11 @@
 //! Pinned instance-local operation/metadata directories; no archive-controlled
 //! symlink is followed and atomic JSON publication never writes through a link.
-use crate::instance::paths::{open_or_create_child_dir, MCS_META_DIR, MOD_DIAGNOSTICS, MOD_METADATA, MOD_OPERATIONS};
+use crate::instance::paths::{
+    open_or_create_child_dir, operation_dir, DIAGNOSTIC_REPORT, MCS_META_DIR, MOD_METADATA,
+    OPERATIONS_DIR,
+};
+#[cfg(test)]
+use crate::instance::paths::OPERATION_LATEST;
 use crate::instance::manager::{open_directory_nofollow, open_relative, require_single_link_regular};
 use serde::{de::DeserializeOwned, Serialize};
 use std::ffi::CString;
@@ -18,11 +23,24 @@ impl Directory {
     }
 
     pub fn instance_with_root(root: &File, name: &str, create: bool) -> io::Result<Option<Self>> {
-        if !matches!(name, MOD_METADATA | MOD_DIAGNOSTICS | MOD_OPERATIONS) {
+        if name != MOD_METADATA {
             return Err(io::Error::other("invalid metadata directory"));
         }
         let Some(mcs) = open_or_create_child_dir(root, MCS_META_DIR, create)? else { return Ok(None); };
         Ok(open_or_create_child_dir(&mcs, name, create)?.map(|file| Self { file }))
+    }
+
+    pub fn operation(root: &Path, category: &str, create: bool) -> io::Result<Option<Self>> {
+        Self::operation_with_root(&open_directory_nofollow(root)?, category, create)
+    }
+
+    pub fn operation_with_root(root: &File, category: &str, create: bool) -> io::Result<Option<Self>> {
+        if !operation_dir::ALL.contains(&category) {
+            return Err(io::Error::other("invalid operation directory"));
+        }
+        let Some(mcs) = open_or_create_child_dir(root, MCS_META_DIR, create)? else { return Ok(None); };
+        let Some(ops) = open_or_create_child_dir(&mcs, OPERATIONS_DIR, create)? else { return Ok(None); };
+        Ok(open_or_create_child_dir(&ops, category, create)?.map(|file| Self { file }))
     }
 
     /// Keep this directory handle alive for the entire lifetime of any SQLite
@@ -101,7 +119,7 @@ impl Directory {
     /// Remove only named metadata subtrees. Rename under the pinned `.mcs`
     /// descriptor first; recursive removal never follows a source symlink.
     pub fn clear(root: &Path, name: &str) -> io::Result<()> {
-        if !matches!(name, MOD_METADATA | MOD_DIAGNOSTICS) {
+        if name != MOD_METADATA {
             return Err(io::Error::other("invalid metadata directory"));
         }
         let root = open_directory_nofollow(root)?;
@@ -130,6 +148,20 @@ impl Directory {
             return Err(error);
         }
         mcs.sync_all()
+    }
+
+    /// Remove only the published diagnostic report under `.mcs/operations/diagnose/`,
+    /// preserving operation logs and task history in the same directory.
+    pub fn clear_diagnostic_report(root: &Path) -> io::Result<()> {
+        let Some(dir) = Self::operation(root, operation_dir::DIAGNOSE, false)? else { return Ok(()); };
+        let cname = CString::new(DIAGNOSTIC_REPORT).map_err(io::Error::other)?;
+        if unsafe { libc::unlinkat(dir.file.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        dir.file.sync_all()
     }
 }
 
@@ -198,17 +230,26 @@ mod tests {
         assert!(Directory::clear(root.path(), "mods").is_err());
     }
     #[test]
-    fn operation_history_is_bounded_across_both_kinds() {
+    fn operation_history_is_bounded_and_diagnostic_clear_preserves_logs() {
         let root = tempfile::tempdir().unwrap();
-        let dir = Directory::instance(root.path(), "mod-operations", true).unwrap().unwrap();
-        for (id, value) in [("modsync-100-1.json", 1), ("moddiagnose-200-2.json", 2), ("modsync-300-3.json", 3)] {
-            dir.write(id, &value, 100).unwrap();
+        let sync = Directory::operation(root.path(), operation_dir::SYNC, true).unwrap().unwrap();
+        for (id, value) in [("modsync-100-1.json", 1), ("modsync-200-2.json", 2), ("modsync-300-3.json", 3)] {
+            sync.write(id, &value, 100).unwrap();
         }
-        dir.write("latest-sync.json", &3, 100).unwrap();
-        dir.prune_operations(2, "modsync-300-3.json").unwrap();
-        assert!(!dir.path().join("modsync-100-1.json").exists());
-        assert!(dir.path().join("moddiagnose-200-2.json").exists());
-        assert!(dir.path().join("modsync-300-3.json").exists());
-        assert!(dir.path().join("latest-sync.json").exists());
+        sync.write(OPERATION_LATEST, &3, 100).unwrap();
+        sync.prune_operations(2, "modsync-300-3.json").unwrap();
+        assert!(!sync.path().join("modsync-100-1.json").exists());
+        assert!(sync.path().join("modsync-200-2.json").exists());
+        assert!(sync.path().join("modsync-300-3.json").exists());
+        assert!(sync.path().join(OPERATION_LATEST).exists());
+
+        let diag = Directory::operation(root.path(), operation_dir::DIAGNOSE, true).unwrap().unwrap();
+        diag.write(DIAGNOSTIC_REPORT, &json!({"schema":1}), 100).unwrap();
+        diag.write(OPERATION_LATEST, &json!({"status":"succeeded"}), 100).unwrap();
+        std::fs::write(diag.path().join("moddiagnose-1-1.log"), b"log").unwrap();
+        Directory::clear_diagnostic_report(root.path()).unwrap();
+        assert!(!diag.path().join(DIAGNOSTIC_REPORT).exists());
+        assert!(diag.path().join(OPERATION_LATEST).exists());
+        assert!(diag.path().join("moddiagnose-1-1.log").exists());
     }
 }

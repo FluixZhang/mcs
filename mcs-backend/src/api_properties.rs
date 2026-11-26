@@ -39,8 +39,9 @@
 //! that release; the entry stays in the list so the UI can explain it.
 //!
 //! # Secrets
-//! A `sensitive` entry (currently only `rcon.password`) is never echoed: its
-//! `value` is `null` and `has_value` reports whether a non-empty value is set.
+//! A `sensitive` entry (e.g. `rcon.password`, `management-server-secret`,
+//! `management-server-tls-keystore-password`) is never echoed: its `value` is
+//! `null` and `has_value` reports whether a non-empty value is set.
 
 use crate::application::{AppError, Application, StoredInstance};
 use crate::auth::{self, Authenticator};

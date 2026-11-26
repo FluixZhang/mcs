@@ -27,7 +27,7 @@ async fn explicit_client_batch_includes_retained_target_and_discloses_required_d
     assert_eq!(plan["files"][1]["file"], "library.jar");
     // A persisted pre-full-scope report must not fall back to the automatic
     // recommendation subset (which excludes library.jar), even with a token.
-    let path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
+    let path = ctx.dir.join(".mcs/operations/diagnose/report.json");
     let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     legacy.as_object_mut().unwrap().remove("client_batch_scope_schema");
     std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -57,7 +57,7 @@ async fn incomplete_declarations_in_removed_or_disabled_files_do_not_require_ack
         "client.jar.client-only-disabled":{"dependencies":null}
     })).await;
     app.request_mod_operation("inst", Kind::Diagnose, "test").await.unwrap(); idle(&app).await;
-    let path = ctx.dir.join(".mcs/mod-diagnostics/latest.json");
+    let path = ctx.dir.join(".mcs/operations/diagnose/report.json");
     let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(snapshot["platform_dependencies_complete"], false);
     let preview = preview_body(&base).await;

@@ -34,8 +34,9 @@
 }
 .world-readonly {
   font-size: 11px;
-  color: #97d995;
-  border: 1px solid #4a6444;
+  color: var(--mc-sem-running);
+  border: 1px solid var(--mc-sem-running-border);
+  background: var(--mc-sem-running-bg);
   padding: 1px 6px;
 }
 .world-status,
@@ -109,7 +110,7 @@
   cursor: grabbing;
 }
 .world-map:focus-visible {
-  outline: 2px solid #86cd77;
+  outline: 2px solid var(--mc-focus-ring);
   outline-offset: -2px;
 }
 .world-tiles img,
@@ -190,12 +191,14 @@
 .world-detail-empty { color: #abb5a7; line-height: 1.6; }
 .world-detail > header { flex-wrap: wrap; justify-content: space-between; }
 .world-detail-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin-left: auto; }
-.world-detail dl { margin: .8rem 0; }
-.world-detail dt { color: #abb5a7; font-size: .75rem; }
-.world-detail dd { margin: 0; }
+.world-detail dl,
+.world-detail-grid { margin: .65rem 0; display: flex; flex-direction: column; gap: .45rem; }
+.world-detail-grid > div { padding: .35rem .5rem; background: #141712; border: 1px solid #262e23; }
+.world-detail dt { color: #8e9988; font-size: 11px; margin-bottom: 2px; }
+.world-detail dd { margin: 0; font-size: 12px; }
 
 .world-tile { position: absolute; }
-.world-tile img { inset: 0; width: 100%; height: 100%; }
+.world-tile img { inset: 0; width: 100%; height: 100%; animation: mc-fade-in 140ms ease-out; }
 .world-map-caption, .world-coverage-key { padding: .25rem .5rem; font-size: 12px; }
 .world-coverage-key { display: flex; flex-wrap: wrap; gap: .25rem .8rem; }
 .world-coverage-key [data-kind] { display: inline-flex; gap: .3rem; align-items: center; }

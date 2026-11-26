@@ -1,28 +1,154 @@
 import { useState } from 'react';
+import { ExternalLink, ShieldCheck } from 'lucide-react';
 import { WorkspaceDialog } from '../workspace/WorkspaceDialog';
-import { bridgeVersion, candidates, loaderName, type Target, type Artifact } from './bridgeValidation';
+import {
+  bridgeVersion,
+  candidates,
+  loaderName,
+  type Artifact,
+  type CandidateRankTag,
+  type Target,
+} from './bridgeValidation';
 
-export function BridgeValidationDialog({ target, artifacts, busy, error, onClose, verify }: {
-  target: Target; artifacts: Artifact[]; busy: boolean; error: string; onClose: () => void; verify: (id: string) => void;
+const TAG_STYLE: Record<CandidateRankTag, { label: string; cls: string }> = {
+  exact: { label: '精确匹配', cls: 'border-[#2d5a2b] bg-[#142614] text-[#7be068]' },
+  range: { label: '范围匹配', cls: 'border-[#356329] bg-[#1a2b16] text-[#8fdf76]' },
+  wildcard: { label: '通配候选', cls: 'border-[#2b6a82] bg-[#10232b] text-[#6cdbf0]' },
+  prior: { label: '邻近构建', cls: 'border-[#6b5620] bg-[#2a2312] text-[#e5c158]' },
+  mc: { label: '同 MC 备选', cls: 'border-[#3b4238] bg-[#20241e] text-[#b8c2b3]' },
+  experimental: { label: '实验备选', cls: 'border-[#5a4232] bg-[#241b16] text-[#d6b893]' },
+};
+
+export function BridgeValidationDialog({
+  target,
+  artifacts,
+  busy,
+  error,
+  onClose,
+  verify,
+}: {
+  target: Target;
+  artifacts: Artifact[];
+  busy: boolean;
+  error: string;
+  onClose: () => void;
+  verify: (id: string) => void;
 }) {
   const choices = candidates(artifacts, target);
-  const [selected, select] = useState(choices.find(c => c.rank > 0)?.artifact.artifact_id ?? '');
-  return <WorkspaceDialog title="验证 Bridge 文件" onClose={onClose} footer={<>
-    <button className="ui-btn" disabled={busy} onClick={onClose}>取消</button>
-    <button className="ui-btn" disabled={busy || !choices.some(c => c.artifact.artifact_id === selected)} onClick={() => verify(selected)}>{busy ? '正在提交…' : '开始验证'}</button>
-  </>}>
-    <p>目标：MC {target.mc_version} / {loaderName(target.loader)} / {target.loader_version}</p>
-    <p className="my-2 text-[#a4ad9f]">按制品清单推荐，推荐不代表已验证。完全通过能力检查的工件将记录为该目标的兼容版本。</p>
-    <p className="mb-2">已有精确版本的环境会直接复用。首次验证时可自动准备目标 {loaderName(target.loader)} 构建及其依赖，创建独立的临时实例；不会安装到游戏实例里。</p>
-    <p className="mb-3 text-[#a4ad9f]">验证环境按管理员授权自动设置 <code>eula=true</code>（<a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noreferrer" className="underline">Minecraft EULA</a>），不修改游戏实例的设置。</p>
-    <p className="mb-3 text-[#a4ad9f]">临时服只在本机以离线模式运行。支持目标协议时，一个无界面玩家会自动进服、发言并退出，验证在线信息和玩家事件；不需要真人或账号。请在运行明细查看每项的证据或未检查原因。</p>
-    <fieldset disabled={busy}><legend>选择 Bridge 文件</legend>
-      {!choices.length && <p className="mt-2">没有相同加载器类型的文件。未发布的测试 JAR 可导入独立的 bridge-validation/candidates 实验库。</p>}
-      {choices.map(({ artifact, reason }) => <label className="flex gap-3 border-b border-[#343a30] py-3 items-start" key={artifact.artifact_id}>
-        <input type="radio" name="artifact" checked={selected === artifact.artifact_id} onChange={() => select(artifact.artifact_id)} />
-        <span className="min-w-0 break-all"><strong>{artifact.file}</strong>{artifact.source && ` · ${artifact.source === 'lab' ? '实验候选库' : '正式工件库'}`}<br/>{artifact.artifact_id}{bridgeVersion(artifact) && `（Bridge ${bridgeVersion(artifact)}）`}<br/>{reason}<br/>清单：MC {artifact.mc_versions.join('，')} / Loader {artifact.loader_versions.join('，') || '未声明'}</span>
-      </label>)}
-    </fieldset>
-    {error && <p role="alert">{error}</p>}
-  </WorkspaceDialog>;
+  const [selected, select] = useState(
+    choices.find(c => c.rank > 0)?.artifact.artifact_id ?? choices[0]?.artifact.artifact_id ?? '',
+  );
+
+  return (
+    <WorkspaceDialog
+      title="验证 Bridge 文件"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="mc-btn mc-btn-gray ui-btn" disabled={busy} onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="mc-btn mc-btn-green ui-btn"
+            disabled={busy || !choices.some(c => c.artifact.artifact_id === selected)}
+            onClick={() => verify(selected)}
+          >
+            <ShieldCheck size={14} />
+            <span>{busy ? '正在提交…' : '开始实测验证'}</span>
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-3 font-mono-code text-xs">
+        {/* Compact Target + EULA strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border border-black bg-[#151813] px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="border border-[#356329] bg-[#1a2b16] px-1.5 py-0.5 text-[#8fdf76] font-semibold">
+              MC {target.mc_version}
+            </span>
+            <span className="text-[#e8ece1] font-semibold">
+              {loaderName(target.loader)} {target.loader_version}
+            </span>
+          </div>
+          <a
+            href="https://aka.ms/MinecraftEULA"
+            target="_blank"
+            rel="noreferrer"
+            title="将在隔离临时服自动设置 eula=true，不影响现有实例"
+            className="inline-flex items-center gap-1 border border-[#3b4238] bg-[#1b1f19] px-1.5 py-0.5 text-[11px] text-[#a4ad9f] hover:text-white"
+          >
+            <code>eula=true</code>
+            <ExternalLink size={10} />
+          </a>
+        </div>
+
+        <fieldset disabled={busy} className="space-y-2">
+          <legend className="text-[11px] text-[#8e9988] mb-1">
+            选择候选 Bridge 工件（{choices.length}）
+          </legend>
+          {!choices.length ? (
+            <div className="border border-black bg-[#151813] px-3 py-6 text-center text-[#8e9988]">
+              暂无 {loaderName(target.loader)} 类型的 Bridge 工件
+            </div>
+          ) : (
+            <div className="max-h-[46vh] overflow-y-auto mc-scrollbar space-y-1.5 pr-0.5">
+              {choices.map(({ artifact, tag, reason }) => {
+                const badge = TAG_STYLE[tag];
+                const isSelected = selected === artifact.artifact_id;
+                const ver = bridgeVersion(artifact);
+                return (
+                  <label
+                    key={artifact.artifact_id}
+                    className={`flex gap-2.5 border p-2.5 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'border-[#5fd4f0] bg-[#0f232b]'
+                        : 'border-[#2a3124] bg-[#151813] hover:border-[#46543b]'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="artifact"
+                      className="mt-0.5 accent-[#38a8c9] shrink-0"
+                      checked={isSelected}
+                      onChange={() => select(artifact.artifact_id)}
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <strong className="text-[#e8ece1] break-all">{artifact.file}</strong>
+                        <span className={`border px-1.5 py-0.2 text-[10px] ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                        {artifact.source && (
+                          <span className="border border-[#3b4238] bg-[#1a1e18] px-1.5 py-0.2 text-[10px] text-[#a4ad9f]">
+                            {artifact.source === 'lab' ? '实验库' : '正式库'}
+                          </span>
+                        )}
+                        {ver && (
+                          <span className="text-[11px] text-[#8fdf76]">v{ver}</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[#8e9988] break-all">
+                        {artifact.artifact_id} · {reason}
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[#717d6b]">
+                        <span>MC: {artifact.mc_versions.join(', ') || '—'}</span>
+                        <span>Loader: {artifact.loader_versions.join(', ') || '—'}</span>
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </fieldset>
+
+        {error && (
+          <div role="alert" className="border border-[#6b2b2b] bg-[#2a1717] px-3 py-2 text-[#ff8585]">
+            {error}
+          </div>
+        )}
+      </div>
+    </WorkspaceDialog>
+  );
 }

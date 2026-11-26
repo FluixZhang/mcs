@@ -111,8 +111,8 @@ pub(super) async fn resolve(
         return Err("Unexpected Temurin runtime size".into());
     }
     progress.log(format!(
-        "Verified Java runtime download: 1 archive, {} bytes; extracting and checking major",
-        asset.file_size
+        "Verified Java runtime download: 1 archive, {}; extracting and checking major",
+        crate::foundation_cache::format_bytes(asset.file_size)
     ));
     let unpacked = dir(work, "jdk")?;
     let mut cmd = Command::new("/usr/bin/tar");

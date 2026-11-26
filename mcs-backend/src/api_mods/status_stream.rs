@@ -133,12 +133,17 @@ fn sample(
         root.as_ref()
             .and_then(|r| Directory::instance_with_root(r, name, false).ok().flatten())
     };
-    let tasks_dir = directory(MOD_OPERATIONS);
+    let operation = |category| {
+        root.as_ref()
+            .and_then(|r| Directory::operation_with_root(r, category, false).ok().flatten())
+    };
+    let sync_dir = operation(operation_dir::SYNC);
+    let diagnose_dir = operation(operation_dir::DIAGNOSE);
     let native = [Kind::Sync, Kind::Diagnose].map(|kind| ops.tasks.current(&m.id, kind));
     let sync = hash((
         json_hash(&native),
-        file_stamp(tasks_dir.as_ref(), "latest-sync.json"),
-        file_stamp(tasks_dir.as_ref(), "latest-diagnose.json"),
+        file_stamp(sync_dir.as_ref(), OPERATION_LATEST),
+        file_stamp(diagnose_dir.as_ref(), OPERATION_LATEST),
     ));
     let instance_state = durable.context;
     // All durable additions records (including plan-token selection, receipts,
@@ -188,14 +193,14 @@ fn sample(
             ))
         })
         .unwrap_or(previous_batch);
-    let upgrade_file = file_stamp(tasks_dir.as_ref(), UPGRADE_LATEST);
+    let upgrade_dir = operation(operation_dir::UPGRADE);
+    let upgrade_file = file_stamp(upgrade_dir.as_ref(), OPERATION_LATEST);
     let upgrade = hash((
         upgrade_file,
         upgrade_file != 0
             && (app.mod_guard_active(&m.id) || ops.tasks.busy(&m.id) || ops.additions.busy(&m.id)),
     ));
     let cache = directory(MOD_METADATA);
-    let diagnostics = directory(MOD_DIAGNOSTICS);
     let inventory = hash((
         view.inventory.load(Ordering::Acquire),
         instance_state,
@@ -207,7 +212,7 @@ fn sample(
             )))
         }),
         file_stamp(cache.as_ref(), "revision.json"),
-        file_stamp(diagnostics.as_ref(), "latest.json"),
+        file_stamp(diagnose_dir.as_ref(), DIAGNOSTIC_REPORT),
         native
             .each_ref()
             .map(|v| v.as_ref().map(|v| (&v.id, v.active()))),

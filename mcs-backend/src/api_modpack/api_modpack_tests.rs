@@ -107,11 +107,22 @@ async fn test_mc_versions_endpoint() {
 
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let json: Value = resp.json().await.unwrap();
-    assert!(json.is_array());
-    let arr = json.as_array().unwrap();
-    assert!(!arr.is_empty(), "MC versions should return official releases");
-    assert!(arr.iter().any(|v| v.get("id").and_then(|i| i.as_str()) == Some("1.20.4")));
-    assert!(arr.iter().any(|v| v.get("id").and_then(|i| i.as_str()) == Some("1.12.2")));
+    assert_eq!(json["policy"]["min_mc_version"], "1.20");
+    let arr = json["versions"].as_array().unwrap();
+    assert!(!arr.is_empty(), "MC versions should return supported official releases");
+    assert!(arr.iter().any(|v| v["id"] == "1.20.4" && v["supported"] == true));
+    assert!(!arr.iter().any(|v| v["id"] == "1.12.2"), "default omits historical < 1.20");
+    assert!(json["historical_count"].as_u64().unwrap_or(0) >= 1);
+
+    let hist_resp = client
+        .get(format!("{}/api/mc/versions?include_historical=true", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hist_resp.status(), reqwest::StatusCode::OK);
+    let hist_json: Value = hist_resp.json().await.unwrap();
+    let hist_arr = hist_json["versions"].as_array().unwrap();
+    assert!(hist_arr.iter().any(|v| v["id"] == "1.12.2" && v["supported"] == false && v["support_tier"] == "historical_unsupported"));
 }
 
 #[tokio::test]

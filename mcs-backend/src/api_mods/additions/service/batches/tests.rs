@@ -106,7 +106,7 @@ async fn failed_metadata_check_finishes_log_without_echoing_platform_input() {
     let (_, op, view) = preview(&app, catalog).await;
     assert!(!view.capabilities.can_acquire);
     let root = app.get("instance").await.unwrap().metadata.instance_dir;
-    let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{}.log", op.request.task_id))).unwrap();
+    let log = std::fs::read_to_string(root.join(format!(".mcs/operations/add/{}.log", op.request.task_id))).unwrap();
     assert!(log.contains("未能完成模组和依赖检查，未下载文件"));
     assert!(!log.contains("private.example") && !log.contains("secret.jar") && !log.contains("预计需要获取"));
     app.shutdown().await.unwrap();
@@ -129,7 +129,7 @@ async fn missing_compatible_dependency_is_named_and_explained_in_the_log() {
     let reason = &view.issues.iter().find(|i| i.code == "metadata_unavailable").unwrap().message;
     assert!(reason.contains("项目 Req") && reason.contains("Minecraft 1.20.1 / fabric") && reason.contains("不能跳过"), "{reason}");
     let root = app.get("instance").await.unwrap().metadata.instance_dir;
-    let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{}.log", op.request.task_id))).unwrap();
+    let log = std::fs::read_to_string(root.join(format!(".mcs/operations/add/{}.log", op.request.task_id))).unwrap();
     assert!(log.contains(reason) && log.contains("未下载文件"));
     app.shutdown().await.unwrap();
 }
@@ -141,7 +141,7 @@ async fn preview_replay_passive_get_and_history_reopening_do_not_create_artifact
     assert_eq!(view.phase,BatchPhase::SelectionReady,"{:?}",view.issues); assert!(view.capabilities.can_acquire);
     let instance=app.get("instance").await.unwrap(); let svc=&app.mod_operations().additions;
     assert!(!instance.metadata.instance_dir.join(".mcs/mod-additions/staging").exists());
-    let log = std::fs::read_to_string(instance.metadata.instance_dir.join(format!(".mcs/scan-logs/{}.log", operation.request.task_id))).unwrap();
+    let log = std::fs::read_to_string(instance.metadata.instance_dir.join(format!(".mcs/operations/add/{}.log", operation.request.task_id))).unwrap();
     assert!(log.contains("已检查 1 个所选模组，预计需要获取 1 个文件；尚未下载"));
     assert!(!app.mod_operations().native.has_sync_revision(&super::runtime::metadata_context(&instance)).await.unwrap());
     let before=std::fs::read(instance.metadata.instance_dir.join(format!(".mcs/mod-additions/batch-{}.json",view.batch_id))).unwrap();
@@ -238,7 +238,7 @@ async fn explicit_cf_restriction_forbids_direct_download_but_allows_explicit_exa
     assert!(result.files[0].acquired_via.is_none());
     let task = result.current_task_id.as_deref().unwrap();
     let root = app.get("instance").await.unwrap().metadata.instance_dir;
-    let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{task}.log"))).unwrap();
+    let log = std::fs::read_to_string(root.join(format!(".mcs/operations/add/{task}.log"))).unwrap();
     assert!(log.contains("开始获取：root.jar") && log.contains("获取或校验失败，未安装；请查看文件状态：root.jar"));
     assert!(log.contains("部分文件仍需补齐，未安装文件"));
     assert!(!log.contains(" MB") && !log.contains("https://") && !log.contains("已校验并暂存"));
@@ -455,7 +455,7 @@ async fn mismatched_upload_preserves_previously_verified_slots_and_receipt_binds
     assert_eq!(partially.files.iter().filter(|f|f.state==FileState::Verified).count(),1);
     let instance=app.get("instance").await.unwrap();let pinned=crate::instance::manager::open_directory_nofollow(&instance.metadata.instance_dir).unwrap();
     let receipt=svc.read_receipt(&instance,&pinned,&id,"owner").unwrap().unwrap();
-    let log = |task: &str| std::fs::read_to_string(instance.metadata.instance_dir.join(format!(".mcs/scan-logs/{task}.log"))).unwrap();
+    let log = |task: &str| std::fs::read_to_string(instance.metadata.instance_dir.join(format!(".mcs/operations/add/{task}.log"))).unwrap();
     let verified = partially.files.iter().find(|f| f.state == FileState::Verified).unwrap();
     assert!(log(&receipt.view.task_id).contains(&format!("已校验并暂存：{}", verified.filename)));
     assert_eq!(receipt.upload_size,Some(dependency.len() as u64));assert_eq!(receipt.upload_sha512,Some(format!("{:x}",sha2::Sha512::digest(&dependency))));

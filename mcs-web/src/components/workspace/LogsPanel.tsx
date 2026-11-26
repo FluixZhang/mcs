@@ -315,18 +315,18 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                     }}
                     className={`flex-1 min-w-0 text-left mc-panel-sub border-2 px-3 py-2 flex items-center justify-between gap-3 transition-colors ${
                       isSelected
-                        ? 'border-[#55ff55] bg-[#273521]'
+                        ? 'border-[#5fd4f0] bg-[#182529]'
                         : 'border-black hover:border-[#384234] hover:bg-[#252b22]'
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      <FileText size={13} className={isSelected ? 'text-[#55ff55]' : 'text-[#7d8679]'} />
+                      <FileText size={13} className={isSelected ? 'text-[#5fd4f0]' : 'text-[#7d8679]'} />
                       <span className="text-[11px] font-mono-code text-[#e2e8dd] flex items-center gap-1">
                         <Clock size={10} className="text-[#717d6b]" />
                         {formatStartTime(run.started_at_ms)}
                       </span>
                       {run.current && (
-                        <span className="text-[9px] font-pixel border border-[#2b5924] bg-[#183014] text-[#55ff55] px-1.5 py-0.5">
+                        <span className="text-[9px] font-pixel border border-[#245c73] bg-[#0f232b] text-[#5fd4f0] px-1.5 py-0.5">
                           当前
                         </span>
                       )}
@@ -334,7 +334,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                     <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono-code text-[#8e9988]">
                       <HardDrive size={11} className="text-[#717d6b]" />
                       {formatBytes(run.size_bytes)}
-                      <ChevronRight size={12} className={isSelected ? 'text-[#55ff55]' : 'text-[#5a6355]'} />
+                      <ChevronRight size={12} className={isSelected ? 'text-[#5fd4f0]' : 'text-[#5a6355]'} />
                     </div>
                   </button>
                   {manageRuns && <>
@@ -365,7 +365,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
           <div ref={viewer} data-testid="log-viewer" className="flex h-[70dvh] min-h-0 flex-col border-2 border-black bg-[#242823]">
             <div className="bg-[#1b1e19] px-3 py-2 border-b-2 border-black flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <FileClock size={14} className="text-[#55ff55] shrink-0" />
+                <FileClock size={14} className="text-[#5fd4f0] shrink-0" />
                 <span className="text-xs text-[#9eb590] shrink-0">运行日志</span>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-code text-[#8e9988] mt-0.5">
@@ -380,7 +380,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
                           {formatBytes(selectedRun.size_bytes)}
                         </span>
                         {selectedRun.current && (
-                          <span className="text-[9px] font-pixel border border-[#2b5924] bg-[#183014] text-[#55ff55] px-1.5 py-0.5">
+                          <span className="text-[9px] font-pixel border border-[#245c73] bg-[#0f232b] text-[#5fd4f0] px-1.5 py-0.5">
                             当前
                           </span>
                         )}

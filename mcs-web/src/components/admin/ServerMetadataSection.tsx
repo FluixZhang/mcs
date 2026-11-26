@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Database,
   ExternalLink,
   Layers,
   Loader2,
@@ -23,6 +22,11 @@ import {
   type ServerLoadersPage,
   type ServerMcItem,
 } from '../../data/remote-versions';
+import {
+  MIN_SUPPORTED_MC_VERSION,
+  isReleaseMcVersion,
+  isSupportedMcVersion,
+} from '../../utils/mc-version-policy';
 
 interface GenerationInfo {
   id: number;
@@ -103,12 +107,12 @@ const COMPONENT_LABELS: Record<string, string> = {
 };
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  succeeded: { label: '已完成', cls: 'bg-[#1a2b16] text-[#8fdf76] border-[#356329]' },
-  running: { label: '同步中', cls: 'bg-[#183014] text-[#55ff55] border-[#2b5924]' },
-  cancelling: { label: '正在取消', cls: 'bg-[#2a2312] text-[#e5c158] border-[#6b5620]' },
-  cancelled: { label: '已取消', cls: 'bg-[#241f18] text-[#e5c158] border-[#5a4a20]' },
-  failed: { label: '失败', cls: 'bg-[#2a1717] text-[#ff8585] border-[#6b2b2b]' },
-  interrupted: { label: '已中断', cls: 'bg-[#2a1717] text-[#ff8585] border-[#6b2b2b]' },
+  succeeded: { label: '已完成', cls: 'mc-pill-success' },
+  running: { label: '同步中', cls: 'mc-pill-running' },
+  cancelling: { label: '正在取消', cls: 'mc-pill-warning' },
+  cancelled: { label: '已取消', cls: 'mc-pill-warning' },
+  failed: { label: '失败', cls: 'mc-pill-danger' },
+  interrupted: { label: '已中断', cls: 'mc-pill-danger' },
 };
 
 function formatUnixSecs(secs?: number | null): string {
@@ -149,7 +153,6 @@ interface ServerMetadataSectionProps {
 export function ServerMetadataSection({
   tasks = [],
   onOpenConfig,
-  onOpenFoundationCache,
 }: ServerMetadataSectionProps) {
   const [status, setStatus] = useState<MetadataStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -160,7 +163,9 @@ export function ServerMetadataSection({
 
   // Interactive local catalog inspector state
   const [inspectorReleaseOnly, setInspectorReleaseOnly] = useState(true);
+  const [inspectorShowHistorical, setInspectorShowHistorical] = useState(false);
   const [mcList, setMcList] = useState<ServerMcItem[]>([]);
+  const [mcHistoricalCount, setMcHistoricalCount] = useState<number | null>(null);
   const [mcLoading, setMcLoading] = useState(false);
   const [mcError, setMcError] = useState('');
   const [selectedMc, setSelectedMc] = useState('');
@@ -238,10 +243,11 @@ export function ServerMetadataSection({
 
   const activeGenId = status?.active_generation?.id ?? null;
 
-  // Load Minecraft versions for the inspector whenever catalog generation or release_only changes.
+  // Load Minecraft versions for the inspector whenever catalog generation or filter toggles change.
   useEffect(() => {
     if (!activeGenId) {
       setMcList([]);
+      setMcHistoricalCount(null);
       setSelectedMc('');
       return;
     }
@@ -250,12 +256,34 @@ export function ServerMetadataSection({
     mcAbort.current = ctrl;
     setMcLoading(true);
     setMcError('');
-    fetchServerMcVersions({ releaseOnly: inspectorReleaseOnly, limit: 100, signal: ctrl.signal })
+    fetchServerMcVersions({
+      releaseOnly: inspectorReleaseOnly,
+      includeHistorical: inspectorShowHistorical,
+      limit: 100,
+      signal: ctrl.signal,
+    })
       .then((page) => {
         if (ctrl.signal.aborted) return;
-        setMcList(page.items);
+        const isHist = (item: ServerMcItem) =>
+          typeof item.supported === 'boolean'
+            ? !item.supported
+            : item.support_tier === 'historical_unsupported'
+              ? true
+              : isReleaseMcVersion(item.version) && !isSupportedMcVersion(item.version);
+        const filtered = inspectorShowHistorical
+          ? page.items
+          : page.items.filter((item) => !isHist(item));
+        const clientHidden = page.items.length - filtered.length;
+        setMcList(filtered);
+        setMcHistoricalCount(
+          typeof page.historical_count === 'number'
+            ? Math.max(page.historical_count, clientHidden)
+            : clientHidden > 0
+              ? clientHidden
+              : null,
+        );
         setSelectedMc((prev) =>
-          prev && page.items.some((i) => i.version === prev) ? prev : page.items[0]?.version ?? '',
+          prev && filtered.some((i) => i.version === prev) ? prev : filtered[0]?.version ?? '',
         );
       })
       .catch((e) => {
@@ -268,7 +296,7 @@ export function ServerMetadataSection({
         if (!ctrl.signal.aborted) setMcLoading(false);
       });
     return () => ctrl.abort();
-  }, [activeGenId, inspectorReleaseOnly]);
+  }, [activeGenId, inspectorReleaseOnly, inspectorShowHistorical]);
 
   // Load Loader candidates for selected MC in the inspector.
   useEffect(() => {
@@ -393,13 +421,13 @@ export function ServerMetadataSection({
       {/* Header */}
       <div className="mc-section-header px-4 py-3 flex-wrap gap-3">
         <div className="flex items-start gap-2.5 min-w-0">
-          <Layers size={18} className="shrink-0 text-[#8fdf76] mt-0.5" />
+          <Layers size={18} className="shrink-0 text-[#e5c158] mt-0.5" />
           <div className="min-w-0">
             <h2 id="server-metadata-title" className="ui-panel-title">
               服务端版本元数据
             </h2>
             <p className="mt-0.5 text-xs font-mono-code text-[#8e9988]">
-              独立维护 Prism、Mojang 与 Fabric 上游版本事实（catalog.sqlite），统一驱动安装页、Java 判定与清单安装。
+              维护本地版本目录同步与上游数据源状态。
             </p>
           </div>
         </div>
@@ -413,19 +441,11 @@ export function ServerMetadataSection({
               <Settings size={12} /> 配置开关与源
             </button>
           )}
-          {onOpenFoundationCache && (
-            <button
-              type="button"
-              onClick={onOpenFoundationCache}
-              className="mc-btn mc-btn-gray ui-btn ui-btn-sm flex items-center gap-1"
-            >
-              <Database size={12} /> 基础缓存
-            </button>
-          )}
           <button
             type="button"
             onClick={() => void loadStatus()}
             disabled={loading}
+            title={loading ? '正在刷新状态…' : '刷新元数据目录状态'}
             className="mc-btn mc-btn-gray ui-btn ui-btn-sm flex items-center gap-1"
           >
             <RefreshCw size={12} className={loading ? 'animate-spin' : ''} /> 刷新状态
@@ -435,6 +455,7 @@ export function ServerMetadataSection({
               type="button"
               onClick={() => void cancelSync()}
               disabled={cancelling}
+              title={cancelling ? '正在取消同步…' : '取消当前同步任务'}
               className="mc-btn mc-btn-red ui-btn ui-btn-sm flex items-center gap-1"
             >
               {cancelling ? <Loader2 size={12} className="animate-spin" /> : <StopCircle size={12} />}
@@ -444,8 +465,17 @@ export function ServerMetadataSection({
           <button
             type="button"
             onClick={() => void triggerSync()}
-            disabled={triggering || (flags ? !flags.sync_enabled : false)}
-            className="mc-btn mc-btn-green ui-btn ui-btn-sm flex items-center gap-1 disabled:opacity-50"
+            disabled={triggering || isSyncing || (flags ? !flags.sync_enabled : false)}
+            title={
+              flags && !flags.sync_enabled
+                ? '自动同步已在系统配置中关闭，请先开启后再同步'
+                : isSyncing
+                  ? '同步任务正在运行中'
+                  : triggering
+                    ? '正在提交同步请求…'
+                    : '立即从上游拉取最新服务端版本元数据'
+            }
+            className="mc-btn mc-btn-cyan ui-btn ui-btn-sm flex items-center gap-1 disabled:opacity-50"
           >
             {triggering || isSyncing ? (
               <Loader2 size={12} className="animate-spin" />
@@ -461,27 +491,27 @@ export function ServerMetadataSection({
         {notice && (
           <div
             role="status"
-            className="border-2 border-black bg-[#162413] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#9fdf86]"
+            className="border-2 border-black bg-[#142614] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#7be068]"
           >
-            <CheckCircle2 size={14} className="shrink-0 text-[#55ff55]" />
+            <CheckCircle2 size={14} className="shrink-0 text-[#7be068]" />
             <span>{notice}</span>
           </div>
         )}
         {error && (
           <div
             role="alert"
-            className="border-2 border-[#6b2b2b] bg-[#2a1717] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#f5b4b4]"
+            className="border-2 border-[#6b2828] bg-[#2a1414] px-3 py-2 flex items-center gap-2 text-xs font-mono-code text-[#ff7373]"
           >
-            <AlertTriangle size={14} className="shrink-0 text-[#ff6b6b]" />
+            <AlertTriangle size={14} className="shrink-0 text-[#ff7373]" />
             <span>{error}</span>
           </div>
         )}
 
         {/* Active sync progress banner */}
         {liveSyncTask && (
-          <div className="border-2 border-[#2f5623] bg-[#162213] p-3 space-y-2">
+          <div className="border-2 border-[#245c73] bg-[#0f232b] p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-code">
-              <span className="flex items-center gap-2 text-[#55ff55] font-semibold">
+              <span className="flex items-center gap-2 text-[#5fd4f0] font-semibold">
                 <Loader2 size={14} className="animate-spin" />
                 正在同步服务端版本元数据 · 阶段：{liveSyncTask.stage || 'running'}
               </span>
@@ -489,9 +519,9 @@ export function ServerMetadataSection({
                 {typeof liveSyncTask.progress === 'number' ? `${Math.round(liveSyncTask.progress)}%` : '进行中'}
               </span>
             </div>
-            <div className="h-2 bg-[#0d100c] border border-black overflow-hidden">
+            <div className="mc-progress-bar">
               <div
-                className="h-full bg-[#55ff55] transition-all"
+                className="mc-progress-fill-running"
                 style={{ width: `${Math.max(5, Math.min(100, Math.round(liveSyncTask.progress ?? 15)))}%` }}
               />
             </div>
@@ -515,7 +545,7 @@ export function ServerMetadataSection({
                 {/* Generation Card */}
                 <div className="border-2 border-black bg-[#1b1f19] p-3 space-y-1.5">
                   <div className="text-[11px] font-mono-code text-[#8e9988] uppercase">当前活跃目录</div>
-                  <div className="text-lg font-bold font-mono-code text-[#55ff55]">
+                  <div className="text-lg font-bold font-mono-code text-[#7be068]">
                     {status.active_generation ? `Generation #${status.active_generation.id}` : '尚未同步'}
                   </div>
                   <div className="text-xs font-mono-code text-[#a4ad9f] space-y-0.5">
@@ -595,7 +625,7 @@ export function ServerMetadataSection({
                 <div className="border-2 border-black bg-[#1b1f19] p-3 space-y-1.5">
                   <div className="text-[11px] font-mono-code text-[#8e9988] uppercase">目录覆盖与按需缓存</div>
                   <div className="text-sm font-mono-code text-[#e8ece1]">
-                    Mojang 详情：<span className="text-[#55ff55]">{status.mc_detail_stats.ok}</span> /{' '}
+                    Mojang 详情：<span className="text-[#7be068]">{status.mc_detail_stats.ok}</span> /{' '}
                     {status.mc_detail_stats.total}
                     {status.mc_detail_stats.pending > 0 && (
                       <span className="text-[#a4ad9f]">（待按需 {status.mc_detail_stats.pending}）</span>
@@ -620,7 +650,6 @@ export function ServerMetadataSection({
                 <div className="border-2 border-black bg-[#1b1f19]">
                   <div className="bg-[#171a15] px-3 py-2 border-b-2 border-black flex items-center justify-between">
                     <span className="font-semibold text-[13px] text-[#f0f4ea]">上游数据源状态</span>
-                    <span className="text-xs font-mono-code text-[#717d6b]">source_state</span>
                   </div>
                   {status.sources.length === 0 ? (
                     <div className="p-4 text-xs font-mono-code text-[#8e9988]">
@@ -692,7 +721,7 @@ export function ServerMetadataSection({
                                 {COMPONENT_LABELS[c.component_uid] ?? c.component_uid}
                               </td>
                               <td className="px-3 py-2 text-[#8e9988]">{c.component_uid}</td>
-                              <td className="px-3 py-2 text-right text-[#55ff55]">
+                              <td className="px-3 py-2 text-right text-[#e8ece1] tabular-nums">
                                 {c.total.toLocaleString('zh-CN')}
                               </td>
                               <td className="px-3 py-2 text-right text-[#c7cec2]">
@@ -719,15 +748,32 @@ export function ServerMetadataSection({
                       实时验证正式版规则、MC 精确依赖与 Fabric 120 小时截止计算
                     </span>
                   </div>
-                  <label className="flex items-center gap-1.5 text-xs font-mono-code text-[#d4dcd0] cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={inspectorReleaseOnly}
-                      onChange={(e) => setInspectorReleaseOnly(e.target.checked)}
-                      className="accent-[#55ff55]"
-                    />
-                    只显示正式版（后端筛选）
-                  </label>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="flex items-center gap-1.5 text-xs font-mono-code text-[#d4dcd0] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={inspectorReleaseOnly}
+                        onChange={(e) => setInspectorReleaseOnly(e.target.checked)}
+                        className="accent-[#38a8c9]"
+                      />
+                      只显示正式版（后端筛选）
+                    </label>
+                    <label
+                      className="flex items-center gap-1.5 text-xs font-mono-code text-[#d4dcd0] cursor-pointer select-none"
+                      title={`默认仅显示 >= ${MIN_SUPPORTED_MC_VERSION} / 26.x+ 版本`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={inspectorShowHistorical}
+                        onChange={(e) => setInspectorShowHistorical(e.target.checked)}
+                        className="accent-[#e5c158]"
+                      />
+                      <span>显示历史版本</span>
+                      {!inspectorShowHistorical && (mcHistoricalCount ?? 0) > 0 && (
+                        <span className="text-[10px] text-[#e5c158]">+{mcHistoricalCount}</span>
+                      )}
+                    </label>
+                  </div>
                 </div>
 
                 {!status.active_generation ? (
@@ -747,13 +793,21 @@ export function ServerMetadataSection({
                           onChange={(e) => setSelectedMc(e.target.value)}
                         >
                           {mcList.length === 0 && <option value="">暂无匹配版本</option>}
-                          {mcList.map((item) => (
-                            <option key={item.version} value={item.version}>
-                              {item.version}
-                              {item.channel !== 'release' || item.nonstandard ? ` [${item.raw_type ?? item.channel}]` : ''}
-                              {item.java_major ? ` · Java ${item.java_major}` : ''}
-                            </option>
-                          ))}
+                          {mcList.map((item) => {
+                            const historical =
+                              typeof item.supported === 'boolean'
+                                ? !item.supported
+                                : item.support_tier === 'historical_unsupported' ||
+                                  (isReleaseMcVersion(item.version) && !isSupportedMcVersion(item.version));
+                            return (
+                              <option key={item.version} value={item.version}>
+                                {item.version}
+                                {historical ? ' [历史]' : ''}
+                                {item.channel !== 'release' || item.nonstandard ? ` [${item.raw_type ?? item.channel}]` : ''}
+                                {item.java_major ? ` · Java ${item.java_major}` : ''}
+                              </option>
+                            );
+                          })}
                         </select>
                       </label>
 
@@ -767,7 +821,7 @@ export function ServerMetadataSection({
                               onClick={() => setSelectedLoader(lk)}
                               className={`px-2.5 py-1 border text-xs font-mono-code transition-colors ${
                                 selectedLoader === lk
-                                  ? 'border-[#55ff55] bg-[#1e3119] text-[#55ff55]'
+                                  ? 'border-[#5fd4f0] bg-[#0f232b] text-[#5fd4f0]'
                                   : 'border-black bg-[#14170f] text-[#a4ad9f] hover:text-white'
                               }`}
                             >
@@ -797,7 +851,15 @@ export function ServerMetadataSection({
 
                     {/* Fabric cutoff & diagnostic metadata */}
                     {loaderPage?.meta && (
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 bg-[#14170f] border border-[#2a3124] px-3 py-2 text-xs font-mono-code text-[#a4ad9f]">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 bg-[#14170f] border border-[#2a3124] px-3 py-2 text-xs font-mono-code text-[#a4ad9f]">
+                        {loaderPage.meta.mc_policy && !loaderPage.meta.mc_policy.supported && (
+                          <span
+                            className="px-1.5 py-0.5 border border-[#5a4a1e] bg-[#241f10] text-[10px] text-[#e5c158]"
+                            title={loaderPage.meta.mc_policy.reason ?? `低于 ${MIN_SUPPORTED_MC_VERSION}`}
+                          >
+                            历史版本 · 不支持 Bridge 验证
+                          </span>
+                        )}
                         <span>MC 发布时间：{loaderPage.meta.mc_release_time ?? '未知'}</span>
                         {loaderPage.meta.fabric_cutoff_utc && (
                           <span>

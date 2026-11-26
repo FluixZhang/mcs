@@ -539,17 +539,17 @@ export const EventsPanel: React.FC<Props> = ({
           {activity && (activity.running > 0 || activity.blocked > 0 || activity.cleanup_pending > 0) && (
             <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-code">
               {activity.running > 0 && (
-                <span className="border border-[#2b5924] bg-[#183014] px-1.5 py-0.5 text-[#8fdf76]">
+                <span className="mc-pill mc-pill-running !text-[10px]">
                   进行中 {activity.running}
                 </span>
               )}
               {activity.blocked > 0 && (
-                <span className="border border-[#7a5a1a] bg-[#2e2410] px-1.5 py-0.5 text-[#e5c158]">
+                <span className="mc-pill mc-pill-warning !text-[10px]">
                   待处理 {activity.blocked}
                 </span>
               )}
               {activity.cleanup_pending > 0 && (
-                <span className="border border-[#684333] bg-[#2b211a] px-1.5 py-0.5 text-[#edb49a]">
+                <span className="mc-pill mc-pill-danger !text-[10px]">
                   待清理 {activity.cleanup_pending}
                 </span>
               )}
@@ -561,17 +561,17 @@ export const EventsPanel: React.FC<Props> = ({
           {resumeMinimized && (resumeTaskId || resumeBatchId) && (
             <button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={() => setResumeMinimized(false)}>恢复添加模组</button>
           )}
-          <div role="tablist" aria-label="视图切换" className="flex border border-black bg-[#151813] p-0.5 text-[10px] font-mono-code">
+          <div role="tablist" aria-label="视图切换" className="flex border border-black bg-[#151813] p-0.5 text-xs font-mono-code">
             <button
               type="button"
               role="tab"
               aria-selected={viewMode === 'operations'}
               onClick={() => setViewMode('operations')}
-              className={`px-2.5 py-1 flex items-center gap-1 transition-colors ${
-                viewMode === 'operations' ? 'bg-[#31482a] text-white font-bold' : 'text-[#8e9988] hover:text-white'
+              className={`px-2.5 py-1 flex items-center gap-1.5 transition-colors cursor-pointer ${
+                viewMode === 'operations' ? 'bg-[#242823] text-[#e5c158] font-bold' : 'text-[#8e9988] hover:text-white'
               }`}
             >
-              <ListChecks size={12} />
+              <ListChecks size={13} />
               操作记录
             </button>
             <button
@@ -579,11 +579,11 @@ export const EventsPanel: React.FC<Props> = ({
               role="tab"
               aria-selected={viewMode === 'legacy-events'}
               onClick={() => setViewMode('legacy-events')}
-              className={`px-2.5 py-1 flex items-center gap-1 transition-colors ${
-                viewMode === 'legacy-events' ? 'bg-[#31482a] text-white font-bold' : 'text-[#8e9988] hover:text-white'
+              className={`px-2.5 py-1 flex items-center gap-1.5 transition-colors cursor-pointer ${
+                viewMode === 'legacy-events' ? 'bg-[#242823] text-[#e5c158] font-bold' : 'text-[#8e9988] hover:text-white'
               }`}
             >
-              <History size={12} />
+              <History size={13} />
               历史事件流
             </button>
             <button
@@ -591,11 +591,11 @@ export const EventsPanel: React.FC<Props> = ({
               role="tab"
               aria-selected={viewMode === 'run-logs'}
               onClick={() => setViewMode('run-logs')}
-              className={`px-2.5 py-1 flex items-center gap-1 transition-colors ${
-                viewMode === 'run-logs' ? 'bg-[#31482a] text-white font-bold' : 'text-[#8e9988] hover:text-white'
+              className={`px-2.5 py-1 flex items-center gap-1.5 transition-colors cursor-pointer ${
+                viewMode === 'run-logs' ? 'bg-[#242823] text-[#e5c158] font-bold' : 'text-[#8e9988] hover:text-white'
               }`}
             >
-              <ScrollText size={12} />
+              <ScrollText size={13} />
               运行日志
             </button>
           </div>
@@ -603,7 +603,13 @@ export const EventsPanel: React.FC<Props> = ({
           <button
             type="button"
             aria-label="刷新"
-            className="mc-btn mc-btn-gray ui-btn"
+            disabled={(viewMode === 'operations' && opsLoading) || (viewMode === 'legacy-events' && legacyLoading)}
+            title={
+              (viewMode === 'operations' && opsLoading) || (viewMode === 'legacy-events' && legacyLoading)
+                ? '正在刷新列表…'
+                : '刷新当前视图'
+            }
+            className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
             onClick={() => {
               onOperationsChanged?.();
               if (viewMode === 'operations') {
@@ -629,7 +635,15 @@ export const EventsPanel: React.FC<Props> = ({
             />
             刷新
           </button>
-          <button type="button" className="mc-btn mc-btn-gray ui-btn" onClick={() => { setClearInstance(instanceId); setClearNotice(''); }}>清理历史</button>
+          <button
+            type="button"
+            disabled={(viewMode === 'operations' && opsLoading) || (viewMode === 'legacy-events' && legacyLoading)}
+            title="清理当前实例可删除的操作历史与事件流"
+            className="mc-btn mc-btn-gray ui-btn ui-btn-sm"
+            onClick={() => { setClearInstance(instanceId); setClearNotice(''); }}
+          >
+            清理历史
+          </button>
         </div>
       </header>
       {clearNotice && <p role="status" className="text-xs text-[#a9da78]">{clearNotice}</p>}
@@ -671,7 +685,7 @@ export const EventsPanel: React.FC<Props> = ({
                     onClick={() => handleStatusFilterChange(tab.id)}
                     className={`py-2 px-1 text-center transition-colors border-b-2 ${
                       statusFilter === tab.id
-                        ? 'border-[#55ff55] bg-[#22291f] text-white font-bold'
+                        ? 'border-[#e5c158] bg-[#242823] text-[#f1f3ec] font-bold'
                         : 'border-transparent text-[#8e9988] hover:text-[#d3d9ce]'
                     }`}
                   >
@@ -718,12 +732,14 @@ export const EventsPanel: React.FC<Props> = ({
                         : operationPhaseLabel(op.phase);
                     const outcomeColor =
                       tone === 'danger'
-                        ? 'text-[#ff8888]'
+                        ? 'text-[#ff7373]'
                         : tone === 'warning' || tone === 'blocked'
-                          ? 'text-[#e5c158]'
-                          : tone === 'success' || tone === 'active'
-                            ? 'text-[#8fdf76]'
-                            : 'text-[#9cb195]';
+                          ? 'text-[#e8c252]'
+                          : tone === 'active'
+                            ? 'text-[#5fd4f0]'
+                            : tone === 'success'
+                              ? 'text-[#7be068]'
+                              : 'text-[#9aa695]';
 
                     return (
                       <button

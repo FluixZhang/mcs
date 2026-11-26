@@ -1,15 +1,15 @@
 //! The most recent workflow is atomically replaced. Its retained artifacts are
 //! always under a pinned, incarnation-local directory, never a supplied path.
-use crate::instance::paths::{MOD_OPERATIONS, UPGRADE_LATEST};
+use crate::instance::paths::{operation_dir, OPERATION_LATEST};
 use super::*;
 use crate::mod_operations::storage::Directory;
 use std::os::unix::fs::OpenOptionsExt;
 use std::{io, os::fd::AsRawFd};
 const CAP: usize = 4 * 1024 * 1024;
 pub(super) fn load(root: &File, id: &str) -> Result<Option<Record>, AppError> {
-    let dir = Directory::instance_with_root(root, MOD_OPERATIONS, false).map_err(ioerr)?;
+    let dir = Directory::operation_with_root(root, operation_dir::UPGRADE, false).map_err(ioerr)?;
     let row = dir
-        .map(|d| d.read::<Record>(UPGRADE_LATEST, CAP as u64))
+        .map(|d| d.read::<Record>(OPERATION_LATEST, CAP as u64))
         .transpose()
         .map_err(ioerr)?
         .flatten();
@@ -26,10 +26,10 @@ pub(super) fn load(root: &File, id: &str) -> Result<Option<Record>, AppError> {
     Ok(row)
 }
 pub(super) fn save(root: &File, r: &Record) -> Result<(), AppError> {
-    directory(root)?.write(UPGRADE_LATEST, r, CAP).map_err(ioerr)
+    directory(root)?.write(OPERATION_LATEST, r, CAP).map_err(ioerr)
 }
 fn directory(root: &File) -> Result<Directory, AppError> {
-    Directory::instance_with_root(root, MOD_OPERATIONS, true)
+    Directory::operation_with_root(root, operation_dir::UPGRADE, true)
         .map_err(ioerr)?
         .ok_or(AppError::Unavailable)
 }

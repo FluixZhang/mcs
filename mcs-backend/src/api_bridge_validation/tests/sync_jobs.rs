@@ -453,4 +453,31 @@ async fn validation_tree_and_sync_align_with_local_catalog_constraints() {
             ("neoforge".into(), "26.3.0.113".into(), true),
         ]
     );
+
+    // 3. Full-MC sync (`scope: "all"`) syncs all supported MC versions from local catalog.
+    let (s_all, job_all) = request(
+        &r,
+        "/sync",
+        Some(json!({"scope": "all", "loaders": ["fabric", "neoforge"]})),
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(s_all, 202, "{job_all}");
+    assert_eq!(job_all["scope"], "all");
+    assert_eq!(job_all["mc_versions_total"], 1);
+    let done_all = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, act) = request(&r, "/activity", None, true, false).await;
+            let state = &act["sync_jobs"][0];
+            if state["status"] != "running" {
+                break state.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done_all["status"], "completed", "{done_all}");
+    assert_eq!(done_all["mc_versions_completed"], 1);
 }

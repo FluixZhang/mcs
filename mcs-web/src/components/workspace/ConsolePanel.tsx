@@ -469,10 +469,16 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
   };
 
   const placeholder = !running
-    ? '服务器未运行，请先启动实例后再输入服务端指令'
+    ? '服务器未运行，请先启动实例后再输入指令'
     : completionUnsupported
-    ? '输入服务端指令（无需以 / 开头）· Tab 补全不可用（需 mc-bridge 桥接模组，当前未连接）'
-    : '输入服务端指令（无需以 / 开头）· Tab 补全需桥接模组';
+    ? '输入服务端指令（无需 /，当前无 Tab 补全）'
+    : '输入服务端指令（无需 /，支持 Tab 补全）';
+  const inputTitle = !running
+    ? '服务器未运行，请先启动实例'
+    : completionUnsupported
+    ? 'Tab 补全不可用（需连接 mc-bridge 桥接模组）'
+    : '按 Tab 键自动补全指令（需桥接模组）';
+  const sendDisabledReason = !running ? '服务器未运行，无法发送指令' : !consoleInput.trim() ? '请输入服务端指令' : '';
 
   return (
     <div className="mc-panel h-full min-h-0 flex flex-col">
@@ -481,6 +487,8 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         <button
           type="button"
           onClick={() => setLogs([])}
+          disabled={logs.length === 0}
+          title={logs.length === 0 ? '当前暂无控制台输出' : '清空当前屏幕输出'}
           className="ui-btn"
         >
           清屏
@@ -585,7 +593,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
           <div className="flex-1 min-w-0 flex items-center gap-2">
             <span
               aria-hidden="true"
-              className="shrink-0 font-mono-code text-[#55ff55] font-bold text-sm select-none"
+              className="shrink-0 font-mono-code text-[#5fd4f0] font-bold text-sm select-none"
             >
               {'>'}
             </span>
@@ -594,17 +602,19 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
               type="text"
               value={consoleInput}
               disabled={!running}
+              title={inputTitle}
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
               onBlur={() => setCompletion(null)}
               placeholder={placeholder}
-              className="mc-input flex-1 min-w-0 py-2 px-3 text-xs bg-[#121411] text-[#f1f3ec] font-mono-code focus:outline-none focus:border-[#55ff55] disabled:opacity-50 disabled:cursor-not-allowed"
+              className="mc-input flex-1 min-w-0 py-2 px-3 text-xs bg-[#121411] text-[#f1f3ec] font-mono-code focus:outline-none focus:border-[#5fd4f0] disabled:opacity-50 disabled:cursor-not-allowed"
             />
           </div>
           <button
             type="submit"
             disabled={!running || !consoleInput.trim()}
-            className="mc-btn mc-btn-green text-xs px-5 disabled:opacity-50 disabled:cursor-not-allowed"
+            title={sendDisabledReason || '发送服务端指令'}
+            className="mc-btn mc-btn-cyan text-xs px-5 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             发送
           </button>

@@ -40,7 +40,8 @@ async fn assert_owned_cleanup(app: &Arc<Application>, ctx: &ModsContext, operati
     assert_eq!(operation.status, OperationStatus::Finished);
     assert_eq!(operation.logs.len(), 1);
     assert!(operation.logs[0].owned);
-    let log = ctx.dir.join(".mcs/scan-logs").join(format!("{}.log", operation.logs[0].id));
+    let log_id = &operation.logs[0].id;
+    let log = ctx.dir.join(".mcs/operations").join(crate::application::model::operation_log_subdir(log_id)).join(format!("{log_id}.log"));
     assert!(log.is_file());
     let detail = app.operation("inst", &operation.id).await.unwrap();
     assert!(!detail.events.is_empty());
@@ -61,7 +62,7 @@ async fn small_mod_scan_collision_never_claims_appends_or_deletes_an_existing_lo
     assert!(running.operation.logs.is_empty(), "a planned ID is not an owned log");
     // Another creator already owns exactly the ID this action will attempt.
     app.begin_scan_log("inst", &audit.log, "foreign creator's complete log\n").await.unwrap();
-    let path = ctx.dir.join(".mcs/scan-logs").join(format!("{}.log", audit.log));
+    let path = ctx.dir.join(".mcs/operations").join(crate::application::model::operation_log_subdir(&audit.log)).join(format!("{}.log", audit.log));
     let original = std::fs::read(&path).unwrap();
     let error = audit.start_log(&app, "inst", "must never overwrite\n").await.unwrap_err();
     audit.rejected(&ApiError::App(error));
@@ -132,7 +133,8 @@ async fn small_mod_bulk_partial_records_changed_failed_skipped_once_without_conf
     assert_eq!(result.payload["partial"], true);
     assert_eq!(result.item_results.len(), 3);
     assert!(!serde_json::to_string(&operations).unwrap().contains(token));
-    let log = ctx.dir.join(".mcs/scan-logs").join(format!("{}.log", operations[0].logs[0].id));
+    let log_id = &operations[0].logs[0].id;
+    let log = ctx.dir.join(".mcs/operations").join(crate::application::model::operation_log_subdir(log_id)).join(format!("{log_id}.log"));
     assert!(!std::fs::read_to_string(&log).unwrap().contains(token));
     assert_owned_cleanup(&app, &ctx, &operations[0]).await;
     assert!(ctx.mods_dir().join("client-a.jar.disabled").is_file());

@@ -2,6 +2,11 @@ import React, { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Cpu, FileArchive, Package } from 'lucide-react';
 import { ModpackItem } from '../../types/installer';
 import { ImportResult } from './ImportWorkflow';
+import {
+  MIN_SUPPORTED_MC_VERSION,
+  isReleaseMcVersion,
+  isSupportedMcVersion,
+} from '../../utils/mc-version-policy';
 
 // Backend-selected archive resource. The API agent defaults to a dedicated
 // server pack file, then falls back to the pack's default file.
@@ -110,11 +115,30 @@ export const InstallConfirmation: React.FC<InstallConfirmationProps> = ({
     onSubmit?.({ name: trimmedName, instanceId: trimmedId, agreeEula, syncModInfo: !isBase && syncModInfo });
   };
 
+  const isLegacyMc = Boolean(mcVersion && isReleaseMcVersion(mcVersion) && !isSupportedMcVersion(mcVersion));
+
   const readOnlyFields: [string, React.ReactNode][] = [
     ...(isBase
       ? []
       : ([['整合包版本', <>{packVersion || '未提供'}{archiveVersion && <span className="block text-xs font-normal text-[#8e9988] mt-1">包内声明版本：{archiveVersion}</span>}</>]] as [string, React.ReactNode][])),
-    ['Minecraft 版本', mcVersion || '未提供'],
+    [
+      'Minecraft 版本',
+      mcVersion ? (
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <span>{mcVersion}</span>
+          {isLegacyMc && (
+            <span
+              className="px-1.5 py-0.5 border border-[#5a4a1e] bg-[#241f10] text-[10px] font-normal font-mono-code text-[#e5c158]"
+              title={`MC ${mcVersion} 低于 ${MIN_SUPPORTED_MC_VERSION}，实例可正常安装运行；Bridge 需手动选择`}
+            >
+              &lt; {MIN_SUPPORTED_MC_VERSION} · 仅手动 Bridge
+            </span>
+          )}
+        </span>
+      ) : (
+        '未提供'
+      ),
+    ],
     ['加载器类型', loaderLabel(loader)],
   ];
 

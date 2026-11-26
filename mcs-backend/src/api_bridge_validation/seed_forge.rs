@@ -15,6 +15,46 @@ pub(super) fn validate(t: &Target) -> Result<()> {
     release(t).map(drop)
 }
 
+/// Early Forge 1.20.3 / 1.20.4 shim-only installers (e.g. 49.0.2–49.0.12) emit
+/// `forge-<mc>-<build>-shim.jar` without `data/unix_args.txt`. Synthesize the
+/// exact `-jar <shim>` argfile only from that canonical regular shim file.
+pub(super) fn ensure_shim_argfile(work: &Path, t: &Target, relative_args: &Path) -> Result<bool> {
+    let r = release(t)?;
+    let args = work.join(relative_args);
+    match std::fs::symlink_metadata(&args) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let shim_name = r.shim();
+    let lib_shim = args.with_file_name(&shim_name);
+    let check_regular_shim = |p: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() && (1..=(16 << 20)).contains(&m.len()) => {
+                Ok(p.canonicalize().ok().as_ref() == Some(&p.to_path_buf()))
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    if !check_regular_shim(&lib_shim)? {
+        let root_shim = work.join(&shim_name);
+        if !check_regular_shim(&root_shim)? {
+            return Ok(false);
+        }
+        if let Some(parent) = lib_shim.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&root_shim, &lib_shim)?;
+    }
+    if let Some(parent) = args.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&args, format!("-jar {shim_name}\n"))?;
+    Ok(true)
+}
+
 pub(super) async fn installer(w: &Path, t: &Target) -> Result<PathBuf> {
     let r = release(t)?;
     download::maven_installer(
@@ -118,7 +158,7 @@ mod tests {
     fn immutable_official_coordinates_and_explicit_legacy_boundary() {
         for (mc, build) in [
             ("26.3", "1.0.0"),
-            ("1.20.1", "47.4.28"),
+            ("1.20.2", "48.1.0"),
             ("1.21.11", "61.2.4"),
             ("26.1.2", "64.1.6"),
         ] {
@@ -135,12 +175,36 @@ mod tests {
         for (mc, build) in [
             ("1.12.2", "14.23.5"),
             ("1.19.4", "45.4.0"),
-            ("1.20.1", "latest"),
+            ("1.20.1", "47.4.28"),
+            ("1.20.2", "latest"),
             ("26.1.2", "64.1.6/../bad"),
             ("26.1-pre1", "62.0.9"),
             ("1.20.4.2", "49.2.13"),
         ] {
-            assert!(ForgeRelease::exact(mc, build).is_err());
+            assert!(ForgeRelease::exact(mc, build).is_err(), "{mc}/{build}");
         }
+    }
+
+    #[test]
+    fn synthesizes_unix_args_for_shim_only_forge_installers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = tmp.path().canonicalize().unwrap();
+        let t = Target {
+            loader: "forge".into(),
+            mc_version: "1.20.4".into(),
+            loader_version: "49.0.10".into(),
+        };
+        let rel = ForgeRelease::exact("1.20.4", "49.0.10").unwrap().argfile();
+        assert!(!ensure_shim_argfile(&w, &t, &rel).unwrap());
+        let shim = w.join("forge-1.20.4-49.0.10-shim.jar");
+        std::fs::write(&shim, b"PK\x03\x04shim").unwrap();
+        assert!(ensure_shim_argfile(&w, &t, &rel).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(w.join(&rel)).unwrap(),
+            "-jar forge-1.20.4-49.0.10-shim.jar\n"
+        );
+        assert!(w.join(&rel).with_file_name("forge-1.20.4-49.0.10-shim.jar").is_file());
+        // Idempotent once unix_args.txt exists.
+        assert!(!ensure_shim_argfile(&w, &t, &rel).unwrap());
     }
 }

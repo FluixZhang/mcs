@@ -30,6 +30,34 @@ fn seed_catalog(data_root: &std::path::Path) -> (std::sync::Arc<ServerMetadataSe
     let releases = vec![
         StagedRelease {
             component_uid: UID_MINECRAFT.into(),
+            version: "26.1".into(),
+            raw_type: Some("release".into()),
+            official_stable: None,
+            recommended: None,
+            release_time_raw: Some("2026-03-20T12:00:00Z".into()),
+            release_time_utc: parse_rfc3339_utc_secs("2026-03-20T12:00:00Z"),
+            sources_json: "[\"prism\",\"mojang\"]".into(),
+            conflicts_json: None,
+            entry_key: None,
+            requirements: vec![],
+            assets: vec![],
+        },
+        StagedRelease {
+            component_uid: UID_MINECRAFT.into(),
+            version: "1.20.4".into(),
+            raw_type: Some("release".into()),
+            official_stable: None,
+            recommended: None,
+            release_time_raw: Some("2023-12-07T12:00:00Z".into()),
+            release_time_utc: parse_rfc3339_utc_secs("2023-12-07T12:00:00Z"),
+            sources_json: "[\"prism\",\"mojang\"]".into(),
+            conflicts_json: None,
+            entry_key: None,
+            requirements: vec![],
+            assets: vec![],
+        },
+        StagedRelease {
+            component_uid: UID_MINECRAFT.into(),
             version: "1.20.1".into(),
             raw_type: Some("release".into()),
             official_stable: None,
@@ -363,6 +391,44 @@ fn seed_catalog(data_root: &std::path::Path) -> (std::sync::Arc<ServerMetadataSe
                 source_name: "fabric_installer".into(),
             }],
         },
+        StagedRelease {
+            component_uid: UID_FORGE.into(),
+            version: "49.0.30".into(),
+            raw_type: Some("release".into()),
+            official_stable: None,
+            recommended: Some(true),
+            release_time_raw: Some("2024-02-01T00:00:00Z".into()),
+            release_time_utc: parse_rfc3339_utc_secs("2024-02-01T00:00:00Z"),
+            sources_json: "[\"prism\"]".into(),
+            conflicts_json: None,
+            entry_key: None,
+            requirements: vec![RequirementRecord {
+                ordinal: 0,
+                target_uid: UID_MINECRAFT.into(),
+                constraint_kind: "equals".into(),
+                target_version: Some("1.20.4".into()),
+                evidence: None,
+            }],
+            assets: vec![StagedAsset {
+                purpose: "installer".into(),
+                group_id: Some("net.minecraftforge".into()),
+                artifact_id: Some("forge".into()),
+                version: Some("1.20.4-49.0.30".into()),
+                classifier: Some("installer".into()),
+                maven_path: Some(
+                    "net/minecraftforge/forge/1.20.4-49.0.30/forge-1.20.4-49.0.30-installer.jar"
+                        .into(),
+                ),
+                url: Some(
+                    "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.4-49.0.30/forge-1.20.4-49.0.30-installer.jar"
+                        .into(),
+                ),
+                hash_algo: None,
+                hash_value: None,
+                size_bytes: None,
+                source_name: "prism".into(),
+            }],
+        },
     ];
 
     store.stage_releases(gen, &releases).unwrap();
@@ -498,15 +564,29 @@ async fn fabric_120h_boundary_forge_equals_bridge_isolation_and_http_contract() 
     let (meta, gen) = seed_catalog(tmp.path());
     let svc = ServerVersionCatalogService::new(meta);
 
-    // 1. Minecraft list: release_only=true hides 1.20.1-rc1, false shows all 3.
-    let mc_rel = svc.list_minecraft(true, Some(10), None).unwrap();
-    assert_eq!(mc_rel.total, 2);
-    assert_eq!(mc_rel.items[0].version, "1.20.1");
-    assert_eq!(mc_rel.items[1].version, "1.12.2"); // NULLS LAST!
-    let mc_all = svc.list_minecraft(false, Some(10), None).unwrap();
-    assert_eq!(mc_all.total, 3);
+    // 1. Minecraft list: default include_historical=false returns only supported >= 1.20 & 26.x+
+    //    and reports historical_count + policy summary; include_historical=true exposes < 1.20 tagged.
+    let mc_supported = svc.list_minecraft(true, false, Some(10), None).unwrap();
+    assert_eq!(mc_supported.policy.min_mc_version, "1.20");
+    assert_eq!(mc_supported.historical_count, 1); // 1.12.2
+    let sup_vers: Vec<&str> = mc_supported.items.iter().map(|i| i.version.as_str()).collect();
+    assert_eq!(sup_vers, vec!["26.1", "1.20.4", "1.20.1"]);
+    assert!(mc_supported.items.iter().all(|i| i.supported && i.bridge_supported));
 
-    // 2. Forge & NeoForge strict `equals`: 47.3.0 & 47.1.106 match 1.20.1; 21.1.1 & suggests-only 47.0.1 do NOT!
+    let mc_rel = svc.list_minecraft(true, true, Some(10), None).unwrap();
+    assert_eq!(mc_rel.total, 4);
+    assert_eq!(mc_rel.items[0].version, "26.1");
+    assert_eq!(mc_rel.items[1].version, "1.20.4");
+    assert_eq!(mc_rel.items[2].version, "1.20.1");
+    assert!(mc_rel.items[2].supported);
+    assert_eq!(mc_rel.items[2].support_tier, McSupportTier::Supported);
+    assert_eq!(mc_rel.items[3].version, "1.12.2"); // NULLS LAST!
+    assert!(!mc_rel.items[3].supported);
+    assert_eq!(mc_rel.items[3].support_tier, McSupportTier::HistoricalUnsupported);
+    let mc_all = svc.list_minecraft(false, true, Some(10), None).unwrap();
+    assert_eq!(mc_all.total, 5);
+
+    // 2. Forge & NeoForge strict `equals`: 1.20.1 is supported under >= 1.20 policy.
     let forge_page = svc
         .list_loaders("1.20.1", Some("forge"), true, None, None)
         .await
@@ -514,6 +594,8 @@ async fn fabric_120h_boundary_forge_equals_bridge_isolation_and_http_contract() 
     let forge_vers: Vec<&str> = forge_page.items.iter().map(|i| i.version.as_str()).collect();
     assert_eq!(forge_vers, vec!["47.3.0"]);
     assert!(forge_page.items[0].installable);
+    assert!(forge_page.meta.mc_policy.supported);
+    assert!(forge_page.meta.mc_policy.validation_supported);
 
     let neo_page = svc
         .list_loaders("1.20.1", Some("neoforge"), true, None, None)
@@ -522,14 +604,7 @@ async fn fabric_120h_boundary_forge_equals_bridge_isolation_and_http_contract() 
     let neo_vers: Vec<&str> = neo_page.items.iter().map(|i| i.version.as_str()).collect();
     assert_eq!(neo_vers, vec!["47.1.106"]);
 
-    // 3. Fabric strict 120h cutoff:
-    // - 0.14.20 (cutoff - 1s): excluded
-    // - 0.14.21 (exact cutoff): excluded
-    // - 0.14.22 (cutoff + 1s, official_stable=true): INCLUDED
-    // - 0.14.23 (cutoff + 1h + 1s, official_stable=false historical release): INCLUDED
-    // - 0.10.6+build.214 (nonstandard): excluded when release_only=true, INCLUDED when release_only=false
-    // - 0.15.0-beta.1 (cutoff + 2d): excluded when release_only=true, INCLUDED when release_only=false
-    // - 0.16.99 (missing time): excluded & counted in meta.excluded_missing_time_count
+    // 3. Fabric strict 120h cutoff (works for historical MC too so legacy loaders stay inspectable):
     let fab_rel = svc
         .list_loaders("1.20.1", Some("fabric"), true, None, None)
         .await
@@ -550,32 +625,31 @@ async fn fabric_120h_boundary_forge_equals_bridge_isolation_and_http_contract() 
         vec!["0.15.0-beta.1", "0.14.23", "0.10.6+build.214", "0.14.22"]
     );
 
-    // 4. Bridge Validation loader reader MUST align strictly with application-layer rules
-    // (120h cutoff + standard release_only, no nonstandard or pre-cutoff Fabric builds)!
-    let bridge_builds = svc
-        .list_loader_builds_for_validation("1.20.1", "fabric")
+    // 4. Bridge Validation loader reader & filter STRICTLY exclude < 1.20 (cannot be bypassed)!
+    assert!(svc
+        .list_loader_builds_for_validation("1.12.2", "fabric")
+        .await
+        .is_err());
+    let supported_forge_builds = svc
+        .list_loader_builds_for_validation("1.20.4", "forge")
         .await
         .unwrap();
-    assert_eq!(bridge_builds, vec!["0.14.23", "0.14.22"]);
+    assert_eq!(supported_forge_builds, vec!["49.0.30"]);
+    assert_eq!(
+        svc.list_supported_minecraft_for_validation().unwrap(),
+        vec!["26.1", "1.20.4", "1.20.1"]
+    );
 
-    // Local zero-network target filter matches the exact same constraints.
     let kept = svc
         .filter_validation_targets(&[
+            ("1.20.4".into(), "forge".into(), "49.0.30".into()),
             ("1.20.1".into(), "fabric".into(), "0.14.23".into()),
-            ("1.20.1".into(), "fabric".into(), "0.14.22".into()),
-            ("1.20.1".into(), "fabric".into(), "0.14.21".into()),
-            ("1.20.1".into(), "fabric".into(), "0.10.6+build.214".into()),
-            ("1.20.1".into(), "fabric".into(), "0.15.0-beta.1".into()),
             ("1.20.1".into(), "forge".into(), "47.3.0".into()),
-            ("1.20.1".into(), "forge".into(), "47.0.1".into()),
             ("1.20.1".into(), "neoforge".into(), "47.1.106".into()),
-            ("1.20.1".into(), "neoforge".into(), "21.1.1".into()),
+            ("1.12.2".into(), "forge".into(), "14.23.5.2860".into()),
         ])
         .unwrap();
-    assert_eq!(
-        kept,
-        vec![true, true, false, false, false, true, false, true, false]
-    );
+    assert_eq!(kept, vec![true, true, true, true, false]);
 
     // 5. Fabric installer selection: numeric sort 1.10.0 before 1.9.0, excludes 1.11.0-beta.1.
     let installers = svc.select_fabric_installers(gen, None).unwrap();
@@ -625,4 +699,75 @@ async fn fabric_120h_boundary_forge_equals_bridge_isolation_and_http_contract() 
         .await
         .unwrap();
     assert_eq!(r_422.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // HTTP /api/server-versions/minecraft defaults to include_historical=false and supports include_historical=true.
+    let r_mc_default = router
+        .clone()
+        .oneshot(
+            Request::get("/api/server-versions/minecraft")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mc_default.status(), StatusCode::OK);
+    let body_default: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_mc_default.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_default["policy"]["min_mc_version"], "1.20");
+    assert_eq!(body_default["historical_count"], 1);
+    assert_eq!(body_default["items"].as_array().unwrap().len(), 3);
+
+    let r_mc_hist = router
+        .clone()
+        .oneshot(
+            Request::get("/api/server-versions/minecraft?include_historical=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mc_hist.status(), StatusCode::OK);
+    let body_hist: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_mc_hist.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_hist["items"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn centralized_mc_version_policy_handles_semver_and_calendar_26x() {
+    for supported in ["1.20", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21", "1.21.11", "26.1", "26.1.2", "26.3", "27.0"] {
+        let eval = policy::evaluate_mc_version(supported);
+        assert!(eval.supported, "{supported}");
+        assert!(eval.bridge_supported, "{supported}");
+        assert!(eval.validation_supported, "{supported}");
+        assert_eq!(eval.tier, McSupportTier::Supported);
+        assert!(policy::is_validation_mc_supported(supported), "{supported}");
+    }
+    for unsupported in ["1.19.4", "1.19", "1.12.2", "1.7.10", "24w14a", "01.20.4", "26.01", ""] {
+        let eval = policy::evaluate_mc_version(unsupported);
+        assert!(!eval.supported, "{unsupported}");
+        assert!(!eval.bridge_supported, "{unsupported}");
+        assert!(!eval.validation_supported, "{unsupported}");
+        assert_eq!(eval.tier, McSupportTier::HistoricalUnsupported);
+        assert!(!policy::is_validation_mc_supported(unsupported), "{unsupported}");
+    }
+    // Prerelease of >= 1.20 is not validation-supported (strict canonical only).
+    let pre = policy::evaluate_mc_version("1.20.4-rc1");
+    assert!(pre.supported);
+    assert!(!pre.validation_supported);
+    assert!(!policy::is_validation_mc_supported("1.20.4-rc1"));
+
+    let mut versions = vec!["1.12.2", "26.1", "1.20.2", "26.3", "1.21.4", "26.1.2", "1.20.1"];
+    versions.sort_by(|a, b| policy::compare_mc_desc(a, b));
+    assert_eq!(
+        versions,
+        vec!["26.3", "26.1.2", "26.1", "1.21.4", "1.20.2", "1.20.1", "1.12.2"]
+    );
 }

@@ -76,7 +76,7 @@ async fn unified_batch_all_steps_are_one_owner_scoped_row_and_delete_keeps_insta
     let unrelated=staging.join("another-task"); std::fs::create_dir(&unrelated).unwrap(); std::fs::write(unrelated.join("keep"),b"other owner").unwrap();
     assert_eq!(delete_http(app.clone(),&finished.id).await,204);
     assert!(!owned.exists() && !spool.exists()); assert!(unrelated.join("keep").exists());
-    for log in finished.logs.iter().filter(|log|log.owned) { assert!(!root.join(format!(".mcs/scan-logs/{}.log",log.id)).exists()); }
+    for log in finished.logs.iter().filter(|log|log.owned) { let sub = crate::application::model::operation_log_subdir(&log.id); assert!(!root.join(format!(".mcs/operations/{sub}/{}.log",log.id)).exists()); }
     assert_eq!(std::fs::read(root.join("mods/root.jar")).unwrap(),bytes);
     assert_eq!(serde_json::to_value(additions::storage::load_commit_journal_with_root(&pinned).unwrap()).unwrap(),before,"DELETE must neither create nor remove a journal");
     let dir=additions::storage::StorageDir::open_with_root(&pinned,false).unwrap().unwrap();

@@ -6,10 +6,11 @@
 
 | 路径 | 内容与边界 |
 | --- | --- |
-| `runs/`、`messages/runs/`、`scan-logs/` | 分别是受管进程的原始输出、按运行保存的结构化游戏消息、操作任务的日志。即使运行 ID 或日志正文相同，读取入口和保留周期也不同。 |
+| `runs/`、`messages/runs/` | 分别是受管进程的原始输出、按运行保存的结构化游戏消息。即使运行 ID 或日志正文相同，读取入口和保留周期也不同。 |
+| `operations/` | 按操作类型分子目录存放的操作日志、任务摘要、依赖诊断报告与升级暂存：如 `sync/`（同步模组信息）、`diagnose/`（诊断分析，`report.json` 为最新报告）、`add/`（添加模组）、`delete/`（删除模组）、`disable/`、`enable/`、`clear/`、`upgrade/`（含 `latest.json` 及升级暂存）、`backup/`、`patch/`、`bridge/`、`install/`、`scan/`、`other/`。 |
 | `backup/`、`file-editor/`、`file-staging/` | 分别是可选择恢复的世界 ZIP、覆盖文件前的编辑历史、传输用的临时文件。不要混用清理策略。 |
 | `mod-metadata/` | 此实例的模组扫描索引、归属及版本标记；`assets/` 与 `provider-cache/` 是索引使用的资源与供应方缓存。SQLite 的 WAL/SHM 是数据库的一部分，不是副本。 |
-| `mod-operations/`、`mod-diagnostics/`、`mod-additions/` | 模组操作记录、依赖诊断报告、添加模组的批次/收据及暂存文件。暂存目录可能属于未结束的任务。 |
+| `mod-additions/` | 添加模组的批次/收据及暂存文件。暂存目录可能属于未结束的任务。 |
 | `mods-state.json`、`mod-provider-hints.json` | 模组状态及来源提示，不是扫描索引的备份。 |
 | `bridge-install.json`、`bridge-disabled`、`jvm-parameters.json` | 实例的 Bridge 安装记录、禁用标记、JVM 参数。 |
 | `avatars/`、`pack-icon` | 玩家头像缓存与实例整合包图标。 |

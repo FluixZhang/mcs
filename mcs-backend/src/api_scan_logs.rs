@@ -1,7 +1,7 @@
 //! Durable mod scan/refresh log reading API.
 //!
-//! The mod scanner writes one file per scan/refresh to
-//! `<instance_dir>/.mcs/scan-logs/<scan_id>.log` (see
+//! The operation logger writes one file per operation to
+//! `<instance_dir>/.mcs/operations/<category>/<scan_id>.log` (see
 //! [`Application::begin_scan_log`]/[`Application::append_scan_log`]/
 //! [`Application::finish_scan_log`]). Those logs are *never* MC run logs and are
 //! deliberately kept out of `.mcs/runs`, so this module serves them through a
@@ -18,7 +18,10 @@
 //! can never be a path. The file is opened through a pinned, `O_NOFOLLOW`
 //! directory walk and must be a single-link regular file; a symlink, hard link,
 //! directory or FIFO is rejected, never followed.
-use crate::application::model::{valid_scan_log_id, SCAN_LOG_DIR, SCAN_LOG_LIMIT, SCAN_LOG_SUBDIR};
+use crate::application::model::{
+    operation_log_subdir, valid_scan_log_id, LEGACY_SCAN_LOG_SUBDIR, OPERATIONS_SUBDIR,
+    SCAN_LOG_DIR, SCAN_LOG_LIMIT,
+};
 use crate::application::{AppError, Application};
 use crate::auth::{self, Authenticator};
 use axum::{
@@ -112,9 +115,10 @@ fn open_dir_nofollow(path: &FsPath) -> std::io::Result<std::fs::File> {
     Ok(dir)
 }
 
-/// Open `<instance_dir>/.mcs/scan-logs/<scan_id>.log` safely, or `Ok(None)`
-/// when any real component is absent. A symlink, hard link, directory or FIFO is
-/// an error, never silently followed.
+/// Open `<instance_dir>/.mcs/operations/<category>/<scan_id>.log` safely
+/// (falling back to legacy `.mcs/scan-logs/<scan_id>.log` if absent), or
+/// `Ok(None)` when any real component is absent. A symlink, hard link,
+/// directory or FIFO is an error, never silently followed.
 fn open_scan_log(instance_dir: &FsPath, scan_id: &str) -> std::io::Result<Option<std::fs::File>> {
     if !valid_scan_log_id(scan_id) {
         return Err(std::io::Error::other("Invalid scan log id"));
@@ -129,13 +133,30 @@ fn open_scan_log(instance_dir: &FsPath, scan_id: &str) -> std::io::Result<Option
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let logs = match open_relative(&mcs, OsStr::new(SCAN_LOG_SUBDIR), libc::O_RDONLY | libc::O_DIRECTORY) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
     let name = format!("{scan_id}.log");
-    let file = match open_relative(&logs, OsStr::new(&name), libc::O_RDONLY) {
+    let category = operation_log_subdir(scan_id);
+    if let Some(file) = open_log_in_chain(&mcs, &[OPERATIONS_SUBDIR, category], &name)? {
+        return Ok(Some(file));
+    }
+    open_log_in_chain(&mcs, &[LEGACY_SCAN_LOG_SUBDIR], &name)
+}
+
+fn open_log_in_chain(
+    base: &std::fs::File,
+    dirs: &[&str],
+    name: &str,
+) -> std::io::Result<Option<std::fs::File>> {
+    let mut current: Option<std::fs::File> = None;
+    for dir_name in dirs {
+        let parent = current.as_ref().unwrap_or(base);
+        match open_relative(parent, OsStr::new(dir_name), libc::O_RDONLY | libc::O_DIRECTORY) {
+            Ok(next) => current = Some(next),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let parent = current.as_ref().unwrap_or(base);
+    let file = match open_relative(parent, OsStr::new(name), libc::O_RDONLY) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -336,7 +357,10 @@ mod tests {
     }
 
     fn seed_scan_log(instance_dir: &std::path::Path, scan_id: &str, contents: &str) {
-        let logs = instance_dir.join(SCAN_LOG_DIR).join(SCAN_LOG_SUBDIR);
+        let logs = instance_dir
+            .join(SCAN_LOG_DIR)
+            .join(OPERATIONS_SUBDIR)
+            .join(operation_log_subdir(scan_id));
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join(format!("{scan_id}.log")), contents).unwrap();
     }
@@ -358,7 +382,7 @@ mod tests {
     fn open_scan_log_rejects_symlinks_and_path_ids() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
-        let logs = dir.join(SCAN_LOG_DIR).join(SCAN_LOG_SUBDIR);
+        let logs = dir.join(SCAN_LOG_DIR).join(OPERATIONS_SUBDIR).join("scan");
         std::fs::create_dir_all(&logs).unwrap();
         let target = dir.join("secret");
         std::fs::write(&target, b"secret").unwrap();
@@ -367,6 +391,14 @@ mod tests {
         assert!(open_scan_log(&dir, "../secret").is_err());
         assert!(open_scan_log(&dir, "scan-1700000000000-0/../secret").is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+
+        // Legacy .mcs/scan-logs/<id>.log remains readable as a fallback when
+        // absent from .mcs/operations/<category>/.
+        let legacy = dir.join(SCAN_LOG_DIR).join(LEGACY_SCAN_LOG_SUBDIR);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("modsync-1700000000000-1.log"), "legacy\n").unwrap();
+        let read = read_scan_log_tail(&dir, "modsync-1700000000000-1", 10).unwrap().unwrap();
+        assert_eq!(read.lines, vec!["legacy"]);
     }
 
     #[tokio::test]

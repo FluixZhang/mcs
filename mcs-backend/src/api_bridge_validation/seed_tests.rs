@@ -8,22 +8,23 @@ fn target(mc: &str, v: &str) -> Target {
 }
 
 #[test]
-fn immutable_exact_coordinates_include_legacy_fork_and_calendar_zero_patch() {
-    let old = Release::exact(&target("1.20.1", "47.1.106")).unwrap();
-    assert!(old
+fn immutable_exact_coordinates_enforce_min_version_and_calendar_zero_patch() {
+    let modern = Release::exact(&target("1.20.4", "20.4.237")).unwrap();
+    assert!(modern
         .url()
-        .ends_with("/forge/1.20.1-47.1.106/forge-1.20.1-47.1.106-installer.jar"));
+        .ends_with("/neoforge/20.4.237/neoforge-20.4.237-installer.jar"));
     let new = Release::exact(&target("26.1", "26.1.0.19-beta")).unwrap();
     assert!(new
         .url()
         .ends_with("/neoforge/26.1.0.19-beta/neoforge-26.1.0.19-beta-installer.jar"));
     for (mc, v) in [
+        ("1.20.1", "47.1.106"),
         ("26.1.1", "26.1.0.19-beta"),
         ("26.1", "26.1.0.19-beta+snapshot-1"),
-        ("1.20.1", "47.1../foo"),
+        ("1.20.4", "20.4../foo"),
         ("../26.1", "26.1.0.19-beta"),
     ] {
-        assert!(Release::exact(&target(mc, v)).is_err());
+        assert!(Release::exact(&target(mc, v)).is_err(), "{mc}/{v}");
     }
 }
 #[test]

@@ -82,7 +82,8 @@ async fn patch_mod_reanalysis_has_one_identity_and_all_owned_logs_cleanup() {
     app.delete_operation("forge-one", &id).await.unwrap();
     for log in &op.logs {
         assert!(!dir
-            .join(".mcs/scan-logs")
+            .join(".mcs/operations")
+            .join(crate::application::model::operation_log_subdir(&log.id))
             .join(format!("{}.log", log.id))
             .exists());
     }

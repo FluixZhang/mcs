@@ -1575,7 +1575,7 @@ mod tests {
         assert_eq!(events.iter().filter(|event| event.kind == "mod_diagnose").count(), 1);
         assert!(events.iter().filter(|event| event.kind.starts_with("mod_")).all(|event| event.details["log_kind"] == "scan"));
         assert!(ctx.dir.join(".mcs/mod-metadata/index.sqlite3").exists());
-        assert!(ctx.dir.join(".mcs/mod-diagnostics/latest.json").exists());
+        assert!(ctx.dir.join(".mcs/operations/diagnose/report.json").exists());
         let report = ops.native.diagnostic(&ctx).await.unwrap().unwrap();
         assert_eq!(report["candidates"], json!([]));
         assert_eq!(report["counts"]["total"], 0);
@@ -1583,8 +1583,9 @@ mod tests {
             .header("Cookie", "mcs_session=test").header("Origin", "http://localhost:3000").header("X-MCS-Request", "1").send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
         assert!(!ctx.dir.join(".mcs/mod-metadata").exists());
-        assert!(!ctx.dir.join(".mcs/mod-diagnostics").exists());
-        assert!(ctx.dir.join(".mcs/scan-logs").exists());
+        assert!(!ctx.dir.join(".mcs/operations/diagnose/report.json").exists());
+        assert!(ctx.dir.join(".mcs/operations/diagnose").exists());
+        assert!(ctx.dir.join(".mcs/operations/sync").exists());
         assert!(ctx.mods_dir().exists());
         assert_eq!(app.events("inst", 100).await.unwrap().iter().filter(|event| event.kind == "mod_metadata_clear").count(), 1);
     }

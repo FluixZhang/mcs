@@ -167,21 +167,28 @@ pub(super) async fn ensure_observed(
     {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
-            progress.log("Seed preparation failed in this stage; validation did not start.");
             // Request errors may contain signed redirect URLs. A malformed
             // remote profile may also contain arbitrary values in serde errors.
-            if let Some(request) = e.downcast_ref::<reqwest::Error>() {
-                return Err(match request.status() {
+            let message = if let Some(request) = e.downcast_ref::<reqwest::Error>() {
+                match request.status() {
                     Some(status) => {
                         format!("Seed preparation: official release request failed (HTTP {status})")
                     }
+                    None if request.is_timeout() => {
+                        "Seed preparation: official release request timed out".into()
+                    }
+                    None if request.is_connect() => {
+                        "Seed preparation: official release connection failed".into()
+                    }
                     None => "Seed preparation: official release request failed".into(),
-                });
-            }
-            if e.is::<serde_json::Error>() {
-                return Err("Seed preparation: invalid official release metadata".into());
-            }
-            Err(format!("Seed preparation: {e}"))
+                }
+            } else if e.is::<serde_json::Error>() {
+                "Seed preparation: invalid official release metadata".into()
+            } else {
+                format!("Seed preparation: {e}")
+            };
+            progress.log(format!("Seed preparation failed: {message}"));
+            Err(message)
         }
         Err(_) => {
             progress.log("Seed preparation stopped at the 1200s provisioning deadline.");
@@ -303,12 +310,17 @@ async fn provision(config: &ApplicationConfig, t: &Target, progress: &Progress) 
             download::installer(w, &Release::exact(t)?, &t.mc_version).await?
         };
         progress.log(format!(
-            "Verified installer: 1 archive, {} bytes",
-            installer.metadata()?.len()
+            "Verified installer: 1 archive, {}",
+            crate::foundation_cache::format_bytes(installer.metadata()?.len())
         ));
         install_server(&work, &lock, &parent, &cache, installer, &java, t, progress).await?
     };
     progress.log(format!("Run prefill totals: {prefill}"));
+    if t.loader == "forge" && forge::ensure_shim_argfile(w, t, &args_path)? {
+        progress.log(
+            "Synthesized exact Forge shim argument file from verified installer shim (shim-only release).",
+        );
+    }
     let args = w.join(args_path);
     if args.canonicalize().ok().as_ref() != Some(&args)
         || !fs::metadata(args).is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 1 << 20)
@@ -341,7 +353,15 @@ async fn provision(config: &ApplicationConfig, t: &Target, progress: &Progress) 
     if !shared {
         progress.log("Global library cache unavailable for publication. Published verified seed-local immutable library objects instead; no shared object was overwritten.");
     }
-    progress.log(format!("Published exact shared seed: {} library files, {} bytes; {} cache objects created, {} verified cache hits", stats.created + stats.hits, stats.bytes, stats.created, stats.hits));
+    progress.log(format!(
+        "Published exact shared seed: {} library files ({}); cache added {} objects ({}), reused {} verified hits ({})",
+        stats.created + stats.hits,
+        crate::foundation_cache::format_bytes(stats.bytes),
+        stats.created,
+        crate::foundation_cache::format_bytes(stats.created_bytes),
+        stats.hits,
+        crate::foundation_cache::format_bytes(stats.hit_bytes),
+    ));
     Ok(())
 }
 
@@ -426,16 +446,20 @@ async fn install_server(
         ));
     }
     progress.phase("installing_server");
-    progress.log("Running official --installServer in private staging: heap max 768 MiB, 2 active processors, SerialGC, 900s total deadline. Remaining downloads are installer-managed.");
+    let cpus = process::installer_active_processors();
+    progress.log(format!(
+        "Running official --installServer in private staging: heap max 1024 MiB, {cpus} active processors, ParallelGC, 900s total deadline. Remaining downloads are installer-managed."
+    ));
     tracing::info!(libraries=warmed.cas.hits + warmed.siblings, build=%t.loader_version, loader=%t.loader, "Preparing exact server installer");
     let until = std::time::Instant::now() + Duration::from_secs(900);
-    let mut retried = false;
+    let mut attempts = 0u32;
     loop {
+        attempts += 1;
         let mut cmd = tokio::process::Command::new(&java);
         cmd.args([
-            "-XX:ActiveProcessorCount=2",
-            "-Xmx768M",
-            "-XX:+UseSerialGC",
+            &format!("-XX:ActiveProcessorCount={cpus}"),
+            "-Xmx1024M",
+            "-XX:+UseParallelGC",
             "-Djava.net.preferIPv4Stack=true",
             "-Dsun.net.client.defaultConnectTimeout=20000",
             "-Dsun.net.client.defaultReadTimeout=60000",
@@ -463,20 +487,21 @@ async fn install_server(
             }
             Ok(_) => return Err("Installer did not confirm a successful server install".into()),
             Err(e)
-                if !retried
+                if attempts < 3
                     && e.downcast_ref::<process::ExitFailure>()
                         .is_some_and(|v| v.incomplete_download) =>
             {
-                tracing::warn!("Retrying incomplete official library downloads in the private installer workspace");
-                progress.log("Retrying incomplete installer-managed downloads once in the same private workspace.");
-                retried = true;
+                tracing::warn!(attempt = attempts, "Retrying incomplete official library downloads in the private installer workspace");
+                progress.log(format!(
+                    "Retrying incomplete installer-managed downloads (attempt {}/3) in the same private workspace.",
+                    attempts + 1
+                ));
             }
             Err(e) => return Err(e),
         }
     }
     progress.log(format!(
-        "Official installer confirmed success after {} attempt(s)",
-        if retried { 2 } else { 1 }
+        "Official installer confirmed success after {attempts} attempt(s)"
     ));
     Ok(warmed.cas)
 }

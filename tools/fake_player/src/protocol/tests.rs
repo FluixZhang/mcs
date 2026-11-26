@@ -80,3 +80,9 @@ fn only_message_field_of_self_or_disguised_chat_counts() {
     assert!(!v.matches_echo(ChatKind::Profileless, &target, &uuid, "ready-test"));
     assert!(!v.matches_echo(ChatKind::Profileless, &nbt[..8], &uuid, "ready-test"));
 }
+
+#[test]
+fn maps_1_20_and_1_20_1_to_protocol_763() {
+    assert_eq!(Version::from_release("1.20"), Some(Version(763)));
+    assert_eq!(Version::from_release("1.20.1"), Some(Version(763)));
+}

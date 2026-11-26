@@ -6,6 +6,7 @@ mod api_foundation_cache;
 pub mod server_metadata;
 pub mod server_versions;
 pub mod api_server_metadata;
+pub mod system_tasks;
 pub mod config;
 pub mod modmeta;
 pub mod mod_operations;

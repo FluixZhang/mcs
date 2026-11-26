@@ -133,17 +133,31 @@ test('system admin: server metadata section sync, cancel, catalog inspector, and
     await page.route('**/api/server-versions/minecraft**', (route) => {
       const url = new URL(route.request().url());
       const relOnly = url.searchParams.get('release_only');
-      mcQueries.push(relOnly);
-      const items =
-        relOnly === 'false'
-          ? [
-              { version: '1.21.1', channel: 'release', nonstandard: false, reason: 'Mojang 官方正式版', java_major: 21, java_source: 'mojang', has_server_download: true, detail_status: 'ok' },
-              { version: '24w14a', channel: 'preview', nonstandard: true, raw_type: 'snapshot', reason: 'Mojang 快照版', java_major: 21, java_source: 'mojang', has_server_download: true, detail_status: 'ok' },
-            ]
-          : [
-              { version: '1.21.1', channel: 'release', nonstandard: false, reason: 'Mojang 官方正式版', java_major: 21, java_source: 'mojang', has_server_download: true, detail_status: 'ok' },
-            ];
-      return route.fulfill({ json: { generation: 12, total: items.length, items, next_cursor: null } });
+      const incHist = url.searchParams.get('include_historical') === 'true';
+      mcQueries.push({ relOnly, incHist });
+      const supported = [
+        { version: '1.21.1', channel: 'release', nonstandard: false, reason: 'Mojang 官方正式版', java_major: 21, java_source: 'mojang', has_server_download: true, detail_status: 'ok', supported: true, support_tier: 'supported', bridge_supported: true },
+      ];
+      const preview = [
+        { version: '24w14a', channel: 'preview', nonstandard: true, raw_type: 'snapshot', reason: 'Mojang 快照版', java_major: 21, java_source: 'mojang', has_server_download: true, detail_status: 'ok', supported: true, support_tier: 'supported', bridge_supported: false },
+      ];
+      const historical = [
+        { version: '1.20.1', channel: 'release', nonstandard: false, reason: 'Mojang 官方正式版', java_major: 17, java_source: 'mojang', has_server_download: true, detail_status: 'ok', supported: false, support_tier: 'historical_unsupported', bridge_supported: false },
+      ];
+      const items = [
+        ...supported,
+        ...(relOnly === 'false' ? preview : []),
+        ...(incHist ? historical : []),
+      ];
+      return route.fulfill({
+        json: {
+          generation: 12,
+          total: items.length,
+          items,
+          next_cursor: null,
+          historical_count: historical.length,
+        },
+      });
     });
 
     await page.route('**/api/server-versions/loaders**', (route) =>
@@ -186,10 +200,16 @@ test('system admin: server metadata section sync, cancel, catalog inspector, and
     await page.getByText('21.1.1').waitFor();
     await page.getByText('2024-08-13T12:24:45Z').waitFor();
 
+    // Historical 1.20.1 is hidden by default until 显示历史版本 is toggled on
+    assert.equal(await page.getByLabel('检视 Minecraft 版本').locator('option', { hasText: '1.20.1' }).count(), 0);
+    await page.getByLabel(/显示历史版本/).check();
+    await page.waitForFunction(() => document.body.innerText.includes('1.20.1 [历史]'));
+
     // Toggle release_only in inspector -> sends release_only=false to backend
     await page.getByLabel('只显示正式版（后端筛选）').uncheck();
     await page.waitForFunction(() => document.body.innerText.includes('24w14a'));
-    assert.ok(mcQueries.includes('true') && mcQueries.includes('false'));
+    assert.ok(mcQueries.some((q) => q.relOnly === 'true') && mcQueries.some((q) => q.relOnly === 'false'));
+    assert.ok(mcQueries.some((q) => !q.incHist) && mcQueries.some((q) => q.incHist));
 
     // Trigger manual sync and verify cancel button + 409 notice
     await page.getByRole('button', { name: '立即同步' }).click();

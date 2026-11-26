@@ -412,7 +412,7 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ up
     <div style={isOpen ? undefined : { display: 'none' }} role="dialog" aria-modal="true" aria-label="新建服务端" className="fixed inset-0 z-50 bg-[#1b2019] text-[#e8ece1] flex flex-col w-full h-[100dvh] overflow-hidden" data-testid="installer-wizard">
       <header className="mc-dialog-header">
         <div className="w-full max-w-[1600px] mx-auto flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><div><h2 className="mc-dialog-title">新建服务端</h2><p className="text-xs text-[#8e9988] mt-1">挑选整合包，确认版本信息</p></div></div>
+          <div className="flex items-center gap-3"><Box size={22} className="text-[#80bf62]" /><h2 className="mc-dialog-title">新建服务端</h2></div>
           <div className="flex items-center gap-1.5">
             {canMinimize ? <TaskMinimizeButton label="最小化安装向导" onClick={handleMinimize} /> :
               <button type="button" aria-label={installId ? '关闭安装向导' : '取消并关闭安装向导'} onClick={handleClose} className="ui-btn ui-btn-icon"><X size={18} /></button>}
@@ -523,8 +523,46 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ up
           {versionsError && isPack && step === 'SELECT' && <span role="alert" className="order-first text-xs text-[#ff9e88]">{versionsError}</span>}
           <div className="flex max-w-full flex-wrap items-center justify-end gap-3">
             {!backgroundOnly && <button type="button" onClick={handleClose} disabled={submitting} className={`ui-btn ${!installId && step !== 'TYPE' ? 'ui-btn-danger' : ''}`}>{installId ? '关闭' : '取消'}</button>}
-            {step === 'SELECT' && isPack && !upgrade && <button type="button" disabled={!ready || starting} onClick={() => void startRemoteAnalysis()} className="ui-btn mc-btn mc-btn-green"><span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} /></button>}
-            {step === 'SELECT' && mode === 'base' && <button type="button" disabled={!ready} onClick={() => setStep('CONFIRM')} className="ui-btn mc-btn mc-btn-green"><span>下一步：信息确认</span><ArrowRight size={14} /></button>}
+            {step === 'SELECT' && isPack && !upgrade && (
+              <button
+                type="button"
+                disabled={!ready || starting}
+                title={
+                  starting
+                    ? '正在启动整合包分析'
+                    : !pack
+                      ? '请先选择整合包'
+                      : loadingVersions
+                        ? '正在获取版本列表'
+                        : versionsError
+                          ? versionsError
+                          : !version
+                            ? '请先选择整合包版本'
+                            : '开始分析所选整合包'
+                }
+                onClick={() => void startRemoteAnalysis()}
+                className="ui-btn mc-btn mc-btn-green"
+              >
+                <span>{starting ? '正在启动…' : '下一步：分析整合包'}</span><ArrowRight size={14} />
+              </button>
+            )}
+            {step === 'SELECT' && mode === 'base' && (
+              <button
+                type="button"
+                disabled={!ready}
+                title={
+                  !baseArtifact.mcVersion
+                    ? '请先选择 Minecraft 版本'
+                    : target !== 'vanilla' && !baseArtifact.loaderVersion
+                      ? '请先选择加载器版本'
+                      : '前往信息确认'
+                }
+                onClick={() => setStep('CONFIRM')}
+                className="ui-btn mc-btn mc-btn-green"
+              >
+                <span>下一步：信息确认</span><ArrowRight size={14} />
+              </button>
+            )}
           </div>
         </div>
       </footer>

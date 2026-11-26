@@ -83,11 +83,34 @@ fn install_import_checks_authority_and_delivery_is_private() {
     assert_eq!(fs::read(object_dir(root).join(&key)).unwrap(), b"input");
     assert!(copy_sha256(root, &key, None, &dest).is_err());
     let lock = locked(root).unwrap();
+    // Once server-foundation/library-cache is initialized, concurrent instance
+    // installs must be able to read and store verified objects while bridge
+    // validation holds `seed.lock` (no WouldBlock contention).
+    let concurrent_src = root.join("concurrent");
+    fs::write(&concurrent_src, b"concurrent").unwrap();
+    let concurrent_key = format!("{:x}", Sha256::digest(b"concurrent"));
+    let concurrent_dest = root.join("concurrent-out");
+    store_verified(root, &concurrent_src, "sha256", &concurrent_key).unwrap();
+    assert_eq!(
+        copy_sha256(root, &concurrent_key, Some(10), &concurrent_dest).unwrap(),
+        Some(10)
+    );
+    assert_eq!(fs::read(&concurrent_dest).unwrap(), b"concurrent");
+    // Mismatched digest still fails closed even while seed.lock is held.
     assert_eq!(
         store_verified(root, &src, "sha256", &key)
             .unwrap_err()
             .kind(),
-        io::ErrorKind::WouldBlock
+        io::ErrorKind::InvalidData
     );
     drop(lock);
+}
+
+#[test]
+fn format_bytes_produces_human_readable_units() {
+    assert_eq!(format_bytes(0), "0 B");
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(1536), "1.5 KB");
+    assert_eq!(format_bytes(50 * 1024 * 1024), "50.00 MB");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
 }

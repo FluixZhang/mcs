@@ -739,13 +739,26 @@ async fn clean(
             "truncated": outcome.truncated,
         })))
     } else {
-        Ok(Json(json!({
+        let payload = json!({
             "area": spec.key,
             "dry_run": false,
             "removed_entries": outcome.removed_entries,
             "freed_bytes": outcome.freed_bytes,
             "failed_entries": outcome.failed_entries,
-        })))
+        });
+        state.app.system_tasks().record_short(
+            "data_area_clean",
+            format!("清理数据区域 · {}", spec.label),
+            if outcome.failed_entries > 0 { "partial" } else { "succeeded" },
+            "completed",
+            Some(payload.clone()),
+            None,
+            format!(
+                "已清理 {}：移除 {} 项，释放 {} 字节（失败 {} 项）",
+                spec.label, outcome.removed_entries, outcome.freed_bytes, outcome.failed_entries
+            ),
+        );
+        Ok(Json(payload))
     }
 }
 

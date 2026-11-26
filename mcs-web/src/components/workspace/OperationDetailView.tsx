@@ -5,13 +5,13 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   FileText,
   Folder,
   FolderKanban,
   History,
-  Info,
   Loader2,
   Play,
   RefreshCw,
@@ -472,18 +472,18 @@ const IssueList: React.FC<{ items: OperationIssue[]; variant: 'blocker' | 'issue
 function outcomeToneBadgeClass(op: Operation): string {
   switch (operationOutcomeTone(op)) {
     case 'active':
-      return 'border-[#2b5924] bg-[#183014] text-[#8fdf76]';
+      return 'mc-pill-running';
     case 'blocked':
-      return 'border-[#7a5a1a] bg-[#2e2410] text-[#e5c158]';
+      return 'mc-pill-warning';
     case 'danger':
-      return 'border-[#6b2b2b] bg-[#2a1212] text-[#ff8888]';
+      return 'mc-pill-danger';
     case 'warning':
-      return 'border-[#7a5a1a] bg-[#2a2114] text-[#f0c475]';
+      return 'mc-pill-warning';
     case 'success':
-      return 'border-[#2b5924] bg-[#162414] text-[#9bd983]';
+      return 'mc-pill-success';
     case 'neutral':
     default:
-      return 'border-[#3b4238] bg-[#171b15] text-[#b9c2b4]';
+      return 'mc-pill-neutral';
   }
 }
 
@@ -610,8 +610,17 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
     operation.logs[0] ??
     null;
 
+  const dependsOnId =
+    typeof operation.context?.depends_on === 'string' && operation.context.depends_on.trim()
+      ? operation.context.depends_on.trim()
+      : null;
+  const parentTaskId =
+    (typeof operation.context?.parent_operation_id === 'string' && operation.context.parent_operation_id.trim()) ||
+    (typeof operation.context?.source_task_id === 'string' && operation.context.source_task_id.trim()) ||
+    null;
+
   return (
-    <div className="space-y-4" data-testid="operation-detail-view">
+    <div className="mc-fade-in space-y-3" data-testid="operation-detail-view">
       {/* Header summary card */}
       <div className="mc-panel-sub p-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -621,10 +630,10 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 <span className={`w-2 h-2 ${statusMeta.dotClass} ${statusMeta.pulse ? 'animate-pulse' : ''}`} />
                 {statusMeta.label}
               </span>
-              <h3 className="font-pixel text-xs sm:text-sm text-[#e5c158]">
+              <h3 className="text-sm sm:text-base font-bold text-[#e5c158]">
                 {operationKindLabel(operation.kind)}
               </h3>
-              <span className={`border px-2 py-0.5 font-mono-code text-[10px] ${outcomeToneBadgeClass(operation)}`}>
+              <span className={`mc-pill ${outcomeToneBadgeClass(operation)}`}>
                 {operation.status === 'finished' && operation.result
                   ? operationResultLabel(operation.result.code, operation.kind)
                   : operationPhaseLabel(operation.phase)}
@@ -634,10 +643,29 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                   {cleanupMeta.label}
                 </span>
               )}
+              {dependsOnId && (
+                <span
+                  className={`mc-pill !py-0 !text-[10px] ${operation.status === 'running' ? 'mc-pill-running' : 'mc-pill-neutral'}`}
+                  title={`前置任务：${dependsOnId}`}
+                >
+                  前置任务 {dependsOnId}
+                </span>
+              )}
+              {parentTaskId && parentTaskId !== dependsOnId && (
+                <span
+                  className="mc-pill mc-pill-neutral !py-0 !text-[10px]"
+                  title={`所属任务：${parentTaskId}`}
+                >
+                  所属任务 {parentTaskId}
+                </span>
+              )}
             </div>
-            <details className="font-mono-code text-[10px] text-[#8e9988]">
-              <summary className="cursor-pointer">记录信息</summary>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-code text-[10px] text-[#8e9988]">
+            <details className="mc-disclosure font-mono-code text-[11px] text-[#8e9988]">
+              <summary className="hover:text-[#cad8c2]">
+                <ChevronRight size={11} className="mc-disclosure-chevron" />
+                <span>记录信息 (#{operation.sequence})</span>
+              </summary>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 border border-[#262e23] bg-[#131711] px-2.5 py-1.5 font-mono-code text-[11px] text-[#9aa695]">
                 <span>操作 ID：{operation.id}</span>
                 <span>序号：#{operation.sequence}</span>
                 <span>来源：{operation.source_id}</span>
@@ -668,15 +696,15 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             </details>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             {onResumeOperation && operation.status !== 'finished' && resolveTarget && resolveTarget.kind !== 'unsupported' && resumeButtonLabel && (
               <button
                 type="button"
                 data-testid="operation-resolve-btn"
                 onClick={() => onResumeOperation?.(operation, resolveTarget)}
-                className={`${operation.status === 'blocked' ? 'mc-btn-green' : 'mc-btn-gray'} mc-btn !px-3 !py-1.5 !text-[10px] gap-1`}
+                className={`ui-btn ui-btn-sm ${operation.status === 'blocked' ? 'mc-btn-green' : ''}`}
               >
-                <Play size={12} />
+                <Play size={13} />
                 {resumeButtonLabel}
               </button>
             )}
@@ -685,20 +713,22 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 type="button"
                 data-testid="operation-cancel-btn"
                 disabled={cancelling}
+                title={cancelling ? '正在提交取消请求…' : '取消当前操作'}
                 onClick={() => void handleCancelOperation()}
-                className="mc-btn mc-btn-red !px-2.5 !py-1.5 !text-[10px] gap-1 disabled:opacity-50"
+                className="ui-btn ui-btn-sm mc-btn-red"
               >
-                {cancelling ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
+                {cancelling ? <Loader2 size={13} className="animate-spin" /> : <XCircle size={13} />}
                 {cancelling ? '正在取消…' : operation.kind === 'mod_install_batch' ? '取消安装' : '取消操作'}
               </button>
             )}
             <button
               type="button"
               onClick={onRefresh}
-              className="mc-btn mc-btn-gray !px-2.5 !py-1.5 !text-[10px] gap-1"
-              title="刷新操作详情"
+              disabled={loading}
+              className="ui-btn ui-btn-sm"
+              title={loading ? '正在刷新操作详情…' : '刷新操作详情'}
             >
-              <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+              <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
               刷新
             </button>
             {operation.capabilities.delete && (
@@ -710,9 +740,10 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                   setConfirmDeleteOpen(true);
                 }}
                 disabled={deleting}
-                className="mc-btn mc-btn-red !px-2.5 !py-1.5 !text-[10px] gap-1 disabled:opacity-50"
+                title={deleting ? '正在删除操作记录…' : operation.cleanup === 'failed' ? '重试清理独占资源并删除记录' : '删除操作记录'}
+                className="ui-btn ui-btn-sm mc-btn-red"
               >
-                {deleting ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                {deleting ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
                 {operation.cleanup === 'failed' ? '重试清理并删除' : '删除记录'}
               </button>
             )}
@@ -721,25 +752,22 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
 
         {lifecycleSummary && <p className="text-xs text-[#b4c6a9]">{lifecycleSummary}</p>}
 
-        {/* Timestamps */}
-        <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono-code text-[11px]">
-          <div className="border border-black bg-[#141712] px-2.5 py-1.5">
-            <dt className="text-[9px] text-[#717d6b] flex items-center gap-1">
-              <Clock size={10} /> 开始时间
-            </dt>
-            <dd className="mt-0.5 text-[#d7dfd1]">{formatOperationTimestamp(operation.started_at)}</dd>
-          </div>
-          <div className="border border-black bg-[#141712] px-2.5 py-1.5">
-            <dt className="text-[9px] text-[#717d6b]">最近更新</dt>
-            <dd className="mt-0.5 text-[#d7dfd1]">{formatOperationTimestamp(operation.updated_at)}</dd>
-          </div>
-          <div className="border border-black bg-[#141712] px-2.5 py-1.5">
-            <dt className="text-[9px] text-[#717d6b]">结束时间</dt>
-            <dd className="mt-0.5 text-[#d7dfd1]">
-              {operation.finished_at ? formatOperationTimestamp(operation.finished_at) : '尚未结束'}
-            </dd>
-          </div>
-        </dl>
+        {/* Compact Timestamps strip */}
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border border-black bg-[#141712] px-3 py-2 font-mono-code text-[11px] text-[#cad8c2]">
+          <span className="inline-flex items-center gap-1.5">
+            <Clock size={11} className="text-[#7f8a78]" />
+            <span className="text-[#7f8a78]">开始</span>
+            <span>{formatOperationTimestamp(operation.started_at)}</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-[#7f8a78]">更新</span>
+            <span>{formatOperationTimestamp(operation.updated_at)}</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-[#7f8a78]">结束</span>
+            <span>{operation.finished_at ? formatOperationTimestamp(operation.finished_at) : '进行中'}</span>
+          </span>
+        </div>
 
         {/* Progress */}
         {operation.kind !== 'patch_apply' && operation.progress && (
@@ -752,11 +780,28 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 {progressPct !== null ? ` (${progressPct}%)` : ''}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden border border-black bg-[#0d0f0c]">
+            <div className="mc-progress-bar w-full">
               {progressPct !== null ? (
-                <div className="h-full bg-[#6eb553] transition-all" style={{ width: `${progressPct}%` }} />
+                <div
+                  className={
+                    operation.status === 'running'
+                      ? 'mc-progress-fill-running'
+                      : operationOutcomeTone(operation) === 'danger'
+                        ? 'mc-progress-fill-danger'
+                        : operationOutcomeTone(operation) === 'warning' || operation.status === 'blocked'
+                          ? 'mc-progress-fill-warning'
+                          : 'mc-progress-fill-success'
+                  }
+                  style={{ width: `${progressPct}%` }}
+                />
               ) : (
-                <div className={`h-full w-1/3 bg-[#6eb553] ${operation.status === 'running' ? 'animate-pulse' : ''}`} />
+                <div
+                  className={
+                    operation.status === 'running'
+                      ? 'mc-progress-fill-running mc-progress-fill-indeterminate'
+                      : 'mc-progress-fill-success w-full'
+                  }
+                />
               )}
             </div>
           </div>
@@ -802,25 +847,6 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
         )}
 
         {operation.kind === 'patch_apply' && <PatchOperationPanel key={operation.id} instanceId={instanceId} operationId={operation.id} writable={serverState === 'STOPPED'} />}
-        {/* Authoritative capabilities note when running/blocked */}
-        {operation.kind !== 'patch_apply' && operation.status !== 'finished' && (
-          <div className="border border-[#384234] bg-[#151813] p-2.5 text-[11px] font-mono-code text-[#a4ad9f] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0">
-              <Info size={13} className="shrink-0 mt-0.5 text-[#6cdbf0]" />
-              <span>
-                {operation.status === 'blocked'
-                  ? resolveTarget && resolveTarget.kind !== 'unsupported'
-                    ? '可用上方按钮继续处理。'
-                    : '请查看原因，到相应页面处理。'
-                  : cancelAction
-                    ? '取消后，当前步骤可能需要一些时间才能结束。'
-                    : operation.kind === 'run'
-                      ? '实例运行控制请使用首页或控制台的启停按钮。'
-                      : '当前阶段暂不允许取消（如正在写入或收尾保存）。'}
-              </span>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Blockers */}
@@ -892,9 +918,10 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             };
             return (
               <div className="space-y-2 pt-1" data-testid="operation-item-results">
-                <details className="text-[11px] font-mono-code text-[#8e9988]" open={!fileSummary.isFileOperation}>
-                  <summary className="cursor-pointer select-none hover:text-white font-pixel text-[10px] text-[#8e9988] py-1">
-                    分项结果表格（共 {operation.result.item_results.length} 项{fileSummary.isFileOperation ? ' · 默认已折叠，点击展开' : ''}）
+                <details className="mc-disclosure text-[11px] font-mono-code text-[#8e9988]" open={!fileSummary.isFileOperation}>
+                  <summary className="hover:text-white font-pixel text-[10px] text-[#8e9988] py-1">
+                    <ChevronRight size={12} className="mc-disclosure-chevron" />
+                    <span>分项结果表格（共 {operation.result.item_results.length} 项）</span>
                   </summary>
                   <div className="pt-1.5">
                     {useTable ? (
@@ -952,14 +979,6 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                 )}
                   </div>
                 </details>
-                <details className="text-[11px] font-mono-code text-[#8e9988]">
-                  <summary className="cursor-pointer select-none hover:text-white">
-                    查看分项原始 JSON（{operation.result.item_results.length} 项）
-                  </summary>
-                  <pre className="mt-2 max-h-56 overflow-auto mc-scrollbar border border-black bg-[#10130f] p-2.5 text-[11px] text-[#cad8c2] whitespace-pre-wrap break-all">
-                    {JSON.stringify(operation.result.item_results, null, 2)}
-                  </pre>
-                </details>
               </div>
             );
           })()}
@@ -973,8 +992,11 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             </div>
           )}
 
-          <details className="pt-1 text-[10px] font-mono-code text-[#8e9988]">
-            <summary className="cursor-pointer select-none hover:text-white">查看结果技术代码与原始 JSON</summary>
+          <details className="mc-disclosure pt-1 text-[10px] font-mono-code text-[#8e9988]">
+            <summary className="hover:text-white">
+              <ChevronRight size={12} className="mc-disclosure-chevron" />
+              <span>查看结果技术代码与原始 JSON</span>
+            </summary>
             <div className="mt-1.5 border border-black bg-[#10130f] p-2.5 text-[#b9c2b4] space-y-1">
               <div>结果代码：{operation.result.code}</div>
               <pre className="max-h-56 overflow-auto mc-scrollbar whitespace-pre-wrap break-all">
@@ -989,7 +1011,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
       <section className="mc-panel-sub p-4 space-y-3" data-testid="operation-logs-section">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="font-pixel text-xs text-[#cdd6c6] flex items-center gap-2">
-            <ScrollText size={14} className="text-[#8fdf76]" />
+            <ScrollText size={14} className="text-[#5fd4f0]" />
             <span>关联日志（{operation.logs.length}）</span>
           </h4>
           {operation.logs.length > 1 && (
@@ -1004,7 +1026,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                     onClick={() => setSelectedLogKey(key)}
                     className={`border px-2 py-1 text-[10px] font-mono-code flex items-center gap-1.5 transition-colors ${
                       active
-                        ? 'border-[#55ff55] bg-[#24341e] text-white'
+                        ? 'border-[#5fd4f0] bg-[#0f232b] text-[#e8f7fc]'
                         : 'border-black bg-[#141712] text-[#9cae91] hover:bg-[#1e241b]'
                     }`}
                   >
@@ -1045,20 +1067,23 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
         )}
       </section>
 
-      {/* Internal Events */}
-      <section className="mc-panel-sub p-4 space-y-3" data-testid="operation-events-section">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="font-pixel text-xs text-[#cdd6c6] flex items-center gap-2">
-            <History size={14} className="text-[#6cdbf0]" />
-            <span>内部事件（{detail.events.length}）</span>
-          </h4>
-          {detail.events_truncated && (
-            <span className="border border-[#7a5a1a] bg-[#2e2410] px-2 py-0.5 text-[10px] font-mono-code text-[#e5c158]">
-              已截断，仅展示最近 500 条事件
+      {/* Internal Events (collapsed by default) */}
+      <section className="mc-panel-sub p-4" data-testid="operation-events-section">
+        <details className="mc-disclosure">
+          <summary className="justify-between text-[#cdd6c6] hover:text-white">
+            <span className="font-pixel text-xs flex items-center gap-2">
+              <ChevronRight size={13} className="mc-disclosure-chevron text-[#8e9988]" />
+              <History size={14} className="text-[#5fd4f0]" />
+              <span>内部事件（{detail.events.length}）</span>
             </span>
-          )}
-        </div>
+            {detail.events_truncated && (
+              <span className="mc-pill mc-pill-warning !text-[10px]">
+                已截断，仅展示最近 500 条事件
+              </span>
+            )}
+          </summary>
 
+          <div className="mt-3">
         {detail.events.length === 0 ? (
           <div className="border border-dashed border-[#3b4238] p-5 text-center text-xs font-mono-code text-[#7f8a78]">
             暂无关联内部事件
@@ -1094,7 +1119,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setSelectedLogKey(`${matchedLog.kind}:${matchedLog.id}`)}
-                        className="text-[10px] font-mono-code text-[#87cf69] underline hover:text-white"
+                        className="text-[10px] font-mono-code text-[#5fd4f0] underline hover:text-white"
                       >
                         定位到关联日志 ({matchedLog.id})
                       </button>
@@ -1103,7 +1128,7 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onJumpToLegacyRunLog(ev.log_id!)}
-                        className="text-[10px] font-mono-code text-[#87cf69] underline hover:text-white"
+                        className="text-[10px] font-mono-code text-[#5fd4f0] underline hover:text-white"
                       >
                         在运行日志中查看 ({ev.log_id})
                       </button>
@@ -1200,6 +1225,8 @@ export const OperationDetailView: React.FC<OperationDetailViewProps> = ({
             })}
           </ul>
         )}
+          </div>
+        </details>
       </section>
 
       {/* Delete confirmation dialog */}

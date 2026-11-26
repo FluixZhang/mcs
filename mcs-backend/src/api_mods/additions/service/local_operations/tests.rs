@@ -73,7 +73,8 @@ async fn local_operation_one_row_review_commit_and_exact_cleanup() {
     app.delete_operation_for_actor("instance",&done.id,"owner").await.unwrap();
     assert!(app.operation("instance",&done.id).await.is_err());
     for log in done.logs.iter().filter(|log|log.owned) {
-        assert!(!root.join(format!(".mcs/scan-logs/{}.log",log.id)).exists());
+        let sub = crate::application::model::operation_log_subdir(&log.id);
+        assert!(!root.join(format!(".mcs/operations/{sub}/{}.log",log.id)).exists());
     }
     assert!(!owned.exists()); assert!(unrelated.join("keep").exists());
     assert!(root.join("mods/fixture.jar").exists());

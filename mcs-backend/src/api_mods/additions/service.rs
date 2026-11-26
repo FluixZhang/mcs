@@ -1334,7 +1334,7 @@ mod lifecycle_tests {
         assert!(root.join("mods/unrelated-name.jar").is_file());
         assert_eq!(svc.commit_plan("instance", req, Some("owner".into())).await.unwrap().id, task.id);
         assert!(app.mod_operations().tasks.current("instance", crate::mod_operations::Kind::Diagnose).is_some(), "follow-up diagnosis must be explicitly scheduled");
-        let log = std::fs::read_to_string(root.join(".mcs/scan-logs").join(format!("{}.log", task.log_id))).unwrap();
+        let log = std::fs::read_to_string(root.join(".mcs/operations/add").join(format!("{}.log", task.log_id))).unwrap();
         for line in ["已确认安装 2 个文件，正在复核", "已写入：root.jar", "已写入：unrelated-name.jar", "模组安装完成，共写入 2 个文件"] {
             assert_eq!(log.lines().filter(|s| *s == line).count(), 1, "{log}");
         }
@@ -1438,7 +1438,7 @@ mod lifecycle_tests {
         assert_eq!(done.status,TaskStatus::Succeeded,"{:?}",done.error);
         assert!(root.join("mods/root.jar").exists());
         assert!(!root.join("mods/platform-required.jar").exists());
-        let log = std::fs::read_to_string(root.join(format!(".mcs/scan-logs/{}.log", task.log_id))).unwrap();
+        let log = std::fs::read_to_string(root.join(format!(".mcs/operations/add/{}.log", task.log_id))).unwrap();
         assert!(log.contains("未选择，跳过：platform-required.jar"));
         assert!(!log.contains("已写入：platform-required.jar"));
         app.shutdown().await.unwrap();

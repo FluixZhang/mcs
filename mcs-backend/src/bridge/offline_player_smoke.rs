@@ -16,6 +16,7 @@ async fn real_offline_player() {
         java: var("MCS_SMOKE_JAVA").into(),
         bridge_jar: var("MCS_SMOKE_JAR").into(),
         work_root: work.path().join("work"),
+        retain_on_failure: false,
     })
     .await;
     eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());

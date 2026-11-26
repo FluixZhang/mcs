@@ -33,22 +33,48 @@ pub mod log_kind {
     /// `<instance>/.mcs/runs/<log_id>.log` — a supervised MC process run log,
     /// served by `GET /api/instances/:id/logs/:log_id`.
     pub const RUN: &str = "run";
-    /// `<instance>/.mcs/scan-logs/<operation_id>.log` — a durable mod-operation
-    /// log (sync, diagnose, prepare, install, etc.), served by the legacy
-    /// `GET /api/instances/:id/mod-scans/:operation_id/log` route.
+    /// `<instance>/.mcs/operations/<category>/<operation_id>.log` — a durable
+    /// operation log (sync, diagnose, add, delete, upgrade, backup, etc.),
+    /// served by the `GET /api/instances/:id/mod-scans/:operation_id/log` route.
     pub const SCAN: &str = "scan";
 }
 
 /// Internal per-instance metadata directory (shared convention with the mods
-/// API) that scopes durable scanner logs away from the MC process log tree.
-pub const SCAN_LOG_DIR: &str = ".mcs";
-/// Subdirectory of [`SCAN_LOG_DIR`] holding one file per scan/refresh run.
-pub const SCAN_LOG_SUBDIR: &str = "scan-logs";
-/// Hard byte ceiling for one scan log; appends stop at the cap, never grow an
-/// unbounded file even if a caller keeps appending.
+/// API) that scopes durable operation files away from the MC process log tree.
+pub const SCAN_LOG_DIR: &str = crate::instance::paths::MCS_META_DIR;
+/// Unified operations directory under [`SCAN_LOG_DIR`] holding per-operation-type
+/// subdirectories (`sync/`, `diagnose/`, `add/`, `delete/`, etc.).
+pub const OPERATIONS_SUBDIR: &str = crate::instance::paths::OPERATIONS_DIR;
+/// Legacy flat scan-log directory kept only for read/delete compatibility with
+/// pre-existing instances.
+pub const LEGACY_SCAN_LOG_SUBDIR: &str = "scan-logs";
+/// Hard byte ceiling for one operation log; appends stop at the cap, never grow
+/// an unbounded file even if a caller keeps appending.
 pub const SCAN_LOG_LIMIT: u64 = 4 * 1024 * 1024;
-/// Maximum number of scan logs retained per instance (newest by scan id win).
+/// Maximum number of operation logs retained per instance (newest by id win).
 pub const SCAN_LOG_RETENTION: usize = 50;
+
+/// Map a valid operation log id (`<prefix>-<digits>-<digits>`) to its fixed
+/// category subdirectory under `<instance>/.mcs/operations/`.
+pub fn operation_log_subdir(id: &str) -> &'static str {
+    use crate::instance::paths::operation_dir;
+    match id.split('-').next().unwrap_or("") {
+        "modsync" => operation_dir::SYNC,
+        "moddiagnose" => operation_dir::DIAGNOSE,
+        "modadd" | "modupload" | "modselect" | "modinstall" | "modrecover" => operation_dir::ADD,
+        "moddel" => operation_dir::DELETE,
+        "moddis" | "modbulk" => operation_dir::DISABLE,
+        "modenable" => operation_dir::ENABLE,
+        "modclear" => operation_dir::CLEAR,
+        "modupgrade" => operation_dir::UPGRADE,
+        "backup" => operation_dir::BACKUP,
+        "patch" => operation_dir::PATCH,
+        "bridge" => operation_dir::BRIDGE,
+        "install" | "installation" => operation_dir::INSTALL,
+        "scan" | "refresh" => operation_dir::SCAN,
+        _ => operation_dir::OTHER,
+    }
+}
 
 /// Whether `id` has the operation log's `<lowercase-prefix>-<digits>-<digits>`
 /// shape (for example `scan-…`, `modadd-…`, or `modinstall-…`). This validates

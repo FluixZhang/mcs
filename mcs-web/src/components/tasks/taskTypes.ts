@@ -13,7 +13,18 @@
 // `TaskResultView.tsx` narrow it and fall back to a readable key/value list for
 // unknown shapes.
 
-export type TaskKind = 'import' | 'installation' | 'server_metadata_sync';
+export type TaskKind =
+  | 'import'
+  | 'installation'
+  | 'server_metadata_sync'
+  | 'bridge_validation_sync'
+  | 'bridge_auto_match'
+  | 'bridge_verify_run'
+  | 'bridge_lab_cleanup'
+  | 'foundation_cache_clear'
+  | 'data_area_clean';
+
+export type TaskScope = 'system' | 'user';
 
 export interface TaskLogEntry {
   seq: number;
@@ -25,13 +36,21 @@ export interface TaskLogEntry {
 export interface TaskRecord {
   id: string;
   kind: TaskKind | string;
+  scope?: TaskScope | string;
   status: string;
   stage?: string;
   progress?: number;
+  progress_detail?: { current?: number; total?: number; unit?: string; label?: string };
   created: number | string;
+  updated_at?: number | string;
   logs?: TaskLogEntry[];
   result?: unknown;
   error?: string | null;
+  cancel_url?: string | null;
+  cancel_method?: string | null;
+  depends_on?: string[];
+  parent_task_id?: string | null;
+  waiting_reason?: string | null;
   // Optional snapshot extras the backend attaches at job creation. `filename`
   // is set for imports; `name`/`import_id` are set for installations, and a
   // base install also carries `mc_version`/`loader`/`loader_version`. They only
@@ -47,6 +66,8 @@ export interface TaskRecord {
   blocker?: { reason?: string; message?: string };
   modrinth_sync?: { running?: boolean; completed?: number; total?: number };
 }
+
+export type TaskSnapshot = TaskRecord;
 
 export interface TasksResponse {
   tasks?: TaskRecord[];

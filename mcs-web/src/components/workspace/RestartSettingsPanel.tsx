@@ -32,10 +32,19 @@ export default function RestartSettingsPanel({ instanceId }: { instanceId: strin
       locked.current = false; if (!signal.aborted) setBusy(false);
     }
   };
+  const saveDisabledReason = busy
+    ? '正在保存设置'
+    : !draft
+      ? '正在读取设置'
+      : !time
+        ? '请输入 00:00–23:59 的有效时间'
+        : !dirty
+          ? '没有未保存的更改'
+          : '';
   return <section className="mc-panel restart-settings-panel">
     <header className="ui-page-header">
       <h2 className="ui-panel-title"><Clock3 />每日重启</h2>
-      <button form={formId} type="submit" disabled={!draft || !dirty || !time || busy} className="ui-btn mc-btn mc-btn-green gap-2"><Save size={14} />{busy ? '保存中…' : '保存设置'}</button>
+      <button form={formId} type="submit" disabled={!draft || !dirty || !time || busy} title={saveDisabledReason || '保存每日重启设置'} className="ui-btn mc-btn mc-btn-green gap-2"><Save size={14} />{busy ? '保存中…' : '保存设置'}</button>
     </header>
     <div className="restart-settings-body">{!draft ? <LoadingSettings error={error} retry={retry} /> : <form id={formId} className="restart-settings-form" onSubmit={e => { e.preventDefault(); void save(); }}>
       <div className="restart-settings-intro">

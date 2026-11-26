@@ -11,12 +11,14 @@ fn canonical_only() {
     for (mc, loader) in [
         ("26.1.2", "0.19.3"),
         ("1.20", "0.14.21"),
+        ("1.20.1", "0.18.3"),
+        ("1.20.2", "0.14.21"),
         ("1.21.11", "0.20.1"),
         ("26.3", "0.10.7"),
-        ("1.20.1", "0.18.3"),
+        ("1.20.4", "0.18.3"),
         ("26.3", "1.99.0-beta.1+build.42"),
     ] {
-        assert!(validate(&target(mc, loader)).is_ok());
+        assert!(validate(&target(mc, loader)).is_ok(), "{mc}/{loader}");
     }
     for (mc, loader) in [
         ("26", "0.10.7"),
@@ -27,10 +29,14 @@ fn canonical_only() {
         ("26.1", "0.19.3-"),
         ("26.1", "0.19.3\n-cp"),
         ("1.16.5", "0.19.3"),
+        ("1.19.4", "0.14.21"),
     ] {
-        assert!(validate(&target(mc, loader)).is_err());
+        assert!(validate(&target(mc, loader)).is_err(), "{mc}/{loader}");
     }
-    assert!(validate(&target("1.16.5", "0.10.7")).unwrap_err().to_string().contains("bundled server layout"));
+    assert!(validate(&target("1.16.5", "0.10.7"))
+        .unwrap_err()
+        .to_string()
+        .contains("1.20"));
 }
 #[test]
 fn forge_bytes_satisfy_fabric_digest_without_sharing_a_writable_inode() {

@@ -83,6 +83,42 @@ pub(crate) const ROOT: &str = "server-foundation";
 pub(crate) fn object_dir(root: &Path) -> PathBuf {
     root.join(ROOT).join("library-cache")
 }
+
+/// Format a byte count into a concise human-readable string (e.g. `512 B`, `12.5 KB`, `48.20 MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Fast path for concurrent foundation cache access: once `server-foundation/library-cache`
+/// is initialized and no legacy `bridge-validation/library-{cache,index}` migration is pending,
+/// CAS reads and atomic hardlink-based writes do not need to contend on `bridge-validation/seed.lock`.
+fn ready_root_unlocked(data_root: &Path) -> io::Result<Option<PathBuf>> {
+    open_directory_nofollow(data_root)?;
+    let lab = data_root.join("bridge-validation");
+    if exists(&lab.join("library-cache"))? || exists(&lab.join("library-index"))? {
+        return Ok(None);
+    }
+    let root = data_root.join(ROOT);
+    let cache = root.join("library-cache");
+    if !exists(&cache)? {
+        return Ok(None);
+    }
+    trusted_dir(&root)?;
+    trusted_dir(&cache)?;
+    Ok(Some(root))
+}
 fn directory(path: &Path) -> io::Result<File> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?,
@@ -166,7 +202,13 @@ pub fn copy_sha256(
     size: Option<u64>,
     dest: &Path,
 ) -> io::Result<Option<u64>> {
-    let (_lock, global) = locked_wait(data_root, Duration::from_secs(15))?;
+    let (_lock, global) = match ready_root_unlocked(data_root)? {
+        Some(global) => (None, global),
+        None => {
+            let (lock, global) = locked_wait(data_root, Duration::from_secs(15))?;
+            (Some(lock), global)
+        }
+    };
     seed_prefill::by_sha256(
         &global.join("library-cache"),
         sha256,
@@ -177,7 +219,13 @@ pub fn copy_sha256(
     )
 }
 pub fn copy_sha1(data_root: &Path, sha1: &str, size: u64, dest: &Path) -> io::Result<Option<u64>> {
-    let (_lock, global) = locked_wait(data_root, Duration::from_secs(15))?;
+    let (_lock, global) = match ready_root_unlocked(data_root)? {
+        Some(global) => (None, global),
+        None => {
+            let (lock, global) = locked_wait(data_root, Duration::from_secs(15))?;
+            (Some(lock), global)
+        }
+    };
     let cache = global.join("library-cache");
     seed_prefill::by_sha1(
         seed_prefill::index(&cache).as_ref(),
@@ -194,7 +242,22 @@ pub fn store_verified(
     algorithm: &str,
     digest: &str,
 ) -> io::Result<()> {
-    let (_lock, global) = locked_wait(data_root, Duration::from_secs(15))?;
+    store_verified_labeled(data_root, source, algorithm, digest, None)
+}
+pub fn store_verified_labeled(
+    data_root: &Path,
+    source: &Path,
+    algorithm: &str,
+    digest: &str,
+    label: Option<&str>,
+) -> io::Result<()> {
+    let (_lock, global) = match ready_root_unlocked(data_root)? {
+        Some(global) => (None, global),
+        None => {
+            let (lock, global) = locked_wait(data_root, Duration::from_secs(15))?;
+            (Some(lock), global)
+        }
+    };
     let cache = trusted_dir(&global.join("library-cache"))?;
     let parent = open_directory_nofollow(source.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let pin = open_relative(
@@ -216,7 +279,47 @@ pub fn store_verified(
         Some((algorithm, digest)),
     )?;
     cache.sync_all()?;
-    library_index::LibraryIndex::open(&global)?.imported(&cache, &[(key, sha1, !created)])
+    library_index::LibraryIndex::open(&global)?.imported_labeled(
+        &cache,
+        &[(key.as_str(), sha1.as_str(), !created, label)],
+    )
+}
+pub fn set_label_by_sha1(data_root: &Path, sha1: &str, size: u64, label: &str) -> io::Result<()> {
+    let Some(global) = ready_root_unlocked(data_root)? else {
+        return Ok(());
+    };
+    let index = library_index::LibraryIndex::open(&global)?;
+    if let Some(key) = index.lookup_sha1(sha1, size)? {
+        index.set_label(&key, label)?;
+    }
+    Ok(())
+}
+pub fn set_label_by_sha256(data_root: &Path, sha256: &str, label: &str) -> io::Result<()> {
+    let Some(global) = ready_root_unlocked(data_root)? else {
+        return Ok(());
+    };
+    library_index::LibraryIndex::open(&global)?.set_label(&sha256.to_ascii_lowercase(), label)
+}
+pub fn record_instance(
+    data_root: &Path,
+    instance_id: &str,
+    instance_dir: &Path,
+    mc_version: Option<&str>,
+) -> io::Result<()> {
+    let Some(global) = ready_root_unlocked(data_root)? else {
+        return Ok(());
+    };
+    library_index::LibraryIndex::open(&global)?.record_instance(
+        instance_id,
+        instance_dir,
+        mc_version,
+    )
+}
+pub fn remove_instance_refs(data_root: &Path, instance_id: &str) -> io::Result<usize> {
+    let Some(global) = ready_root_unlocked(data_root)? else {
+        return Ok(0);
+    };
+    library_index::LibraryIndex::open(&global)?.remove_instance_refs(instance_id)
 }
 /// Serializes migration and provisioning across backend processes. Do not
 /// truncate or unlink a busy lock. Pin and type-check an existing name before

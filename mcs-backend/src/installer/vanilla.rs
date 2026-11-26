@@ -20,14 +20,35 @@ pub(crate) async fn place_base(
         fetcher.fetch_artifact(&meta.download_url, Some(("sha1", &meta.sha1)), "server.jar", dest).await?;
         return Ok(hit);
     };
+    let vanilla_label = {
+        let ver = meta.mc_version.trim();
+        if !ver.is_empty()
+            && ver
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+        {
+            format!("vanilla/{ver}/server.jar")
+        } else {
+            "vanilla/server.jar".to_string()
+        }
+    };
     let try_hit = |root: &Path, dest: &Path| {
         let root = root.to_owned();
         let hash = meta.sha1.clone();
         let size = meta.size_bytes;
         let dest = dest.to_owned();
+        let label = vanilla_label.clone();
         async move {
             let Some(size) = size else { return Ok(false); };
-            match tokio::task::spawn_blocking(move || crate::foundation_cache::copy_sha1(&root, &hash, size, &dest)).await {
+            match tokio::task::spawn_blocking(move || {
+                let hit = crate::foundation_cache::copy_sha1(&root, &hash, size, &dest)?;
+                if hit.is_some() {
+                    let _ = crate::foundation_cache::set_label_by_sha1(&root, &hash, size, &label);
+                }
+                Ok::<Option<u64>, std::io::Error>(hit)
+            })
+            .await
+            {
                 Ok(Ok(Some(_))) => Ok(true),
                 Ok(Ok(None)) => Ok(false),
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
@@ -46,6 +67,7 @@ pub(crate) async fn place_base(
     let url = meta.download_url.clone();
     let sha1 = meta.sha1.clone();
     let size_opt = meta.size_bytes;
+    let label_leader = vanilla_label.clone();
 
     let was_leader = crate::foundation_cache::coordinate_singleflight(&sf_key, || async {
         // Re-check cache after acquiring singleflight leadership.
@@ -62,9 +84,13 @@ pub(crate) async fn place_base(
                 return Err(InstallerError::ExecutionFailed("Mojang server.jar size differs from manifest".into()));
             }
         }
-        let (r, h, d) = (root_owned.clone(), sha1.clone(), dest.to_owned());
-        match tokio::task::spawn_blocking(move || crate::foundation_cache::store_verified(&r, &d, "sha1", &h)).await {
+        let (r, h, d, lbl) = (root_owned.clone(), sha1.clone(), dest.to_owned(), label_leader.clone());
+        match tokio::task::spawn_blocking(move || crate::foundation_cache::store_verified_labeled(&r, &d, "sha1", &h, Some(&lbl))).await {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tracing::warn!(error = %e, "Foundation cache busy during server.jar write-back; continuing with verified local file");
+                Ok(())
+            }
             Ok(Err(e)) => Err(InstallerError::ExecutionFailed(format!(
                 "Failed to persist verified server.jar into foundation cache (disk full or I/O error): {e}"
             ))),
@@ -88,11 +114,19 @@ pub(crate) async fn place_base(
                 return Err(InstallerError::ExecutionFailed("Mojang server.jar size differs from manifest".into()));
             }
         }
-        let (r, h, d) = (root.to_owned(), meta.sha1.clone(), dest.to_owned());
-        tokio::task::spawn_blocking(move || crate::foundation_cache::store_verified(&r, &d, "sha1", &h))
-            .await
-            .map_err(|e| InstallerError::ExecutionFailed(format!("Foundation cache write task panicked: {e}")))?
-            .map_err(|e| InstallerError::ExecutionFailed(format!("Failed to persist verified server.jar into foundation cache: {e}")))?;
+        let (r, h, d, lbl) = (root.to_owned(), meta.sha1.clone(), dest.to_owned(), vanilla_label);
+        match tokio::task::spawn_blocking(move || crate::foundation_cache::store_verified_labeled(&r, &d, "sha1", &h, Some(&lbl))).await {
+            Ok(Ok(())) => (),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tracing::warn!(error = %e, "Foundation cache busy during server.jar write-back; continuing with verified local file");
+            }
+            Ok(Err(e)) => {
+                return Err(InstallerError::ExecutionFailed(format!("Failed to persist verified server.jar into foundation cache: {e}")));
+            }
+            Err(e) => {
+                return Err(InstallerError::ExecutionFailed(format!("Foundation cache write task panicked: {e}")));
+            }
+        }
     }
     Ok(false)
 }

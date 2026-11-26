@@ -39,7 +39,7 @@ function Tile({
           cache: 'no-store',
         });
         if (controller.signal.aborted) return;
-        if (res.status === 404) {
+        if (res.status === 204 || res.status === 404) {
           setState('missing');
           return;
         }
