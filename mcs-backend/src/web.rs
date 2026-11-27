@@ -1,15 +1,18 @@
-use axum::{body::Body, http::{header, HeaderValue, StatusCode, Uri}, response::{IntoResponse, Json, Response}, routing::get, Router};
+use axum::{body::Body, extract::State, http::{header, HeaderValue, StatusCode, Uri}, response::{IntoResponse, Json, Response}, routing::get, Router};
 use mcs_backend::{application::Application, auth::{self,SessionAuth}};
 use rust_embed::RustEmbed;
 use serde::Serialize;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
 pub fn router(app: Arc<Application>, authenticator: Arc<SessionAuth>, origin: String) -> Router {
+    let health_route = Router::new()
+        .route("/api/health", get(health_handler))
+        .with_state(app.clone());
     Router::new()
         .merge(auth::session_routes(authenticator.clone(), origin.clone()))
-        .route("/api/health", get(health_handler))
+        .merge(health_route)
         .merge(auth::protected_router(
             mcs_backend::api_modpack::router(
                 mcs_backend::api_modpack::ModpackApiState::new(app.config_store())
@@ -43,13 +46,57 @@ pub fn router(app: Arc<Application>, authenticator: Arc<SessionAuth>, origin: St
 struct WebAssets;
 
 #[derive(Serialize)]
+struct HealthChecks {
+    database: &'static str,
+}
+
+#[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     app: &'static str,
     version: &'static str,
+    checks: HealthChecks,
 }
-async fn health_handler() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok", app: env!("CARGO_PKG_NAME"), version: env!("CARGO_PKG_VERSION") })
+
+async fn check_sqlite(database_path: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&database_path, flags)
+            .map_err(|error| error.to_string())?;
+        conn.busy_timeout(Duration::from_secs(2))
+            .map_err(|error| error.to_string())?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn health_handler(State(app): State<Arc<Application>>) -> (StatusCode, Json<HealthResponse>) {
+    let db_path = app.config().database_path.clone();
+    let db_ok = match check_sqlite(db_path).await {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(%error, "Health check failed: SQLite database unavailable");
+            false
+        }
+    };
+    let (status_code, status, database) = if db_ok {
+        (StatusCode::OK, "ok", "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "error", "error")
+    };
+    (
+        status_code,
+        Json(HealthResponse {
+            status,
+            app: env!("CARGO_PKG_NAME"),
+            version: env!("CARGO_PKG_VERSION"),
+            checks: HealthChecks { database },
+        }),
+    )
 }
 
 async fn static_or_spa_handler(uri: Uri) -> Response {
@@ -132,10 +179,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_uses_package_metadata() {
-        let Json(health) = health_handler().await;
+    async fn health_uses_package_metadata_and_checks_database() {
+        use mcs_backend::application::{ApplicationConfig, SqliteStore};
+        let temp = tempfile::tempdir().unwrap();
+        let config = ApplicationConfig {
+            database_path: temp.path().join("state/test.sqlite"),
+            instances_root: temp.path().join("instances"),
+            java_roots: vec![temp.path().join("java")],
+        };
+        std::fs::create_dir_all(&config.instances_root).unwrap();
+        std::fs::create_dir_all(&config.java_roots[0]).unwrap();
+        let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        let app = Application::initialize(config, store).await.unwrap();
+
+        let (status, Json(health)) = health_handler(State(app.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health.status, "ok");
         assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(health.app, env!("CARGO_PKG_NAME"));
+        assert_eq!(health.checks.database, "ok");
+
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_returns_service_unavailable_when_database_is_unreachable() {
+        use mcs_backend::application::{ApplicationConfig, SqliteStore};
+        let temp = tempfile::tempdir().unwrap();
+        let config = ApplicationConfig {
+            database_path: temp.path().join("state/test.sqlite"),
+            instances_root: temp.path().join("instances"),
+            java_roots: vec![temp.path().join("java")],
+        };
+        std::fs::create_dir_all(&config.instances_root).unwrap();
+        std::fs::create_dir_all(&config.java_roots[0]).unwrap();
+        let store = Arc::new(SqliteStore::open(&config.database_path).await.unwrap());
+        let app = Application::initialize(config.clone(), store).await.unwrap();
+
+        // Missing database file must fail readiness check with 503.
+        std::fs::remove_file(&config.database_path).unwrap();
+        let (status, Json(health)) = health_handler(State(app.clone())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health.status, "error");
+        assert_eq!(health.app, env!("CARGO_PKG_NAME"));
+        assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(health.checks.database, "error");
+
+        // Corrupted/non-SQLite file must also fail readiness check with 503.
+        let _ = std::fs::remove_file(format!("{}-wal", config.database_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", config.database_path.display()));
+        std::fs::write(&config.database_path, vec![b'!'; 4096]).unwrap();
+        let (status, Json(health)) = health_handler(State(app.clone())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health.status, "error");
+        assert_eq!(health.checks.database, "error");
+
+        app.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn unknown_api_does_not_return_spa() {

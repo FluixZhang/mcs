@@ -1,7 +1,54 @@
-# Only send the backend executable and the standalone player build inputs.
-**
-!Dockerfile
-!mcs-backend/target/release/mcs-backend
-!tools/fake_player/Cargo.toml
-!tools/fake_player/Cargo.lock
-!tools/fake_player/src/**
+# VCS, CI, and secrets
+.git/
+.gitignore
+.gitmodules
+.gitea/
+.giteakey
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Build artifacts and dependencies
+**/target/
+**/node_modules/
+**/dist/
+**/coverage/
+**/.gradle/
+**/build/
+**/__pycache__/
+*.py[cod]
+
+# Runtime data, databases, and logs
+data/
+conf/
+logs/
+backups/
+test-data/
+.test-data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+
+# Documentation, submodules, and test fixtures not required for image build
+doc/
+reference/
+mc-bridge/
+test-scripts/
+.tools/
+mcs-backend/tests/
+mcs-backend/testdata/
+mcs-backend/examples/
+mcs-web/test/
+
+# Editors and OS metadata
+.idea/
+.vscode/
+.DS_Store
+*.swp
