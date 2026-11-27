@@ -1,6 +1,6 @@
 # MCS 实例管理组件架构与功能设计规范 (Instance Management Component)
 
-> **现状与范围**：`mcs-backend/src/instance/` 已有内存实例注册、启动/停止与命令、JVM 参数、预飞检查、Scoped VFS、Mod 管理、世界扫描及 tar.gz 备份恢复核心方法，并已接入后端 Bridge 核心服务。本轮 `application/` 与 `api.rs` 已接入注册/查询/启停/预飞/运行记录/恢复，应用实例与 run 存入 SQLite；完整契约以 [第一阶段 API](stage1-api.md) 为准。running=spawn 非游戏 ready，不收养/kill 存储 PID，恢复须管理员 confirm_stopped。无损可视化配置、秒级快照回滚、完整崩溃诊断、WS 与真实 Web 闭环仍是目标设计，隔离五组合真实服通过证据见 [第一阶段验收](stage1-api.md#7-固定验收矩阵与证据状态)（NeoForge 既有 runtime、非 fresh install；生产 SSO 未验收）。以下多 Loader 与“小团队”场景是技术背景，不改变当前个人使用、NeoForge 优先、单一 admin 的产品范围，也不构成兼容矩阵。
+> **现状与范围**：本文保留实例管理组件的原始架构设计；当前已落地的生命周期、恢复语义与持久化见 [架构与子项目边界](architecture.md)，工作区与监控接口见 [console-workspace.md](console-workspace.md)，文件/配置/世界/模组专题见 [文档索引](README.md)。
 
 ## 1. 概述与定位
 
@@ -216,7 +216,7 @@
 
 ## 6. RESTful 数据契约设计 (API Specification)
 
-> 以下为历史完整功能设计草案，并非当前已注册路由清单。本轮真实路由、JSON 字段与错误语义见 [第一阶段 API](stage1-api.md)，未列入该契约的端点不因本节存在而视为已实现。
+> 以下为历史完整功能设计草案，并非当前已注册路由清单；实际已上线路由请以各专题契约文档及 `mcs-backend/src/api*.rs` 为准。
 
 所有接口统一挂载在 `/api/instances/{instance_id}/` 前缀下：
 

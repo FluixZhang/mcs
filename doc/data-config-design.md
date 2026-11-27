@@ -1,6 +1,6 @@
 # 数据与配置浏览设计（个人使用、NeoForge 优先）
 
-> **实现边界**：当前 `instance/vfs.rs`、`world_manager.rs` 已有受限文本访问、世界/维度扫描、基础 level.dat 提取及备份恢复方法；`mcs-web/src/App.tsx` 的配置和玩家页仅使用模拟数据，源码模式是 `<pre>` 而非 Monaco。下文的无损配置编辑、Schema 表单、通用 NBT/玩家浏览及响应元数据契约是目标设计，尚未形成完整 HTTP/UI 闭环；组件配置中心 `src/config/` 也不等于游戏配置文件编辑器。
+> **实现边界**：当前已落地 `server.properties` 结构化与源码编辑、实例文件浏览/搜索/轻量文本编辑、只读 NBT / Region 预览、世界管理（squaremap 与维度/区块索引）及世界备份恢复；详见 [instance-file-manager-api.md](instance-file-manager-api.md)、[nbt-preview-design.md](nbt-preview-design.md) 与 [world-management.md](world-management.md)。下文的 TOML 无损结构化表单、NeoForge Schema 表单及通用玩家背包浏览仍作为后续演进设计保留。
 
 ## 已确认范围
 

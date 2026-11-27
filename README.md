@@ -1,67 +1,67 @@
 # MCS
 
-面向个人使用、NeoForge 优先的 Minecraft 服务器管理平台。
+面向个人使用、NeoForge 优先（同时支持 Fabric / Forge / Paper / Vanilla）的 Minecraft 服务器管理平台。
 
-目标是连接 **实例导入 → 启停与控制台 → 配置和数据浏览 → 备份恢复 → 自动安装**，而不只是提供 Web 启动器。
+目标是提供完整的 **实例创建与导入 → 启停、控制台与游戏消息 → 实时与历史性能监控 → 配置、文件与世界浏览 → 模组生命周期管理 → 定时备份与重启** 闭环，而不只是 Web 启动器。
 
-> 面板通过本地用户名、密码登录。首次使用或从旧版升级时，需要先用主程序初始化唯一管理员，见[账号与登录](doc/auth-integration.md)。
+> 面板通过本地用户名、密码登录。首次使用或从旧版升级时，需要先用主程序初始化唯一管理员，见[本地账号与登录](doc/auth-integration.md)。
 
-`MCS_DATA_PATH` 指定容器内的绝对数据根目录。SQLite、实例与 Java 运行时分别位于其下的 `state/mcs.sqlite3`、`instances/` 和 `runtimes/java/`；例如数据根为 `/data` 时，实例使用 `/data/runtimes/java/temurin-17/bin/java`。部署示例见[启动配置](doc/stage1-api.md#2-启动配置)。
+`MCS_DATA_PATH` 指定容器内的绝对数据根目录（默认 `/data`）。SQLite、实例、Java 运行时与 Bridge 运行目录分别位于其下的 `state/mcs.sqlite3`、`instances/`、`runtimes/java/` 和 `bridge-runtime/`。部署与环境变量说明见[部署约束与运维](doc/deployment.md)。
 
-## 已确定的设计
+## 核心特性与设计原则
 
-- 已采用 Rust/Axum/Tokio 与 React/TypeScript/Vite/Tailwind CSS；SQLite 已接入应用层实例与运行记录，可通过 `ApplicationStore` 替换。其他核心组件存储未因此全部迁移到 SQLite。
-- 用户保存在本地 SQLite；`admin` 和 `normal` 登录后均可访问全部功能。浏览器通过会话 Cookie 登录，不依赖外部认证服务。
-- Minecraft 风格方角、像素边框、凹凸按钮与物品槽；正文、日志和编辑器以可读性为先。
-- 配置采用源码兜底、无损结构编辑与 NeoForge Schema 增强；游戏数据第一版只读。
-- 先接管真实已有实例，再扩展 Bridge 和自动安装；基础运维不依赖 Bridge。
-- 外部网络资源统一收敛：所有资源拉取与检索必须统一走 `ArtifactFetcher` 门面及子组件（Vanilla, Paper, Modrinth, CurseForge），严禁各业务模块私自发起裸 HTTP 请求。
-- 配置治理目标：外部端点 URL、API 超时与默认参数统一收敛到 `ConfigStore`；当前已有组件 Schema 与内存配置实现，尚非全局配置迁移完成的保证。
-- 实例物理文件独立原则：缓存采用 CAS 内容寻址与阶段性硬链接加速，但交付到实例目录时彻底去硬链接，防止全局缓存池被污染。
-- 机密与凭据治理：`secret` 模块提供环境变量加载（如 `CURSE_FORGE_API_KEY`，亦兼容 `CURSEFORGE_API_KEY`）和显式测试覆写；请求缺失机密时返回错误。现有 Fetcher 仍兼容优先读取 ConfigStore 中的 `curseforge_api_key`；生产应使用环境机密并避免将明文写入普通配置导出。`SecretValue` 的 Debug/Display 自动显示 `[REDACTED]`，但显式取值及普通配置值不具备同等保护，禁止向代码库或日志写入明文凭据。
-- 关注点分离（UI 渲染与 Installer 核心解耦）：下载进度条（终端进度条、Web 端像素进度条）由应用层（CMD 消费者、WebSocket 订阅者）接收细粒度事件 `InstallProgressEvent` 后独立渲染；Installer 核心只输出语义化阶段日志，避免终端控制符污染持久化数据库。
+- **模块化单体架构**：Rust（Axum / Tokio / SQLite）后端内嵌 React + TypeScript + Vite + Tailwind CSS 前端静态资源（`rust-embed`），单容器部署，不引入微服务、Redis 或外部数据库。
+- **本地认证与安全边界**：用户与会话保存在本地 SQLite（`admin` / `normal` 登录后均可使用全部面板功能），通过 `HttpOnly` Cookie 认证；写请求校验精确 `MCS_ALLOWED_ORIGIN` 与 `X-MCS-Request: 1`。
+- **Minecraft 风格 UI 与 URL 路由**：方角、像素边框、凹凸按钮与深色石质主题，正文、日志和编辑器以可读性为先；前端采用基于 History API 的 URL 路由（`/instances/:id/:tab`、`/admin`），支持刷新保留上下文与浏览器前进/后退。
+- **实时与历史指标监控**：通过 `GET /api/instances/:id/metrics` 提供进程 RSS 与 Bridge 实时遥测（TPS/MSPT、JVM 堆内存、在线玩家与维度），并通过后台采样器与 `GET /api/instances/:id/metrics/history?window=15m|1h|6h|24h` 在首页提供时间序列趋势浏览。
+- **实例与世界运维**：支持控制台流式交互、游戏消息归档（`.mcs/messages/`）、实例文件浏览/搜索/编辑与只读 NBT/Region 预览、世界管理（squaremap 地图与区块索引）、定时与手动世界备份、定时/倒计时关停与重启。
+- **模组与整合包生态**：外部资源拉取统一收敛到 `ArtifactFetcher`（Vanilla / Paper / Modrinth / CurseForge）及 CAS 磁盘缓存；交付到实例目录时去硬链接以保证实例隔离；支持社区模组浏览、版本升级、依赖诊断、仅客户端模组显式停用与受限模组人工补齐。
+- **多加载器伴生 Bridge**：`mc-bridge` 独立子模块提供私有 UDS 协议（无认证、目录/Socket 权限隔离），支持 Fabric / Forge / NeoForge 实测兼容性验证与工件管理；基础运维不依赖 Bridge。
+- **标准化容器与健康检查**：多阶段 `Dockerfile`（Node 构建前端 → Rust 构建后端与探针 → `ubuntu:noble` 非 root `mcs` 用户运行时），内置 `HEALTHCHECK` 探测 `GET /api/health`（含 SQLite 连通性就绪检查）；配置 Gitea CI 工作流（`.gitea/workflows/ci.yml`）覆盖前端类型检查/单测/构建与后端测试/Clippy。
+- **凭据与配置治理**：敏感凭据通过 `secret` 模块由环境变量加载（如 `CURSE_FORGE_API_KEY`），`SecretValue` 自动脱敏为 `[REDACTED]`；非敏感运行参数统一由 `ConfigStore`（`$MCS_DATA_PATH/config/overrides.json`）管理。
 
-## 目录
+## 目录结构
 
 ```text
 mcs/
-├── mcs-backend/       # Rust API、认证、Supervisor、配置/数据、备份与任务
-├── mcs-web/           # Web 前端和 MC 风格组件
+├── mcs-backend/       # Rust API、本地认证、Supervisor、SQLite、安装器、模组/世界/文件/监控
+├── mcs-web/           # React + TypeScript + Tailwind 前端与 MC 风格组件
 ├── mc-bridge/         # 服务端伴生模组（Git 子模块：https://gitea.fluix.site/fluix/mc-bridge.git）
-├── doc/              # 产品、架构、接入、UI、配置数据与部署设计
-└── reference/        # 原始讨论 PDF
+├── doc/               # 架构、部署、认证、API 契约与各功能专题文档
+├── tools/             # Bridge 发布/验证与运维辅助工具
+└── test-scripts/      # 集成与烟测脚本
 ```
 
-主仓库统一管理 MCS 后端、前端与文档；`mc-bridge` 服务端伴生项目作为独立的 Git 子模块（`https://gitea.fluix.site/fluix/mc-bridge.git`）引入，通过固定 commit 保证构建可复现。各子项目独立构建。
+主仓库统一管理 MCS 后端、前端与文档；`mc-bridge` 作为独立 Git 子模块通过固定 commit 引入以保证可复现构建。
 
 ## 文档导航
 
-建议按以下顺序阅读：
+完整索引与维护约定见 [doc/README.md](doc/README.md)，推荐阅读顺序：
 
-1. [产品范围与 Roadmap](doc/product-roadmap.md)
+1. [产品范围与路线图](doc/product-roadmap.md)
 2. [架构与子项目边界](doc/architecture.md)
-3. [账号初始化、重置与登录](doc/auth-integration.md)
-4. [MC 风格 UI 规范](doc/ui-design.md)
-5. [数据与配置浏览设计](doc/data-config-design.md)
-6. [部署约束与验收](doc/deployment.md)
-7. [第一阶段 API、配置与恢复语义](doc/stage1-api.md)
-8. [文档维护约定](doc/README.md)
-9. [游戏消息、运行归档与 Bridge 升级](doc/game-messages.md)
+3. [部署约束、容器与运维](doc/deployment.md)
+4. [本地账号与登录](doc/auth-integration.md)
+5. [实例工作区、控制台与性能监控](doc/console-workspace.md)
+6. [Minecraft 风格 UI 规范](doc/ui-design.md)
+7. [后端模块与开发说明](mcs-backend/README.md)
+8. [Bridge 协议与兼容性验证](doc/bridge-artifacts-and-protocol.md)
 
-原始参考：[t1.pdf](reference/t1.pdf)。原始讨论不等于实施承诺，有冲突时以当前确认范围及设计文档为准。
+## 本地构建与测试
 
-## 本地构建与当前边界
+需要 Node.js / npm 与 Rust / Cargo 1.89+（Unix 环境用于 Bridge IPC）：
 
 ```bash
-(cd mcs-web && npm ci && npm run build)
+# 1. 前端检查与构建（需先生成 mcs-web/dist 供后端嵌入）
+(cd mcs-web && npm ci && npx tsc --noEmit && npm run test:unit && npm run build)
+
+# 2. 后端测试与发布构建
 (cd mcs-backend && cargo test --all-targets)
 (cd mcs-backend && cargo build --release --bin mcs-backend)
 ```
 
-先生成前端 `dist/` 再编译后端。启动前请配置面板的 `MCS_ALLOWED_ORIGIN`，核对数据库、实例根与 Java 根，见[后端 README](mcs-backend/README.md) 和[部署说明](doc/deployment.md)。
+容器镜像可通过仓库根目录的 `Dockerfile` 执行多阶段完整构建。启动前请配置 `MCS_ALLOWED_ORIGIN` 与 `MCS_DATA_PATH`，详见 [mcs-backend/README.md](mcs-backend/README.md) 和 [doc/deployment.md](doc/deployment.md)。
 
-本轮固定验收矩阵为 Vanilla 1.7.10 / 1.12.2 / 1.20.4、NeoForge 1.20.4 / 20.4.237、Forge 1.12.2 / 14.23.5.2860，隔离环境五组合通过（NeoForge 为既有 runtime 启动/API，非新装通过）；不存在 NeoForge 1.12。Bridge 历史组合见 [制品与协议契约](doc/bridge-artifacts-and-protocol.md)。正式整合包与存档、面板/auth 和游戏 TCP/UDP 入口仍需独立上线验收。
+## 凭据与数据安全
 
-## 凭据与数据
-
-禁止提交 auth cookie、API key、Gitea token、私钥、真实存档及运行数据。Git remote 不携带凭据；运行时配置与数据存放在服务目录而非源码目录。
+禁止向仓库提交 auth cookie、API key、Gitea token、私钥、真实存档或运行数据。Git remote 不携带凭据；所有运行时配置与数据存放在持久数据目录而非源码目录。

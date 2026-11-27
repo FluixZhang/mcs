@@ -1,12 +1,8 @@
 # MCS 实例启动、实时运行与监控架构设计规范 (Instance Runtime & Telemetry Architecture)
 
-> **历史 Bridge MVP 验收快照（2026-07，非当前全仓库测试结果）**：当时交付是 Rust 后端 + Java 17 / Minecraft **1.20.4** / NeoForge **20.4.237** / bridge **0.1.1** / IPC **1**，没有接入该能力的前端实现（仓库现有 React 模拟交互原型不等于运行时集成）。**bridge IPC 无需认证**，不签发或验证 secret/token；保留私有 UDS 权限，hello/ack 的 protocol、run_id 与精确版本校验仅用于正确性，不改动外部 MiniAuth。最终 no-auth 版本已通过完整 Gradle 重建（hash 一致）、**72 项 Rust all-targets 测试**、真实 Rust manager test 15、Java 真实服集成及 probes、最终 CLI import/select。JAR **20,230 bytes**，SHA-256 **`0b5a40f5872d72d345a6de76366a0b26e7b8ba995400f3803b5cab99b84de3ca`**；artifact ID 为 `mc-bridge-neoforge-1.20.4-20.4.237-0.1.1`。`BridgeCredentials` 已改名 `BridgeSession`，通过 `session()` 获取；重复 cached timestamp 不刷新采样 freshness，已修复并测试。在线 bot/player 字段、profiler 与真实负载性能未测试。该轮没有新增 REST API、前端集成或持久 bridge registry，仅 core service methods 与 operator CLI；未部署或重启生产服务。完整验收和日志见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md)。保留的多 Loader、WebSocket/UI 与诊断背景不代表已实现。
+> **现状说明**：本文保留实例启动、运行与监控组件的原始架构设计。当前已落地的工作区实时控制台、运行日志、实时指标（`GET /api/instances/:id/metrics`）与 SQLite 历史指标趋势（`GET /api/instances/:id/metrics/history`）见 [console-workspace.md](console-workspace.md)；应用层生命周期与恢复语义见 [architecture.md](architecture.md)；Bridge 协议与兼容性验证见 [bridge-artifacts-and-protocol.md](bridge-artifacts-and-protocol.md) 与 [bridge-compatibility-matrix.md](bridge-compatibility-matrix.md)。
 >
-> 源码工作区 `/data/srv/build/mcs` 不用于持久化。应用以 `MCS_DATA_PATH` 派生实例、Java、Bridge 制品仓库与 IPC 根；客户端不能指定任意运行时根或 socket 路径。
->
-> 例如宿主 `/data/srv/mcs/data` 挂载到容器 `/data` 时，设置 `MCS_DATA_PATH=/data`。制品在 `/data/bridge-artifacts`，私有 per-run UDS 在 `/data/bridge-runtime`，而非 `/tmp` 或容器临时层。
-
-> **当前应用层补充**：本轮已有实例注册/list/detail/start/stop/preflight/runs/recover HTTP API、在线 auth/admin 与应用实例/run SQLite，见 [第一阶段 API](stage1-api.md)。普通 running=spawn 非游戏 ready；重启隔离未知所有权，不收养/kill 存储 PID，recover 须管理员 confirm_stopped。本轮隔离五组合真实服 API 验收已通过，结果与限制见 [第一阶段验收](stage1-api.md#7-固定验收矩阵与证据状态)；NeoForge 使用既有 runtime 非 fresh install、生产 SSO 未验收，以下 Bridge 历史验收不替代本轮矩阵；完整 WS、Bridge REST 与持久 Bridge registry 仍未交付。
+> 源码工作区不用于持久化。应用以 `MCS_DATA_PATH` 派生实例、Java、Bridge 制品仓库（`bridge-artifacts/`）与私有 per-run UDS 根（`bridge-runtime/`）；客户端不能指定任意运行时根或 socket 路径。
 
 ## 1. 概述与核心目标
 
@@ -440,7 +436,7 @@ pub struct DiagnosticReport {
 
 ## 8. RESTful & WebSocket API 接口规范
 
-> 本节为历史完整运行时接口草案，不是当前全部路由清单。普通实例 start/stop 等本轮已在 [第一阶段 API](stage1-api.md) 实现，但命令、补全、监控、WS 等未因此接入；Web 原型仍未联通。以第一阶段契约区分已实现端点，保留本节作为后续设计。
+> 本节为历史完整运行时接口草案，实际已上线的控制台、日志、实时与历史指标路由请以 [console-workspace.md](console-workspace.md) 与 `mcs-backend/src/api_*.rs` 为准。
 
 所有运行时接口统一定义在 `/api/instances/{id}/runtime/`：
 

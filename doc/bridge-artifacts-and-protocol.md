@@ -2,13 +2,11 @@
 
 ## Scope and evidence
 
-This document coordinates `mc-bridge` (Java), `mcs-backend/src/bridge/{ipc,artifact}.rs` (Rust), and `instance/manager.rs`. It describes the historical Bridge backend MVP, not an implemented Bridge frontend or Bridge REST API. The newer [stage-one application API](stage1-api.md) provides ordinary instance lifecycle routes and application instance/run SQLite, but does not add durable Bridge registration or Bridge routes; its isolated five-tuple real-server acceptance passed, with [results](../test-scripts/stage1/results.json) and [harness documentation](../test-scripts/stage1/README.md). NeoForge used an inventoried existing runtime, not a successful fresh install; production Mini-Auth SSO was not tested (the upstream was an isolated mock), and production services were not changed.
+This document coordinates `mc-bridge` (Java), `mcs-backend/src/bridge/{ipc,artifact}.rs` (Rust), and `instance/manager.rs`. It records the core Bridge artifact and UDS IPC protocol contract; current multi-loader compatibility validation and web management live in [bridge-compatibility-matrix.md](bridge-compatibility-matrix.md) and [instance-feature-matrix.md](instance-feature-matrix.md), and overall backend architecture is in [architecture.md](architecture.md).
 
 The test counts and release digest below are a **historical Bridge MVP acceptance snapshot**, not a claim that this documentation review reran Gradle, the current Rust suite or real-server probes.
 
-The **verified no-auth acceptance tuple** is Minecraft **1.20.4**, loader **neoforge 20.4.237**, OpenJDK runtime/compiler **17.0.20.1**, bridge **0.1.1**, protocol **1**. Final full Gradle rebuild reproduced the same JAR digest; **72 Rust all-targets tests**, Java no-auth real-server integration/probes and real Rust-manager test 15 passed. Gradle 8.8 used OpenJDK 21.0.12.1 as its launcher, not the Minecraft runtime. No compatibility with other tuples is claimed. Detailed Java evidence is in [mc-bridge/TESTING.md](../mc-bridge/TESTING.md).
-
-Other Loader adapters, Vanilla completion, Java agents, hot dimension deletion, chat bridging and frontend integration with this Bridge are deferred. The repository does contain a React UI prototype (`mcs-web/src/App.tsx`), but its local mock data and “Bridge Ready” text are not an implemented Bridge connection.
+The **verified no-auth acceptance tuple** is Minecraft **1.20.4**, loader **neoforge 20.4.237**, OpenJDK runtime/compiler **17.0.20.1**, bridge **0.1.1**, protocol **1**. Final full Gradle rebuild reproduced the same JAR digest; **72 Rust all-targets tests**, Java no-auth real-server integration/probes and real Rust-manager test 15 passed. Gradle 8.8 used OpenJDK 21.0.12.1 as its launcher, not the Minecraft runtime. No compatibility with other tuples is claimed. Detailed Java evidence is in the `mc-bridge` submodule (`mc-bridge/TESTING.md`).
 
 ## 1. Source and release boundary
 `mc-bridge/` is maintained as a dedicated Git repository (`https://gitea.fluix.site/fluix/mc-bridge.git`) and pinned in MCS via a Git submodule (`.gitmodules` + gitlink commit). Standalone development, builds and version tags live in that repository; MCS pins tested commits. Backend deployments can also consume a prebuilt local release artifact (JAR + manifest) without checking out Java source.
@@ -171,12 +169,12 @@ MCS_BRIDGE_SERVER_SEED=prepared237 MCS_ACCEPT_EULA=true bash test-scripts/15_tes
 | Gradle rebuild and release manifest | Passed: 20,230 bytes and SHA-256 above; full rebuild reproduced same hash |
 | Rust all-targets suite | **72 passed**, including cached-sample freshness regression |
 | Real Rust-manager test 15 | Passed: exact/idempotent injection, startup/readiness, telemetry/dimensions, commands/completion/concurrent errors/multiline rejection, stop/uninstall/restart |
-| Java-direct integration and probes | Passed: no-auth real-server integration, blocked-write and entity-budget probes; see [TESTING.md](../mc-bridge/TESTING.md) |
+| Java-direct integration and probes | Passed: no-auth real-server integration, blocked-write and entity-budget probes; see `mc-bridge/TESTING.md` |
 | Operator import/select | Passed: final 0.1.1 imported into default store and exact tuple selected; unused unreferenced prototype cache retired |
 | Online-player/bot telemetry | Not tested |
 | Profiler and realistic load performance | Not tested; no performance guarantee |
 
-Final Rust-manager evidence is preserved at **`/data/srv/mcs/logs/bridge-manager-acceptance.log`**. The no-auth run measured **22 ticks over 1.014479987 s**, reported TPS **20** and MSPT **18.97508086**, with initial TPS null before a measurable sample window. This is a successful functional smoke sample, not a realistic-load benchmark or sustained-20-TPS guarantee. Java evidence is in [mc-bridge/TESTING.md](../mc-bridge/TESTING.md). Disposable test roots/worlds and intermediates are cleaned after runs while service logs and the reusable libraries template are retained. No production service was restarted.
+Final Rust-manager evidence is preserved at **`/data/srv/mcs/logs/bridge-manager-acceptance.log`**. The no-auth run measured **22 ticks over 1.014479987 s**, reported TPS **20** and MSPT **18.97508086**, with initial TPS null before a measurable sample window. This is a successful functional smoke sample, not a realistic-load benchmark or sustained-20-TPS guarantee. Java evidence is in `mc-bridge/TESTING.md`. Disposable test roots/worlds and intermediates are cleaned after runs while service logs and the reusable libraries template are retained. No production service was restarted.
 
 Operational correctness gates: no hot dimension deletion; SIGKILL is not proof of OOM (Unix `ExitStatus.signal()` differs from shell `128+signal`); local SLP is not proof of public reachability; Minecraft owns `latest.log`; unavailable telemetry is unknown/stale, never invented. See [runtime design](instance-runtime-and-monitoring-design.md) for lifecycle background.
 

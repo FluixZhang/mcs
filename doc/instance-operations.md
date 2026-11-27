@@ -58,8 +58,8 @@
 3. 独立依赖分析所需的同步目前仍可作为关联原生任务展示，通过 `depends_on` 精确关联；安装自有的子扫描归入安装操作。
 4. 操作记录不是业务回滚功能；清理失败可以重试删除，业务失败的重新执行必须继续遵守原执行器的检查和确认流程。
 
-## 实施与部署说明
+## 实施说明
 
-API、持久化、安全边界和测试证据见 `mcs-backend/OPERATIONS.md`，创建实例兼容边界见 `mcs-backend/src/api_imports/OPERATIONS.md`。验收清单见 `doc/instance-operations-acceptance.md`。
+API、持久化、安全边界和测试证据见 `mcs-backend/OPERATIONS.md`，创建实例兼容边界见 `mcs-backend/src/api_imports/OPERATIONS.md`。
 
-数据库包含操作表、关联索引、owner 隔离与删除 tombstone，SQLite schema 升级至 v4。已于 2026-11-18 备份并部署，具体镜像、数据库备份与线上检查见 [deployment.md](deployment.md) 当前部署章节。
+数据库包含操作表、关联索引、owner 隔离与删除 tombstone，部署与备份要求见 [deployment.md](deployment.md)。

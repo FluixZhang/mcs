@@ -2,11 +2,23 @@
 
 这里的兼容单位是 **MC 正式版 + loader 种类及完整版本 + Java 主版本 + Bridge JAR SHA-256**。服务端能启动、后端能选包、IPC 能握手、所有功能都正常，是四个不同的结论。
 
-| Loader | 制品与实测记录 |
+| Loader | `mc-bridge` 子模块中的制品与实测记录 |
 |---|---|
-| Fabric | [三个 Java 分包、loader 上下界及各 MC 的真服结果](../mc-bridge/bridge-fabric/AUDIT-PROFILES.md) |
-| Forge | [1.20 系列 SRG](../mc-bridge/bridge-forge-srg/README.md)、[1.20.1 / 1.20.6 / 1.21.x](../mc-bridge/bridge-forge-modern/README.md)、[26.x](../mc-bridge/bridge-forge-26-runtime/README.md) |
-| NeoForge | [1.20.1 的旧 fork](../mc-bridge/bridge-neoforge-1.20.1/README.md)、[范围包](../mc-bridge/bridge-neoforge-chat/README.md)、[逐版本构建与哈希](../mc-bridge/bridge-neoforge-runtime/README.md) |
+| Fabric | `mc-bridge/bridge-fabric/AUDIT-PROFILES.md`（三个 Java 分包、loader 上下界及各 MC 真服结果） |
+| Forge | `mc-bridge/bridge-forge-srg/README.md`、`mc-bridge/bridge-forge-modern/README.md`、`mc-bridge/bridge-forge-26-runtime/README.md` |
+| NeoForge | `mc-bridge/bridge-neoforge-1.20.1/README.md`、`mc-bridge/bridge-neoforge-chat/README.md`、`mc-bridge/bridge-neoforge-runtime/README.md` |
+
+## 通配符加载与实测准入分离（0.3.1+ 策略）
+
+模组内的运行时版本约束与面板的安装准入分离：**模组可以被加载器尝试加载，但面板只为实际验证通过的精确目标安装。** `*` 不代表验证过全部版本：
+
+| 模组格式 | 模组内的运行时版本要求 |
+| --- | --- |
+| Fabric | `fabricloader`、`minecraft`、`java` 均为 `"*"` |
+| Forge / NeoForge（TOML） | `loaderVersion`、Loader 与 Minecraft 的 `versionRange` 使用无缺口的 Maven 区间并集 `"(,1),[1,)"`（避免部分加载器 Maven 解析器拒绝 `"(,)"`） |
+| 旧 Forge 1.7.10 / 1.12.2 | 使用 `(,1),[1,)`，不限制具体版本 |
+
+构建和复验说明见 `mc-bridge/release/README.md` 与 [tools/bridge-wildcard-release.md](../tools/bridge-wildcard-release.md)。只有最终 JAR 的 SHA-256、目标组合与当前能力检查修订相符且所有必需检查均通过时，才构成安装依据；无法准备服务端依赖属于「未测试」，而非不兼容结论。
 
 ### 本次验收（2026-11-21，正式版 1.20 至 26.3）
 
@@ -50,7 +62,7 @@ Project Infinity 的启动参数是 `1.20.1 / Forge 47.4.28`。旧包的 `mods.t
 
 Fabric 也不是单点包：MC 1.20–1.20.4 的 loader 范围是 0.14.21–0.20.1，1.20.5–1.21.11 是 0.16.14–0.20.1，26.x 是 0.18.4–0.20.1。NeoForge 的 1.20.2、1.20.4、1.20.6、1.21.1 已有范围；其余行保留既有精确包或无候选。不同 JAR 各通过一次，不能算同一个 JAR 的两端测试。
 
-新包与历史精确包分开发行。构建方法及各范围的证据见 [bridge-forge-ranges](../mc-bridge/bridge-forge-ranges/)。区间内未经真服抽测的点只表示允许选用，不能当作逐版实测。测试没有加载 Project Infinity 的其它模组，也没有改实例。
+新包与历史精确包分开发行。构建方法及各范围的证据见 `mc-bridge/bridge-forge-ranges/`。区间内未经真服抽测的点只表示允许选用，不能当作逐版实测。测试没有加载 Project Infinity 的其它模组，也没有改实例。
 
 ## 先快速筛选：不启动游戏
 
@@ -91,7 +103,7 @@ jq -r '.rows[] | select(.published_candidates > 0 and all(.segments[]; .artifact
 
 最低验收包括版本身份、IPC、实际命令执行/反馈、补全、有效的 TPS/MSPT、玩家和维度；聊天/系统消息、登录退出、死亡、进度等应按事件族另测实际触发和去重，不能只看 advertised capabilities。`mc-bridge/bridge-fabric/tests/` 和 `mc-bridge/bridge-neoforge-chat/tests/` 有相应的专用探针。没有玩家客户端/事件夹具时，应把相应项目保留为未验证，不能记作全功能通过。
 
-三种 loader 共用的[真服验收命令](../mc-bridge/tests/PARITY-SMOKE.md)与[逐帧结果](../mc-bridge/tests/parity-evidence/)记录了 JAR 摘要、Java 版本和是否有真实协议客户端。先跑一个精确组合；26.x 可加 `--player` 验证有玩家时的事件和隐私过滤。
+三种 loader 共用的真服验收命令见 `mc-bridge/tests/PARITY-SMOKE.md`，逐帧结果位于 `mc-bridge/tests/parity-evidence/`（记录 JAR 摘要、Java 版本和是否有真实协议客户端）。先跑一个精确组合；26.x 可加 `--player` 验证有玩家时的事件和隐私过滤。
 
 ## 服务中的精确验证关联
 

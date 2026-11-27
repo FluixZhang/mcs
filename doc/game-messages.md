@@ -20,8 +20,8 @@
 | 平台采集的进程 stdout/stderr | `.mcs/runs/<log_id>.log` |
 | 游戏或其他模组自己的日志 | 原路径，不搬动 |
 
-管理平台的旧运行日志迁移见 [run-log-migration](run-log-migration.md)。不要移动整个 `logs/`。Bridge 自身不负责写入上述归档。
+不要移动或改动游戏自身的 `logs/` 目录。Bridge 自身不负责写入上述归档。
 
 实时捕获需要加载带事件能力的 Bridge。已安装旧版的实例应在**停服时**通过面板的 Bridge 管理更新受管模组，然后正常启动。若无对应制品或未协商到对应事件，仍可看历史；不要拿其他加载器或 Minecraft 版本的 jar 强行安装。每类事件是否可用按实际运行时能力判断，不以版本号猜测。服务端模组可以取消或改写广播，Bridge 事件不是客户端收包确认，也不涵盖私聊、指令回显或任意第三方模组私有频道。
 
-Bridge 协议与分加载器限制见 [mc-bridge/EVENTS.md](../mc-bridge/EVENTS.md)。
+Bridge 协议与分加载器事件限制见 `mc-bridge` 子模块中的 `mc-bridge/EVENTS.md`。

@@ -1,63 +1,91 @@
 # 架构与子项目边界
 
-本文包含目标架构与阶段实现。面板认证现由本地用户表和 Cookie 会话提供，见[账号与登录](auth-integration.md)；实例生命周期与恢复语义见[第一阶段 API](stage1-api.md)。
+本文描述 MCS 的整体架构、子项目职责边界、核心数据存储与运行恢复语义。认证细节见[本地账号与登录](auth-integration.md)，部署与环境变量见[部署约束与运维](deployment.md)。
 
 ## 1. 单仓库、模块化单体
 
-三个子项目分别承担职责，不因为目录拆分而引入微服务、Redis 或独立数据库。
+三个子项目各司其职，不因目录拆分而引入微服务、Redis 或外部数据库服务：
 
 ```text
-Browser / mcs-web
-       | HTTPS / WebSocket，mcs_session
+Browser / mcs-web (History API SPA)
+       | HTTPS / WebSocket，mcs_session Cookie
      Nginx
        |
-mcs-backend ---- SQLite（用户与登录会话）
-       |
-       +-- InstanceService / Supervisor ---- Java + neoforge-bridge
-       +-- Config / World / Player / NBT                |
-       +-- JobRunner / Installer / Backup <--- Bridge 协议
-       +-- SQLite / 实例文件 / 备份
+mcs-backend (Axum + Tokio + embedded mcs-web/dist)
+       |-- SQLite ($MCS_DATA_PATH/state/mcs.sqlite3)
+       |     └── users / sessions / instances / runs / operations
+       |         backup & restart schedules / metrics_samples
+       |-- ConfigStore ($MCS_DATA_PATH/config/overrides.json)
+       |-- ArtifactFetcher + CAS Cache (Modrinth / CurseForge / Mojang / Loaders)
+       |-- InstanceService / Supervisor ---- Java 子进程 + mc-bridge
+       |                                          | (Private UDS IPC)
+       +-- Files / Properties / World / NBT / Mods / Backups / Metrics Sampler
 ```
 
-前端只访问同源 MCS API；不直连Java、Bridge 或宿主文件系统。
+前端只访问同源 MCS API 与 WebSocket；不直连 Java、Bridge、第三方模组平台或宿主机文件系统。
 
 ## 2. 子项目职责
 
-### mcs-backend
+### `mcs-backend`
 
-Rust API 与 WS；本地会话验证；实例状态机、Java 进程生命周期；日志与命令；受限文件访问；配置无损编辑；只读世界/玩家/NBT；持久化任务；备份恢复；安装器；Bridge 连接与指标聚合。
+Rust 单体后端，基于 Axum + Tokio 构建：
 
-当前应用分层：`api.rs` 处理 HTTP，`auth.rs` 负责本地认证与 CSRF，`application/` 串行化业务生命周期并通过 `ApplicationStore` 持久化，`instance/` 核心保有 child。未来 console、files、data、jobs、backup、metrics、audit 等 HTTP 接入按阶段建设，不先创建空 crate 树。
+- **HTTP / WebSocket 入口**：`src/main.rs` 装配监听、认证、SQLite、后台调度器（对账、定时备份、定时重启、指标历史采样）与优雅停机；`src/web.rs` 托管内嵌 SPA 与 `GET /api/health`（含 SQLite 连通性检查）。
+- **认证与安全**：`src/auth.rs` 管理本地密码校验、Cookie 会话签发/撤销与 CSRF（精确 Origin + `X-MCS-Request: 1`）校验；`src/admin_cli.rs` 提供初始化唯一管理员与密码重置 CLI。
+- **应用层与核心域**：
+  - `src/application/`：实例生命周期协调、`ApplicationStore` 抽象（默认 `SqliteStore`）、操作记录、恢复状态与备份/重启计划。
+  - `src/instance/`：进程 Supervisor、JVM 参数、预飞检查、Scoped VFS、世界/维度扫描与归档备份。
+  - `src/api_*.rs`：实例控制、控制台、日志、游戏消息、实时与历史指标（`api_metrics.rs` + `metrics_history.rs`）、文件管理、属性配置、世界与备份、模组管理与目录浏览、整合包导入安装、工作区实时同步、服务端元数据与 Bridge 验证实验室等路由。
+  - `src/fetcher/`、`src/installer/`、`src/jvm/`、`src/config/`、`src/secret/`：资源统一拉取与 CAS 缓存、服务端与整合包安装流水线、JVM 管理、配置中心与环境变量机密加载。
+  - `src/bridge/`：Unix 平台私有 UDS IPC、Bridge 制品管理与实测兼容验证。
 
-### mcs-web
+### `mcs-web`
 
-已采用 React + TypeScript + Vite + Tailwind；当前为本地交互原型，尚未接入真实业务 API。维护统一 MC 风格控件、实例导航、控制台、配置与数据浏览、备份任务页。前端权限显示只改善体验，最终授权在后端。
+React + TypeScript + Vite + Tailwind CSS 前端应用：
 
-### mc-bridge（历史名称 neoforge-bridge）
+- 编译产物内嵌于后端二进制，采用轻量 History API 路由（`/instances/:id/:tab`、`/admin`），支持刷新保留上下文与浏览器前进/后退，并配合文件编辑未保存离开拦截。
+- 统一使用 Minecraft 风格设计 Token 与弹层尺寸规范（见[UI 规范](ui-design.md)）。
+- 通过工作区快照 WebSocket（`/api/workspace/stream`）、控制台 WebSocket、模组状态流与任务流实时同步后端状态；所有权限控制均在后端强制执行。
 
-Java/Gradle NeoForge 服务端模组，针对明确的 MC/NeoForge 版本构建；无需客户端安装是设计目标，必须验证没有客户端类依赖。只暴露显式能力，不提供任意反射、任意文件读写或未授权命令通道。不承担外部进程保活与备份压缩。
+### `mc-bridge`
 
-## 3. 契约建议
+独立 Git 子模块（Java / Gradle），提供 Fabric、Forge 与 NeoForge 多加载器服务端伴生模组：
 
-- Web API：按 instances、console、configs、data、jobs、backups、metrics 组织；错误含稳定错误码、可读信息和请求 ID，不带凭据。
-- 长任务独立持久化：Running、Blocked（等待用户输入）、Succeeded、Failed、Cancelled；采用单任务独占模型（不设排队状态，并发冲突直接拒绝）；服务重启需协调，不假设所有任务可从任意位置续跑。
-- Bridge 当前 MVP：Unix Domain Socket、私有 per-run 目录，精确版本与 run_id 校验；不携带浏览器 auth session，也不签发/验证 secret/token。以 [Bridge 契约](bridge-artifacts-and-protocol.md) 为准，不能假设其他 Java/操作系统组合均支持。
-- 历史扩展设计曾要求实例级凭据、capabilities、事件序号和重连策略；凭据认证不是当前 MVP 能力或前提。未来若支持远程/跨信任边界传输，需重新设计认证、授权与协议版本，不能直接复用当前无认证 IPC。
-- 世界 API 访问遵守游戏线程模型；有界 DTO 快照与异步传输；不每秒扫全地图。
-- 数据响应标注 source、sampled_at、DataVersion/文件哈希、stale、truncated 与只读/可编辑能力。
+- 仅服务端运行，不要求客户端安装。
+- 通过私有 Unix Domain Socket（每运行独立目录，无认证 Token，依赖目录/Socket 权限与协议/run_id 校验）向后端上报 TPS/MSPT、JVM 内存、在线玩家、维度信息与游戏内事件，并支持结构化命令执行与补全（详见[Bridge 制品与协议契约](bridge-artifacts-and-protocol.md)）。
+- 不承担外部进程保活或世界备份压缩。
 
-## 4. 状态与存储
+## 3. 核心契约与并发模型
 
-应用实体包括实例、运行、任务、备份和审计等。认证实体为本地用户和登录会话；审计使用已验证的用户标识，不存 Cookie。
+- **Web API 与错误语义**：未知 `/api/*` 返回 JSON 404，不回退 SPA；业务接口均要求有效会话 Cookie（`/api/health` 与登录接口除外），写请求必须通过同源 Origin 与 `X-MCS-Request: 1` 校验。
+- **长任务与操作模型**：整合包导入/安装、模组同步/诊断/安装、世界备份等均采用显式状态机（进行中 / 阻断 / 结束），单实例写操作通过生命周期锁互斥，网络等待期间不持有生命周期锁（详见[实例操作与事件](instance-operations.md)）。
+- **数据来源区分**：接口明确区分磁盘快照、进程 `/proc` 指标与 Bridge 运行时遥测，并标注采集时间、陈旧状态（`stale`）或截断标记，避免将缺失值伪造为 `0`。
 
-LaunchSpec：executable、argv、cwd、受控 env。启动参数不拼接 shell。分别管理 desired_state、process_state、game_readiness、bridge_state，避免把 Java 活着、游戏就绪和 Bridge 在线混成同一状态。
+## 4. 状态持久化、排他锁与恢复语义
 
-SQLite 已通过 `application/sqlite.rs` 持久化应用实例和运行记录（包括 start actor_sub）；事务更新状态，WAL、schema v1，存储接口可替换。这不是所有 Config/JVM/Fetcher/Installer/Job/Backup 存储迁移，也不是完整审计系统。任务和审计的全面持久化仍是后续目标。游戏文件留在实例目录，日志轮转，备份另存。文件索引可重建，不能让元数据库成为世界存档的唯一副本。
+### SQLite 与文件边界
 
-当前普通 running 只表示 spawn，非游戏 ready。初始化发现 PID/活跃状态/未结束 run 会隔离为 crashed+recovery_required，历史 run 标记 interrupted；不根据数据库 PID 自动收养、kill 或重复拉起，不声称可接管 stdin。管理员在外部核查停止后提交 confirm_stopped=true，且进程身份/cwd 检查通过才恢复 stopped；本轮正常容器重建保留注册/run、真实 Vanilla SIGKILL 后隔离及显式恢复再启动/停止已有通过证据；不扩展为完整故障矩阵、生产 SSO 或生产部署验收。当前 canonical DB 与 canonical 实例根双锁互斥；spawn_failed/recover 终态写库失败保留 pending 并在进程内重试，SQLite 状态更新不依赖实例目录仍存在且不得改变注册目录。默认 LinuxProcessInspector 对同 UID 不透明 cwd fail closed，部署需专用 UID 与独立 PID namespace。恢复仅依据管理员确认及可见进程证据，不能保证识别换 cwd 的未知孤儿或管理后代，独占管理实例树而非完整进程树隔离；详见第一阶段契约。
+- SQLite 位于 `$MCS_DATA_PATH/state/mcs.sqlite3`，开启 WAL 模式、外键约束与 5 秒 busy timeout，数据库操作在 Tokio blocking pool 执行。
+- 持久化内容包括本地用户与会话、已注册实例、运行记录、统一操作与事件、定时备份与重启计划，以及周期采样的实例时间序列性能指标（带自动保留裁剪，防止数据库无限增长）。
+- 游戏存档、模组、配置、运行日志（`.mcs/runs/`）、游戏消息（`.mcs/messages/`）与世界备份保留在实例目录中，不将整份存档镜像进数据库。
 
-## 5. 初期运行边界
+### 启动顺序与排他锁
 
-建议初期 MCS 后端及其 Java 子进程运行在同一专属服务容器；这是个人使用的同一信任边界，不是恶意模组隔离。模组代码本身有进程权限，应只运行可信整合包。容器非 root、无 Docker socket、无需 privileged。网络和挂载遵循部署规范。
+后端启动按以下顺序执行：
 
-后续若要将 Java 拆为独立容器或远程执行器，需要单独设计生命周期与权限，不通过挂 Docker socket 快速绕过边界。
+1. 解析监听地址（`HOST` / `PORT`）、`MCS_ALLOWED_ORIGIN` 与 `MCS_DATA_PATH`。
+2. 打开并迁移 SQLite（拒绝高于当前二进制支持的 schema 版本）。
+3. 获取双排他锁：canonical 数据库旁的 `.supervisor.lock` 与 canonical 实例根下的 `.mcs-supervisor.lock`，防止多实例后端并发操作同一数据目录。
+4. 恢复应用实例元数据并启动后台任务（进程状态对账、备份调度、重启调度、指标历史采样器）。
+5. 绑定 HTTP 监听并对外提供服务。
+
+### 进程所有权与异常恢复
+
+- `LaunchSpec` 使用结构化 `executable`、`argv`、`cwd` 与受控环境变量，不拼接 shell。
+- 子进程所有权由内存中的 `ModpackInstanceManager` 持有；`running` 表示受管进程已成功 spawn，游戏就绪与 Bridge 连接状态独立展示。
+- 若后端异常重启且数据库中残留活跃运行记录，启动对账会将该实例隔离为 `crashed` + `recovery_required`，并将历史运行标记为 `interrupted`；**不会**仅凭数据库 PID 自动收养、接管 stdin 或强杀进程。
+- 管理员在确认外部已无残留游戏进程后，通过恢复接口提交 `confirm_stopped: true`，后端结合默认 `LinuxProcessInspector` 的 `/proc` 可见证据校验通过后将其恢复为 `stopped`（对同 UID 不可读的 `/proc/<pid>/cwd` 默认 fail closed，因此部署需使用独立 PID namespace 与专用服务 UID）。
+
+## 5. 运行信任边界
+
+MCS 后端与其启动的 Java 游戏进程默认运行在同一专属非 root 容器中，属于个人使用的同一信任边界，并非针对恶意模组的强安全沙箱；应仅运行可信的服务端与模组。容器不启用 `privileged`，不挂载 Docker socket。
