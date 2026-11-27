@@ -120,14 +120,14 @@ pub(super) async fn download(client: &reqwest::Client, url: &str, user_agent: &s
             if bytes.len() as u64 + chunk.len() as u64 > expected { return Err(FetcherError::CacheError("Modrinth 下载实际字节超过原文件大小".into())) }
             bytes.extend_from_slice(&chunk);
             if last_progress.elapsed() >= Duration::from_secs(5) {
-                emit(log, format!("下载进度：{} / {expected} 字节", bytes.len())); last_progress = std::time::Instant::now();
+                emit(log, format!("下载进度：{} / {}", crate::foundation_cache::format_bytes(bytes.len() as u64), crate::foundation_cache::format_bytes(expected))); last_progress = std::time::Instant::now();
             }
         }
         if interrupted { if bytes.len() as u64 == expected { bytes.clear(); } continue }
-        if bytes.len() as u64 != expected { last = format!("连接提前结束，收到 {} / {expected} 字节", bytes.len()); continue }
+        if bytes.len() as u64 != expected { last = format!("连接提前结束，收到 {} / {}", crate::foundation_cache::format_bytes(bytes.len() as u64), crate::foundation_cache::format_bytes(expected)); continue }
         verify_exact_bytes(&bytes, sha1, expected)?;
-        emit(log, format!("下载完成，SHA-1 与大小校验通过（{expected} 字节）"));
+        emit(log, format!("下载完成，SHA-1 与大小校验通过（{}）", crate::foundation_cache::format_bytes(expected)));
         return Ok(bytes);
     }
-    Err(failure("download", format!("下载失败，已自动重试 {} 次；收到 {} / {expected} 字节：{last}", policy.retries.min(8), bytes.len())))
+    Err(failure("download", format!("下载失败，已自动重试 {} 次；收到 {} / {}：{last}", policy.retries.min(8), crate::foundation_cache::format_bytes(bytes.len() as u64), crate::foundation_cache::format_bytes(expected))))
 }

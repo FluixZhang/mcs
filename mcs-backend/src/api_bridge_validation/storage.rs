@@ -1136,8 +1136,11 @@ pub(super) async fn cleanup(
         Some(payload),
         None,
         format!(
-            "已清理：{} 个 Seed、{} 个工作目录、{} 个运行时，释放 {} 字节",
-            resp.removed_seeds, resp.removed_work_dirs, resp.removed_runtimes, resp.freed_bytes
+            "已清理：{} 个 Seed、{} 个工作目录、{} 个运行时，释放 {}",
+            resp.removed_seeds,
+            resp.removed_work_dirs,
+            resp.removed_runtimes,
+            crate::foundation_cache::format_bytes(resp.freed_bytes)
         ),
     );
     Ok(Json(resp))

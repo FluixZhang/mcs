@@ -538,7 +538,9 @@ async fn fetch_json_bounded(
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(JavaLookupError::Upstream(format!(
-                "upstream {url} declared {len} bytes (limit {max_bytes})"
+                "upstream {url} declared {} (limit {})",
+                crate::foundation_cache::format_bytes(len),
+                crate::foundation_cache::format_bytes(max_bytes as u64)
             )));
         }
     }
@@ -549,7 +551,8 @@ async fn fetch_json_bounded(
             .map_err(|e| JavaLookupError::Upstream(format!("reading {url} failed: {e}")))?;
         if buf.len() + chunk.len() > max_bytes {
             return Err(JavaLookupError::Upstream(format!(
-                "upstream {url} exceeded {max_bytes} bytes"
+                "upstream {url} exceeded {}",
+                crate::foundation_cache::format_bytes(max_bytes as u64)
             )));
         }
         buf.extend_from_slice(&chunk);

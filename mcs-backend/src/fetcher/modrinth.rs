@@ -24,7 +24,10 @@ fn exact_file_url(version: &serde_json::Value, sha1: &str, expected_size: u64) -
 fn verify_exact_bytes(bytes: &[u8], sha1: &str, expected_size: u64) -> Result<(), FetcherError> {
     use sha1::{Digest, Sha1};
     if bytes.len() as u64 != expected_size {
-        return Err(FetcherError::ChecksumMismatch { expected: format!("{expected_size} 字节"), actual: format!("{} 字节", bytes.len()) });
+        return Err(FetcherError::ChecksumMismatch {
+            expected: crate::foundation_cache::format_bytes(expected_size),
+            actual: crate::foundation_cache::format_bytes(bytes.len() as u64),
+        });
     }
     let actual = format!("{:x}", Sha1::digest(bytes));
     if !actual.eq_ignore_ascii_case(sha1) {
@@ -61,7 +64,7 @@ impl ModrinthArtifactFetcher {
         let file_url = exact_file_url(&version, sha1, expected_size)?;
         let project_id = version.get("project_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| FetcherError::CacheError("Modrinth 文件缺少项目关联".into()))?;
         let version_id = version.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| FetcherError::CacheError("Modrinth 文件缺少版本关联".into()))?;
-        if let Some(log) = &progress { log(format!("Modrinth 已匹配准确文件（{expected_size} 字节），开始下载")); }
+        if let Some(log) = &progress { log(format!("Modrinth 已匹配准确文件（{}），开始下载", crate::foundation_cache::format_bytes(expected_size))); }
         let bytes = acquisition::download(client, &file_url, user_agent, sha1, expected_size, policy, &progress).await?;
         Ok(Some(FetchedModrinthFile { bytes, identity: ModrinthFileIdentity {
             project_id: project_id.into(), version_id: version_id.into(), sha1: sha1.to_ascii_lowercase(), size: expected_size,

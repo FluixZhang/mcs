@@ -754,8 +754,11 @@ async fn clean(
             Some(payload.clone()),
             None,
             format!(
-                "已清理 {}：移除 {} 项，释放 {} 字节（失败 {} 项）",
-                spec.label, outcome.removed_entries, outcome.freed_bytes, outcome.failed_entries
+                "已清理 {}：移除 {} 项，释放 {}（失败 {} 项）",
+                spec.label,
+                outcome.removed_entries,
+                crate::foundation_cache::format_bytes(outcome.freed_bytes),
+                outcome.failed_entries
             ),
         );
         Ok(Json(payload))

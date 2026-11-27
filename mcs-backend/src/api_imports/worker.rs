@@ -182,7 +182,8 @@ impl Coordinator {
             "extraction",
             46.0,
             &format!(
-                "Archive extracted within the bounded limits ({extract_entries} entries, {extract_bytes} bytes)"
+                "Archive extracted within the bounded limits ({extract_entries} entries, {})",
+                crate::foundation_cache::format_bytes(extract_bytes)
             ),
         )?;
 

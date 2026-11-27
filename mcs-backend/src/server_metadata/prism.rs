@@ -412,8 +412,8 @@ pub async fn fetch_and_ingest_tarball(
                 bytes_counter.store(compressed, Ordering::Release);
                 if compressed > limits.max_compressed_bytes {
                     let msg = format!(
-                        "compressed stream exceeded limit {} bytes",
-                        limits.max_compressed_bytes
+                        "compressed stream exceeded limit {}",
+                        crate::foundation_cache::format_bytes(limits.max_compressed_bytes)
                     );
                     let _ = tx.send(Err(msg.clone()));
                     stream_err = Some(MetadataError::Integrity(msg));

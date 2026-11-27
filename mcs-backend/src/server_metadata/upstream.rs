@@ -74,7 +74,10 @@ async fn fetch_bounded_bytes(
     {
         return Err(MetadataError::Upstream {
             source_name: source_name.into(),
-            message: format!("response from {url} exceeded {max_bytes} bytes"),
+            message: format!(
+                "response from {url} exceeded {}",
+                crate::foundation_cache::format_bytes(max_bytes as u64)
+            ),
         });
     }
     let mut stream = resp.bytes_stream();
@@ -87,7 +90,10 @@ async fn fetch_bounded_bytes(
         if out.len() + chunk.len() > max_bytes {
             return Err(MetadataError::Upstream {
                 source_name: source_name.into(),
-                message: format!("body from {url} exceeded {max_bytes} bytes"),
+                message: format!(
+                    "body from {url} exceeded {}",
+                    crate::foundation_cache::format_bytes(max_bytes as u64)
+                ),
             });
         }
         out.extend_from_slice(&chunk);

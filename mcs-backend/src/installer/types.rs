@@ -194,7 +194,11 @@ impl ManualModRequirement {
     pub fn verify(&self, bytes: &[u8]) -> Result<(), String> {
         use sha1::{Digest, Sha1};
         if bytes.len() as u64 != self.size {
-            return Err(format!("文件大小不匹配：要求 {} 字节，收到 {} 字节", self.size, bytes.len()));
+            return Err(format!(
+                "文件大小不匹配：要求 {}，收到 {}",
+                crate::foundation_cache::format_bytes(self.size),
+                crate::foundation_cache::format_bytes(bytes.len() as u64)
+            ));
         }
         let expected = self.sha1.as_deref().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or("平台未提供有效的 SHA-1，无法安全校验此文件，请刷新平台信息")?;

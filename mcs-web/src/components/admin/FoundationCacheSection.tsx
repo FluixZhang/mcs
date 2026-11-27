@@ -98,7 +98,7 @@ export function FoundationCacheSection() {
       await requireOk(response);
       const result = await response.json();
       if (alive.current) {
-        setConfirm(false); setFilter(''); setNotice(`已移除 ${number(result.removed_objects)} 个缓存对象（${number(result.removed_bytes)} 字节）。`);
+        setConfirm(false); setFilter(''); setNotice(`已移除 ${number(result.removed_objects)} 个缓存对象（${compactSize(result.removed_bytes)}）。`);
         await browse(0, '');
       }
     } catch (e) { if (alive.current) setError((e as Error).message); }

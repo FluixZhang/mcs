@@ -235,7 +235,7 @@ async fn run_modrinth_sync(state: Arc<Coordinator>, actor: Actor, id: String) {
             };
             match fetched {
                 Ok(Some(file)) => {
-                    sync_log(&state, &id, &format!("{prefix}：下载返回 {} 字节，按原整合包要求复核", file.bytes.len()));
+                    sync_log(&state, &id, &format!("{prefix}：下载返回 {}，按原整合包要求复核", crate::foundation_cache::format_bytes(file.bytes.len() as u64)));
                     match upload(State(state.clone()), Extension(actor.clone()), Path((id.clone(), requirement.file_id)), axum::body::Bytes::from(file.bytes)).await {
                         Ok(_) => {
                             let stored = state.mutate(&id, |r| {

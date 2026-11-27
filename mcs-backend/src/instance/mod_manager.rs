@@ -229,7 +229,7 @@ impl ModManager {
 
         let dest_path = mods_dir.join(file_name);
         tokio::fs::write(&dest_path, jar_bytes).await.map_err(InstanceError::Io)?;
-        debug!("Installed mod {:?} ({} bytes)", dest_path, jar_bytes.len());
+        debug!("Installed mod {:?} ({})", dest_path, crate::foundation_cache::format_bytes(jar_bytes.len() as u64));
 
         let list = Self::list_mods(instance_dir).await?;
         list.into_iter()

@@ -95,7 +95,7 @@ impl Default for InspectionBudget {
 
 fn charge(used: &mut u64, count: u64, limit: u64, label: &str) -> Result<(), String> {
     *used = used.checked_add(count).ok_or_else(|| format!("{label}字节数溢出"))?;
-    if *used > limit { return Err(format!("{label}超过预算 {limit} 字节")); }
+    if *used > limit { return Err(format!("{label}超过预算 {}", crate::foundation_cache::format_bytes(limit))); }
     Ok(())
 }
 

@@ -237,8 +237,11 @@ impl WorldManager {
         tokio::fs::write(&meta_json_path, json_str).await.map_err(InstanceError::Io)?;
 
         info!(
-            "Created unified backup '{}' (size: {} bytes, format: {:?}, live: {})",
-            file_name, file_size_bytes, format_type, is_live
+            "Created unified backup '{}' (size: {}, format: {:?}, live: {})",
+            file_name,
+            crate::foundation_cache::format_bytes(file_size_bytes),
+            format_type,
+            is_live
         );
 
         Ok(record)

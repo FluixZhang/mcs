@@ -138,7 +138,7 @@ async fn clear(
         "completed",
         Some(payload.clone()),
         None,
-        format!("已移除 {count} 个缓存对象（{bytes} 字节）"),
+        format!("已移除 {count} 个缓存对象（{}）", crate::foundation_cache::format_bytes(bytes)),
     );
     Ok(Json(payload))
 }

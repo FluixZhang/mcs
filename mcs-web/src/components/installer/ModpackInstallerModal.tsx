@@ -447,10 +447,15 @@ export const ModpackInstallerModal: React.FC<ModpackInstallerModalProps> = ({ up
 
           {step === 'SELECT' && !upgrade && (isPack ? <ModpackPicker selectedModpack={pack || undefined} selectedVersion={version} onSelect={selectPack} /> : <BaseLoaderPicker targetType={target} mcVersion={baseArtifact.mcVersion} loaderVersion={baseArtifact.loaderVersion} refreshToken={pickerRefreshToken} onChange={({ mcVersion, loaderVersion }) => { setStaleSelectionNotice(null); setBaseArtifact({ mcVersion, loaderVersion: loaderVersion || '' }); }} />)}
 
-          {trackingId && <div className="max-w-4xl mx-auto mb-3 flex flex-wrap items-center gap-2 text-sm">
-            {tracking.notice && <p role="status">{tracking.notice}</p>}
-            <button type="button" className="ui-btn" disabled={tracking.checking} onClick={tracking.retry}>重新读取任务状态</button>
-          </div>}
+          {trackingId && tracking.notice && (
+            <div className={`max-w-4xl mx-auto mb-4 border-2 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3 ${tracking.missing ? 'border-[#6b5620] bg-[#2a2312] text-[#f0d27a]' : 'border-[#394534] bg-[#1a2018] text-[#cdd7c6]'}`}>
+              <p role="status" className="flex-1 min-w-0 leading-relaxed">{tracking.notice}</p>
+              <button type="button" className="ui-btn ui-btn-sm shrink-0" disabled={tracking.checking} onClick={tracking.retry}>
+                <RefreshCw size={13} className={tracking.checking ? 'animate-spin' : ''} />
+                <span>重新读取任务状态</span>
+              </button>
+            </div>
+          )}
           {step === 'ANALYZE' && <ImportJobPanel
             title="整合包分析"
             snapshot={importSnapshot}

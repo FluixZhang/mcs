@@ -154,7 +154,10 @@ async fn extraction_progress_uses_few_log_lines() {
             &id,
             "extraction",
             46.0,
-            &format!("Archive extracted within the bounded limits ({entries} entries, {bytes} bytes)"),
+            &format!(
+                "Archive extracted within the bounded limits ({entries} entries, {})",
+                crate::foundation_cache::format_bytes(bytes)
+            ),
         )
         .unwrap();
 

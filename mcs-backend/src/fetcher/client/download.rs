@@ -292,7 +292,7 @@ async fn transfer(
         }
         file.flush().await?;
         if failed { continue }
-        if total > 0 && offset != total { last_error = format!("下载不完整：收到 {offset} / {total} 字节"); continue }
+        if total > 0 && offset != total { last_error = format!("下载不完整：收到 {} / {}", crate::foundation_cache::format_bytes(offset), crate::foundation_cache::format_bytes(total)); continue }
         if offset == 0 { return Err(error(url, "服务器返回空文件")) }
         complete = true; break;
     }

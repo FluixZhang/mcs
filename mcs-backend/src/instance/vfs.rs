@@ -26,7 +26,11 @@ pub enum VfsError {
     #[error("Path is a file, expected directory: '{path}'")]
     NotADirectory { path: String },
 
-    #[error("File size exceeds maximum readable threshold ({size} bytes > {limit} bytes)")]
+    #[error(
+        "File size exceeds maximum readable threshold ({} > {})",
+        crate::foundation_cache::format_bytes(*size),
+        crate::foundation_cache::format_bytes(*limit)
+    )]
     FileTooLarge { size: u64, limit: u64 },
 
     #[error("Target path already exists: '{path}'")]

@@ -176,9 +176,9 @@ pub(super) fn validate_raw_content(content: &str) -> Result<(), ApiError> {
     }
     if content.len() > MAX_PROPERTIES_BYTES {
         return Err(ApiError::invalid(format!(
-            "内容过大（{} 字节，超过上限 {} 字节 / 1 MiB）",
-            content.len(),
-            MAX_PROPERTIES_BYTES
+            "内容过大（{}，超过上限 {}）",
+            crate::foundation_cache::format_bytes(content.len() as u64),
+            crate::foundation_cache::format_bytes(MAX_PROPERTIES_BYTES as u64)
         )));
     }
     if content.contains('\0') {

@@ -59,7 +59,9 @@ pub(super) async fn read_properties(dir: &FsPath, limit: u64) -> Result<FileSnap
             Ok(FileSnapshot::missing())
         }
         Err(VfsError::FileTooLarge { size, limit }) => Err(ApiError::invalid(format!(
-            "server.properties 过大（{size} 字节，超过上限 {limit} 字节），请使用原始文本编辑"
+            "server.properties 过大（{}，超过上限 {}），请使用原始文本编辑",
+            crate::foundation_cache::format_bytes(size),
+            crate::foundation_cache::format_bytes(limit)
         ))),
         Err(_) => Err(ApiError::unavailable()),
     }
