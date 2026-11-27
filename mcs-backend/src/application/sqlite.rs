@@ -13,10 +13,11 @@ mod workspace;
 mod restart_scheduler;
 mod backup_scheduler;
 pub mod installer_experience;
+mod metrics_history;
 #[cfg(test)]
 mod operations_tests;
 mod users;
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -203,6 +204,9 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     }
     if version < 9 {
         installer_experience::migrate(&tx)?;
+    }
+    if version < 10 {
+        metrics_history::migrate(&tx)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(database_error)?;
@@ -476,6 +480,8 @@ impl ApplicationStore for SqliteStore {
             // orphan-avoiding delete rather than leaving a partial tree.
             tx.execute("DELETE FROM operations WHERE instance_id=?1", [&id]).map_err(database_error)?;
             tx.execute("DELETE FROM operation_tombstones WHERE instance_id=?1", [&id]).map_err(database_error)?;
+            tx.execute("DELETE FROM instance_metrics_samples WHERE instance_id = ?1", [&id])
+                .map_err(database_error)?;
             tx.execute("DELETE FROM instance_events WHERE instance_id = ?1", [&id])
                 .map_err(database_error)?;
             tx.execute("DELETE FROM runs WHERE instance_id = ?1", [&id])
@@ -1011,5 +1017,59 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION + 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_samples_migrate_from_v9_and_cascade_on_instance_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("v9.sqlite");
+        // Build a v1 DB and upgrade all the way to SCHEMA_VERSION (10)
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE instances (id TEXT PRIMARY KEY NOT NULL, canonical_dir TEXT NOT NULL UNIQUE, metadata TEXT NOT NULL, last_error TEXT, recovery_required INTEGER NOT NULL CHECK (recovery_required IN (0, 1)));
+                     CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE RESTRICT, actor_sub TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, pid INTEGER, process_identity TEXT, outcome TEXT NOT NULL, error TEXT, exit_code INTEGER);
+                     CREATE INDEX runs_instance_started ON runs(instance_id, started_at DESC, id DESC);
+                     PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+        let store = SqliteStore::open(&database).await.unwrap();
+        store.insert_instance(instance(temp.path(), "a")).await.unwrap();
+        store.insert_instance(instance(temp.path(), "b")).await.unwrap();
+        store
+            .insert_metrics_samples(vec![
+                crate::metrics_history::MetricsSample {
+                    instance_id: "a".into(),
+                    sampled_at_ms: 1_000,
+                    state: "running".into(),
+                    bridge_connected: true,
+                    tps: Some(20.0),
+                    mspt: Some(5.0),
+                    online_players: Some(2),
+                    heap_used_bytes: Some(128),
+                    heap_max_bytes: Some(512),
+                    rss_bytes: Some(256),
+                },
+                crate::metrics_history::MetricsSample {
+                    instance_id: "b".into(),
+                    sampled_at_ms: 1_000,
+                    state: "running".into(),
+                    bridge_connected: false,
+                    tps: None,
+                    mspt: None,
+                    online_players: None,
+                    heap_used_bytes: None,
+                    heap_max_bytes: None,
+                    rss_bytes: Some(128),
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(store.query_metrics_samples("a", 0, 2_000).await.unwrap().len(), 1);
+        assert!(store.delete_instance("a").await.unwrap());
+        assert!(store.query_metrics_samples("a", 0, 2_000).await.unwrap().is_empty());
+        assert_eq!(store.query_metrics_samples("b", 0, 2_000).await.unwrap().len(), 1);
     }
 }

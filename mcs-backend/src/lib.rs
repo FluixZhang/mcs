@@ -40,6 +40,7 @@ pub mod api_ops;
 pub mod api_bridge;
 pub mod api_bridge_validation;
 pub mod api_metrics;
+pub mod metrics_history;
 pub mod api_console;
 pub mod api_events;
 pub mod api_logs;

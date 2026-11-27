@@ -21,20 +21,24 @@
 //! a missing value becomes `null` (never `0`). In particular `tps` is allowed
 //! to be `null` until the bridge has measured a positive tick window, and that
 //! null is passed through unchanged.
-use crate::application::{AppError, Application, StoredInstance};
+use crate::application::{AppError, Application, SqliteStore, StoredInstance};
 use crate::auth::{self, Authenticator};
 use crate::bridge::TelemetrySnapshot;
 use crate::instance::InstanceState;
+use crate::metrics_history::{
+    build_history_response, epoch_ms, MetricsHistoryResponse, MetricsSample, MetricsWindow,
+};
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 /// JSON responses here are tiny; keep the default body limit small.
 const JSON_BODY_LIMIT: usize = 64 * 1024;
@@ -46,10 +50,28 @@ const JSON_BODY_LIMIT: usize = 64 * 1024;
 trait MetricsSource: Send + Sync {
     async fn instance(&self, id: &str) -> Result<StoredInstance, AppError>;
     async fn telemetry(&self, id: &str) -> Result<Option<TelemetrySnapshot>, AppError>;
+    async fn history_samples(
+        &self,
+        id: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<MetricsSample>, AppError>;
 }
 
 struct ApplicationMetrics {
     app: Arc<Application>,
+    history_store: OnceCell<Arc<SqliteStore>>,
+}
+
+impl ApplicationMetrics {
+    async fn store(&self) -> Result<&Arc<SqliteStore>, AppError> {
+        self.history_store
+            .get_or_try_init(|| async {
+                let store = SqliteStore::open(&self.app.config().database_path).await?;
+                Ok::<Arc<SqliteStore>, AppError>(Arc::new(store))
+            })
+            .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -61,10 +83,21 @@ impl MetricsSource for ApplicationMetrics {
     async fn telemetry(&self, id: &str) -> Result<Option<TelemetrySnapshot>, AppError> {
         self.app.bridge_telemetry(id).await
     }
+
+    async fn history_samples(
+        &self,
+        id: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<MetricsSample>, AppError> {
+        let store = self.store().await?;
+        Ok(store.query_metrics_samples(id, from_ms, to_ms).await?)
+    }
 }
 
 struct MetricsState {
     source: Arc<dyn MetricsSource>,
+    now_ms: fn() -> i64,
 }
 
 /// The full read-only metrics view. Every field is always present so the shape
@@ -211,9 +244,9 @@ impl DimensionView {
 /// Process-level resident/virtual memory from `/proc/<pid>/status`, in bytes.
 /// `source` is deliberately `proc_rss` (the OS process), not JVM heap.
 #[derive(Debug, Serialize)]
-struct MemoryView {
+pub(crate) struct MemoryView {
     source: &'static str,
-    rss_bytes: u64,
+    pub(crate) rss_bytes: u64,
     vm_size_bytes: u64,
 }
 
@@ -262,7 +295,7 @@ impl TelemetryView {
 }
 
 /// Serialize the enum with its canonical `snake_case` name.
-fn state_label(state: InstanceState) -> String {
+pub(crate) fn state_label(state: InstanceState) -> String {
     match state {
         InstanceState::Stopped => "stopped",
         InstanceState::Starting => "starting",
@@ -313,7 +346,7 @@ fn build_metrics(
 /// Read `VmRSS`/`VmSize` (reported in kB) from `/proc/<pid>/status`. Returns
 /// `None` when there is no pid or the status file is unreadable/incomplete, so
 /// callers never receive an invented number.
-fn read_proc_memory(pid: Option<u32>) -> Option<MemoryView> {
+pub(crate) fn read_proc_memory(pid: Option<u32>) -> Option<MemoryView> {
     let pid = pid?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let mut rss_kib = None;
@@ -350,6 +383,27 @@ async fn get_metrics(
     Ok(Json(build_metrics(&instance, telemetry, memory)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct HistoryQuery {
+    window: Option<String>,
+}
+
+/// `GET /api/instances/:id/metrics/history?window=15m|1h|6h|24h` (default `1h`).
+async fn get_metrics_history(
+    State(state): State<Arc<MetricsState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<MetricsHistoryResponse>, ApiError> {
+    let window = MetricsWindow::parse(query.window.as_deref()).map_err(AppError::Invalid)?;
+    let _instance = state.source.instance(&id).await?;
+    let to_ms = (state.now_ms)();
+    let from_ms = to_ms.saturating_sub(window.duration_ms());
+    let samples = state.source.history_samples(&id, from_ms, to_ms).await?;
+    Ok(Json(build_history_response(
+        id, window, from_ms, to_ms, samples,
+    )))
+}
+
 struct ApiError(AppError);
 impl std::fmt::Debug for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -374,14 +428,18 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Protected, GET-only metrics route. The parent router mounts this.
+/// Protected, GET-only metrics routes. The parent router mounts this.
 pub fn router(
     app: Arc<Application>,
     authenticator: Arc<dyn Authenticator>,
     origin: String,
 ) -> Router {
     let state = Arc::new(MetricsState {
-        source: Arc::new(ApplicationMetrics { app }),
+        source: Arc::new(ApplicationMetrics {
+            app,
+            history_store: OnceCell::new(),
+        }),
+        now_ms: epoch_ms,
     });
     routes(state, authenticator, origin)
 }
@@ -393,6 +451,7 @@ fn routes(
 ) -> Router {
     let routes = Router::new()
         .route("/api/instances/:id/metrics", get(get_metrics))
+        .route("/api/instances/:id/metrics/history", get(get_metrics_history))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .with_state(state);
     auth::protected_router(routes, authenticator, origin)
@@ -433,10 +492,21 @@ mod tests {
         }
     }
 
-    /// A mock source: an instance (or `NotFound`) plus an injected snapshot.
+    /// A mock source: an instance (or `NotFound`), an injected snapshot, and optional history samples.
     struct MockSource {
         instance: Option<StoredInstance>,
         telemetry: Option<TelemetrySnapshot>,
+        history: Vec<MetricsSample>,
+    }
+
+    impl MockSource {
+        fn new(instance: Option<StoredInstance>, telemetry: Option<TelemetrySnapshot>) -> Self {
+            Self {
+                instance,
+                telemetry,
+                history: Vec::new(),
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -450,6 +520,20 @@ mod tests {
 
         async fn telemetry(&self, _id: &str) -> Result<Option<TelemetrySnapshot>, AppError> {
             Ok(self.telemetry.clone())
+        }
+
+        async fn history_samples(
+            &self,
+            id: &str,
+            from_ms: i64,
+            to_ms: i64,
+        ) -> Result<Vec<MetricsSample>, AppError> {
+            Ok(self
+                .history
+                .iter()
+                .filter(|s| s.instance_id == id && s.sampled_at_ms >= from_ms && s.sampled_at_ms <= to_ms)
+                .cloned()
+                .collect())
         }
     }
 
@@ -465,6 +549,7 @@ mod tests {
     fn state_with(source: MockSource) -> Arc<MetricsState> {
         Arc::new(MetricsState {
             source: Arc::new(source),
+            now_ms: || 1_793_873_902_000,
         })
     }
 
@@ -477,10 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_instance_is_not_found() {
-        let state = state_with(MockSource {
-            instance: None,
-            telemetry: None,
-        });
+        let state = state_with(MockSource::new(None, None));
         let error = get_metrics(State(state), Path("ghost".into()))
             .await
             .unwrap_err();
@@ -490,10 +572,10 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_instance_reports_no_bridge_or_memory() {
-        let state = state_with(MockSource {
-            instance: Some(instance("base", InstanceState::Stopped, None)),
-            telemetry: None,
-        });
+        let state = state_with(MockSource::new(
+            Some(instance("base", InstanceState::Stopped, None)),
+            None,
+        ));
         let body = render(state, "base").await;
         assert_eq!(
             body,
@@ -522,10 +604,10 @@ mod tests {
             "dimensions_truncated": false,
             "entity_scan_truncated": false
         });
-        let state = state_with(MockSource {
-            instance: Some(instance("world", InstanceState::Running, None)),
-            telemetry: Some(snapshot(data, false)),
-        });
+        let state = state_with(MockSource::new(
+            Some(instance("world", InstanceState::Running, None)),
+            Some(snapshot(data, false)),
+        ));
         let body = render(state, "world").await;
         assert_eq!(
             body,
@@ -668,10 +750,10 @@ mod tests {
             "sample_ticks": 1,
             "sample_seconds": 0.0
         });
-        let state = state_with(MockSource {
-            instance: Some(instance("world", InstanceState::Running, None)),
-            telemetry: Some(snapshot(data, false)),
-        });
+        let state = state_with(MockSource::new(
+            Some(instance("world", InstanceState::Running, None)),
+            Some(snapshot(data, false)),
+        ));
         let body = render(state, "world").await;
         assert_eq!(
             body,
@@ -697,10 +779,10 @@ mod tests {
             "jvm_heap_max": 2147483648u64, "jvm_nonheap_used": 104857600u64,
             "jvm_threads": 42u64, "jvm_uptime_ms": 987654u64
         });
-        let state = state_with(MockSource {
-            instance: Some(instance("world", InstanceState::Running, None)),
-            telemetry: Some(snapshot(data, false)),
-        });
+        let state = state_with(MockSource::new(
+            Some(instance("world", InstanceState::Running, None)),
+            Some(snapshot(data, false)),
+        ));
         let body = render(state, "world").await;
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         let jvm = &value["telemetry"]["jvm"];
@@ -715,10 +797,10 @@ mod tests {
     #[tokio::test]
     async fn stale_telemetry_is_disconnected_but_still_reported() {
         let data = json!({"type": "telemetry", "timestamp": 7u64, "tps": 20.0, "mspt": 5.0});
-        let state = state_with(MockSource {
-            instance: Some(instance("world", InstanceState::Running, None)),
-            telemetry: Some(snapshot(data, true)),
-        });
+        let state = state_with(MockSource::new(
+            Some(instance("world", InstanceState::Running, None)),
+            Some(snapshot(data, true)),
+        ));
         let body = render(state, "world").await;
         let value: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["bridge"]["connected"], json!(false));
@@ -730,10 +812,10 @@ mod tests {
     #[tokio::test]
     async fn running_instance_reports_proc_rss_for_its_pid() {
         // Use this test process as a real, readable `/proc/<pid>/status` target.
-        let state = state_with(MockSource {
-            instance: Some(instance("world", InstanceState::Running, Some(std::process::id()))),
-            telemetry: None,
-        });
+        let state = state_with(MockSource::new(
+            Some(instance("world", InstanceState::Running, Some(std::process::id()))),
+            None,
+        ));
         let body = render(state, "world").await;
         let value: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["memory"]["source"], json!("proc_rss"));
@@ -749,5 +831,149 @@ mod tests {
         assert!(read_proc_memory(None).is_none());
         // No process owns u32::MAX, so `/proc/<pid>/status` is unreadable.
         assert!(read_proc_memory(Some(u32::MAX)).is_none());
+    }
+
+    struct StubAuth;
+
+    #[async_trait::async_trait]
+    impl Authenticator for StubAuth {
+        async fn authenticate(&self, session: &str) -> Result<auth::Actor, auth::AuthError> {
+            if session == "valid-token" {
+                Ok(auth::Actor {
+                    sub: "user:1".into(),
+                    username: "admin".into(),
+                })
+            } else {
+                Err(auth::AuthError::Unauthorized)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_history_enforces_auth_404_and_window_validation() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let now = 1_793_873_902_000i64;
+        let state = Arc::new(MetricsState {
+            source: Arc::new(MockSource {
+                instance: Some(instance("world", InstanceState::Running, None)),
+                telemetry: None,
+                history: vec![
+                    MetricsSample {
+                        instance_id: "world".into(),
+                        sampled_at_ms: now - 10_000,
+                        state: "running".into(),
+                        bridge_connected: true,
+                        tps: Some(19.9),
+                        mspt: Some(4.2),
+                        online_players: Some(3),
+                        heap_used_bytes: Some(500_000),
+                        heap_max_bytes: Some(2_000_000),
+                        rss_bytes: Some(900_000),
+                    },
+                    // Outside 15m window, inside 1h window
+                    MetricsSample {
+                        instance_id: "world".into(),
+                        sampled_at_ms: now - 30 * 60 * 1000,
+                        state: "running".into(),
+                        bridge_connected: true,
+                        tps: Some(20.0),
+                        mspt: Some(3.0),
+                        online_players: Some(1),
+                        heap_used_bytes: Some(400_000),
+                        heap_max_bytes: Some(2_000_000),
+                        rss_bytes: Some(800_000),
+                    },
+                ],
+            }),
+            now_ms: || 1_793_873_902_000,
+        });
+        let app = routes(state, Arc::new(StubAuth), "http://localhost:3000".into());
+
+        // Unauthenticated -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::get("/api/instances/world/metrics/history")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing instance -> 404
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::get("/api/instances/ghost/metrics/history")
+                    .header(header::COOKIE, "mcs_session=valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Invalid window -> 400
+        let bad_window = app
+            .clone()
+            .oneshot(
+                Request::get("/api/instances/world/metrics/history?window=7d")
+                    .header(header::COOKIE, "mcs_session=valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_window.status(), StatusCode::BAD_REQUEST);
+
+        // Default window (1h) returns both points
+        let default_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/instances/world/metrics/history")
+                    .header(header::COOKIE, "mcs_session=valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_resp.status(), StatusCode::OK);
+        let body = to_bytes(default_resp.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["instance_id"], "world");
+        assert_eq!(json["window"], "1h");
+        assert_eq!(json["resolution_ms"], 30_000);
+        assert_eq!(json["to_ms"], now);
+        assert_eq!(json["from_ms"], now - 3_600_000);
+        assert_eq!(json["points"].as_array().unwrap().len(), 2);
+
+        // 15m window returns only the recent point
+        let short_resp = app
+            .oneshot(
+                Request::get("/api/instances/world/metrics/history?window=15m")
+                    .header(header::COOKIE, "mcs_session=valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_resp.status(), StatusCode::OK);
+        let body = to_bytes(short_resp.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["window"], "15m");
+        assert_eq!(json["resolution_ms"], 15_000);
+        let points = json["points"].as_array().unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0]["tps"], 19.9);
+        assert_eq!(points[0]["mspt"], 4.2);
+        assert_eq!(points[0]["online_players"], 3);
+        assert_eq!(points[0]["heap_used_bytes"], 500_000);
+        assert_eq!(points[0]["heap_max_bytes"], 2_000_000);
+        assert_eq!(points[0]["rss_bytes"], 900_000);
+        assert_eq!(points[0]["sample_count"], 1);
     }
 }

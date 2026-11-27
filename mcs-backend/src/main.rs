@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let origin = auth_config.allowed_origin.clone();
     let repository = Arc::new(SqliteStore::open(&config.database_path).await?);
     let authenticator = Arc::new(SessionAuth::new(repository.clone()));
-    let application = Application::initialize(config, repository).await?;
+    let application = Application::initialize(config, repository.clone()).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Optional operator-requested start during deployment. Use the normal managed
     // lifecycle (including preflight, run ownership and audit), never a detached JVM.
@@ -36,6 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reconciler = application.spawn_reconciler();
     let mod_watcher = application.spawn_mod_watcher();
     let metadata_scheduler = application.spawn_server_metadata_scheduler();
+    let metrics_sampler = mcs_backend::metrics_history::spawn_sampler(application.clone(), repository);
     info!("MCS Backend & Web listening on http://{}", listener.local_addr()?);
     let shutdown_app = application.clone();
     let result = axum::serve(listener, web::router(application.clone(), authenticator, origin))
@@ -50,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     reconciler.abort();
     mod_watcher.abort();
     metadata_scheduler.abort();
+    metrics_sampler.abort();
     application.shutdown().await?;
     result?;
     Ok(())
