@@ -1,280 +1,91 @@
-import { AnalysisFindings } from './AnalysisFindings';
-import { hasRiskSummary, matchesClientScope, type DisablePreview } from './clientDisablePlan';
-import { analyzeMod, installedVersion, environment, servicePolicy, clientDisableFinding, type AnalysisInput } from './modAnalysis';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileSearch, Loader2, Package, RefreshCw, Search, Trash2, BookOpen, ExternalLink, Play, PowerOff, Plus, Download, Broom } from 'lucide-react';
-import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../utils/markdown-renderer';
-import { OperationLog } from './OperationLog';
+import { analyzeMod } from './modAnalysis';
 import { WorkspaceDialog } from './WorkspaceDialog';
-import { ModDependenciesView, type DependencyRelations } from './ModDependenciesView';
-import { ArchiveIdentities, indexDuplicateGroups, type DuplicateGroup, type ArchiveFact } from './ArchiveIdentities';
+import { indexDuplicateGroups } from './ArchiveIdentities';
 import { ModAdditionsDialog } from './ModAdditionsDialog';
 import { ModImpactDialog } from './ModImpactDialog';
-import { CatalogDetail } from '../catalog/CatalogDetail';
-import { directCatalogHit, type CatalogProjectRef } from '../catalog/catalog-api';
-import { ModCatalogDialog } from '../catalog/ModCatalogDialog';
-import { catalogHint, projectProviders, UpgradeVersionChooser, type UpgradeProject } from './upgrades/UpgradeVersionChooser';
-import { UpgradeWorkspace } from './upgrades/UpgradeWorkspace';
 import { useUpgrade } from './upgrades/useUpgrade';
-import { isLive, pin, upgradePhases } from './upgrades/upgradeApi';
-import { type AdditionTask, type CommunityFailure, isTrustedOfficialWebUrl, isCommunityManualDownloadEligible, getCommunityFailureLabel } from './modAdditionsTypes';
+import { isLive } from './upgrades/upgradeApi';
 import type { InstancePendingRequests } from './additions/useAdditionBatch';
 import { OperationDetailView } from './OperationDetailView';
-import { operationKindLabel, operationStatusMeta } from './operationsTypes';
 import { mutationFiles, useModMutationOperations } from './useModMutationOperations';
-
 import { useModsStream } from './useModsStream';
-import { useModResource } from './useModResource';
-import type { BatchView } from './additions/batchTypes';
-type BatchSummary = Pick<BatchView, 'batch_id' | 'phase' | 'revision' | 'expires_at_ms'>;
+import {
+  isActiveTask,
+  isMaintenanceTask,
+  isTaskPlanReady,
+  type Mod,
+  type ModsPanelProps,
+  type UnifiedTaskItem,
+} from './mods/modsTypes';
+import { useModsData } from './mods/useModsData';
+import { useModActions } from './mods/useModActions';
+import { useModAdditionsDialog } from './mods/useModAdditionsDialog';
+import { ModsHeader } from './mods/ModsHeader';
+import { TaskLogDialog } from './mods/TaskLogDialog';
+import { ModsTable } from './mods/ModsTable';
+import { DisableClientsPreviewDialog } from './mods/DisableClientsPreviewDialog';
+import { ClearMetadataDialog, EnableModDialog } from './mods/ModActionDialogs';
+import { ModDetailsDialog } from './mods/ModDetailsDialog';
+import { ModsUpgradeDialogs } from './mods/ModsUpgradeDialogs';
 
-type Task = { id: string; kind: string; status: string; phase: string; depends_on?: string | null; log_id?: string | null; total: number; completed: number; hashed: number; failed: number; current_file?: string | null; cancel_requested: boolean; error?: string | null };
-type Assessment = { auto_disable?: boolean; filter_deferred?: boolean; required_by?: { file: string }[]; incompatible_reason?: string | null };
-type Mod = AnalysisInput & { file: string; name?: string; mod_id?: string; version?: string; authors: string[]; description?: string; enabled: boolean; size: number; icon_url?: string; environment?: string; verified_client_only?: boolean; is_bridge: boolean; toggleable: boolean; deletable: boolean; catalog_projects?: CatalogProjectRef[]; upgrade_projects?: UpgradeProject[]; platforms: (UpgradeProject & { url?: string })[]; hashes: { sha1: string; sha512: string }; synced_ms?: number; parse_error?: string; archive_kind?: 'loader_library' | 'mod' | 'unknown'; dependency_relations?: DependencyRelations; diagnosis?: { dependencies?: { mod_id: string; status: string }[]; compatible?: boolean; incompatible_reason?: string; metadata_assessment?: Assessment; dependency_relations?: DependencyRelations } | null };
-
-type Information = { instance_id?: string; mc_version?: string; loader?: string; loader_version?: string; mods: Mod[]; counts: { total: number; synced: number; pending: number }; diagnostic?: { local_facts?: ArchiveFact[]; duplicate_groups?: DuplicateGroup[]; client_batch_scope_schema?: number; operation_id: string; candidates: string[]; counts: Record<string, number> } | null };
-type Tasks = { sync?: Task | null; diagnosis?: Task | null };
-import type { TerrainTarget } from './world/TerrainAction';
-type TerrainTrip = { target?: TerrainTarget };
-interface Props { visible?: boolean; terrainTrip?: TerrainTrip; onBackToWorld?: () => void; onKeepMountedChange?: (keep: boolean) => void; instanceId: string; serverState?: string; recoveryNeeded?: boolean; externalPendingLocks?: InstancePendingRequests; onExternalPendingLocksChange?: (locks: InstancePendingRequests) => void }
-class ApiFailure extends Error { constructor(message: string, public code?: string, public status?: number) { super(message); } }
-const active = (task?: { status: string } | null) => !!task && ['queued', 'running'].includes(task.status);
-const phases: Record<string, string> = {
-  queued: '准备中',
-  waiting_sync: '等待更新模组信息',
-  waiting_mod_scan: '等待模组扫描完成',
-  draining_mod_scan: '正在结束准备，等待扫描完成',
-  verifying_inventory: '重新核对文件清单',
-  hashing: '核对文件',
-  syncing: '正在更新模组信息',
-  diagnosing: '正在分析模组信息',
-  publishing: '保存中',
-  saving: '保存中',
-  finished: '已结束',
-  inspecting: '检验中',
-  downloading: '下载中',
-  installing: '安装中',
-  plan_ready: '待确认安装',
-  plan_submitted: '已提交安装',
-  plan_expired: '计划已过期',
-  plan_cancelled: '计划已取消',
-  plan_unavailable: '计划已失效',
-  staging: '校验文件中',
-  staging_candidates: '下载文件中',
-  finalizing: '更新配置中',
-  recovering: '确认恢复状态',
-  resolving_metadata: '解析依赖中',
-  selection_ready: '待选择前置模组',
-  acquiring: '下载文件中',
-  awaiting_files: '待补齐文件',
-  final_review: '待确认安装',
-  submitted: '已提交安装',
-  completed: '已完成安装',
-  expired: '已过期',
-  stale: '已失效',
-  unavailable: '暂不可用',
-  recovery_required: '需恢复状态',
-};
-const statuses: Record<string, string> = { succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
-const isMaintenanceTask = (kind: string) => kind === 'sync' || kind === 'diagnose';
-const taskKindLabel = (kind: string) => {
-  switch (kind) {
-    case 'sync': return '更新模组信息';
-    case 'diagnose': return '模组信息分析';
-    case 'community_prepare': return '社区模组检查';
-    case 'community_batch': return '社区模组添加';
-    case 'upload_inspect': return '上传模组检查';
-    case 'install': return '模组安装';
-    case 'recovery_accept': return '确认恢复现状';
-    default: return '模组任务';
-  }
-};
-const isTaskPlanReady = (
-  task: { status: string; phase: string; plan_expires_at_ms?: number | null },
-  now: number
-) => {
-  if (task.status !== 'succeeded' || task.phase !== 'plan_ready') return false;
-  if (task.plan_expires_at_ms != null && now >= task.plan_expires_at_ms) return false;
-  return true;
-};
-const taskPhaseSummary = (
-  task: { kind: string; status: string; phase: string; cancel_requested?: boolean; plan_expires_at_ms?: number | null },
-  now: number
-) => {
-  if (task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') {
-    return statuses[task.status];
-  }
-  if (task.status === 'succeeded') {
-    if (task.phase === 'plan_submitted' || task.phase === 'submitted') return '已提交安装';
-    if (task.phase === 'plan_expired' || task.phase === 'expired') return '计划已过期';
-    if (task.phase === 'plan_cancelled' || task.phase === 'cancelled') return '计划已取消';
-    if (task.phase === 'plan_unavailable' || task.phase === 'unavailable' || task.phase === 'stale') return '计划已失效';
-    if (task.phase === 'selection_ready') return '待选择前置模组';
-    if (task.phase === 'awaiting_files') return '待补齐文件';
-    if (task.phase === 'final_review') return '待确认安装';
-    if (task.phase === 'completed') return '已完成安装';
-    if (task.phase === 'plan_ready') {
-      return isTaskPlanReady(task, now) ? '待确认安装' : '有效期已到，状态待核实';
-    }
-    return statuses.succeeded;
-  }
-  if (task.status === 'queued' || task.status === 'running') {
-    if (task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')) {
-      return '正在结束准备，等待扫描完成';
-    }
-    if (task.cancel_requested) {
-      return isMaintenanceTask(task.kind) ? '正在取消' : '正在结束准备';
-    }
-    return phases[task.phase] || '处理中';
-  }
-  return statuses[task.status] || '处理中';
-};
-const button = 'ui-btn';
-function ModEnvironment({ mod }: { mod: Mod }) {
-  const note = servicePolicy(mod);
-  return <span className="inline-flex flex-col items-start gap-1 whitespace-nowrap">
-    <span>{environment(mod)}</span>
-    {note && note !== clientDisableFinding && <span className="text-[11px] text-[#c5b795]">{note}</span>}
-  </span>;
-}
-const safeLink = (url?: string) => { try { const parsed = new URL(url || ''); return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : undefined; } catch { return undefined; } };
-async function request<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, { method, credentials: 'same-origin', signal, headers: { 'X-MCS-Request': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (response.status === 204) return undefined as T;
-  const value = await response.json().catch(() => null);
-  if (!response.ok || !value) throw new ApiFailure(value?.message || (response.status === 401 ? '请重新登录' : '操作请求失败'), value?.error, response.status);
-  return value;
-}
-
-// Only use the authenticated local asset URL already supplied by the inventory.
-const ModIcon: React.FC<{ mod?: Pick<Mod, 'icon_url'>; large?: boolean }> = ({ mod, large = false }) => {
-  const src = mod?.icon_url && /^\/api\/instances\/[A-Za-z0-9_-]+\/mod-assets\/[A-Za-z0-9._-]+$/.test(mod.icon_url) ? mod.icon_url : undefined;
-  return <span aria-hidden="true" className={`relative flex shrink-0 items-center justify-center overflow-hidden border-2 border-black bg-[#151813] text-[#718465] ${large ? 'h-16 w-16 sm:h-24 sm:w-24' : 'h-10 w-10'}`}>
-    <Package size={large ? 32 : 22} />
-    {src && <img key={src} src={src} alt="" className="absolute inset-0 h-full w-full object-contain" onError={event => { event.currentTarget.style.display = 'none'; }} />}
-  </span>;
-};
-const platformLabel = (provider: string) => provider === 'modrinth' ? 'Modrinth' : provider === 'curseforge' ? 'CurseForge' : provider;
-const ModHeading: React.FC<{ mod: Mod; provider?: string }> = ({ mod, provider }) => <div className="flex items-start gap-4 sm:gap-6">
-  <ModIcon mod={mod} large />
-  <div className="min-w-0 flex-1">
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="font-mono-code text-[10px] uppercase tracking-wider text-[#8e9988]">{provider ? platformLabel(provider) : mod.platforms.map(item => platformLabel(item.provider)).join(' / ') || '本地模组'}</span>
-      {mod.archive_kind === 'loader_library' && (
-        <span
-          className="border border-[#35535c] bg-[#19262b] px-1.5 py-0.5 font-mono-code text-[10px] text-[#93d2df] cursor-help"
-          title="由归档内 FMLModType 声明识别，不是普通 mods.toml 模组"
-        >
-          加载器运行库
-        </span>
-      )}
-    </div>
-    <h3 className="mt-2 break-words font-pixel text-base leading-relaxed text-[#e5c158] sm:text-xl">{mod.name || mod.file}</h3>
-    <p className="mt-3 max-w-3xl whitespace-pre-wrap break-words text-sm leading-6 text-[#bdc7b7]">{mod.description || '该模组暂未提供摘要。'}</p>
-    <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-xs text-[#96a58c]"><span className="break-all">版本 {installedVersion(mod) || '未声明'}</span><ModEnvironment mod={mod} /><span>{mod.enabled ? '已启用' : '已停用'}</span></div>
-  </div>
-</div>;
-
-export const ModsPanel: React.FC<Props> = props => {
+export const ModsPanel: React.FC<ModsPanelProps> = props => {
   const { instanceId, externalPendingLocks, onExternalPendingLocksChange } = props;
   // Pending locks indexed by instanceId to strictly prevent cross-instance lock leakage
   const [pendingLocksByInstance, setPendingLocksByInstance] = useState<Record<string, InstancePendingRequests>>({});
   const instancePendingLocks = useMemo(
-    () => (externalPendingLocks?.instanceId && externalPendingLocks.instanceId !== instanceId ? undefined : externalPendingLocks) || pendingLocksByInstance[instanceId] || {},
+    () =>
+      (externalPendingLocks?.instanceId && externalPendingLocks.instanceId !== instanceId
+        ? undefined
+        : externalPendingLocks) ||
+      pendingLocksByInstance[instanceId] ||
+      {},
     [externalPendingLocks, pendingLocksByInstance, instanceId]
   );
   const handlePendingLocksChange = useCallback(
     (locks: InstancePendingRequests) => {
-      const scoped = {
-        ...locks,
-        instanceId,
-      };
+      const scoped = { ...locks, instanceId };
       if (onExternalPendingLocksChange) {
         onExternalPendingLocksChange(scoped);
       } else {
-        setPendingLocksByInstance(prev => ({
-          ...prev,
-          [instanceId]: scoped,
-        }));
+        setPendingLocksByInstance(prev => ({ ...prev, [instanceId]: scoped }));
       }
     },
     [instanceId, onExternalPendingLocksChange]
   );
   // A previous instance’s files, dialog callbacks, and revision counters never
   // belong to the new scope. Only the per-instance submission receipts survive.
-  return <InstanceModsPanel key={instanceId} {...props} externalPendingLocks={instancePendingLocks} onExternalPendingLocksChange={handlePendingLocksChange} />;
+  return (
+    <InstanceModsPanel
+      key={instanceId}
+      {...props}
+      externalPendingLocks={instancePendingLocks}
+      onExternalPendingLocksChange={handlePendingLocksChange}
+    />
+  );
 };
 
-const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terrainTrip, onBackToWorld, instanceId, serverState, recoveryNeeded = false, externalPendingLocks: instancePendingLocks = {}, onExternalPendingLocksChange: handlePendingLocksChange, onKeepMountedChange }) => {
+const InstanceModsPanel: React.FC<ModsPanelProps> = ({
+  visible: pageVisible = true,
+  terrainTrip,
+  onBackToWorld,
+  instanceId,
+  serverState,
+  recoveryNeeded = false,
+  externalPendingLocks: instancePendingLocks = {},
+  onExternalPendingLocksChange: handlePendingLocksChange,
+  onKeepMountedChange,
+}) => {
   const base = `/api/instances/${encodeURIComponent(instanceId)}/mods`;
   const stream = useModsStream(instanceId, pageVisible);
   const mutations = useModMutationOperations(instanceId, stream);
   const upgrade = useUpgrade(instanceId, stream);
+
   const [upgradeSource, setUpgradeSource] = useState<Mod | null>(null);
   const [seenUpgrade, setSeenUpgrade] = useState<string | null>(null);
   const [awaitingCreate, setAwaitingCreate] = useState(false);
-  const [data, setData] = useState<Information | null>(null);
-  const [tasks, setTasks] = useState<Tasks>({});
-  const [additionsTasks, setAdditionsTasks] = useState<AdditionTask[]>([]);
-  const [error, setError] = useState('');
-  const [readError, setReadError] = useState('');
-  const [working, setWorking] = useState(false);
-  const [metadataOpen, setMetadataOpen] = useState(false);
-  const [metadataError, setMetadataError] = useState('');
-  const metadataSubmitting = useRef(false);
-
-  // Single mod enable modal
-  const [modAction, setModAction] = useState<{ mod: Mod; kind: 'enable'; forceReason?: string } | null>(null);
-  const [modActionError, setModActionError] = useState('');
-  const modSubmitting = useRef(false);
-
-  // Cascade impact dialog for disable / delete
-  const [impactAction, setImpactAction] = useState<{ file: string; modName?: string; iconUrl?: string; action: 'disable' | 'delete' } | null>(null);
-
-  // Additions dialog state (Community download & custom upload)
   const [additionsOpen, setAdditionsOpen] = useState(false);
-  const additionsOpenRef = useRef(additionsOpen);
-  additionsOpenRef.current = additionsOpen;
-  const [additionsMinimized, setAdditionsMinimized] = useState(false);
-  const additionsMinimizedRef = useRef(additionsMinimized);
-  additionsMinimizedRef.current = additionsMinimized;
-  useEffect(() => {
-    onKeepMountedChange?.(additionsOpen || upgrade.posting);
-    return () => onKeepMountedChange?.(false);
-  }, [additionsOpen, upgrade.posting, onKeepMountedChange]);
-  const [initialRelease, setInitialRelease] = useState<TerrainTarget>();
-  const handledTerrain = useRef<TerrainTrip | null>(null);
-  const [terrainNotice, setTerrainNotice] = useState('');
-  const [additionsInitialTaskId, setAdditionsInitialTaskId] = useState<string | undefined>(undefined);
-  const [additionsInitialMode, setAdditionsInitialMode] = useState<'menu' | 'catalog' | 'upload' | undefined>(undefined);
   const [additionsInitialBatchId, setAdditionsInitialBatchId] = useState<string | undefined>(undefined);
-  const [batchViews, setBatchViews] = useState<Record<string, BatchSummary>>({});
-  // Preserve the dialog’s batch selection and request receipts while minimized.
-  const [dialogBatch, setDialogBatch] = useState<string | null>(null);
-  const batchTickets = useRef(new Map<string, number>());
-  const mergeBatch = useCallback((batch: BatchSummary) => {
-    setBatchViews(old => {
-      const prev = old[batch.batch_id];
-      // The execution task can change projected phase/expiry without writing
-      // the batch record. An equal record revision is not an equal view.
-      if (prev && (prev.revision > batch.revision || (prev.revision === batch.revision && prev.phase === batch.phase && prev.expires_at_ms === batch.expires_at_ms))) return old;
-      return { ...old, [batch.batch_id]: { batch_id: batch.batch_id, revision: batch.revision, phase: batch.phase, expires_at_ms: batch.expires_at_ms } };
-    });
-  }, []);
-  const onBatchSnapshot = useCallback((batch: BatchView | null) => {
-    if (!batch || batch.instance_id === instanceId) {
-      setDialogBatch(batch?.batch_id ?? null);
-      if (batch) { batchTickets.current.delete(batch.batch_id); mergeBatch(batch); }
-    }
-  }, [instanceId, mergeBatch]);
-  // Disable clients batch preview
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [preview, setPreview] = useState<DisablePreview | null>(null);
-  const [risksAcknowledged, setRisksAcknowledged] = useState(false);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState('');
-  const previewController = useRef<AbortController | null>(null);
-  const batchSubmitting = useRef(false);
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
@@ -282,373 +93,169 @@ const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terra
   const [selected, setSelected] = useState<string | null>(null);
   const [log, setLog] = useState<string | null>(null);
   const [logMinimized, setLogMinimized] = useState(true);
-  const [syncError, setSyncError] = useState('');
-  const [tasksError, setTasksError] = useState('');
-  const statusError = syncError || tasksError;
-  const [taskRefresh, setTaskRefresh] = useState(0);
-  const [syncRefresh, setSyncRefresh] = useState(0);
-  const [inventoryChange, setInventoryChange] = useState(0);
-  const requestSubmitting = useRef(false);
+  const autoLog = useRef(true);
+  const autoLogTarget = useRef<string | null>(null);
+
+  const {
+    data, setData, tasks, setAdditionsTasks, readError, statusError,
+    setTaskRefresh, setSyncRefresh, invalidateInventory, nowMs,
+    batchViews, setDialogBatch, onBatchSnapshot, ownedBatch,
+    batchesVerified, batchesReady, allTasks, activeTasks, inventoryReady, statusReady,
+  } = useModsData({
+    instanceId, base, stream, additionsOpen, additionsInitialBatchId,
+    mutationsRevision: mutations.revision,
+    upgradeInventoryRevision: upgrade.inventoryRevision,
+  });
+
   const openLog = (task: { id: string; log_id?: string | null }) => {
     mutations.minimize();
     autoLog.current = false;
     setLog(task.log_id || task.id);
     setLogMinimized(false);
   };
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const epoch = useRef(0);
-  const autoLog = useRef(true);
-  const autoLogTarget = useRef<string | null>(null);
-  const wasActiveRef = useRef(false);
-  const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
 
-  const allTasks = useMemo(() => {
-    const list: Array<{ id: string; kind: string; status: string; phase: string; total: number; completed: number; current_file?: string | null; error?: string | null; cancel_requested?: boolean; depends_on?: string | null; log_id?: string | null; changed_files?: string[] | null; refresh_error?: string | null; plan_expires_at_ms?: number | null; community_failure?: CommunityFailure | null; batch_id?: string | null }> = [];
-    if (tasks.sync) list.push(tasks.sync);
-    if (tasks.diagnosis) list.push(tasks.diagnosis);
-    for (const t of additionsTasks) {
-      if (!list.some(item => item.id === t.id)) {
-        list.push({
-          id: t.id,
-          kind: t.kind,
-          status: t.status,
-          phase: t.phase,
-          total: t.total,
-          completed: t.completed,
-          current_file: t.current_file,
-          error: t.error,
-          cancel_requested: t.cancel_requested,
-          log_id: t.log_id,
-          changed_files: t.changed_files,
-          refresh_error: t.refresh_error,
-          plan_expires_at_ms: t.plan?.expires_at_ms ?? t.plan_expires_at_ms ?? null,
-          community_failure: t.community_failure,
-          batch_id: t.batch_id,
-        });
-      }
-    }
-    return list;
-  }, [tasks, additionsTasks]);
-
-  useEffect(() => {
-    const now = Date.now();
-    const futureExpiries = allTasks
-      .filter(t => t.status === 'succeeded' && t.phase === 'plan_ready' && t.plan_expires_at_ms != null)
-      .map(t => t.plan_expires_at_ms!)
-      .filter(ms => ms > now);
-    if (futureExpiries.length === 0) return;
-    const earliest = Math.min(...futureExpiries);
-    const timer = setTimeout(() => {
-      setNowMs(Date.now());
-    }, Math.max(0, earliest - Date.now() + 25));
-    return () => clearTimeout(timer);
-  }, [allTasks, nowMs]);
-
-  const activeTasks = useMemo(() => allTasks.filter(t => ['queued', 'running'].includes(t.status)), [allTasks]);
-  const inventoryReady = useModResource(instanceId, stream.enabled, `${stream.token('inventory')}:${inventoryChange}`, stream.live, async signal => {
-    try {
-      const information = await request<Information>(base, 'GET', undefined, signal);
-      if (!Array.isArray(information.mods) || !information.counts || (information.instance_id && information.instance_id !== instanceId)) throw Error('模组清单无效');
-      if (!signal.aborted) { setData(information); setReadError(''); }
-    } catch (cause) {
-      if (!signal.aborted) setReadError(cause instanceof Error ? cause.message : '读取模组信息失败');
-      throw cause;
-    }
-  }, 30000);
-  const syncReady = useModResource(instanceId, stream.enabled, `${stream.token('sync')}:${syncRefresh}`, stream.live, async signal => {
-    try {
-      const value = await request<Tasks>(`${base}/sync`, 'GET', undefined, signal);
-      if (!signal.aborted) { setTasks(value); setSyncError(''); }
-    } catch (cause) {
-      if (!signal.aborted) setSyncError(`任务状态读取失败：${cause instanceof Error ? cause.message : '请重试'}`);
-      throw cause;
-    }
-  }, 2500);
-  const tasksReady = useModResource(instanceId, stream.enabled, `${stream.token('tasks')}:${taskRefresh}`, stream.live, async signal => {
-    try {
-      const value = await request<{ tasks: AdditionTask[] }>(`${base}/additions/tasks`, 'GET', undefined, signal);
-      if (!Array.isArray(value?.tasks)) throw Error('添加任务清单无效');
-      if (!signal.aborted) { setAdditionsTasks(value.tasks); setTasksError(''); setNowMs(Date.now()); }
-    } catch (cause) {
-      if (!signal.aborted) setTasksError(`任务状态读取失败：${cause instanceof Error ? cause.message : '请重试'}`);
-      throw cause;
-    }
-  }, 2500);
-  const ownedBatch = additionsOpen ? dialogBatch || additionsInitialBatchId : undefined;
-  const recentBatchIds = useMemo(() => [...new Set(additionsTasks.map(t => t.batch_id).filter((id): id is string => !!id))].sort(), [additionsTasks]);
-  const batchIds = recentBatchIds.filter(id => id !== ownedBatch);
-  useEffect(() => {
-    const keep = new Set(recentBatchIds);
-    if (ownedBatch) keep.add(ownedBatch);
-    for (const id of batchTickets.current.keys()) if (!keep.has(id)) batchTickets.current.delete(id);
-    setBatchViews(old => Object.keys(old).some(id => !keep.has(id)) ? Object.fromEntries(Object.entries(old).filter(([id]) => keep.has(id))) : old);
-  }, [recentBatchIds, ownedBatch]);
-  const batchesVerified = useModResource(instanceId, stream.enabled && batchIds.length > 0, `${stream.token('batch')}:${JSON.stringify(batchIds)}`, stream.live, async signal => {
-    // The recent task list is bounded. Limit concurrent reads, not the number
-    // of batches examined: a quiet healthy connection may not send another frame.
-    const ids = batchIds;
-    for (let i = 0; i < ids.length && !signal.aborted; i += 4) {
-      await Promise.all(ids.slice(i, i + 4).map(async id => {
-        const ticket = (batchTickets.current.get(id) ?? 0) + 1;
-        batchTickets.current.set(id, ticket);
-        try {
-          const b = await request<BatchSummary>(`${base}/additions/batches/${encodeURIComponent(id)}`, 'GET', undefined, signal);
-          if (b.batch_id !== id || typeof b.phase !== 'string') throw Error('添加批次状态无效');
-          if (!signal.aborted && batchTickets.current.get(id) === ticket) mergeBatch(b);
-        } catch (cause) {
-          if (!(cause instanceof ApiFailure && [404, 410].includes(cause.status ?? 0))) throw cause;
-          if (!signal.aborted && batchTickets.current.get(id) === ticket) setBatchViews(old => {
-            if (!old[id]) return old;
-            const next = { ...old }; delete next[id]; return next;
-          });
-        }
-      }));
-    }
-  });
-  const statusReady = syncReady && tasksReady;
-  const busy = !inventoryReady || upgrade.locked || !statusReady || Boolean(statusError) || activeTasks.length > 0 || !mutations.checked || Boolean(mutations.error) || mutations.operations.length > 0;
-  useEffect(() => {
-    if (!autoLog.current) return;
-    let preferred = allTasks.find(t => t.id === autoLogTarget.current || (t.log_id && t.log_id === autoLogTarget.current));
-    if (autoLogTarget.current && tasks.diagnosis?.depends_on === autoLogTarget.current) preferred = tasks.diagnosis;
-    else if (!preferred && autoLogTarget.current === null) preferred = allTasks.find(active);
-    if (preferred) { autoLogTarget.current = preferred.log_id || preferred.id; setLog(autoLogTarget.current); }
-  }, [tasks, allTasks]);
-  useEffect(() => {
-    if (wasActiveRef.current && !activeTasks.length && !stream.live) setInventoryChange(v => v + 1);
-    wasActiveRef.current = !!activeTasks.length;
-  }, [activeTasks.length, stream.live]);
-  useEffect(() => {
-    if (!stream.live && (mutations.revision || upgrade.inventoryRevision)) setInventoryChange(v => v + 1);
-  }, [mutations.revision, upgrade.inventoryRevision]);
-  const invalidateInventory = () => setInventoryChange(v => v + 1);
-  useEffect(() => () => { epoch.current += 1; previewController.current?.abort(); }, []);
-
-  const act = async (path: string, method = 'POST', body: unknown = {}, after?: (result: any) => void) => {
-    if (requestSubmitting.current || working || !statusReady || statusError || upgrade.locked) return;
-    const refreshTask = path.startsWith('/additions/') ? setTaskRefresh : setSyncRefresh;
-    requestSubmitting.current = true;
-    const current = epoch.current;
-    setWorking(true); setError('');
-    try {
-      const result = await request<any>(`${base}${path}`, method, method === 'DELETE' ? undefined : body);
-      if (current !== epoch.current) return;
-      after?.(result);
-      if ((result?.id || result?.log_id) && !path.endsWith('/cancel')) {
-        autoLog.current = true; setLogMinimized(false);
-        autoLogTarget.current = result.log_id || result.id;
-        setLog(autoLogTarget.current);
-      }
-      refreshTask(v => v + 1);
-    } catch (error) { if (current === epoch.current) { setError(error instanceof Error ? error.message : '操作失败'); refreshTask(v => v + 1); } }
-    finally { if (current === epoch.current) { requestSubmitting.current = false; setWorking(false); } }
-  };
-
-  const closePreview = () => {
-    if (batchSubmitting.current) return;
-    previewController.current?.abort(); setPreviewOpen(false); setPreview(null); setPreviewLoading(false);
-  };
-
-  const fetchPreview = async () => {
-    if (batchSubmitting.current || !!disableClientsReason) return;
-    const current = epoch.current;
-    previewController.current?.abort();
-    const controller = new AbortController(); previewController.current = controller;
-    setRisksAcknowledged(false);
-    setPreviewOpen(true); setPreview(null); setPreviewError(''); setPreviewLoading(true);
-    try {
-      const plan = await request<DisablePreview>(`${base}/disable-clients/preview`, 'GET', undefined, controller.signal);
-      if (controller.signal.aborted || current !== epoch.current) return;
-      if (!hasRiskSummary(plan)) throw new Error('清单缺少有效的依赖风险说明，无法确认停用。请重新获取清单。');
-      if (plan.report_id !== data?.diagnostic?.operation_id) throw new Error('清单与当前分析报告不一致，请重新获取清单。');
-      if (!matchesClientScope(plan, data?.diagnostic?.operation_id, candidates, enabledFiles)) {
-        throw new Error('清单与当前模组范围不符，或缺少级联停用的依赖原因。请重新获取清单后核对。');
-      }
-      setPreview(plan);
-    } catch (error) {
-      if (controller.signal.aborted || current !== epoch.current) return;
-      invalidateInventory();
-      // A conflict can mean a stale report, incomplete evidence, a protected file,
-      // or a busy instance. Keep the server's reason rather than guessing from 409.
-      setPreview(null); setPreviewError(error instanceof TypeError ? '未能读取停用清单，请检查连接后重新获取。' : error instanceof Error ? error.message : '读取停用清单失败，请重新获取。');
-    } finally {
-      if (!controller.signal.aborted && current === epoch.current) setPreviewLoading(false);
-    }
-  };
-
-  const submitPreview = async () => {
-    if (!preview || !previewCurrent || (preview.requires_ack && !risksAcknowledged) || batchSubmitting.current || previewLoading || !!disableClientsReason) return;
-    const current = epoch.current;
-    batchSubmitting.current = true; setWorking(true); setPreviewError('');
-    try {
-      const result = await request<{ log_id?: string; id?: string; unified_operation_id?: string }>(`${base}/disable-clients`, 'POST', { confirmation_token: preview.confirmation_token, ...(preview.requires_ack && risksAcknowledged ? { acknowledge_incomplete: true } : {}) });
-      if (current !== epoch.current) return;
-      setPreviewOpen(false); setPreview(null);
-      showMutationResult(result);
-      invalidateInventory();
-    } catch (error) {
-      if (current !== epoch.current) return;
-      setPreview(null);
-      setPreviewError(error instanceof ApiFailure ? error.message : '未能确认停用结果。请先核对模组状态和操作记录，再决定是否重新获取清单。');
-      invalidateInventory();
-    } finally {
-      if (current === epoch.current) { batchSubmitting.current = false; setWorking(false); }
-    }
-  };
-
-  const openModAction = (mod: Mod, kind: 'enable' | 'disable' | 'delete') => {
-    if (kind === 'disable' || kind === 'delete') {
-      setImpactAction({
-        file: mod.file,
-        modName: mod.name,
-        iconUrl: mod.icon_url,
-        action: kind,
-      });
-      return;
-    }
-    setModActionError('');
-    setModAction({ mod, kind });
-  };
-
-  const openAdditionsWithTask = (taskId: string) => {
-    if (upgrade.locked) return;
-    setLogMinimized(true);
-    mutations.minimize();
-    if (additionsOpen) { setAdditionsMinimized(false); return; }
-    setAdditionsMinimized(false);
-    setAdditionsInitialBatchId(undefined);
-    setAdditionsInitialTaskId(taskId);
-    setAdditionsInitialMode(undefined);
-    setAdditionsOpen(true);
-  };
-
-  const openAdditionsWithBatch = (batchId: string) => {
-    if (upgrade.locked) return;
-    setLogMinimized(true);
-    mutations.minimize();
-    if (additionsOpen) { setAdditionsMinimized(false); return; }
-    setAdditionsMinimized(false);
-    setAdditionsInitialTaskId(undefined);
-    setAdditionsInitialMode(undefined);
-    setAdditionsInitialBatchId(batchId);
-    setAdditionsOpen(true);
-  };
-
-  const actionMod = data?.mods.find(mod => mod.file === modAction?.mod.file);
-  const actionStale = !!modAction && (!actionMod || actionMod.enabled !== modAction.mod.enabled || actionMod.hashes.sha1 !== modAction.mod.hashes.sha1 || actionMod.hashes.sha512 !== modAction.mod.hashes.sha512);
-
-  const submitModAction = async () => {
-    if (!modAction || modSubmitting.current || working || busy || !writable || actionStale || !actionMod || !actionMod.toggleable) return;
-    const current = epoch.current;
-    const { mod, kind, forceReason } = modAction;
-    modSubmitting.current = true; setWorking(true); setModActionError('');
-    try {
-      const result = await request<{ file?: string; log_id?: string; unified_operation_id?: string }>(`${base}/${encodeURIComponent(mod.file)}/enable`, 'POST', forceReason ? { force: true } : {});
-      if (current !== epoch.current) return;
-      setModAction(null);
-      if (selected === mod.file) setSelected(result?.file || null);
-      showMutationResult(result);
-      invalidateInventory();
-    } catch (error) {
-      if (current !== epoch.current) return;
-      if (error instanceof ApiFailure && error.code === 'force_required') {
-        setModAction({ mod, kind, forceReason: error.message });
-      } else if (error instanceof ApiFailure && (error.status === 409 || error.status === 410)) {
-        setModAction(null);
-        setError('模组文件或依赖状态已变化，本次操作已失效，请重新核对模组状态。');
-      } else {
-        setModActionError(`${error instanceof Error ? error.message : '操作失败'}。如文件或状态已变化，请关闭对话框并刷新列表后重新确认。`);
-        if (forceReason) setModAction({ mod, kind });
-      }
-      invalidateInventory();
-    } finally {
-      if (current === epoch.current) { modSubmitting.current = false; setWorking(false); }
-    }
-  };
-
-  const clearMetadata = async () => {
-    if (metadataSubmitting.current || working || busy) return;
-    const current = epoch.current;
-    metadataSubmitting.current = true; setWorking(true); setMetadataError('');
-    try {
-      await request(`${base}/metadata`, 'DELETE');
-      if (current !== epoch.current) return;
-      autoLog.current = false;
-      setMetadataOpen(false); setSelected(null); setLog(null); setData(null);
-      mutations.reload();
-      invalidateInventory();
-    } catch (error) {
-      if (current === epoch.current) setMetadataError(error instanceof Error ? error.message : '清理失败，请重试');
-    } finally {
-      if (current === epoch.current) { metadataSubmitting.current = false; setWorking(false); }
-    }
-  };
-
-  const duplicateByFile = useMemo(() => indexDuplicateGroups(data?.diagnostic?.duplicate_groups), [data?.diagnostic]);
-  const analysis = useMemo(() => new Map((data?.mods ?? []).map(mod => [mod.file, analyzeMod(mod, duplicateByFile.get(mod.file))])), [data, duplicateByFile]);
-  const rows = useMemo(() => (data?.mods || []).filter(mod => {
-    const text = `${mod.name || ''} ${mod.file} ${mod.mod_id || ''}`.toLowerCase();
-    return text.includes(query.toLowerCase()) && (filter === 'all' || filter === 'enabled' && mod.enabled || filter === 'disabled' && !mod.enabled || filter === 'problems' && (analysis.get(mod.file)?.attention || mod.diagnosis?.metadata_assessment?.auto_disable || mod.diagnosis?.metadata_assessment?.filter_deferred));
-  }).sort((a, b) => (a.name || a.file).localeCompare(b.name || b.file)), [data, query, filter, analysis]);
-
-  useEffect(() => { setPage(0); }, [query, filter]);
-  const pages = Math.max(1, Math.ceil(rows.length / 50));
-  const visible = rows.slice(Math.min(page, pages - 1) * 50, (Math.min(page, pages - 1) + 1) * 50);
-  const detail = data?.mods.find(mod => mod.file === selected);
-  const enabledFiles = useMemo(() => new Set(data?.mods.filter(mod => mod.enabled && !mod.is_bridge).map(mod => mod.file)), [data]);
-  const candidates = useMemo(() => new Set(data?.mods.filter(mod => mod.verified_client_only && enabledFiles.has(mod.file)).map(mod => mod.file)), [data, enabledFiles]);
-  const previewCurrent = useMemo(() => !!preview && matchesClientScope(preview, data?.diagnostic?.operation_id, candidates, enabledFiles), [preview, data, candidates, enabledFiles]);
-  const hasDiagnostic = !!data?.diagnostic?.operation_id;
-  const disableClientsReason = readError ? '请先刷新模组信息' : !hasDiagnostic ? '请先完成模组信息分析，再预览停用清单' : data?.diagnostic?.client_batch_scope_schema !== 1 ? '请重新运行“模组信息分析”，核实完整停用范围' : working || busy ? '请等待当前任务完成' : !writable ? recoveryNeeded ? '请先解决实例恢复状态' : '请先停止实例' : !candidates.size ? '模组信息分析未发现可停用的客户端模组' : '';
-  const selectedTask = allTasks.find(task => task.id === log || task.log_id === log);
-  // Only real in-flight work or server-backed user decisions replace actions.
-  // Failed/interrupted history and refresh warnings must not trap "添加模组".
-  const needsAttention = (task: typeof allTasks[number]) =>
-    active(task)
-    || isTaskPlanReady(task, nowMs)
-    || Boolean(task.batch_id && (batchesVerified || task.batch_id === ownedBatch)
-      && ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(batchViews[task.batch_id]?.phase ?? ''))
-    || Boolean(task.batch_id && (instancePendingLocks.postBatchId === task.batch_id || instancePendingLocks.cancelBatchId === task.batch_id))
-    || (recoveryNeeded && task.phase === 'recovery_required');
-  const actionableTasks = allTasks.filter(needsAttention).sort((a, b) => Number(active(b)) - Number(active(a))).filter((task, index, items) =>
-    !task.batch_id || items.findIndex(item => item.batch_id === task.batch_id) === index
-  );
-  const visibleTasks = selectedTask ? [selectedTask] : [];
-  const diagnosisTask = tasks.diagnosis && active(tasks.diagnosis) ? tasks.diagnosis : undefined;
-  const syncTask = tasks.sync && active(tasks.sync) ? tasks.sync : undefined;
-  const additionTask = actionableTasks.find(task => ['community_prepare', 'upload_inspect', 'community_batch', 'install'].includes(task.kind) && task.phase !== 'recovery_required');
-  const pendingAddition = Boolean(instancePendingLocks.postRequestId || instancePendingLocks.cancelRequestId);
-  const pendingAdditionBatch = instancePendingLocks.postBatchId || instancePendingLocks.cancelBatchId;
-  const otherActionableTasks = actionableTasks.filter(task => task.id !== diagnosisTask?.id && task.id !== syncTask?.id && task.id !== additionTask?.id);
-  const logHasActionEntry = Boolean(selectedTask && actionableTasks.some(task => task.id === selectedTask.id))
-    || mutations.operations.some(operation => operation.logs.some(reference => reference.kind === 'scan' && reference.id === log))
-    || Boolean(mutations.selected?.operation.logs.some(reference => reference.kind === 'scan' && reference.id === log));
   const openMutation = (id: string) => {
     if (mutations.details[id]?.operation.logs.some(reference => reference.kind === 'scan' && reference.id === log)) {
-      autoLog.current = false; setLog(null);
+      autoLog.current = false;
+      setLog(null);
     }
     setLogMinimized(true);
     mutations.open(id);
   };
+
   const showMutationResult = (result?: { unified_operation_id?: string; log_id?: string; id?: string }) => {
     if (result?.unified_operation_id) {
-      autoLog.current = false; setLog(null);
+      autoLog.current = false;
+      setLog(null);
       openMutation(result.unified_operation_id);
     } else if (result?.log_id || result?.id) {
       openLog({ id: result.log_id || result.id! });
     }
     mutations.reload();
   };
-  const mutationForFile = (file: string, kinds: string[]) => mutations.operations.find(operation =>
-    kinds.includes(operation.kind) && mutationFiles(mutations.details[operation.id]).includes(file)
+
+  const writable = ['STOPPED', 'CRASHED'].includes(serverState || '') && !recoveryNeeded;
+  const busy =
+    !inventoryReady || upgrade.locked || !statusReady || Boolean(statusError) ||
+    activeTasks.length > 0 || !mutations.checked || Boolean(mutations.error) || mutations.operations.length > 0;
+
+  useEffect(() => {
+    if (!autoLog.current) return;
+    let preferred = allTasks.find(
+      t => t.id === autoLogTarget.current || (t.log_id && t.log_id === autoLogTarget.current)
+    );
+    if (autoLogTarget.current && tasks.diagnosis?.depends_on === autoLogTarget.current) {
+      preferred = tasks.diagnosis;
+    } else if (!preferred && autoLogTarget.current === null) {
+      preferred = allTasks.find(isActiveTask);
+    }
+    if (preferred) {
+      autoLogTarget.current = preferred.log_id || preferred.id;
+      setLog(autoLogTarget.current);
+    }
+  }, [tasks, allTasks]);
+
+  const duplicateByFile = useMemo(
+    () => indexDuplicateGroups(data?.diagnostic?.duplicate_groups),
+    [data?.diagnostic]
   );
+  const analysis = useMemo(
+    () => new Map((data?.mods ?? []).map(mod => [mod.file, analyzeMod(mod, duplicateByFile.get(mod.file))])),
+    [data, duplicateByFile]
+  );
+  const rows = useMemo(
+    () =>
+      (data?.mods || [])
+        .filter(mod => {
+          const text = `${mod.name || ''} ${mod.file} ${mod.mod_id || ''}`.toLowerCase();
+          return (
+            text.includes(query.toLowerCase()) &&
+            (filter === 'all' ||
+              (filter === 'enabled' && mod.enabled) ||
+              (filter === 'disabled' && !mod.enabled) ||
+              (filter === 'problems' &&
+                (analysis.get(mod.file)?.attention ||
+                  mod.diagnosis?.metadata_assessment?.auto_disable ||
+                  mod.diagnosis?.metadata_assessment?.filter_deferred)))
+          );
+        })
+        .sort((a, b) => (a.name || a.file).localeCompare(b.name || b.file)),
+    [data, query, filter, analysis]
+  );
+
+  useEffect(() => { setPage(0); }, [query, filter]);
+
+  const pages = Math.max(1, Math.ceil(rows.length / 50));
+  const visible = rows.slice(Math.min(page, pages - 1) * 50, (Math.min(page, pages - 1) + 1) * 50);
+  const detail = data?.mods.find(mod => mod.file === selected);
+  const enabledFiles = useMemo(
+    () => new Set(data?.mods.filter(mod => mod.enabled && !mod.is_bridge).map(mod => mod.file)),
+    [data]
+  );
+  const candidates = useMemo(
+    () => new Set(data?.mods.filter(mod => mod.verified_client_only && enabledFiles.has(mod.file)).map(mod => mod.file)),
+    [data, enabledFiles]
+  );
+
+  const actions = useModActions({
+    base, data, setData, selected, setSelected, setLog, setLogMinimized, autoLog, autoLogTarget,
+    statusReady, statusError, upgradeLocked: upgrade.locked, busy, writable, readError,
+    recoveryNeeded, candidates, enabledFiles, setTaskRefresh, setSyncRefresh,
+    invalidateInventory, reloadMutations: mutations.reload, showMutationResult,
+  });
+
+  const selectedTask = allTasks.find(task => task.id === log || task.log_id === log);
+  // Only real in-flight work or server-backed user decisions replace actions.
+  // Failed/interrupted history and refresh warnings must not trap "添加模组".
+  const needsAttention = (task: UnifiedTaskItem) =>
+    isActiveTask(task) ||
+    isTaskPlanReady(task, nowMs) ||
+    Boolean(
+      task.batch_id &&
+        (batchesVerified || task.batch_id === ownedBatch) &&
+        ['resolving_metadata', 'selection_ready', 'acquiring', 'awaiting_files', 'inspecting', 'final_review'].includes(
+          batchViews[task.batch_id]?.phase ?? ''
+        )
+    ) ||
+    Boolean(
+      task.batch_id &&
+        (instancePendingLocks.postBatchId === task.batch_id || instancePendingLocks.cancelBatchId === task.batch_id)
+    ) ||
+    (recoveryNeeded && task.phase === 'recovery_required');
+
+  const actionableTasks = allTasks
+    .filter(needsAttention)
+    .sort((a, b) => Number(isActiveTask(b)) - Number(isActiveTask(a)))
+    .filter((task, index, items) => !task.batch_id || items.findIndex(item => item.batch_id === task.batch_id) === index);
+
+  const visibleTasks = selectedTask ? [selectedTask] : [];
+  const diagnosisTask = tasks.diagnosis && isActiveTask(tasks.diagnosis) ? tasks.diagnosis : undefined;
+  const syncTask = tasks.sync && isActiveTask(tasks.sync) ? tasks.sync : undefined;
+  const additionTask = actionableTasks.find(
+    task =>
+      ['community_prepare', 'upload_inspect', 'community_batch', 'install'].includes(task.kind) &&
+      task.phase !== 'recovery_required'
+  );
+  const pendingAddition = Boolean(instancePendingLocks.postRequestId || instancePendingLocks.cancelRequestId);
+  const pendingAdditionBatch = instancePendingLocks.postBatchId || instancePendingLocks.cancelBatchId;
+  const otherActionableTasks = actionableTasks.filter(
+    task => task.id !== diagnosisTask?.id && task.id !== syncTask?.id && task.id !== additionTask?.id
+  );
+  const logHasActionEntry =
+    Boolean(selectedTask && actionableTasks.some(task => task.id === selectedTask.id)) ||
+    mutations.operations.some(operation => operation.logs.some(reference => reference.kind === 'scan' && reference.id === log)) ||
+    Boolean(mutations.selected?.operation.logs.some(reference => reference.kind === 'scan' && reference.id === log));
+
+  const mutationForFile = (file: string, kinds: string[]) =>
+    mutations.operations.find(
+      operation => kinds.includes(operation.kind) && mutationFiles(mutations.details[operation.id]).includes(file)
+    );
   const unboundMutations = mutations.operations.filter(operation => {
     if (operation.kind === 'mod_metadata_clear') return false;
     const files = mutationFiles(mutations.details[operation.id]);
     return !visible.some(mod => files.includes(mod.file));
   });
   const metadataMutation = mutations.operations.find(operation => operation.kind === 'mod_metadata_clear');
-  const mutationDialogVisible = Boolean(mutations.selectedId && !mutations.minimized && (!additionsOpen || additionsMinimized));
 
   const mcVersion = data?.mc_version || '';
   const loader = data?.loader || '';
@@ -662,769 +269,219 @@ const InstanceModsPanel: React.FC<Props> = ({ visible: pageVisible = true, terra
 
   // A successful prepare task keeps its original selection_ready phase even after
   // cancellation or commit. Route fresh requests only after checking its batch.
-  const batchesReady = batchIds.length === 0 || batchesVerified;
-  const addDisabled = working || busy || !batchesReady || !writable || !isSupportedLoader;
+  const addDisabled = actions.working || busy || !batchesReady || !writable || !isSupportedLoader;
   const upgradeDisabled = addDisabled || !!additionTask || pendingAddition || additionsOpen;
   const liveUpgrade = isLive(upgrade.view);
-  useEffect(() => { if (upgrade.view && (upgrade.open || liveUpgrade)) setSeenUpgrade(upgrade.view.id); }, [upgrade.view?.id, upgrade.open, liveUpgrade]);
-  const addTitle = liveUpgrade ? '请先结束模组升级' : !writable
-    ? (recoveryNeeded ? '需先解决实例恢复状态' : '需先停止实例')
-    : !batchesReady ? '正在核对已有添加批次' : !isSupportedLoader
+  useEffect(() => {
+    if (upgrade.view && (upgrade.open || liveUpgrade)) setSeenUpgrade(upgrade.view.id);
+  }, [upgrade.view?.id, upgrade.open, liveUpgrade]);
+
+  const addTitle = liveUpgrade
+    ? '请先结束模组升级'
+    : !writable
+    ? recoveryNeeded
+      ? '需先解决实例恢复状态'
+      : '需先停止实例'
+    : !batchesReady
+    ? '正在核对已有添加批次'
+    : !isSupportedLoader
     ? unsupportedLoaderReason
     : undefined;
 
-  // Both entry points restore existing work before considering a new install.
-  const openAddition = (target?: TerrainTarget, resumeOnly = false) => {
-    if (upgrade.locked) return false;
-    if (additionsOpen) { setAdditionsMinimized(false); return true; }
-    if (additionTask) { openLog(additionTask); return true; }
-    if (!pendingAddition && (addDisabled || resumeOnly)) return false;
-    setInitialRelease(pendingAddition ? undefined : target);
-    setAdditionsInitialTaskId(undefined); setAdditionsInitialMode(undefined);
-    setAdditionsInitialBatchId(pendingAddition ? pendingAdditionBatch || undefined : undefined);
-    setAdditionsMinimized(false); setAdditionsOpen(true);
-    return true;
-  };
+  const additions = useModAdditionsDialog({
+    additionsOpen, setAdditionsOpen, additionsInitialBatchId, setAdditionsInitialBatchId,
+    terrainTrip, upgradeLocked: upgrade.locked, upgradePosting: upgrade.posting,
+    upgradeChecked: upgrade.checked, liveUpgrade, additionTask, pendingAddition,
+    pendingAdditionBatch, addDisabled, addTitle, statusReady, inventoryReady,
+    batchesReady, mutationsChecked: mutations.checked, data,
+    onKeepMountedChange, onBackToWorld,
+    onMinimizeLog: () => setLogMinimized(true),
+    onMinimizeMutations: mutations.minimize,
+    onOpenLog: openLog,
+    onClearDialogBatch: () => setDialogBatch(null),
+  });
 
-  // The world tab hands a selection to this owner, never to a second wizard.
-  useEffect(() => {
-    if (!terrainTrip || handledTerrain.current === terrainTrip || !upgrade.checked) return;
-    if (liveUpgrade) { handledTerrain.current = terrainTrip; setTerrainNotice('请先结束模组升级'); return; }
-    if (!additionsOpen && !pendingAddition && (!statusReady || !inventoryReady || !batchesReady || !mutations.checked || !data)) return;
-    handledTerrain.current = terrainTrip;
-    const opened = openAddition(terrainTrip.target, !terrainTrip.target);
-    setTerrainNotice(opened ? '' : addTitle || '当前无法添加模组');
-  }, [terrainTrip, additionsOpen, pendingAddition, statusReady, inventoryReady, batchesReady, mutations.checked, data, openAddition, addTitle, liveUpgrade, upgrade.checked]);
-  const openAdditionsWithUpload = () => {
-    if (upgrade.locked) return;
-    if (additionsOpen) { setAdditionsMinimized(false); return; }
-    if (addDisabled) return;
-    setAdditionsMinimized(false);
-    setAdditionsInitialBatchId(undefined);
-    setAdditionsInitialTaskId(undefined);
-    setAdditionsInitialMode('upload');
-    setAdditionsOpen(true);
-  };
+  const mutationDialogVisible = Boolean(
+    mutations.selectedId && !mutations.minimized && (!additionsOpen || additions.additionsMinimized)
+  );
 
-  return <section className="mc-panel mc-fade-in space-y-3 p-4 sm:p-5">
-    <header className="ui-page-header -mx-4 -mt-4 sm:-mx-5 sm:-mt-5">
-      <div className="flex min-w-0 items-center gap-3">
-        <h2 className="ui-panel-title"><Package size={18} aria-hidden="true" />模组管理</h2>
-        <div className="hidden sm:flex items-center gap-2 text-xs text-[#8e9988]">
-          <span className="mc-pill mc-pill-neutral">{data?.counts.total ?? '—'} 个文件</span>
-          {(data?.counts.pending || 0) > 0 && <span className="mc-pill mc-pill-warning">待完善 {data!.counts.pending}</span>}
-          {!writable && <span className="mc-pill mc-pill-warning" title={recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}>{recoveryNeeded ? '待恢复' : '运行锁定'}</span>}
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {terrainTrip && <>{terrainNotice && <small role="status" className="text-xs text-[#e5c158]">{terrainNotice}</small>}<button type="button" className="ui-btn ui-btn-sm" onClick={onBackToWorld}>返回地形地图</button></>}
-        {upgrade.creating && <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" onClick={() => upgrade.setOpen(true)}><Loader2 size={14} className="animate-spin" />正在创建升级</button>}
-        {!upgrade.creating && upgrade.view && (liveUpgrade || seenUpgrade === upgrade.view.id || upgrade.open) && <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" onClick={() => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(true); setLogMinimized(true); mutations.minimize(); }}><Download size={14} aria-hidden="true" />{liveUpgrade ? '继续升级' : '升级结果'} · {data?.mods.find(m => m.file === upgrade.view!.file)?.name || upgrade.view.file} · {upgradePhases[upgrade.view.phase]}</button>}
-        {candidates.size > 0 && <button type="button" className="ui-btn ui-btn-sm" disabled={!!disableClientsReason} title={disableClientsReason || `预览 ${candidates.size} 个已启用客户端模组及受影响的依赖方`} onClick={() => void fetchPreview()}><PowerOff size={14} aria-hidden="true" />禁用客户端模组</button>}
-        {/* Single "新增模组" button */}
-        <button
-          type="button"
-          className="mc-btn ui-btn ui-btn-sm mc-btn-green"
-          disabled={upgrade.locked || (!additionsOpen && !additionTask && !pendingAddition && addDisabled)}
-          title={upgrade.statusError || (liveUpgrade ? '请先结束模组升级' : undefined) || (additionsOpen || additionTask || pendingAddition ? '重新打开模组任务' : addTitle)}
-          onClick={() => openAddition()}
-        >
-          <Plus size={14} aria-hidden="true" />
-          添加模组{additionsOpen ? ' · 继续' : additionTask ? (active(additionTask) ? ' · 进行中' : ' · 待处理') : pendingAddition ? ' · 待核实' : ''}
-        </button>
-
-        <button
-          type="button"
-          className="ui-btn ui-btn-sm mc-btn-cyan"
-          disabled={!diagnosisTask && (working || busy)}
-          title={diagnosisTask ? '重新打开模组信息分析日志' : (working || busy) ? '请等待当前任务完成' : '自动补齐平台信息，仅检查已安装文件对应的 Modrinth 发布依赖；不改动模组文件'}
-          onClick={() => diagnosisTask ? openLog(diagnosisTask) : void act('/diagnostics')}
-        >
-          <FileSearch size={14} aria-hidden="true" />模组信息分析{diagnosisTask ? ' · 进行中' : ''}
-        </button>
-        <button
-          type="button"
-          className={`ui-btn ui-btn-sm ${syncTask ? 'mc-btn-cyan' : ''}`}
-          disabled={!syncTask && (working || busy)}
-          title={syncTask ? '重新打开模组信息更新日志' : (working || busy) ? '请等待当前任务完成' : '仅更新模组信息，不改动模组文件'}
-          onClick={() => syncTask ? openLog(syncTask) : void act('/sync')}
-        >
-          <RefreshCw size={14} aria-hidden="true" className={syncTask ? 'animate-spin' : ''} />更新模组信息{syncTask ? ' · 进行中' : ''}
-        </button>
-        {otherActionableTasks.map(task => <button key={task.id} type="button" className="ui-btn ui-btn-sm" onClick={() => openLog(task)}>{taskKindLabel(task.kind)} · 待处理</button>)}
-        {log && logMinimized && !logHasActionEntry && <button type="button" className="ui-btn ui-btn-sm" onClick={() => setLogMinimized(false)}>查看模组操作日志</button>}
-        <button
-          type="button"
-          className="ui-btn ui-btn-sm"
-          disabled={!metadataMutation && (working || busy)}
-          title={metadataMutation ? '查看正在执行的缓存清理' : (working || busy) ? '请等待当前任务完成（不删除模组文件）' : '清除识别缓存，不删除模组文件；通常无需手动清理'}
-          onClick={() => { if (metadataMutation) { openMutation(metadataMutation.id); return; } setMetadataError(''); setMetadataOpen(true); }}
-        >
-          <Broom size={14} aria-hidden="true" />清除缓存{metadataMutation ? ` · ${operationStatusMeta(metadataMutation.status).label}` : ''}
-        </button>
-        {unboundMutations.map(operation => <button key={operation.id} type="button" className="ui-btn ui-btn-sm" onClick={() => openMutation(operation.id)}>{operationKindLabel(operation.kind)} · {operationStatusMeta(operation.status).label}</button>)}
-        {mutations.selectedId && mutations.minimized && !mutations.operations.some(operation => operation.id === mutations.selectedId) && <button type="button" className="ui-btn ui-btn-sm" onClick={() => openMutation(mutations.selectedId!)}>查看模组写操作结果</button>}
-      </div>
-    </header>
-
-    {!writable && <div className="sm:hidden text-xs text-[#e8c252]">{recoveryNeeded ? '需先解决实例恢复状态' : '实例运行中，文件修改已锁定'}</div>}
-    {(error || readError) && <div role="alert" className="flex items-start gap-2 border-2 border-[#684333] bg-[#2b211a] p-3 text-xs text-[#edb49a]"><AlertCircle size={15} className="shrink-0" />{error || readError}</div>}
-    {statusError && <p role="alert" className="text-xs text-[#edb49a]">{statusError}。已保留上次任务状态，状态核实前不会提交新任务。</p>}
-    {upgrade.statusError && <p role="alert" className="flex flex-wrap items-center gap-2 text-xs text-[#edb49a]">{upgrade.statusError}<button className="ui-btn ui-btn-sm" onClick={() => void upgrade.refresh()}>重新核对</button></p>}
-    {mutations.error && <p role="alert" className="text-xs text-[#edb49a]">模组写操作状态读取失败：{mutations.error}。状态核实前不会提交新操作。</p>}
-
-    {mutations.selectedId && <WorkspaceDialog
-      title="模组写操作详情与日志"
-      wide
-      hidden={!mutationDialogVisible}
-      onMinimize={mutations.minimize}
-      minimizeOnly
-      onClose={mutations.minimize}
-    >
-      {stream.enabled && mutationDialogVisible && <OperationDetailView
-        instanceId={instanceId}
-        serverState={serverState || ''}
-        detail={mutations.selected}
-        loading={!mutations.selected && !mutations.error}
-        error={mutations.error}
-        onRefresh={mutations.reload}
-        onDeleted={mutations.close}
-      />}
-    </WorkspaceDialog>}
-
-    {log && (
-      <WorkspaceDialog
-        title={selectedTask && isMaintenanceTask(selectedTask.kind) ? `${taskKindLabel(selectedTask.kind)}日志` : '模组任务日志'}
-        wide
-        hidden={logMinimized || mutationDialogVisible || (additionsOpen && !additionsMinimized)}
-        onMinimize={() => setLogMinimized(true)}
-        minimizeOnly
-        onClose={() => setLogMinimized(true)}
-      >
-      <div className="space-y-3">
-        {statusError && <p role="alert" className="text-xs text-[#edb49a]">{statusError}。任务状态暂未核实。</p>}
-        {error && <p role="alert" className="text-xs text-[#edb49a]">{error}</p>}
-        {visibleTasks.map(task => {
-          const isActiveTask = ['queued', 'running'].includes(task.status);
-          const isPlanReady = isTaskPlanReady(task, nowMs);
-          const isStalePlan = task.status === 'succeeded' && (task.phase === 'plan_expired' || task.phase === 'plan_unavailable' || task.phase === 'plan_cancelled' || (task.phase === 'plan_ready' && !isPlanReady));
-          const isPhaseWaitingOrVerifying = ['waiting_sync', 'waiting_mod_scan', 'draining_mod_scan', 'verifying_inventory'].includes(task.phase);
-          const currentFile = isActiveTask && !isPhaseWaitingOrVerifying && task.current_file ? task.current_file : '';
-          const detailText = !isActiveTask
-            ? ''
-            : task.phase === 'waiting_sync'
-            ? '等待模组信息更新完成'
-            : task.phase === 'draining_mod_scan' || (task.cancel_requested && task.phase === 'waiting_mod_scan')
-            ? '正在结束准备，等待扫描完成'
-            : task.phase === 'waiting_mod_scan'
-            ? '等待前置模组扫描与分析完成'
-            : task.phase === 'verifying_inventory'
-            ? '正在重新核对本地模组文件清单'
-            : currentFile;
-
-          return (
-          <div key={task.id} className="min-w-64 flex-1 mc-panel-sub p-3">
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <div className="flex min-w-0 items-center gap-2 text-[#b6caaa]">
-                {isActiveTask ? (
-                  <Loader2 size={14} className="animate-spin text-[#5fd4f0]" />
-                ) : task.status === 'succeeded' && !isStalePlan ? (
-                  <CheckCircle2 size={14} className="text-[#7be068]" />
-                ) : (
-                  <AlertCircle size={14} className="text-[#edb49a]" />
-                )}
-                <span className="truncate font-medium">
-                  {taskKindLabel(task.kind)} · {taskPhaseSummary(task, nowMs)}
-                </span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {task.batch_id && (
-                  (() => {
-                    const bp = batchViews[task.batch_id]?.phase;
-                    if (bp === 'selection_ready') {
-                      return (
-                        <button
-                          type="button"
-                          className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
-                          onClick={() => openAdditionsWithBatch(task.batch_id!)}
-                        >
-                          选择前置模组
-                        </button>
-                      );
-                    }
-                    if (bp === 'awaiting_files') {
-                      return (
-                        <button
-                          type="button"
-                          className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
-                          onClick={() => openAdditionsWithBatch(task.batch_id!)}
-                        >
-                          补齐文件
-                        </button>
-                      );
-                    }
-                    if (bp === 'final_review') {
-                      return (
-                        <button
-                          type="button"
-                          className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
-                          onClick={() => openAdditionsWithBatch(task.batch_id!)}
-                        >
-                          确认安装
-                        </button>
-                      );
-                    }
-                    if (bp === 'submitted' || bp === 'completed' || bp === 'cancelled') {
-                      return null;
-                    }
-                    return (
-                      <button
-                        type="button"
-                        className="mc-btn mc-btn-gray !px-2 !py-0.5 !text-[10px] text-[#b6caaa]"
-                        onClick={() => openAdditionsWithBatch(task.batch_id!)}
-                      >
-                        查看进度
-                      </button>
-                    );
-                  })()
-                )}
-                {!task.batch_id && isPlanReady && (
-                  <button
-                    type="button"
-                    className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold"
-                    onClick={() => openAdditionsWithTask(task.id)}
-                  >
-                    确认安装
-                  </button>
-                )}
-                {isActiveTask && (
-                  <button
-                    type="button"
-                    disabled={working || !statusReady || Boolean(statusError) || task.cancel_requested || ['publishing', 'saving', 'draining_mod_scan'].includes(task.phase)}
-                    className={button}
-                    onClick={() => {
-                      if (isMaintenanceTask(task.kind)) {
-                        void act(`/operations/${encodeURIComponent(task.id)}/cancel`);
-                      } else {
-                        void act(`/additions/tasks/${encodeURIComponent(task.id)}/cancel`);
-                      }
-                    }}
-                  >
-                    取消
-                  </button>
-                )}
-              </div>
-            </div>
-            {isActiveTask && (
-              <>
-                <div
-                  className="mt-2 mc-progress-bar w-full"
-                  role="progressbar"
-                  aria-label="模组任务进度"
-                  aria-valuemin={0}
-                  aria-valuemax={task.total || undefined}
-                  aria-valuenow={task.total ? task.completed : undefined}
-                >
-                  {task.total ? (
-                    <div
-                      className="mc-progress-fill-running"
-                      style={{
-                        width: `${Math.min(100, Math.round((task.completed / task.total) * 100))}%`,
-                      }}
-                    />
-                  ) : (
-                    <div className="mc-progress-fill-running mc-progress-fill-indeterminate" />
-                  )}
-                </div>
-                <div className="mt-2 flex gap-3 text-[11px] text-[#8c9c83]">
-                  <span>{task.completed} / {task.total}</span>
-                  <span className="truncate" title={currentFile || undefined}>
-                    {detailText}
-                  </span>
-                </div>
-              </>
-            )}
-            {task.kind === 'community_prepare' && task.status === 'failed' && task.community_failure && (() => {
-              const cf = task.community_failure;
-              if (!isCommunityManualDownloadEligible(cf)) {
-                return null;
-              }
-              const trustedProjectUrl = cf.manual_download?.project_url
-                ? isTrustedOfficialWebUrl(cf.provider, cf.manual_download.project_url)
-                : null;
-              return (
-                <div className="mt-2 space-y-1.5 border border-[#593d31] bg-[#211713] p-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="font-bold text-[#e5aa95]">
-                      {getCommunityFailureLabel(cf.code)}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {trustedProjectUrl ? (
-                        <a
-                          href={trustedProjectUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] text-[#87cf69] hover:underline"
-                        >
-                          <ExternalLink size={11} />
-                          <span>官方项目页</span>
-                        </a>
-                      ) : (
-                        <span className="text-[10px] text-[#8e9988]">暂无直达链接</span>
-                      )}
-                      <button
-                        type="button"
-                        disabled={addDisabled || additionsOpen}
-                        title={addDisabled ? addTitle : additionsOpen ? '添加模组窗口已打开' : undefined}
-                        onClick={openAdditionsWithUpload}
-                        className="mc-btn mc-btn-green !px-2 !py-0.5 !text-[10px] font-bold disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        上传文件
-                      </button>
-                    </div>
-                  </div>
-                  <div className="space-y-0.5 font-mono-code text-[10px] text-[#bda79e]">
-                    {cf.file_name && <div>文件：{cf.file_name}</div>}
-                    <div>版本：{cf.version_id}</div>
-                    {(mcVersion || loader) && <div>环境：MC {mcVersion || '未知'} · {loader || '通用'}</div>}
-                  </div>
-                </div>
-              );
-            })()}
-            {task.error && <div className="mt-2 text-xs text-[#deae95]">{task.error}</div>}
-            {task.changed_files && task.changed_files.length > 0 && (
-              <div className="mt-2 text-xs text-[#d6b893]">
-                已实际改动文件：{task.changed_files.join('、')}
-              </div>
-            )}
-            {task.refresh_error && (
-              <div className="mt-2 text-xs text-[#e5c158]">
-                ⚠️ 模组变动已写入，但后续依赖分析异常：{task.refresh_error}（可稍后点击“模组信息分析”，不要重复安装）
-              </div>
-            )}
-          </div>
-          );
-        })}
-        {stream.enabled && !logMinimized && !mutationDialogVisible && (!additionsOpen || additionsMinimized) && <OperationLog instanceId={instanceId} logId={selectedTask?.phase === 'waiting_sync' && selectedTask.depends_on ? selectedTask.depends_on : log} live={active(selectedTask)} />}
-      </div>
-      </WorkspaceDialog>
-    )}
-
-    <div className="flex flex-wrap items-center gap-2">
-      <label className="mc-input flex flex-1 min-w-[200px] items-center gap-2 !py-1.5 !px-2.5 text-[#87997b]">
-        <Search size={14} className="shrink-0" />
-        <input aria-label="搜索模组" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称、文件或 ID" className="w-full bg-transparent text-xs text-[#e8ece1] outline-none placeholder-[#6f7b69]" />
-      </label>
-      <select aria-label="筛选模组" value={filter} onChange={event => setFilter(event.target.value)} className="mc-select !py-1.5">
-        <option value="all">全部 ({data?.counts.total ?? 0})</option>
-        <option value="enabled">已启用</option>
-        <option value="disabled">已停用</option>
-        <option value="problems">模组信息分析问题</option>
-      </select>
-      {!hasDiagnostic && (
-        <span className="mc-pill mc-pill-neutral" title="点击上方“模组信息分析”检查依赖和冲突">尚未分析</span>
-      )}
-    </div>
-    {!data ? <div className="mc-empty-state">正在读取…</div> : !rows.length ? <div className="mc-empty-state border-2 border-dashed border-[#343d30]">{data.counts.pending ? '等待更新模组信息' : data.counts.total ? '没有匹配的模组' : '暂无模组文件'}</div> : (
-      <div className="overflow-x-auto border-2 border-black">
-        <table className="w-full min-w-[58rem] table-auto text-left text-xs">
-          <colgroup><col className="w-[26%]" /><col className="w-20" /><col className="w-40" /><col /><col className="w-px" /></colgroup>
-          <thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="px-3 py-2.5">模组</th><th className="px-3 py-2.5">状态</th><th className="px-3 py-2.5">环境</th><th className="px-3 py-2.5">模组信息分析</th><th className="px-3 py-2.5 text-right">操作</th></tr></thead>
-          <tbody>{visible.map(mod => {
-            const lockedReason = working || busy ? '请等待当前任务完成' : !writable ? recoveryNeeded ? '需先解决实例恢复状态' : '需先停止实例' : '';
-            const toggleMutation = mutationForFile(mod.file, ['mod_enable', 'mod_disable', 'mod_impact_disable', 'mod_disable_clients']);
-            const deleteMutation = mutationForFile(mod.file, ['mod_delete', 'mod_impact_delete']);
-            const toggleLabel = mod.enabled ? '停用' : '启用';
-            return <tr key={mod.file} className={`border-t border-black transition-colors ${mod.enabled ? 'hover:bg-[#1f261c]' : 'bg-[#2a251d] hover:bg-[#352f24]'}`}>
-              <td className="max-w-sm p-3">
-                <button type="button" className="group flex w-full items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-[#87cf69]" aria-label={`查看 ${mod.name || mod.file} 的详细介绍与依赖分析`} title="点击查看详细介绍与依赖分析" onClick={() => setSelected(mod.file)}>
-                  <ModIcon mod={mod} />
-                  <span className="min-w-0">
-                    <span className="block truncate font-medium text-[#cad8c2] group-hover:text-[#d9edcf]">{mod.name || mod.file}{mod.is_bridge && <span className="ml-2 text-[10px] text-[#84b66d]">托管 Bridge</span>}{mod.archive_kind === 'loader_library' && <span className="ml-2 border border-[#35535c] bg-[#19262b] px-1.5 py-0.2 font-mono-code text-[10px] text-[#93d2df] cursor-help" title="由归档内 FMLModType 声明识别，不是普通 mods.toml 模组">加载器运行库</span>}</span>
-                    <span className="mt-1 block truncate text-[10px] text-[#7b8a72]" title={mod.file}>{mod.file}{installedVersion(mod) ? ` · ${installedVersion(mod)}` : ''}</span>
-                  </span>
-                </button>
-              </td>
-              <td className="p-3"><span className={mod.enabled ? 'text-[#94c77c]' : 'font-semibold text-[#e2c583]'}>{mod.enabled ? '已启用' : '已停用'}</span></td>
-              <td className="p-3 text-[#9cae91]"><ModEnvironment mod={mod} /></td>
-              <td className="p-3"><AnalysisFindings {...analysis.get(mod.file)!} /></td>
-              <td className="p-3"><div className="flex w-max min-w-full flex-nowrap items-center justify-end gap-2 whitespace-nowrap [&>button]:shrink-0">
-                <button type="button" className="ui-btn ui-btn-sm" title="详细介绍与依赖分析" aria-label={`查看 ${mod.name || mod.file} 的详情`} onClick={() => setSelected(mod.file)}><BookOpen size={14} aria-hidden="true" />详情</button>
-                <button type="button" className="ui-btn ui-btn-sm" title={toggleMutation ? '查看正在执行的模组写操作' : lockedReason || (!mod.toggleable ? '此模组不支持切换启用状态' : `${toggleLabel} ${mod.name || mod.file}`)} disabled={!toggleMutation && (working || busy || !writable || !mod.toggleable)} onClick={() => toggleMutation ? openMutation(toggleMutation.id) : openModAction(mod, mod.enabled ? 'disable' : 'enable')}>{mod.enabled ? <PowerOff size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}{toggleMutation ? `${operationKindLabel(toggleMutation.kind)} · ${operationStatusMeta(toggleMutation.status).label}` : toggleLabel}</button>
-                <button type="button" className="ui-btn ui-btn-sm ui-btn-icon ui-btn-danger" aria-label={deleteMutation ? `查看 ${mod.name || mod.file} 的删除操作` : `删除 ${mod.name || mod.file}`} title={deleteMutation ? '查看正在执行的删除操作' : lockedReason || (!mod.deletable ? '此模组不允许删除' : `删除 ${mod.name || mod.file}`)} disabled={!deleteMutation && (working || busy || !writable || !mod.deletable)} onClick={() => deleteMutation ? openMutation(deleteMutation.id) : openModAction(mod, 'delete')}><Trash2 size={14} aria-hidden="true" />{deleteMutation && operationStatusMeta(deleteMutation.status).label}</button>
-              </div></td>
-            </tr>;
-          })}</tbody>
-        </table>
-      </div>
-    )}
-    {pages > 1 && <div className="flex items-center justify-end gap-3 text-xs text-[#8ea181]"><button className={button} disabled={page === 0} onClick={() => setPage(value => value - 1)}>上一页</button><span>{Math.min(page + 1, pages)} / {pages}</span><button className={button} disabled={page >= pages - 1} onClick={() => setPage(value => value + 1)}>下一页</button></div>}
-
-    {previewOpen && (
-      <WorkspaceDialog
-        title="确认停用客户端模组"
-        wide
-        onClose={closePreview}
-        footer={
-          <div className="flex w-full flex-wrap items-center justify-end gap-3">
-            <div className="mr-auto text-xs text-[#8e9988]">
-              {preview ? `合计将停用 ${preview.total_count} 个模组（含级联 ${preview.cascade_count} 个）` : previewLoading ? '正在计算实际停用清单…' : '尚无可确认的停用清单'}
-            </div>
-            <div className="flex justify-end items-center gap-2">
-              <button type="button" className="ui-btn mc-btn mc-btn-gray" disabled={batchSubmitting.current} onClick={closePreview}>
-                取消
-              </button>
-              <button type="button" className="ui-btn mc-btn mc-btn-gray" disabled={previewLoading || !!disableClientsReason} onClick={() => void fetchPreview()}>
-                <RefreshCw size={14} />重新获取清单
-              </button>
-              <button
-                className="ui-btn mc-btn mc-btn-red gap-2"
-                disabled={!previewCurrent || (preview?.requires_ack && !risksAcknowledged) || previewLoading || !!disableClientsReason}
-                onClick={() => void submitPreview()}
-              >
-                {batchSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在停用…</> : <><PowerOff size={14} />确认停用 {preview?.total_count ?? 0} 个模组</>}
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <p className="text-sm leading-7 text-[#bdc7b7]">以下为待停用的客户端模组及受影响的关联模组。停用后保留文件，下次启动不再加载。</p>
-        {previewLoading && <div role="status" className="mt-4 flex items-center gap-2 text-xs text-[#9cae91]"><Loader2 size={16} className="animate-spin" />正在获取实际停用清单…</div>}
-        {preview && !previewCurrent && <p role="alert" className="mt-4 text-xs text-[#edb49a]">模组信息分析结果已变化，请重新获取清单。</p>}
-        {previewError && <p role="alert" className="mt-4 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]">{previewError}</p>}
-        {preview?.requires_ack && <section className="mt-4 border border-[#685733] bg-[#282318] p-3 text-sm text-[#e3c997]">
-          <h3 className="font-semibold">部分依赖无法核实</h3>
-          <p className="mt-2">下面这些模组不会被停用。我们还不能确定它们是否依赖这次要停用的模组。如果有依赖，下次启动服务器时，它们可能加载失败。</p>
-          <ul className="my-2 max-h-48 list-disc overflow-y-auto pl-5 text-xs leading-6">{preview.unknown.map((reason, index) => <li className="break-words" key={index}>{reason}</li>)}</ul>
-          <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" disabled={!previewCurrent || !!disableClientsReason} checked={risksAcknowledged} onChange={event => setRisksAcknowledged(event.target.checked)} />我已核对上述未确认的依赖风险，仍要按此清单停用</label>
-        </section>}
-        {preview && <>
-          <div className="mt-4 flex flex-wrap gap-3 font-pixel text-xs text-[#e5c158]"><span>初始目标 {preview.candidate_count}</span><span>级联停用 {preview.cascade_count}</span><span>合计 {preview.total_count}</span></div>
-          {(['client_candidate', 'mandatory_dependency'] as const).map(reason => <section key={reason} className="mt-5"><h3 className="font-pixel text-xs text-[#c6d6bb]">{reason === 'client_candidate' ? '初始目标 · 客户端模组' : '级联停用 · 必需依赖被停用'}</h3><div className="mt-3 overflow-x-auto border-2 border-black"><table className="w-full min-w-[480px] text-left text-xs"><thead className="bg-[#1a1e18] text-[#8ea083]"><tr><th className="p-3">模组 / 文件</th><th className="p-3">停用原因</th><th className="p-3">关联目标与依赖</th></tr></thead><tbody>{preview.files.filter(item => item.reason === reason).length ? preview.files.filter(item => item.reason === reason).map(item => <tr key={item.file} className="border-t border-black text-[#9cae91]"><td className="p-3"><div className="flex items-start gap-3"><ModIcon mod={data?.mods.find(mod => mod.file === item.file)} /><div className="min-w-0"><div className="break-words text-[#cad8c2]">{data?.mods.find(mod => mod.file === item.file)?.name || item.file}</div><div className="mt-1 break-all font-mono-code text-[10px] text-[#829577]">{item.file}</div></div></div></td><td className="p-3">{item.reason === 'client_candidate' ? '客户端模组' : '必需依赖被停用'}</td><td className="p-3">{item.causes.length ? item.causes.map((cause, index) => {
-            const dependencyMod = data?.mods.find(mod => mod.file === cause.file);
-            return <div key={`${cause.file}:${cause.dependency}:${index}`} className="flex items-start gap-3 py-2 first:pt-0 last:pb-0">
-              <ModIcon mod={dependencyMod} />
-              <div className="min-w-0 leading-6"><p className="break-words text-[#cad8c2]">因必需依赖「{dependencyMod?.name || cause.file}」将被停用，需要一并停用</p><details className="mt-1 text-[10px] text-[#829577]"><summary className="cursor-pointer">技术详情</summary><p className="break-all font-mono-code">文件：{cause.file}</p><p className="break-all font-mono-code">依赖标识：{cause.dependency}</p></details></div>
-            </div>;
-          }) : reason === 'client_candidate' ? '模组信息分析确认的客户端目标' : '服务器未提供具体依赖原因'}</td></tr>) : <tr><td colSpan={3} className="p-3 text-[#819374]">无</td></tr>}</tbody></table></div></section>)}
-        </>}
-        {disableClientsReason && <p className="mt-4 text-xs text-[#86947d]">{disableClientsReason}</p>}
-      </WorkspaceDialog>
-    )}
-
-    {/* Enable single mod dialog (force negotiation) */}
-    {modAction && (
-      <WorkspaceDialog
-        title={modAction.forceReason ? '强制启用确认' : '启用模组'}
-        compact
-        danger={!!modAction.forceReason}
-        onClose={() => { if (!modSubmitting.current) setModAction(null); }}
-        footer={
-          <div className="flex w-full justify-end gap-3">
-            <button className="ui-btn mc-btn mc-btn-gray" disabled={modSubmitting.current} onClick={() => { if (!modSubmitting.current) setModAction(null); }}>
-              取消
-            </button>
-            <button
-              className={`ui-btn ${modAction.forceReason ? 'mc-btn mc-btn-red' : 'mc-btn mc-btn-green'}`}
-              disabled={working || busy || !writable || actionStale || !actionMod || !actionMod.toggleable}
-              onClick={() => void submitModAction()}
-            >
-              {modSubmitting.current ? <><Loader2 size={14} className="animate-spin" />提交中…</> : modAction.forceReason ? '确认强制启用' : '确认启用'}
-            </button>
-          </div>
-        }
-      >
-        <div className="flex items-start gap-4 border-2 border-black bg-[#1d231b] p-4"><ModIcon mod={modAction.mod} /><div className="min-w-0"><h3 className="break-words font-pixel text-sm leading-7 text-[#e5c158]">{modAction.mod.name || modAction.mod.file}</h3><p className="mt-2 break-all font-mono-code text-xs text-[#8e9988]">{modAction.mod.file}</p></div></div>
-        <p className="mt-4 text-sm leading-7 text-[#bdc7b7]">启用后将在下次启动实例时加载此模组。</p>
-        {modAction.forceReason && <div role="alert" className="mt-3 border border-[#684333] bg-[#2b211a] p-3 text-xs leading-6 text-[#edb49a]"><p>{modAction.forceReason}</p><p>强制启用可能导致启动失败或模组不兼容。只有再次确认才会提交强制启用请求。</p></div>}
-        {actionStale && <p role="alert" className="mt-3 text-xs text-[#edb49a]">模组文件或状态已变化，本次确认已过期。请关闭对话框并刷新列表后重新选择。</p>}
-        {modActionError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{modActionError}</p>}
-        {(!writable || busy) && <p className="mt-3 text-xs text-[#86947d]">请先停止实例、解决恢复状态并等待活动任务完成。</p>}
-      </WorkspaceDialog>
-    )}
-
-    {/* Server-verified Cascade Impact Dialog for Disable / Delete */}
-    {impactAction && !upgrade.locked && (
-      <ModImpactDialog
-        instanceId={instanceId}
-        file={impactAction.file}
-        modName={impactAction.modName}
-        iconUrl={impactAction.iconUrl}
-        action={impactAction.action}
-        onClose={() => setImpactAction(null)}
-        onSuccess={(changed, logId) => {
-          setImpactAction(null);
-          if (selected && changed.includes(selected)) {
-            if (impactAction.action === 'delete') setSelected(null);
-          }
-          if (logId) {
-            autoLog.current = true; setLogMinimized(false);
-            autoLogTarget.current = logId;
-            setLog(logId);
-          }
-          invalidateInventory();
+  return (
+    <section className="mc-panel mc-fade-in space-y-3 p-4 sm:p-5">
+      <ModsHeader
+        data={data} writable={writable} recoveryNeeded={recoveryNeeded}
+        terrainTrip={terrainTrip} terrainNotice={additions.terrainNotice} onBackToWorld={onBackToWorld}
+        upgradeCreating={upgrade.creating} upgradeView={upgrade.view} upgradeOpen={upgrade.open}
+        upgradeLocked={upgrade.locked} upgradeStatusError={upgrade.statusError}
+        liveUpgrade={liveUpgrade} seenUpgrade={seenUpgrade}
+        onOpenCreatingUpgrade={() => upgrade.setOpen(true)}
+        onOpenUpgradeView={() => {
+          setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(true); setLogMinimized(true); mutations.minimize();
         }}
-      />
-    )}
-
-    {/* New Mod Additions Dialog (Community download & custom upload with server plan / commit) */}
-    {additionsOpen && (
-      <ModAdditionsDialog
-        instanceId={instanceId}
-        mcVersion={mcVersion}
-        loader={loader}
-        initialMode={additionsInitialMode}
-        initialRelease={initialRelease}
-        initialTaskId={additionsInitialTaskId}
-        initialBatchId={additionsInitialBatchId}
-        taskChangeKey={stream.live ? stream.token('tasks') : undefined}
-        batchChangeKey={stream.live ? stream.token('batch') : undefined}
-        streamPaused={!stream.enabled}
-        onBatchSnapshot={onBatchSnapshot}
-        initialPendingLocks={instancePendingLocks}
-        onPendingLocksChange={handlePendingLocksChange}
-        minimized={additionsMinimized || upgrade.locked}
-        onMinimize={() => { setAdditionsMinimized(true); setLogMinimized(true); mutations.minimize(); }}
-        onClose={() => {
-          setAdditionsOpen(false); setDialogBatch(null);
-          setInitialRelease(undefined);
-          if (terrainTrip) onBackToWorld?.();
-          setAdditionsInitialTaskId(undefined);
-          setAdditionsInitialMode(undefined);
-          setAdditionsInitialBatchId(undefined);
+        onRefreshUpgrade={() => void upgrade.refresh()}
+        candidatesCount={candidates.size} disableClientsReason={actions.disableClientsReason}
+        onFetchPreview={() => void actions.fetchPreview()}
+        additionsOpen={additionsOpen} additionTask={additionTask} pendingAddition={pendingAddition}
+        addDisabled={addDisabled} addTitle={addTitle} onOpenAddition={() => additions.openAddition()}
+        diagnosisTask={diagnosisTask} syncTask={syncTask} working={actions.working} busy={busy}
+        onOpenLog={openLog} onDiagnose={() => void actions.act('/diagnostics')} onSync={() => void actions.act('/sync')}
+        otherActionableTasks={otherActionableTasks} log={log} logMinimized={logMinimized}
+        logHasActionEntry={logHasActionEntry} onShowLog={() => setLogMinimized(false)}
+        metadataMutation={metadataMutation}
+        onOpenMetadataAction={() => {
+          if (metadataMutation) { openMutation(metadataMutation.id); return; }
+          actions.setMetadataError(''); actions.setMetadataOpen(true);
         }}
-        onTaskStarted={(task) => {
-          if (!additionsOpenRef.current) return;
-          setAdditionsTasks(previous => [task, ...previous.filter(item => item.id !== task.id)]);
-          // Preserve uploads, batch state and idempotency locks while minimized.
-          // An async completion must never reopen a dialog the user has minimized.
-          if ((task.kind === 'install' || task.kind === 'recovery_accept') && !additionsMinimizedRef.current) {
-            setAdditionsMinimized(true);
-            setLogMinimized(false);
-          }
-          if (task.log_id || task.id) {
-            autoLog.current = true;
-            autoLogTarget.current = task.log_id || task.id;
-            setLog(autoLogTarget.current);
-          }
-          setTaskRefresh(v => v + 1);
-        }}
+        unboundMutations={unboundMutations} selectedMutationId={mutations.selectedId}
+        mutationMinimized={mutations.minimized} mutationOperations={mutations.operations}
+        onOpenMutation={openMutation} error={actions.error} readError={readError}
+        statusError={statusError} mutationsError={mutations.error}
       />
-    )}
 
-    {metadataOpen && (
-      <WorkspaceDialog
-        title="清除识别缓存"
-        compact
-        danger
-        onClose={() => { if (!metadataSubmitting.current) setMetadataOpen(false); }}
-        footer={
-          <div className="flex w-full justify-end gap-3">
-            <button className="ui-btn mc-btn mc-btn-gray" disabled={metadataSubmitting.current} onClick={() => setMetadataOpen(false)}>
-              取消
-            </button>
-            <button
-              className="ui-btn mc-btn mc-btn-red gap-2"
-              disabled={working || busy}
-              onClick={() => void clearMetadata()}
-            >
-              {metadataSubmitting.current ? <><Loader2 size={14} className="animate-spin" />正在清理…</> : '确认清理'}
-            </button>
-          </div>
-        }
-      >
-        <p className="text-sm leading-7 text-[#bdc7b7]">这会清除已识别的模组信息与分析结果，通常只用于排查异常。清除后可点击“模组信息分析”重新生成。</p>
-        <p className="mt-3 border-2 border-[#46543b] bg-[#12170f] p-3 text-xs leading-6 text-[#a8bd99]">不会删除 JAR 文件，也不会删除历史事件日志。</p>
-        {metadataError && <p role="alert" className="mt-3 text-xs text-[#edb49a]">{metadataError}</p>}
-      </WorkspaceDialog>
-    )}
-
-    {detail && !awaitingCreate && (
-      <ModDetails
-        key={`${instanceId}:${detail.file}`}
-        mod={detail}
-        allMods={data?.mods || []}
-        onSelectMod={setSelected}
-        groups={duplicateByFile.get(detail.file) || []}
-        fact={data?.diagnostic?.local_facts?.find(item => item.file === detail.file)}
-        onUpgrade={() => { if (!upgradeDisabled) { upgrade.clearError(); setUpgradeSource(detail); } }}
-        upgradeBlocked={upgradeDisabled ? (addTitle || '请先结束当前任务') : detail.is_bridge ? '托管 Bridge 不能在此升级' : !detail.hashes.sha512 ? '请先更新模组信息' : undefined}
-        base={base}
-        onClose={() => setSelected(null)}
-      />
-    )}
-    {upgradeSource && !awaitingCreate && <UpgradeVersionChooser key={upgradeSource.file} mod={upgradeSource} instanceId={instanceId} mcVersion={mcVersion} loader={loader} disabled={upgradeDisabled}
-      error={upgrade.error || upgrade.statusError || (liveUpgrade ? '已有升级任务' : '')} onClose={() => { if (!upgrade.posting) setUpgradeSource(null); }}
-      onSelect={async release => {
-        if (upgradeDisabled) return;
-        setAwaitingCreate(true);
-        try {
-          if (await upgrade.submit({ file: upgradeSource.file, sha512: upgradeSource.hashes.sha512, ...pin(release) })) { setUpgradeSource(null); setSelected(null); }
-          else upgrade.setOpen(false);
-        } finally { setAwaitingCreate(false); }
-      }} />}
-    {upgrade.creating && <WorkspaceDialog title="模组升级" compact hidden={!upgrade.open} onClose={() => upgrade.setOpen(false)} onMinimize={() => upgrade.setOpen(false)} minimizeOnly><p role="status" className="flex items-center gap-2 text-sm"><Loader2 size={15} className="animate-spin" />正在创建升级</p><p className="mt-2 break-all text-xs">{upgradeSource?.file}</p></WorkspaceDialog>}
-    {!upgrade.creating && upgrade.view && (upgrade.open || seenUpgrade === upgrade.view.id) && <UpgradeWorkspace key={upgrade.view.id} view={upgrade.view} mods={data?.mods || []}
-      mcVersion={mcVersion} loader={loader} writable={writable} canRecover={['STOPPED', 'CRASHED'].includes(serverState || '')}
-      pending={upgrade.posting || !upgrade.checked || !!upgrade.statusError} hidden={!upgrade.open} error={upgrade.error || upgrade.statusError}
-      submit={upgrade.submit} onHide={() => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(false); }}
-      onLog={upgrade.view.unified_operation_id ? () => { setSeenUpgrade(upgrade.view!.id); upgrade.setOpen(false); openMutation(upgrade.view!.unified_operation_id!); } : undefined} />}
-  </section>;
-};
-
-const ModDetails: React.FC<{
-  mod: Mod;
-  base: string;
-  onClose: () => void;
-  allMods?: Mod[];
-  onSelectMod?: (file: string) => void;
-  groups: DuplicateGroup[];
-  fact?: ArchiveFact;
-  onUpgrade: () => void;
-  upgradeBlocked?: string;
-}> = ({ mod, base, onClose, allMods = [], onSelectMod, onUpgrade, upgradeBlocked, groups, fact }) => {
-  const { issues } = analyzeMod(mod, groups);
-  const [detailTab, setDetailTab] = useState<'description' | 'dependencies'>('description');
-  const handleSelectMod = (file: string) => {
-    setProvider('');
-    setExternal(null);
-    onSelectMod?.(file);
-  };
-  const [description, setDescription] = useState<{ body: string; format: string } | null>(null);
-  const [provider, setProvider] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [retry, setRetry] = useState(0);
-  const [external, setExternal] = useState<string | null>(null);
-  const providers = projectProviders(mod);
-  const catalogProject = catalogHint(mod);
-  const [browseCatalog, setBrowseCatalog] = useState(false);
-  const website = useMemo(() => {
-    const association = mod.platforms.find(item => item.provider === provider);
-    try {
-      const url = new URL(association?.url || '');
-      const hosts = provider === 'curseforge' ? ['curseforge.com', 'www.curseforge.com'] : provider === 'modrinth' ? ['modrinth.com', 'www.modrinth.com'] : [];
-      return url.protocol === 'https:' && !url.username && !url.password && !url.port && hosts.includes(url.hostname) ? url.href : undefined;
-    } catch { return undefined; }
-  }, [mod.platforms, provider]);
-  const openLink = (raw: string) => {
-    const url = safeLink(raw);
-    if (!url) { setExternal('该链接不受支持，仅允许 HTTP / HTTPS 地址。'); return; }
-    const association = mod.platforms.find(item => safeLink(item.url) === url && providers.some(source => source === item.provider));
-    if (association) { setProvider(association.provider); setRetry(value => value + 1); }
-    else setExternal(url);
-  };
-  useEffect(() => {
-    if (!provider) return;
-    const controller = new AbortController(); setLoading(true); setError(''); setDescription(null);
-    void request<{ body: string; format: string }>(`${base}/${encodeURIComponent(mod.file)}/description?provider=${encodeURIComponent(provider)}`, 'GET', undefined, controller.signal).then(value => { if (!['html', 'markdown'].includes(value.format) || typeof value.body !== 'string') throw new Error('平台介绍格式无法识别'); if (!controller.signal.aborted) setDescription(value); }).catch(error => { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : '读取介绍失败'); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [provider, base, mod.file, retry]);
-  const html = useMemo(() => description ? description.format === 'html' ? sanitizeHtmlLinks(description.body) : renderMarkdownToHtml(description.body) : '', [description]);
-  return <>
-    <WorkspaceDialog
-      title="模组详情"
-      width="90rem"
-      onClose={onClose}
-      footer={
-        <div className="flex w-full items-center justify-end">
-          <span className="mr-auto font-mono-code text-xs text-[#8e9988] truncate max-w-sm">
-            {mod.file} {installedVersion(mod) ? `(v${installedVersion(mod)})` : ''}
-          </span>
-          <button type="button" onClick={onClose} className="ui-btn mc-btn mc-btn-gray">
-            返回模组列表
-          </button>
-        </div>
-      }
-    >
-    <section className="border-2 border-black bg-[#1d231b] p-4 sm:p-5"><ModHeading mod={mod} /></section>
-    <div className="mt-4 flex flex-wrap items-center gap-2">
-      <button type="button" className="ui-btn ui-btn-sm mc-btn-cyan" title={!providers.length && !catalogProject ? '在 CurseForge 搜索模组介绍' : undefined} onClick={() => { if (!providers.length) setBrowseCatalog(true); else { setProvider(providers[0]); setRetry(value => value + 1); } }}>
-        <BookOpen size={14} />模组详细介绍
-      </button>
-      <button type="button" className="ui-btn ui-btn-sm" disabled={!!upgradeBlocked || (!providers.length && !mod.mod_id && !mod.upgrade_projects?.length)} title={upgradeBlocked || (!providers.length ? (mod.mod_id ? '手动选择对应项目' : '无法核实模组标识') : undefined)} onClick={onUpgrade}><Download size={14} />版本升级</button>
-    </div>
-    {groups.length > 0 && <section className="mt-4 space-y-2.5 border border-[#665638] bg-[#231f18] p-3.5 text-xs"><h4 className="font-bold text-[#e5c158]">重复安装的文件或顶层模组</h4>
-      {groups.map(group => <details key={`${group.kind}:${group.key}`} className="mc-disclosure"><summary className="break-all">{group.kind === 'sha512' ? '文件内容相同（SHA-512）' : `顶层模组 ID 相同 · ${group.key}`} · {group.files.length} 份（{group.enabled_count} 份已启用）</summary>
-        <ul className="mt-2 space-y-1 pl-3">{group.files.map(file => { const member = allMods.find(m => m.file === file); return <li key={file}><button className="break-all text-left text-[#bdc7b7] underline disabled:no-underline" disabled={!member || file === mod.file} onClick={() => handleSelectMod(file)}>{file}{member && ` · ${installedVersion(member) || '版本未知'} · ${member.enabled ? '已启用' : '已停用'}`}</button></li>; })}</ul>
-      </details>)}
-    </section>}
-    <section className="mt-4 border-2 border-black bg-[#1a2017] p-4">
-      {issues.length > 0 && <div className="mb-3"><AnalysisFindings issues={issues} /></div>}
-      <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
-    </section>
-    <details className="mc-disclosure mt-4 border border-[#2b3b23] bg-[#161a14] p-3 text-xs">
-      <summary className="font-medium text-[#cdd6c6] hover:text-white">
-        <span>本地文件与校验信息</span>
-        <span className="ml-auto font-mono-code text-[11px] text-[#8e9988]">{(mod.size / 1024 / 1024).toFixed(2)} MiB</span>
-      </summary>
-      <div className="mt-3 space-y-3">
-        <dl className="grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-4">{[['文件', mod.file], ['本地描述符版本', mod.version || '未声明'], ['模组 ID', mod.mod_id || '未声明'], ['作者', mod.authors?.join('、') || '未提供']].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-[#8e9988]">{label}</dt><dd className="mt-0.5 break-all text-[#c8d6bf]">{value}</dd></div>)}</dl>
-        <ArchiveIdentities fact={fact} />
-        <div className="border-t border-[#2b3b23] pt-2.5 space-y-1 font-mono-code text-[11px] text-[#829577]">
-          <div className="break-all">SHA-1: {mod.hashes.sha1}</div>
-          <div className="break-all">SHA-512: {mod.hashes.sha512}</div>
-          {mod.synced_ms && <div>同步时间：{new Date(mod.synced_ms).toLocaleString()}</div>}
-          {mod.parse_error && <div className="text-[#c5ad88]">{mod.parse_error}</div>}
-        </div>
-      </div>
-    </details>
-    </WorkspaceDialog>
-    {browseCatalog && (catalogProject ? <CatalogDetail provider={catalogProject.provider} hit={directCatalogHit(catalogProject.project_id, mod.name || mod.file)} dictionaries={null}
-      initialGames={[]} initialLoaders={[]} backLabel="返回模组信息" onClose={() => setBrowseCatalog(false)} /> : <ModCatalogDialog initialKeyword={mod.name || mod.mod_id || ''} onClose={() => setBrowseCatalog(false)} />)}
-    {provider && <WorkspaceDialog title="模组详细介绍" layout="detail" onClose={() => setProvider('')} footer={<button type="button" onClick={() => setProvider('')} className="ui-btn mc-btn mc-btn-gray">返回模组信息</button>}>
-      <section className="border-b-2 border-black bg-[#1d231b] px-5 py-6 sm:px-8 sm:py-8"><ModHeading mod={mod} provider={provider} /></section>
-      <div className="grid items-start gap-6 p-4 sm:p-8 lg:grid-cols-[minmax(0,1fr)_300px] lg:gap-8">
-        <aside className="order-last min-w-0 border-2 border-black bg-[#1a2017] p-4 sm:p-5 lg:sticky lg:top-6">
-          <h4 className="font-pixel text-xs text-[#e5c158]">介绍来源与本地版本</h4>
-          <div role="group" aria-label="介绍平台" className="mt-5 flex flex-wrap gap-2">{providers.map(source => <button key={source} aria-pressed={provider === source} className={`${button} ${provider === source ? '!border-[#87cf69] !text-[#c8edb6]' : ''}`} onClick={() => setProvider(source)}>{platformLabel(source)}</button>)}</div>
-          {website ? <a className={`${button} mt-3 w-full`} href={website} target="_blank" rel="noopener noreferrer" title="在新标签页打开对应模组页面"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</a> : <button className={`${button} mt-3 w-full`} disabled title="平台尚未提供有效的对应模组网页链接"><ExternalLink size={14} />访问 {platformLabel(provider)} 网页</button>}
-          <dl className="mt-5 space-y-3 text-xs">{[['安装版本', installedVersion(mod) || '未声明'], ['环境', environment(mod)], ['作者', mod.authors?.join('、') || '未提供'], ['文件', mod.file]].map(([label, value]) => <div key={label} className="flex justify-between gap-4"><dt className="shrink-0 text-[#8e9988]">{label}</dt><dd className="min-w-0 break-all text-right">{value}</dd></div>)}</dl>
-          <button className={`${button} mt-6 w-full`} disabled={loading} onClick={() => setRetry(value => value + 1)}>重新获取介绍</button>
-          <button onClick={() => setDetailTab(t => t === 'description' ? 'dependencies' : 'description')} className={`${button} mt-3 w-full`}>{detailTab === 'description' ? '查看依赖关系' : '返回详细介绍与玩法'}</button>
-        </aside>
-        <main className="min-w-0">
-          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b-2 border-black">
-            <div className="flex gap-2">
-              <button
-                type="button"
-                aria-pressed={detailTab === 'description'}
-                onClick={() => setDetailTab('description')}
-                className={`px-3 py-3 text-xs sm:px-5 sm:text-sm font-medium border-b-2 transition-colors ${
-                  detailTab === 'description'
-                    ? 'border-[#87cf69] bg-[#2a3524] text-[#c8edb6]'
-                    : 'border-transparent text-[#8e9988] hover:text-[#cad8c2]'
-                }`}
-              >
-                介绍与玩法
-              </button>
-              <button
-                type="button"
-                aria-pressed={detailTab === 'dependencies'}
-                onClick={() => setDetailTab('dependencies')}
-                className={`px-3 py-3 text-xs sm:px-5 sm:text-sm font-medium border-b-2 transition-colors ${
-                  detailTab === 'dependencies'
-                    ? 'border-[#87cf69] bg-[#2a3524] text-[#c8edb6]'
-                    : 'border-transparent text-[#8e9988] hover:text-[#cad8c2]'
-                }`}
-              >
-                依赖关系
-              </button>
-            </div>
-          </div>
-          {detailTab === 'dependencies' ? (
-            <div className="border-2 border-black bg-[#1a2017] p-4">
-              <ModDependenciesView mod={mod} allMods={allMods} onSelectMod={handleSelectMod} />
-            </div>
-          ) : (
-            loading ? <div role="status" className="flex items-center gap-2 py-12 text-sm text-[#8e9988]"><Loader2 size={18} className="animate-spin" />正在读取平台详细介绍…</div> : error ? <div role="alert" className="border border-[#684333] bg-[#2b211a] p-4 text-sm text-[#edb49a]"><p>{error}</p><button className={`${button} mt-3`} onClick={() => setRetry(value => value + 1)}>重试</button></div> : description && (description.body.trim() ? <div className="break-words text-sm leading-7 text-[#bdc7b7] [&_h1]:my-5 [&_h1]:text-xl [&_h1]:text-white [&_h2]:my-4 [&_h2]:text-lg [&_h2]:text-[#e5c158] [&_h3]:my-3 [&_h3]:text-base [&_p]:my-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:text-[#87cf69] [&_a]:underline [&_img]:max-w-full [&_img]:h-auto [&_pre]:overflow-x-auto [&_pre]:bg-[#141812] [&_pre]:p-3 [&_code]:font-mono-code [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:border-[#35402e] [&_td]:p-2 [&_th]:border [&_th]:border-[#35402e] [&_th]:p-2" onClick={event => { const anchor = (event.target as Element).closest('a'); if (anchor) { event.preventDefault(); openLink(anchor.getAttribute('href') || ''); } }} onAuxClick={event => { if ((event.target as Element).closest('a')) event.preventDefault(); }} dangerouslySetInnerHTML={{ __html: html }} /> : <p className="py-12 text-sm text-[#8e9988]">该模组在平台上暂未提供详细介绍。</p>)
+      {mutations.selectedId && (
+        <WorkspaceDialog
+          title="模组写操作详情与日志" wide hidden={!mutationDialogVisible}
+          onMinimize={mutations.minimize} minimizeOnly onClose={mutations.minimize}
+        >
+          {stream.enabled && mutationDialogVisible && (
+            <OperationDetailView
+              instanceId={instanceId} serverState={serverState || ''} detail={mutations.selected}
+              loading={!mutations.selected && !mutations.error} error={mutations.error}
+              onRefresh={mutations.reload} onDeleted={mutations.close}
+            />
           )}
-        </main>
-      </div>
-    </WorkspaceDialog>}
-    {external && <WorkspaceDialog title="外部链接" compact onClose={() => setExternal(null)} footer={<button type="button" className="ui-btn mc-btn mc-btn-gray" onClick={() => setExternal(null)}>返回介绍</button>}>
-      <p className="text-sm leading-7 text-[#bdc7b7]">此链接不会自动打开。可复制地址后自行访问，或返回阅读已关联平台的详细介绍。</p>
-      <label className="mt-4 block text-xs text-[#8e9988]">链接地址<input aria-label="外部链接地址" readOnly value={external} onFocus={event => event.currentTarget.select()} className="mt-2 w-full border-2 border-[#46543b] bg-[#12170f] p-3 font-mono-code text-xs text-[#e8ece1]" /></label>
-    </WorkspaceDialog>}
-  </>;
+        </WorkspaceDialog>
+      )}
+
+      {log && (
+        <TaskLogDialog
+          instanceId={instanceId} logId={log}
+          hidden={logMinimized || mutationDialogVisible || (additionsOpen && !additions.additionsMinimized)}
+          showOperationLog={
+            stream.enabled && !logMinimized && !mutationDialogVisible && (!additionsOpen || additions.additionsMinimized)
+          }
+          selectedTask={selectedTask} visibleTasks={visibleTasks} batchViews={batchViews} nowMs={nowMs}
+          statusError={statusError} error={actions.error} working={actions.working} statusReady={statusReady}
+          addDisabled={addDisabled} additionsOpen={additionsOpen} addTitle={addTitle}
+          mcVersion={mcVersion} loader={loader} onMinimize={() => setLogMinimized(true)}
+          onOpenAdditionsWithBatch={additions.openAdditionsWithBatch}
+          onOpenAdditionsWithTask={additions.openAdditionsWithTask}
+          onOpenAdditionsWithUpload={additions.openAdditionsWithUpload}
+          onCancelTask={task =>
+            void actions.act(
+              isMaintenanceTask(task.kind)
+                ? `/operations/${encodeURIComponent(task.id)}/cancel`
+                : `/additions/tasks/${encodeURIComponent(task.id)}/cancel`
+            )
+          }
+        />
+      )}
+
+      <ModsTable
+        data={data} query={query} onQueryChange={setQuery} filter={filter} onFilterChange={setFilter}
+        hasDiagnostic={actions.hasDiagnostic} rowsCount={rows.length} visible={visible}
+        page={page} pages={pages} onPageChange={setPage} analysis={analysis}
+        working={actions.working} busy={busy} writable={writable} recoveryNeeded={recoveryNeeded}
+        mutationForFile={mutationForFile} onSelectMod={setSelected}
+        onOpenMutation={openMutation} onOpenModAction={actions.openModAction}
+      />
+
+      {actions.previewOpen && (
+        <DisableClientsPreviewDialog
+          preview={actions.preview} previewCurrent={actions.previewCurrent}
+          previewLoading={actions.previewLoading} previewError={actions.previewError}
+          risksAcknowledged={actions.risksAcknowledged} onRisksAcknowledgedChange={actions.setRisksAcknowledged}
+          batchSubmitting={actions.batchSubmitting} disableClientsReason={actions.disableClientsReason}
+          mods={data?.mods || []} onClose={actions.closePreview}
+          onRefresh={() => void actions.fetchPreview()} onSubmit={() => void actions.submitPreview()}
+        />
+      )}
+
+      {actions.modAction && (
+        <EnableModDialog
+          modAction={actions.modAction} submitting={actions.modSubmitting} working={actions.working}
+          busy={busy} writable={writable} actionStale={actions.actionStale}
+          actionMod={actions.actionMod} error={actions.modActionError}
+          onClose={() => { if (!actions.modSubmitting) actions.setModAction(null); }}
+          onSubmit={() => void actions.submitModAction()}
+        />
+      )}
+
+      {actions.impactAction && !upgrade.locked && (
+        <ModImpactDialog
+          instanceId={instanceId} file={actions.impactAction.file} modName={actions.impactAction.modName}
+          iconUrl={actions.impactAction.iconUrl} action={actions.impactAction.action}
+          onClose={() => actions.setImpactAction(null)}
+          onSuccess={(changed, logId) => {
+            const actionKind = actions.impactAction?.action;
+            actions.setImpactAction(null);
+            if (selected && changed.includes(selected) && actionKind === 'delete') setSelected(null);
+            if (logId) { autoLog.current = true; setLogMinimized(false); autoLogTarget.current = logId; setLog(logId); }
+            invalidateInventory();
+          }}
+        />
+      )}
+
+      {additionsOpen && (
+        <ModAdditionsDialog
+          instanceId={instanceId} mcVersion={mcVersion} loader={loader}
+          initialMode={additions.additionsInitialMode} initialRelease={additions.initialRelease}
+          initialTaskId={additions.additionsInitialTaskId} initialBatchId={additionsInitialBatchId}
+          taskChangeKey={stream.live ? stream.token('tasks') : undefined}
+          batchChangeKey={stream.live ? stream.token('batch') : undefined}
+          streamPaused={!stream.enabled} onBatchSnapshot={onBatchSnapshot}
+          initialPendingLocks={instancePendingLocks} onPendingLocksChange={handlePendingLocksChange}
+          minimized={additions.additionsMinimized || upgrade.locked}
+          onMinimize={additions.minimizeAdditions} onClose={additions.closeAdditions}
+          onTaskStarted={task => {
+            if (!additions.additionsOpenRef.current) return;
+            setAdditionsTasks(previous => [task, ...previous.filter(item => item.id !== task.id)]);
+            // Preserve uploads, batch state and idempotency locks while minimized.
+            // An async completion must never reopen a dialog the user has minimized.
+            if ((task.kind === 'install' || task.kind === 'recovery_accept') && !additions.additionsMinimizedRef.current) {
+              additions.setAdditionsMinimized(true);
+              setLogMinimized(false);
+            }
+            if (task.log_id || task.id) {
+              autoLog.current = true;
+              autoLogTarget.current = task.log_id || task.id;
+              setLog(autoLogTarget.current);
+            }
+            setTaskRefresh(v => v + 1);
+          }}
+        />
+      )}
+
+      {actions.metadataOpen && (
+        <ClearMetadataDialog
+          submitting={actions.metadataSubmitting} working={actions.working} busy={busy}
+          error={actions.metadataError}
+          onClose={() => { if (!actions.metadataSubmitting) actions.setMetadataOpen(false); }}
+          onConfirm={() => void actions.clearMetadata()}
+        />
+      )}
+
+      {detail && !awaitingCreate && (
+        <ModDetailsDialog
+          key={`${instanceId}:${detail.file}`} mod={detail} allMods={data?.mods || []}
+          onSelectMod={setSelected} groups={duplicateByFile.get(detail.file) || []}
+          fact={data?.diagnostic?.local_facts?.find(item => item.file === detail.file)}
+          onUpgrade={() => { if (!upgradeDisabled) { upgrade.clearError(); setUpgradeSource(detail); } }}
+          upgradeBlocked={
+            upgradeDisabled ? addTitle || '请先结束当前任务' : detail.is_bridge ? '托管 Bridge 不能在此升级' : !detail.hashes.sha512 ? '请先更新模组信息' : undefined
+          }
+          base={base} onClose={() => setSelected(null)}
+        />
+      )}
+
+      <ModsUpgradeDialogs
+        instanceId={instanceId} mcVersion={mcVersion} loader={loader} serverState={serverState}
+        writable={writable} mods={data?.mods || []} upgrade={upgrade}
+        upgradeSource={upgradeSource} setUpgradeSource={setUpgradeSource}
+        awaitingCreate={awaitingCreate} setAwaitingCreate={setAwaitingCreate}
+        seenUpgrade={seenUpgrade} setSeenUpgrade={setSeenUpgrade}
+        upgradeDisabled={upgradeDisabled} liveUpgrade={liveUpgrade}
+        onClearSelected={() => setSelected(null)} onOpenMutation={openMutation}
+      />
+    </section>
+  );
 };

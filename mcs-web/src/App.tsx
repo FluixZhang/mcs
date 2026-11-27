@@ -21,6 +21,7 @@ import {
 
 import type { ModpackItem } from './types/installer';
 import { InstanceSelector, type InstanceSelectItem } from './components/layout/InstanceSelector';
+import type { ModpackOriginInfo } from './components/workspace/instanceTypes';
 import { HomePanel, type ServerState } from './components/workspace/HomePanel';
 import { useWorkspaceStream, type WorkspaceSnapshot } from './components/workspace/useWorkspaceStream';
 import type { InstancePendingRequests } from './components/workspace/additions/useAdditionBatch';
@@ -29,6 +30,15 @@ import { DialogVisibility, WorkspaceDialog } from './components/workspace/Worksp
 import { TaskDrawer, type InstallerSession } from './components/tasks/TaskDrawer';
 import { useTaskStream } from './components/tasks/useTaskStream';
 import type { PackUpgrade } from './components/installer/PackUpgrade';
+import type { TerrainTarget } from './components/workspace/world/TerrainAction';
+import {
+  formatWorkspaceLocation,
+  parseWorkspaceRoute,
+  resolveInitialWorkspaceRoute,
+  syncBrowserUrl,
+  type WorkspaceRoute,
+  type WorkspaceTab,
+} from './utils/workspace-route';
 
 const SystemAdminPage = lazy(() => import('./components/admin/SystemAdminPage').then(module => ({ default: module.SystemAdminPage })));
 const ModCatalogDialog = lazy(() => import('./components/catalog/ModCatalogDialog').then(module => ({ default: module.ModCatalogDialog })));
@@ -44,10 +54,11 @@ const JvmParametersPanel = lazy(() => import('./components/workspace/JvmParamete
 const BackupPanel = lazy(() => import('./components/workspace/backups/BackupPanel'));
 const RestartSettingsPanel = lazy(() => import('./components/workspace/RestartSettingsPanel'));
 const FileManager = lazy(() => import('./components/workspace/files/FileManager').then(module => ({ default: module.FileManager })));
+
 const TOAST_DURATION_MS = 3000;
 const INSTANCE_SELECTION_KEY = 'mcs.selectedInstanceId';
 
-const WORKSPACE_TABS = [
+const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; icon: typeof Home }> = [
   { id: 'home', label: '首页', icon: Home },
   { id: 'console', label: '控制台', icon: Terminal },
   { id: 'game-messages', label: '游戏消息', icon: MessageSquare },
@@ -59,8 +70,7 @@ const WORKSPACE_TABS = [
   { id: 'restart-settings', label: '定时重启', icon: Clock3 },
   { id: 'files', label: '实例文件', icon: Folder },
   { id: 'events', label: '操作与事件', icon: History },
-] as const;
-type WorkspaceTab = (typeof WORKSPACE_TABS)[number]['id'];
+];
 
 /**
  * Instance row as stored in App state. Extends the shared select item with the
@@ -68,17 +78,106 @@ type WorkspaceTab = (typeof WORKSPACE_TABS)[number]['id'];
  */
 type InstanceWithError = InstanceSelectItem & { last_error?: string | null };
 
+interface RawInstanceMetadata {
+  id?: string | number | null;
+  name?: string | null;
+  loader?: string | null;
+  loader_version?: string | null;
+  mc_version?: string | null;
+  state?: string | null;
+  pid?: number | null;
+  modpack_info?: ModpackOriginInfo | null;
+  last_error?: string | null;
+}
+
+interface RawWorkspaceInstance extends RawInstanceMetadata {
+  metadata?: RawInstanceMetadata | null;
+  syncing_mod_info?: boolean;
+  recovery_required?: boolean;
+  icon_url?: string | null;
+}
+
+interface ConfirmDialogState {
+  open: boolean;
+  title: string;
+  desc: string;
+  confirmLabel?: string;
+  onConfirm?: () => void;
+}
+
 const SERVER_STATES: readonly ServerState[] = ['RUNNING', 'STOPPED', 'STARTING', 'STOPPING', 'CRASHED'];
 
-import type { TerrainTarget } from './components/workspace/world/TerrainAction';
 /** Normalizes the upper-case backend state string to the UI `ServerState`. */
 function toServerState(state: string | null | undefined): ServerState {
   const upper = (state ?? '').toUpperCase();
   return (SERVER_STATES as readonly string[]).includes(upper) ? (upper as ServerState) : 'STOPPED';
 }
 
+function isRawWorkspaceInstance(value: unknown): value is RawWorkspaceInstance {
+  return !!value && typeof value === 'object';
+}
+
+function mapWorkspaceInstance(
+  raw: unknown,
+  iconRevisions: ReadonlyMap<string, number>,
+): InstanceWithError {
+  const item: RawWorkspaceInstance = isRawWorkspaceInstance(raw) ? raw : {};
+  const meta: RawInstanceMetadata = item.metadata && typeof item.metadata === 'object' ? item.metadata : item;
+  const id = String(meta.id ?? '');
+  const revision = iconRevisions.get(id);
+  const iconUrl = item.icon_url && revision ? `${item.icon_url}?v=${revision}` : item.icon_url ?? null;
+  const modpackInfo =
+    item.icon_url && meta.modpack_info && item.icon_url === meta.modpack_info.icon_url
+      ? { ...meta.modpack_info, icon_url: iconUrl }
+      : meta.modpack_info ?? null;
+
+  return {
+    id,
+    name: String(meta.name ?? meta.id ?? ''),
+    loader: meta.loader ? String(meta.loader) : 'vanilla',
+    loader_version: meta.loader_version ?? null,
+    mc_version: String(meta.mc_version ?? ''),
+    state: String(meta.state ?? 'stopped').toUpperCase(),
+    pid: meta.pid ?? null,
+    syncing_mod_info: item.syncing_mod_info === true,
+    recovery_required: item.recovery_required === true,
+    icon_url: iconUrl,
+    modpack_info: modpackInfo,
+    last_error:
+      typeof item.last_error === 'string'
+        ? item.last_error
+        : typeof meta.last_error === 'string'
+          ? meta.last_error
+          : null,
+  };
+}
+
+function readInitialRouteState() {
+  let storedInstanceId = '';
+  let storedTaskTab: string | null = null;
+  let legacyBackupsFlag: string | null = null;
+  try {
+    storedInstanceId = localStorage.getItem(INSTANCE_SELECTION_KEY) || '';
+    storedTaskTab = sessionStorage.getItem('mcs.workspace.taskTab');
+    legacyBackupsFlag = sessionStorage.getItem('mcs.workspace.backups');
+  } catch { /* restricted browser storage */ }
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+  return resolveInitialWorkspaceRoute(pathname, {
+    storedInstanceId,
+    storedTaskTab,
+    legacyBackupsFlag,
+  });
+}
+
 export default function App({ onSignedOut }: { onSignedOut: () => void }) {
-  const [showAdmin, setShowAdmin] = useState(false);
+  const [initialRoute] = useState(readInitialRouteState);
+  const [showAdmin, setShowAdmin] = useState(initialRoute.showAdmin);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialRoute.tab);
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(initialRoute.instanceId);
+  // Server selection is a result, not a new subscription request. In particular,
+  // resolving the default first instance must not repeat the initial GET/WS.
+  const [requestedInstanceId, setRequestedInstanceId] = useState<string>(initialRoute.instanceId);
+
   const [showCommunityCatalog, setShowCommunityCatalog] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const fileLeaveGuard = useRef<LeaveGuard | null>(null);
@@ -88,14 +187,26 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
     fileLeaveGuard.current = guard;
     if (!guard) deferredSelection.current?.();
   }, []);
-  const leaveFiles = (next: () => void) => { if (fileLeaveGuard.current) fileLeaveGuard.current(next); else next(); };
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => {
-    try {
-      const tab = sessionStorage.getItem('mcs.workspace.taskTab');
-      if (tab === 'mods' || tab === 'backups') return tab;
-      return sessionStorage.getItem('mcs.workspace.backups') === '1' ? 'backups' : 'home';
-    } catch { return 'home'; }
-  });
+  const leaveFiles = useCallback((next: () => void) => {
+    if (fileLeaveGuard.current) fileLeaveGuard.current(next);
+    else next();
+  }, []);
+
+  const showAdminRef = useRef(showAdmin);
+  showAdminRef.current = showAdmin;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const selectedInstanceIdRef = useRef(selectedInstanceId);
+  const requestedInstanceIdRef = useRef(requestedInstanceId);
+  const pendingHistoryMode = useRef<'push' | 'replace' | 'none'>('replace');
+  const committedPathRef = useRef<string>(
+    formatWorkspaceLocation({
+      showAdmin: initialRoute.showAdmin,
+      instanceId: initialRoute.instanceId,
+      tab: initialRoute.tab,
+    }),
+  );
+
   useEffect(() => {
     try {
       sessionStorage.removeItem('mcs.workspace.backups');
@@ -103,14 +214,27 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
       else sessionStorage.removeItem('mcs.workspace.taskTab');
     } catch { /* restricted browser storage */ }
   }, [activeTab]);
+
+  useEffect(() => {
+    if (selectedInstanceId) {
+      try { localStorage.setItem(INSTANCE_SELECTION_KEY, selectedInstanceId); } catch { /* Storage may be disabled. */ }
+    }
+  }, [selectedInstanceId]);
+
+  // Keep browser URL synchronized with active admin/instance/tab state.
+  useEffect(() => {
+    const targetPath = formatWorkspaceLocation({
+      showAdmin,
+      instanceId: selectedInstanceId,
+      tab: activeTab,
+    });
+    const mode = pendingHistoryMode.current;
+    pendingHistoryMode.current = 'replace';
+    committedPathRef.current = targetPath;
+    if (mode !== 'none') syncBrowserUrl(targetPath, mode);
+  }, [showAdmin, selectedInstanceId, activeTab]);
+
   const [instanceList, setInstanceList] = useState<InstanceWithError[]>([]);
-  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() => {
-    try { return localStorage.getItem(INSTANCE_SELECTION_KEY) || ''; } catch { return ''; }
-  });
-  // Server selection is a result, not a new subscription request. In particular,
-  // resolving the default first instance must not repeat the initial GET/WS.
-  const [requestedInstanceId, setRequestedInstanceId] = useState(selectedInstanceId);
-  const requestedInstanceIdRef = useRef(requestedInstanceId);
   // A minimized additions wizard can still own browser File objects and an upload queue.
   const [mountedModsInstance, setMountedModsInstance] = useState('');
   const [terrainTrip, setTerrainTrip] = useState<{ instanceId: string; dimension: string; target?: TerrainTarget } | null>(null);
@@ -121,6 +245,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const keepModsMounted = useCallback((keep: boolean) => {
     setMountedModsInstance(id => keep ? selectedInstanceId : id === selectedInstanceId ? '' : id);
   }, [selectedInstanceId]);
+
   const [startingId, setStartingId] = useState('');
   const startRequest = useRef<AbortController | null>(null);
   useEffect(() => () => startRequest.current?.abort(), []);
@@ -140,71 +265,142 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const [unavailable, setUnavailable] = useState(false);
   const markUnavailable = useCallback(() => setUnavailable(true), []);
   const iconRevisions = useRef(new Map<string, number>());
-  const selectedInstanceIdRef = useRef(selectedInstanceId);
-  useEffect(() => {
-    if (selectedInstanceId) {
-      try { localStorage.setItem(INSTANCE_SELECTION_KEY, selectedInstanceId); } catch { /* Storage may be disabled. */ }
-    }
-  }, [selectedInstanceId]);
 
   // Live background-task feed (WebSocket with polling fallback).
   const { tasks, mode: taskMode } = useTaskStream();
   const activeCount = activeTaskCount(tasks, installerSession);
 
   // 模态弹窗状态
-  const [dialogInfo, setDialogInfo] = useState<{ open: boolean; title: string; desc: string; confirmLabel?: string; onConfirm?: () => void } | null>(null);
+  const [dialogInfo, setDialogInfo] = useState<ConfirmDialogState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
   const [pendingLocksByInstance, setPendingLocksByInstance] = useState<Record<string, InstancePendingRequests>>({});
 
-  const showToastMsg = (msg: string) => {
+  useEffect(() => () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+  }, []);
+
+  const showToastMsg = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), TOAST_DURATION_MS);
-  };
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      toastTimer.current = null;
+      setToast(null);
+    }, TOAST_DURATION_MS);
+  }, []);
 
   const changeSelection = useCallback((id: string) => {
     deferredSelection.current = null;
-    startRequest.current?.abort(); startRequest.current = null;
+    startRequest.current?.abort();
+    startRequest.current = null;
     selectedInstanceIdRef.current = id;
     setSelectedInstanceId(id);
     setSnapshot(null);
     setStartingId('');
-    setFocusedOperationId(null); setFocusedLogId(null); setDialogInfo(null);
+    setFocusedOperationId(null);
+    setFocusedLogId(null);
+    setDialogInfo(null);
     missingInstancePrompted.current = null;
   }, []);
+
+  const navigateToTab = useCallback((tab: WorkspaceTab, beforeCommit?: () => void) => {
+    if (tab === activeTabRef.current && !showAdminRef.current) {
+      beforeCommit?.();
+      return;
+    }
+    leaveFiles(() => {
+      pendingHistoryMode.current = 'push';
+      beforeCommit?.();
+      setShowAdmin(false);
+      setActiveTab(tab);
+    });
+  }, [leaveFiles]);
+
+  const openAdmin = useCallback(() => {
+    if (showAdminRef.current) return;
+    leaveFiles(() => {
+      pendingHistoryMode.current = 'push';
+      setShowAdmin(true);
+    });
+  }, [leaveFiles]);
+
+  const leaveAdmin = useCallback(() => {
+    if (!showAdminRef.current) return;
+    pendingHistoryMode.current = 'push';
+    setShowAdmin(false);
+  }, []);
+
+  const applyPoppedRoute = useCallback((route: WorkspaceRoute) => {
+    pendingHistoryMode.current = 'replace';
+    if (route.kind === 'admin') {
+      setShowAdmin(true);
+      return;
+    }
+    if (route.kind === 'instance') {
+      setShowAdmin(false);
+      setActiveTab(route.tab);
+      if (route.instanceId !== selectedInstanceIdRef.current) {
+        requestedInstanceIdRef.current = route.instanceId;
+        changeSelection(route.instanceId);
+        setRequestedInstanceId(route.instanceId);
+      }
+      return;
+    }
+    setShowAdmin(false);
+    setActiveTab('home');
+  }, [changeSelection]);
+
+  // Listen to browser back/forward navigation while respecting unsaved-file guards.
+  useEffect(() => {
+    const handlePopState = () => {
+      const targetRoute = parseWorkspaceRoute(window.location.pathname);
+      const isSameLocation =
+        (targetRoute.kind === 'admin' && showAdminRef.current) ||
+        (targetRoute.kind === 'instance' &&
+          !showAdminRef.current &&
+          targetRoute.instanceId === selectedInstanceIdRef.current &&
+          targetRoute.tab === activeTabRef.current) ||
+        (targetRoute.kind === 'root' &&
+          !showAdminRef.current &&
+          activeTabRef.current === 'home' &&
+          !selectedInstanceIdRef.current);
+
+      if (isSameLocation) {
+        syncBrowserUrl(committedPathRef.current, 'replace');
+        return;
+      }
+
+      if (fileLeaveGuard.current) {
+        // Restore the visible URL while the confirmation dialog is open; if the user
+        // cancels, the address bar stays on the guarded view.
+        syncBrowserUrl(committedPathRef.current, 'push');
+        fileLeaveGuard.current(() => applyPoppedRoute(targetRoute));
+        return;
+      }
+
+      applyPoppedRoute(targetRoute);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [applyPoppedRoute]);
+
   const receive = useCallback((data: WorkspaceSnapshot, requested: string) => {
     if (requested !== requestedInstanceIdRef.current) return;
-    const list: InstanceWithError[] = data.instances.map((item: any) => {
-      const meta = item?.metadata ?? item ?? {};
-      const revision = iconRevisions.current.get(meta.id);
-      const iconUrl = item?.icon_url && revision ? `${item.icon_url}?v=${revision}` : item?.icon_url ?? null;
-      return {
-        id: String(meta.id ?? ''),
-        name: String(meta.name ?? meta.id ?? ''),
-        loader: meta.loader ? String(meta.loader) : 'vanilla',
-        loader_version: meta.loader_version ?? null,
-        mc_version: String(meta.mc_version ?? ''),
-        state: String(meta.state ?? 'stopped').toUpperCase(),
-        pid: meta.pid ?? null,
-        syncing_mod_info: item?.syncing_mod_info === true,
-        recovery_required: item?.recovery_required === true,
-        icon_url: iconUrl,
-        modpack_info: item?.icon_url && item.icon_url === meta.modpack_info?.icon_url
-          ? { ...meta.modpack_info, icon_url: iconUrl } : meta.modpack_info ?? null,
-        last_error:
-          typeof item?.last_error === 'string'
-            ? item.last_error
-            : typeof meta.last_error === 'string'
-              ? meta.last_error
-              : null,
-      };
-    });
+    const list: InstanceWithError[] = data.instances.map(item => mapWorkspaceInstance(item, iconRevisions.current));
     const current = selectedInstanceIdRef.current;
     const next = data.selected_instance_id || '';
     const apply = () => {
       if (requested !== requestedInstanceIdRef.current) return;
-      if (next !== selectedInstanceIdRef.current) changeSelection(next);
-      deferredSelection.current = null; missingInstancePrompted.current = null;
-      setInstanceList(list); setSnapshot(data); setUnavailable(false);
+      if (next !== selectedInstanceIdRef.current) {
+        pendingHistoryMode.current = 'replace';
+        changeSelection(next);
+      }
+      deferredSelection.current = null;
+      missingInstancePrompted.current = null;
+      setInstanceList(list);
+      setSnapshot(data);
+      setUnavailable(false);
     };
     // Never unmount an unsaved editor merely because its instance disappeared.
     if (current && current !== next && fileLeaveGuard.current) {
@@ -214,16 +410,20 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
       if (!fileLeaveGuard.current(() => deferredSelection.current?.())) missingInstancePrompted.current = null;
     } else apply();
   }, [changeSelection]);
+
   const refreshInstances = useWorkspaceStream(requestedInstanceId, receive, markUnavailable, onSignedOut);
   const currentInstance = snapshot?.selected_instance_id === selectedInstanceId
     ? instanceList.find(i => i.id === selectedInstanceId) : null;
   const instanceActivity = snapshot?.instance_activity;
   const globalActivity = snapshot?.global_activity;
   const serverState = startingId && startingId === selectedInstanceId ? 'STARTING' : toServerState(currentInstance?.state);
+
   const handleSelectInstance = (id: string) => {
     if (id !== selectedInstanceId) leaveFiles(() => {
+      pendingHistoryMode.current = 'push';
       requestedInstanceIdRef.current = id;
-      changeSelection(id); setRequestedInstanceId(id);
+      changeSelection(id);
+      setRequestedInstanceId(id);
     });
   };
 
@@ -266,6 +466,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
 
   const handleInstanceDeleted = useCallback((id: string) => {
     if (selectedInstanceIdRef.current === id) {
+      pendingHistoryMode.current = 'replace';
       changeSelection('');
       if (requestedInstanceIdRef.current) {
         requestedInstanceIdRef.current = ''; setRequestedInstanceId(''); return;
@@ -305,7 +506,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
       {showAdmin && (
         <Suspense fallback={<p role="status" className="p-4">加载系统管理…</p>}>
           <SystemAdminPage
-            onBack={() => setShowAdmin(false)}
+            onBack={leaveAdmin}
             onLogout={requestLogout}
             loggingOut={loggingOut}
             tasks={tasks}
@@ -344,7 +545,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           <button type="button" onClick={requestLogout} disabled={loggingOut} className="ui-btn" aria-label="退出登录" title="退出登录">
             <LogOut size={16} /><span className="workspace-action-label">退出登录</span>
           </button>
-          <button type="button" onClick={() => leaveFiles(() => setShowAdmin(true))} className="ui-btn" aria-label="系统管理" title="系统管理">
+          <button type="button" onClick={openAdmin} className="ui-btn" aria-label="系统管理" title="系统管理">
             <Settings size={16} /><span className="workspace-action-label">系统管理</span>
           </button>
           <button type="button" onClick={() => setShowCommunityCatalog(true)} className="ui-btn" title="浏览三方平台模组" aria-label="浏览三方平台模组">
@@ -376,7 +577,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                     key={tab.id}
                     type="button"
                     aria-current={isActive ? 'page' : undefined}
-                    onClick={() => { if (tab.id !== activeTab) leaveFiles(() => setActiveTab(tab.id)); }}
+                    onClick={() => navigateToTab(tab.id)}
                     className={`px-4 py-2.5 text-xs font-mono-code flex items-center gap-2 border-b-2 transition-all cursor-pointer whitespace-nowrap ${
                       isActive
                         ? 'border-[#e5c158] bg-[#242823] text-[#f1f3ec] font-bold'
@@ -422,7 +623,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                         <Suspense fallback={<p role="status">加载模组管理…</p>}>
                           <ModsPanel key={currentInstance.id} instanceId={currentInstance.id} visible={!showAdmin && activeTab === 'mods'}
                             terrainTrip={activeTab === 'mods' && terrainTrip?.instanceId === currentInstance.id ? terrainTrip : undefined}
-                            onBackToWorld={() => { setTerrainTrip(null); setActiveTab('world'); }}
+                            onBackToWorld={() => navigateToTab('world', () => setTerrainTrip(null))}
                             onKeepMountedChange={keepModsMounted} serverState={serverState}
                             recoveryNeeded={currentInstance.recovery_required === true}
                             externalPendingLocks={pendingLocksByInstance[currentInstance.id]}
@@ -442,23 +643,22 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                         actionsUnavailable={unavailable}
                         onStart={handleStartServer}
                         onLifecycleAccepted={refreshInstances}
-                        onOpenLogs={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
+                        onOpenLogs={() => navigateToTab('events', () => { setFocusedLogId(null); setFocusedOperationId(null); })}
                         onBasicInfoSaved={(iconChanged) => {
                           if (iconChanged) iconRevisions.current.set(currentInstance.id, Date.now());
                           void refreshInstances();
                         }}
-                        onManageMods={() => setActiveTab('mods')}
+                        onManageMods={() => navigateToTab('mods')}
                         showToast={showToastMsg}
                         onInstanceDeleted={handleInstanceDeleted}
                         activity={instanceActivity}
                         recentOperations={snapshot!.recent_operations}
                         lifecycleOperation={unavailable ? undefined : snapshot!.lifecycle_operation}
-                        onOpenOperations={() => { setFocusedLogId(null); setFocusedOperationId(null); setActiveTab('events'); }}
-                        onOpenOperation={(opId) => {
+                        onOpenOperations={() => navigateToTab('events', () => { setFocusedLogId(null); setFocusedOperationId(null); })}
+                        onOpenOperation={(opId) => navigateToTab('events', () => {
                           setFocusedLogId(null);
                           setFocusedOperationId(opId);
-                          setActiveTab('events');
-                        }}
+                        })}
                       />
                     )}
                     {activeTab === 'jvm' && <JvmParametersPanel key={currentInstance.id} instanceId={currentInstance.id} serverState={serverState} onSaved={() => { void refreshInstances(); }} />}
@@ -494,10 +694,10 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                         instanceState={currentInstance.state} recoveryNeeded={currentInstance.recovery_required === true} onGuard={registerFileGuard}
                         initialDimension={worldDimension.current?.instanceId === currentInstance.id ? worldDimension.current.id : undefined}
                         resumeAddition={mountedModsInstance === currentInstance.id}
-                        onManageMods={() => leaveFiles(() => setActiveTab('mods'))}
-                        onTerrainOpen={(dimension, target) => leaveFiles(() => {
+                        onManageMods={() => navigateToTab('mods')}
+                        onTerrainOpen={(dimension, target) => navigateToTab('mods', () => {
                           worldDimension.current = { instanceId: currentInstance.id, id: dimension };
-                          setTerrainTrip({ instanceId: currentInstance.id, dimension, target }); setActiveTab('mods');
+                          setTerrainTrip({ instanceId: currentInstance.id, dimension, target });
                         })} />
                     )}
 
@@ -513,7 +713,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
                         instanceId={currentInstance.id}
                         instanceName={currentInstance.name}
                         serverState={serverState}
-                        onOpenLog={(logId) => { setFocusedLogId(logId); setActiveTab('events'); }}
+                        onOpenLog={(logId) => navigateToTab('events', () => setFocusedLogId(logId))}
                         isActive={activeTab === 'console'}
                       />
                     )}
@@ -564,7 +764,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
         mode={taskMode}
         installerSession={installerSession}
         onResumeInstaller={() => {
-          setShowAdmin(false);
+          leaveAdmin();
           setInstallerVisibility('open');
         }}
       />
