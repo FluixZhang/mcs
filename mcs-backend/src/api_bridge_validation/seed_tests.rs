@@ -17,8 +17,12 @@ fn immutable_exact_coordinates_enforce_min_version_and_calendar_zero_patch() {
     assert!(new
         .url()
         .ends_with("/neoforge/26.1.0.19-beta/neoforge-26.1.0.19-beta-installer.jar"));
+    let legacy_neo = Release::exact(&target("1.20.1", "47.1.106")).unwrap();
+    assert!(legacy_neo
+        .url()
+        .ends_with("/forge/1.20.1-47.1.106/forge-1.20.1-47.1.106-installer.jar"));
     for (mc, v) in [
-        ("1.20.1", "47.1.106"),
+        ("1.19.4", "45.4.0"),
         ("26.1.1", "26.1.0.19-beta"),
         ("26.1", "26.1.0.19-beta+snapshot-1"),
         ("1.20.4", "20.4../foo"),

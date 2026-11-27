@@ -238,8 +238,28 @@ async fn jvm_parameter_import_has_file_line_provenance_and_running_is_read_only(
 #[tokio::test]
 async fn bridge_status_reports_incompatible_with_reason_when_no_artifact_matches() {
     let (app, _temp) = application_with_bridge_instance().await;
-    // Historical 1.20.1 instance reports policy-based incompatibility clearly.
-    let legacy_view = app.bridge_status("forge-one").await.unwrap();
+    let java = app.get("forge-one").await.unwrap().metadata.launch_spec.java_path;
+
+    // Historical 1.19.4 instance (below MIN_SUPPORTED_MC_VERSION = "1.20") reports policy-based incompatibility clearly.
+    let legacy_dir = app.config().instances_root.join("forge-1194");
+    let legacy_args = "libraries/net/minecraftforge/forge/1.19.4-45.4.0/unix_args.txt";
+    std::fs::create_dir_all(legacy_dir.join(legacy_args).parent().unwrap()).unwrap();
+    std::fs::write(legacy_dir.join(legacy_args), "").unwrap();
+    app.register(
+        serde_json::from_value(json!({
+            "id": "forge-1194",
+            "name": "Forge 1.19.4",
+            "mc_version": "1.19.4",
+            "loader": "forge",
+            "instance_dir": legacy_dir,
+            "java_path": java,
+            "entrypoint": {"kind": "args_file", "path": legacy_args}
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let legacy_view = app.bridge_status("forge-1194").await.unwrap();
     assert!(!legacy_view.compatible);
     assert!(!legacy_view.mc_supported);
     assert!(!legacy_view.bridge_supported);
@@ -257,7 +277,6 @@ async fn bridge_status_reports_incompatible_with_reason_when_no_artifact_matches
     let args = "libraries/net/minecraftforge/forge/1.20.4-49.0.30/unix_args.txt";
     std::fs::create_dir_all(supported_dir.join(args).parent().unwrap()).unwrap();
     std::fs::write(supported_dir.join(args), "").unwrap();
-    let java = app.get("forge-one").await.unwrap().metadata.launch_spec.java_path;
     app.register(
         serde_json::from_value(json!({
             "id": "forge-1204",

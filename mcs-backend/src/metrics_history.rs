@@ -326,7 +326,7 @@ pub fn spawn_sampler(app: Arc<Application>, store: Arc<SqliteStore>) -> tokio::t
             if app.is_closing() {
                 break;
             }
-            let prune = ticks % PRUNE_EVERY_TICKS == 0;
+            let prune = ticks.is_multiple_of(PRUNE_EVERY_TICKS);
             ticks = ticks.wrapping_add(1);
             if let Err(error) = sample_and_persist(&app, &store, epoch_ms(), prune).await {
                 tracing::warn!(%error, "Periodic metrics sampling failed");
