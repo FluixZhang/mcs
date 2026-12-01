@@ -230,6 +230,72 @@ impl Lab {
         .map_err(unavailable)
     }
 
+    pub(super) async fn replace_passed_with_optimistic_evidence(
+        &self,
+        id: &str,
+        sha: &str,
+        targets: &[Target],
+        low: &str,
+        high: &str,
+    ) -> Result<usize, Error> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let store = self.app.bridge_store();
+        let id = id.to_owned();
+        let sha = sha.to_owned();
+        let low = low.to_owned();
+        let high = high.to_owned();
+        let vt: Vec<VerifiedTarget> = targets
+            .iter()
+            .filter(|t| {
+                !optimistic::is_known_bad_optimistic_target(
+                    &t.mc_version,
+                    &t.loader,
+                    &t.loader_version,
+                )
+            })
+            .map(|t| {
+                VerifiedTarget::optimistic(
+                    t.mc_version.clone(),
+                    t.loader.clone(),
+                    t.loader_version.clone(),
+                    low.clone(),
+                    high.clone(),
+                )
+            })
+            .collect();
+        if vt.is_empty() {
+            return Ok(0);
+        }
+        tokio::task::spawn_blocking(move || {
+            store.replace_passed_with_optimistic_evidence(&id, &sha, &vt, &low, &high)
+        })
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)
+    }
+
+    pub(super) async fn remove_other_passed_evidence(
+        &self,
+        keep_id: &str,
+        keep_sha: &str,
+        t: &Target,
+    ) -> Result<(), Error> {
+        let store = self.app.bridge_store();
+        let keep_id = keep_id.to_owned();
+        let keep_sha = keep_sha.to_owned();
+        let mc = t.mc_version.clone();
+        let loader = t.loader.clone();
+        let build = t.loader_version.clone();
+        tokio::task::spawn_blocking(move || {
+            store.remove_other_passed_evidence(&keep_id, &keep_sha, &mc, &loader, &build)
+        })
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)
+    }
+
     pub(super) async fn record_relation(&self, run: &Run) -> Result<(), Error> {
         // Seed/preparation failures, interruptions and worker panics are not observations.
         if !matches!(run.status.as_str(), "failed" | "completed") || run.elapsed_ms.is_none() {

@@ -66,7 +66,7 @@ mod planner;
 mod queries;
 mod types;
 
-pub use hashing::{curseforge_fingerprint, hash_bytes, hash_file, murmur2_32, ModHashes};
+pub use hashing::{curseforge_fingerprint, hash_bytes, hash_file, hash_file_sha512, murmur2_32, ModHashes};
 pub use types::{
     icon_route, AssetInput, CachedFile, Enrichment, EnrichmentInput, EnrichmentOutput,
     ModEnrichment, NoEnrichment, PlatformAssociation, RefreshRequest, ScanCounts, ScanError,

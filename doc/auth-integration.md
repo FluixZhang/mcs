@@ -23,7 +23,7 @@ docker compose -f /data/srv/mcs/docker-compose.yml exec mcs /app/mcs-backend --r
 - 访问面板时，匿名用户看到本站登录页；退出时撤销当前会话并返回登录页。
 - `POST /api/auth/login` 接受 JSON `{"username":"…","password":"…"}`。成功后服务通过 `Set-Cookie` 设置 `mcs_session`，不需要将令牌写入浏览器存储。
 - `GET /api/auth/me` 检查当前会话；`POST /api/auth/logout` 退出。无有效会话访问业务 API 返回 `401`，不会重定向到第三方站点。
-- Cookie 为本站专用，`Path=/`、`HttpOnly`、`SameSite=Strict`，HTTPS 下带 `Secure`，有效期 12 小时。生产应始终使用 HTTPS，并将 `MCS_ALLOWED_ORIGIN` 设为面板对外的精确 origin（不带末尾 `/`）。
+- Cookie 为本站专用，`Path=/`、`HttpOnly`、`SameSite=Strict`，有效期 12 小时；当通过 HTTPS 访问（或 `MCS_ALLOWED_ORIGIN` 设为 `https://...`）时自动附带 `Secure`，直接通过 HTTP 访问时不带 `Secure` 以便浏览器正常登录。`MCS_ALLOWED_ORIGIN` 默认为 `*`（不限制部署域名与 HTTP/HTTPS），生产固定域名部署时可按需设为精确 origin（不带末尾 `/`）。
 - 登录、退出和其他写操作都需要同源 `Origin` 和 `X-MCS-Request: 1`；登录请求使用 `Content-Type: application/json`。Cookie 与密码均不应记录到访问日志。
 
 从旧网关切换时，请同步移除**本站**的 SSO 拦截与重定向，见[部署说明](deployment.md#3-从共享登录切换到本地登录)。

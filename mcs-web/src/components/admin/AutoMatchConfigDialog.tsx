@@ -114,6 +114,7 @@ export function AutoMatchConfigDialog({
   const [mcVersion, setMcVersion] = useState(initialMc);
   const [selectedLoaders, setSelectedLoaders] = useState<LoaderId[]>(initialLoaders);
   const [optimisticMinor, setOptimisticMinor] = useState(defaults.optimistic_minor_match_default);
+  const [ultraOptimistic, setUltraOptimistic] = useState(Boolean(defaults.ultra_optimistic_match_default));
   const [stopOnUnmatched, setStopOnUnmatched] = useState(defaults.stop_on_unmatched_default);
   const [reverifyOptimistic, setReverifyOptimistic] = useState(false);
   const [syncCatalogFirst, setSyncCatalogFirst] = useState(
@@ -184,7 +185,8 @@ export function AutoMatchConfigDialog({
         mc_version: preset.mc_version ?? mcVersion,
         loader: preset.loader,
         stop_on_unmatched: stopOnUnmatched,
-        optimistic_minor_match: optimisticMinor,
+        optimistic_minor_match: ultraOptimistic || optimisticMinor,
+        ultra_optimistic_match: ultraOptimistic,
         reverify_optimistic: reverifyOptimistic,
         sync_catalog_first: syncCatalogFirst,
         max_candidates: maxCandidates,
@@ -202,7 +204,8 @@ export function AutoMatchConfigDialog({
         mc_version: mcVersion,
         ...loaderPatch,
         stop_on_unmatched: stopOnUnmatched,
-        optimistic_minor_match: optimisticMinor,
+        optimistic_minor_match: ultraOptimistic || optimisticMinor,
+        ultra_optimistic_match: ultraOptimistic,
         reverify_optimistic: reverifyOptimistic,
         sync_catalog_first: syncCatalogFirst,
         max_candidates: maxCandidates,
@@ -214,7 +217,8 @@ export function AutoMatchConfigDialog({
       scope: 'all',
       ...loaderPatch,
       stop_on_unmatched: stopOnUnmatched,
-      optimistic_minor_match: optimisticMinor,
+      optimistic_minor_match: ultraOptimistic || optimisticMinor,
+      ultra_optimistic_match: ultraOptimistic,
       reverify_optimistic: reverifyOptimistic,
       sync_catalog_first: syncCatalogFirst,
       max_candidates: maxCandidates,
@@ -327,9 +331,19 @@ export function AutoMatchConfigDialog({
             <SwitchRow
               label="小版本乐观匹配"
               hint="仅实测每系列首尾构建；一致时中间补丁版标记为乐观兼容"
-              checked={optimisticMinor}
-              disabled={busy}
+              checked={ultraOptimistic || optimisticMinor}
+              disabled={busy || ultraOptimistic}
               onChange={setOptimisticMinor}
+            />
+            <SwitchRow
+              label="更乐观匹配（整条线路首尾验证 + 替换中间已有关联）"
+              hint="仅用最新版 JAR 实测线路最新与最旧版本；双端通过时将中间所有已有通过关联替换为最新版乐观关联（失败与未验证除外）；任一端失败时按二分重试"
+              checked={ultraOptimistic}
+              disabled={busy}
+              onChange={next => {
+                setUltraOptimistic(next);
+                if (next) setOptimisticMinor(true);
+              }}
             />
             <SwitchRow
               label="遇未匹配版本时停止当前线路"

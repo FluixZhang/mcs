@@ -61,6 +61,8 @@ async fn unified_batch_all_steps_are_one_owner_scoped_row_and_delete_keeps_insta
     let finished=operation(&app,&view.batch_id,OperationStatus::Finished,None).await;
     assert_eq!(finished.id,selected.id); assert_eq!(finished.result.as_ref().unwrap().code,"succeeded");
     assert_eq!(finished.context["execution_task_id"],execution.id);
+    app.mod_operations().tasks.wait_idle().await;
+    let finished=operation(&app,&view.batch_id,OperationStatus::Finished,None).await;
     assert_eq!(app.operations(OperationQuery::default()).await.unwrap().items.len(),1);
     let detail=app.operation("instance",&finished.id).await.unwrap();
     assert!(detail.events.iter().any(|e|e.kind=="mod_install_success")); assert!(finished.logs.len()>=3);

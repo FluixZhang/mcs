@@ -126,6 +126,7 @@ impl ModScanner {
             let mut results = futures_util::stream::iter(jobs)
                 .buffer_unordered(concurrency);
             while let Some(result) = results.next().await {
+                if self.journal.cancelled() { return Err(ScanError::Invalid("模组信息同步已取消".into())); }
                 let result = result.map_err(|error| ScanError::Io(error.to_string()))?;
                 self.journal.progress(&req.instance_id, &result.disk.file, "hashing").await.map_err(ScanError::Db)?;
                 plan.hashed.push(result);
@@ -286,6 +287,8 @@ impl ModScanner {
 
         // Revalidate upstream TTL from cached hashes, without opening unchanged jars.
         let hints = load_hints(&req.instance_dir).await;
+        let cached_by_file: HashMap<&str, &CachedFile> =
+            cached.iter().map(|old| (old.file.as_str(), old)).collect();
         let mut batch_indices = Vec::new();
         let mut batch_inputs = Vec::new();
         for (idx, item) in all.iter_mut().enumerate() {
@@ -295,7 +298,7 @@ impl ModScanner {
                 continue;
             }
             if let PreparedKind::Touch { .. } = &item.kind {
-                if let Some(old) = cached.iter().find(|old| old.file == item.disk.file) {
+                if let Some(old) = cached_by_file.get(item.disk.file.as_str()).copied() {
                     if self.config.enrich_enabled && (req.mode != ScanMode::Sync || old.enrichment.checked_ms.is_none() || old.enrichment.catalog_retry || old.enrichment.fetch_error.is_some() || self.enrichment.policy_changed(&old.enrichment)) {
                         item.kind = PreparedKind::Reuse {
                             hashes: old.hashes.clone(),
@@ -471,11 +474,11 @@ impl ModScanner {
             self.sync_release_labels(&mut all, &cached).await?;
         }
         // Re-stat after all parsing/network activity. Never publish a mixed snapshot.
-        let expected: Vec<_> = all.iter().map(|item| (item.disk.file.clone(), item.disk.stat.clone())).collect();
+        let expected: HashMap<String, RawStat> = all.iter().map(|item| (item.disk.file.clone(), item.disk.stat.clone())).collect();
         let dir = req.mods_dir.clone();
         tokio::task::spawn_blocking(move || {
             let actual = enumerate_dir(&dir)?;
-            if actual.len() != expected.len() || actual.iter().any(|entry| !expected.iter().any(|(name, stat)| *name == entry.file && *stat == entry.stat)) {
+            if actual.len() != expected.len() || actual.iter().any(|entry| expected.get(&entry.file) != Some(&entry.stat)) {
                 return Err(ScanError::Invalid("mods 目录在扫描期间变化，缓存未发布".into()));
             }
             Ok(())

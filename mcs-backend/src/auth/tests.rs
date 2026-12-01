@@ -147,14 +147,16 @@ fn validates_origin_and_salted_password_record() {
     for origin in [
         "",
         "null",
-        "*",
         "https://mcs.example/",
         "https://mcs.example/a",
+        "ftp://mcs.example",
     ] {
-        assert!(validate_origin(origin).is_err())
+        assert!(validate_origin(origin).is_err(), "{origin}");
     }
+    assert!(validate_origin(ANY_ORIGIN).is_ok());
     assert!(validate_origin(ORIGIN).is_ok());
-    assert!(!cookie("http://localhost:8080", "abc", TTL).contains("Secure"));
+    assert!(!cookie(false, "abc", TTL).contains("Secure"));
+    assert!(cookie(true, "abc", TTL).contains("Secure"));
     assert!(hash_password("short").is_err());
     let a = hash_password(PASSWORD).unwrap();
     let b = hash_password(PASSWORD).unwrap();
@@ -162,6 +164,89 @@ fn validates_origin_and_salted_password_record() {
     assert!(!a.contains(PASSWORD));
     assert!(verify_password(PASSWORD, Some(&a)));
     assert!(!verify_password(PASSWORD, Some("invalid")));
+}
+#[tokio::test]
+async fn wildcard_origin_allows_any_http_or_https_origin_and_sets_secure_per_request() {
+    let store = Arc::new(SqliteStore::open(":memory:").await.unwrap());
+    store.init_admin("admin", PASSWORD).await.unwrap();
+    let auth = Arc::new(SessionAuth::new(store.clone()));
+    let router = session_routes(auth.clone(), ANY_ORIGIN.into());
+
+    // Direct HTTP IP access: succeeds and omits Secure on Set-Cookie.
+    let http_origin = "http://192.168.1.50:8080";
+    let http_login = send(
+        &router,
+        request(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(http_origin),
+            true,
+            &credentials("admin", PASSWORD),
+        ),
+    )
+    .await;
+    assert_eq!(http_login.status(), 200);
+    let http_set_cookie = http_login.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(!http_set_cookie.contains("Secure"));
+    assert!(http_set_cookie.contains("HttpOnly"));
+    assert!(http_set_cookie.contains("SameSite=Strict"));
+    let http_cookie = http_set_cookie.split(';').next().unwrap().to_owned();
+
+    // Arbitrary HTTPS domain access: succeeds and sets Secure on Set-Cookie.
+    let https_origin = "https://mc.other.example";
+    let https_login = send(
+        &router,
+        request(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(https_origin),
+            true,
+            &credentials("admin", PASSWORD),
+        ),
+    )
+    .await;
+    assert_eq!(https_login.status(), 200);
+    assert!(https_login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .contains("Secure"));
+
+    // Missing/null Origin or missing X-MCS-Request header is still rejected.
+    for (origin, marker) in [
+        (None, true),
+        (Some("null"), true),
+        (Some(http_origin), false),
+    ] {
+        assert_eq!(
+            send(
+                &router,
+                request("POST", "/api/auth/logout", Some(&http_cookie), origin, marker, "")
+            )
+            .await
+            .status(),
+            403
+        );
+    }
+
+    // Logout over HTTP clears cookie without Secure flag.
+    let logout = send(
+        &router,
+        request(
+            "POST",
+            "/api/auth/logout",
+            Some(&http_cookie),
+            Some(http_origin),
+            true,
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(logout.status(), 204);
+    let clear = logout.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(clear.contains("Max-Age=0"));
+    assert!(!clear.contains("Secure"));
 }
 #[tokio::test(start_paused = true)]
 async fn socket_session_drops_stream_when_revoked() {

@@ -113,6 +113,7 @@ impl Journal {
         let loaders = req.loader.clone().into_iter().collect();
         let options = EffectiveOptions {
             optimistic_minor_match: req.optimistic_minor_match.unwrap_or(false),
+            ultra_optimistic_match: req.ultra_optimistic_match.unwrap_or(false),
             stop_on_unmatched: req.stop_on_unmatched.unwrap_or(false),
             reverify_optimistic: req.reverify_optimistic.unwrap_or(false),
             sync_catalog_first: req.sync_catalog_first.unwrap_or(false),

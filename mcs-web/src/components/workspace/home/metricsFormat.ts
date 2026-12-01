@@ -89,17 +89,17 @@ export function splitDimensions(dimensions: MetricsDimension[]): {
   vanilla: MetricsDimension[];
   other: MetricsDimension[];
 } {
-  const vanilla = VANILLA_ORDER.map((key) =>
-    dimensions.find((dim) => dim.known === true && dim.key === key),
-  ).filter((dim): dim is MetricsDimension => Boolean(dim));
-  const other = dimensions.filter(
-    (dim) =>
-      !(
-        dim.known === true &&
-        typeof dim.key === 'string' &&
-        (VANILLA_ORDER as readonly string[]).includes(dim.key)
-      ),
-  );
+  const picked = new Set<MetricsDimension>();
+  const vanilla = VANILLA_ORDER.map((key) => {
+    // Prefer canonical `minecraft:` id if multiple dimensions ever claim the same vanilla key.
+    const matches = dimensions.filter((dim) => dim.known === true && dim.key === key);
+    const chosen =
+      matches.find((dim) => (dim.id ?? '').trim().toLowerCase().startsWith('minecraft:')) ??
+      matches[0];
+    if (chosen) picked.add(chosen);
+    return chosen;
+  }).filter((dim): dim is MetricsDimension => Boolean(dim));
+  const other = dimensions.filter((dim) => !picked.has(dim));
   return { vanilla, other };
 }
 

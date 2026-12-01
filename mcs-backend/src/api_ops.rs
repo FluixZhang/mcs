@@ -501,7 +501,7 @@ async fn build_config_view(
                 "auth",
                 "allowed_origin",
                 "允许的来源 (Origin)",
-                "写操作要求的精确 Origin",
+                "写操作与 WebSocket 校验的来源（* 表示不限制域名与协议，也可设为精确 http(s)://host[:port]）",
                 "string",
                 Some(json!(auth.allowed_origin)),
             ),

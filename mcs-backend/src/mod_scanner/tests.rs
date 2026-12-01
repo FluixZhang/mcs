@@ -99,6 +99,8 @@ async fn sync_always_checks_hashes_but_reuses_successful_information() {
     assert_eq!(second.counts.hashed, 1, "unchanged stat must not bypass actual hashing");
     assert_eq!(second.counts.parsed, 0);
     assert_eq!(counter.0.load(Ordering::SeqCst), 1, "unchanged verified information must not be fetched again");
+    let jar_path = harness.mods.join("one.jar");
+    assert_eq!(hash_file_sha512(&jar_path).unwrap(), hash_file(&jar_path).unwrap().sha512);
     write_jar(&harness.mods, "one.jar", &[("fabric.mod.json", &fabric("one", "2.0"))]);
     harness.scan(ScanMode::Sync).await;
     assert_eq!(counter.0.load(Ordering::SeqCst), 2);

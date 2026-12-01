@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(super) const NAMESPACE: &str = "bridge_validation";
 
 pub(super) const KEY_OPTIMISTIC_MINOR_MATCH_DEFAULT: &str = "optimistic_minor_match_default";
+pub(super) const KEY_ULTRA_OPTIMISTIC_MATCH_DEFAULT: &str = "ultra_optimistic_match_default";
 pub(super) const KEY_STOP_ON_UNMATCHED_DEFAULT: &str = "stop_on_unmatched_default";
 pub(super) const KEY_SEED_CLEANUP_POLICY: &str = "seed_cleanup_policy";
 pub(super) const KEY_RETAIN_FAILED_WORK_DIR: &str = "retain_failed_work_dir";
@@ -53,6 +54,8 @@ impl SeedCleanupPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LabConfig {
     pub(super) optimistic_minor_match_default: bool,
+    #[serde(default)]
+    pub(super) ultra_optimistic_match_default: bool,
     pub(super) stop_on_unmatched_default: bool,
     pub(super) seed_cleanup_policy: SeedCleanupPolicy,
     pub(super) retain_failed_work_dir: bool,
@@ -65,6 +68,7 @@ impl Default for LabConfig {
     fn default() -> Self {
         Self {
             optimistic_minor_match_default: true,
+            ultra_optimistic_match_default: false,
             stop_on_unmatched_default: true,
             seed_cleanup_policy: SeedCleanupPolicy::AfterTarget,
             retain_failed_work_dir: false,
@@ -80,6 +84,8 @@ impl Default for LabConfig {
 pub(super) struct LabConfigUpdate {
     #[serde(default)]
     pub(super) optimistic_minor_match_default: Option<bool>,
+    #[serde(default)]
+    pub(super) ultra_optimistic_match_default: Option<bool>,
     #[serde(default)]
     pub(super) stop_on_unmatched_default: Option<bool>,
     #[serde(default)]
@@ -107,6 +113,9 @@ pub(super) async fn load(store: &dyn ConfigStore) -> LabConfig {
 
     if let Ok(ConfigValue::Boolean(v)) = store.get(NAMESPACE, KEY_OPTIMISTIC_MINOR_MATCH_DEFAULT).await {
         cfg.optimistic_minor_match_default = v;
+    }
+    if let Ok(ConfigValue::Boolean(v)) = store.get(NAMESPACE, KEY_ULTRA_OPTIMISTIC_MATCH_DEFAULT).await {
+        cfg.ultra_optimistic_match_default = v;
     }
     if let Ok(ConfigValue::Boolean(v)) = store.get(NAMESPACE, KEY_STOP_ON_UNMATCHED_DEFAULT).await {
         cfg.stop_on_unmatched_default = v;
@@ -160,6 +169,9 @@ pub(super) async fn update(
     let mut updates: Vec<(&'static str, ConfigValue)> = Vec::new();
     if let Some(v) = patch.optimistic_minor_match_default {
         updates.push((KEY_OPTIMISTIC_MINOR_MATCH_DEFAULT, ConfigValue::Boolean(v)));
+    }
+    if let Some(v) = patch.ultra_optimistic_match_default {
+        updates.push((KEY_ULTRA_OPTIMISTIC_MATCH_DEFAULT, ConfigValue::Boolean(v)));
     }
     if let Some(v) = patch.stop_on_unmatched_default {
         updates.push((KEY_STOP_ON_UNMATCHED_DEFAULT, ConfigValue::Boolean(v)));

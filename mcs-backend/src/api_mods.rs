@@ -87,6 +87,10 @@ fn routes(state: Arc<ModsState>, authenticator: Arc<dyn Authenticator>, origin: 
             "/api/instances/:id/mods/:file/description",
             get(operations::description),
         )
+        .route(
+            "/api/instances/:id/mods/:file/download",
+            get(operations::download),
+        )
         .route("/api/mod-assets/:key", get(operations::retired))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .with_state(state);

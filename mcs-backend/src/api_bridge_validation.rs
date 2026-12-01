@@ -337,10 +337,30 @@ async fn export_bundle(
     Ok(response)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ImportBundleQuery {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 async fn import_bundle(
     State(s): State<Arc<Lab>>,
+    axum::extract::Query(query): axum::extract::Query<ImportBundleQuery>,
     body: axum::body::Bytes,
 ) -> Result<Json<crate::bridge::artifact::BundleImportReport>, Error> {
+    let import_mode = match query.mode.as_deref().map(str::trim) {
+        None | Some("") | Some("merge") => crate::bridge::artifact::BundleImportMode::Merge,
+        Some("overwrite") => crate::bridge::artifact::BundleImportMode::Overwrite,
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_import_mode",
+                    "message": "无效的导入模式，仅支持 merge 或 overwrite。"
+                })),
+            ));
+        }
+    };
     if s.app.server_versions().metadata().active_generation().is_err() {
         return Err((
             StatusCode::CONFLICT,
@@ -367,7 +387,7 @@ async fn import_bundle(
 
     let outcome = tokio::task::spawn_blocking(move || {
         let manager = BridgeArtifactManager::new(cfg)?;
-        manager.import_bundle(&body)
+        manager.import_bundle_with_mode(&body, import_mode)
     })
     .await
     .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "bridge_bundle_import_failed"))?

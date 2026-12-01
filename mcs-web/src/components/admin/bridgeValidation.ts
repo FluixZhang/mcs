@@ -83,6 +83,7 @@ export type AutoMatchScope = 'build' | 'line' | 'mc' | 'all';
 
 export type AutoMatchEffectiveOptions = {
   optimistic_minor_match: boolean;
+  ultra_optimistic_match?: boolean;
   stop_on_unmatched: boolean;
   reverify_optimistic: boolean;
   sync_catalog_first: boolean;
@@ -107,6 +108,7 @@ export type MatchJob = {
   stopped_version?: string | null;
   stopped_lines?: StoppedLine[];
   optimistic_minor_match?: boolean;
+  ultra_optimistic_match?: boolean;
   optimistic_matched?: number;
   current_mc_version?: string | null;
   current_loader?: string | null;
@@ -128,6 +130,7 @@ export type MatchPage = { job: MatchJob; runs: Run[]; total_runs: number };
 
 export type LabConfig = {
   optimistic_minor_match_default: boolean;
+  ultra_optimistic_match_default?: boolean;
   stop_on_unmatched_default: boolean;
   seed_cleanup_policy: SeedCleanupPolicy;
   retain_failed_work_dir: boolean;
@@ -138,6 +141,7 @@ export type LabConfig = {
 
 export const DEFAULT_LAB_CONFIG: LabConfig = {
   optimistic_minor_match_default: true,
+  ultra_optimistic_match_default: false,
   stop_on_unmatched_default: true,
   seed_cleanup_policy: 'after_target',
   retain_failed_work_dir: false,
@@ -256,6 +260,7 @@ export type AutoMatchRequest = {
   loader_version?: string;
   stop_on_unmatched?: boolean;
   optimistic_minor_match?: boolean;
+  ultra_optimistic_match?: boolean;
   reverify_optimistic?: boolean;
   sync_catalog_first?: boolean;
   max_candidates?: number;
@@ -598,11 +603,15 @@ export async function cleanupLabStorage(body: CleanupRequest): Promise<CleanupRe
   return data as CleanupResponse;
 }
 
+export type BundleImportMode = 'merge' | 'overwrite';
+
 export type BundleImportReport = {
   artifacts_imported: number;
   artifacts_skipped: number;
+  artifacts_removed?: number;
   evidence_imported: number;
   evidence_skipped: number;
+  evidence_removed?: number;
   targets_registered: number;
   conflicts?: string[];
 };
@@ -627,9 +636,13 @@ export async function exportBridgeBundle(): Promise<string> {
   return filename;
 }
 
-export async function importBridgeBundle(file: File): Promise<BundleImportReport> {
+export async function importBridgeBundle(
+  file: File,
+  mode: BundleImportMode = 'merge',
+): Promise<BundleImportReport> {
+  const path = mode === 'overwrite' ? '/bundle/import?mode=overwrite' : '/bundle/import';
   const data = await (
-    await request('/bundle/import', {
+    await request(path, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/zip',

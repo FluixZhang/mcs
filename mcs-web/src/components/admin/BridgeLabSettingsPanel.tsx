@@ -335,9 +335,22 @@ export function BridgeLabSettingsPanel({
               <ConfigSwitch
                 label="默认启用小版本乐观匹配"
                 hint="自动匹配按小版本系列仅实测首尾构建，一致时中间版本记为乐观兼容"
-                checked={draft.optimistic_minor_match_default}
-                disabled={disabled}
+                checked={Boolean(draft.ultra_optimistic_match_default) || draft.optimistic_minor_match_default}
+                disabled={disabled || Boolean(draft.ultra_optimistic_match_default)}
                 onChange={v => setDraft(prev => ({ ...prev, optimistic_minor_match_default: v }))}
+              />
+              <ConfigSwitch
+                label="默认启用更乐观匹配"
+                hint="整条线路仅用最新版 JAR 实测最新与最旧版本，通过后替换中间已有通过关联为最新版乐观关联（失败与未验证除外）"
+                checked={Boolean(draft.ultra_optimistic_match_default)}
+                disabled={disabled}
+                onChange={v =>
+                  setDraft(prev => ({
+                    ...prev,
+                    ultra_optimistic_match_default: v,
+                    optimistic_minor_match_default: v ? true : prev.optimistic_minor_match_default,
+                  }))
+                }
               />
               <ConfigSwitch
                 label="默认遇未匹配版本时停止当前线路"

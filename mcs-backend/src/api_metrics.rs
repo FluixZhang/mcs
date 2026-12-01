@@ -188,16 +188,23 @@ struct VanillaDimension {
 ///
 /// The bridge reports version-dependent ids: modern loaders use
 /// `minecraft:overworld` (sometimes unprefixed `overworld`), while legacy Forge
-/// reports bare numeric ids (`"0"` overworld, `"-1"` nether, `"1"` end). The
-/// match is case-insensitive, strips a `namespace:` prefix, and tolerates a
-/// missing or blank id.
+/// reports bare numeric ids (`"0"` overworld, `"-1"` nether, `"1"` end).
+/// Modded namespaces such as `jamd:nether` or `jamd:end` must NEVER be matched
+/// as vanilla dimensions; only bare ids or the `minecraft:` namespace qualify.
 fn vanilla_dimension(raw: Option<&str>) -> Option<VanillaDimension> {
     let raw = raw?.trim();
     if raw.is_empty() {
         return None;
     }
-    // Strip any `namespace:` prefix; a bare id has no colon.
-    let name = raw.rsplit_once(':').map_or(raw, |(_, name)| name).trim();
+    let name = match raw.split_once(':') {
+        Some((ns, name)) => {
+            if !ns.trim().eq_ignore_ascii_case("minecraft") {
+                return None;
+            }
+            name.trim()
+        }
+        None => raw,
+    };
     let name = name.to_ascii_lowercase();
     match name.as_str() {
         "overworld" | "0" => Some(VanillaDimension {
@@ -679,6 +686,20 @@ mod tests {
             assert!(
                 vanilla_dimension(raw).is_none(),
                 "{raw:?} must be unknown"
+            );
+        }
+        // Modded dimensions whose path collides with vanilla names (e.g. `jamd:nether`,
+        // `jamd:end`, `aether:overworld`) must NEVER be misclassified as vanilla.
+        for modded_collision in [
+            Some("jamd:nether"),
+            Some("jamd:end"),
+            Some("jamd:the_nether"),
+            Some("mod:overworld"),
+            Some("custom:0"),
+        ] {
+            assert!(
+                vanilla_dimension(modded_collision).is_none(),
+                "{modded_collision:?} must not match vanilla"
             );
         }
     }

@@ -78,12 +78,16 @@ pub async fn begin_task_audit(app: &Arc<Application>, id: &str, root: &std::fs::
 }
 
 async fn schedule_diagnosis(app: &Arc<Application>, id: &str, root: &std::fs::File, source_task:&str) -> Result<(), String> {
-    // Preserve exact parent identity and drain follow-up before the install's
-    // final outcome. Scheduling/probe failures are warnings after publication.
-    let scan=app.mod_metadata_write(id, root, |_| async {
-        app.mod_operations().tasks.prepare_scan(id,source_task,true).map_err(AppError::Conflict)
-    }).await.map_err(|e|format!("后续依赖分析调度失败: {e}"))?;
-    scan.wait().await
+    // Schedule follow-up sync + diagnosis in the background without blocking
+    // install completion on the full scan. Bind the parent unified operation ID
+    // before the install admission drains so the follow-up tasks stay linked.
+    let ops = app.mod_operations();
+    let parent = ops.additions.operation_for_task(id, source_task);
+    let scan = app.mod_metadata_write(id, root, |_| async {
+        ops.tasks.prepare_scan(id, source_task, true).map_err(AppError::Conflict)
+    }).await.map_err(|e| format!("后续依赖分析调度失败: {e}"))?;
+    ops.bind_native_parent(&scan.view(), parent);
+    Ok(())
 }
 
 fn append_refresh_error(target: &mut Option<String>, error: String) {
@@ -478,7 +482,6 @@ pub async fn run_community_install(
             return Err(error);
         }
     };
-    let ops = app.mod_operations();
     let append_log = |msg: String| {
         let app = Arc::clone(&app); let inst = instance_id.clone(); let log = log_id.clone();
         async move { let _ = app.mod_task_admission(&inst, pinned_root, |_| async { app.append_scan_log(&inst, &log, &[msg]).await }).await; }
@@ -615,8 +618,12 @@ pub async fn run_community_install(
         }
     }
 
-    let mut refresh_error = app.mod_metadata_write(&instance_id, pinned_root, |stored| async {
-        ops.native.clear(&crate::api_mods::context_from_instance(stored)).await.map_err(|e| AppError::Invalid(e.to_string()))
+    let mut refresh_error = app.mod_metadata_write(&instance_id, pinned_root, |stored| async move {
+        let dir = stored.metadata.instance_dir.clone();
+        tokio::task::spawn_blocking(move || crate::mod_operations::storage::Directory::clear_diagnostic_report(&dir))
+            .await
+            .map_err(|e| AppError::Invalid(e.to_string()))?
+            .map_err(|e| AppError::Invalid(e.to_string()))
     }).await.err().map(|e| format!("依赖缓存清理失败: {e}"));
 
     match commit_result {

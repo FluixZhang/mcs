@@ -61,6 +61,8 @@ async fn local_operation_one_row_review_commit_and_exact_cleanup() {
     assert_eq!(done.id,review.id); assert_eq!(done.result.as_ref().unwrap().code,"succeeded");
     assert_eq!(done.context["execution_task_id"],execution.id);
     assert_eq!(done.context["source_task_id"],source);
+    app.mod_operations().tasks.wait_idle().await;
+    let done=operation(&app,&source,OperationStatus::Finished).await;
     assert_eq!(app.operations(OperationQuery::default()).await.unwrap().items.len(),1);
     assert!(done.logs.len()>=3);
     assert!(svc.get_task_for_actor(&instance,&execution.id,"other").is_none());

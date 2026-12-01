@@ -151,6 +151,10 @@ impl Context {
         self.job.updates.send_replace(view.clone());
         Ok(Publication { job: self.job.clone(), previous })
     }
+    pub fn update_progress(&self, update: impl FnOnce(&mut View)) -> Result<View, String> {
+        self.checkpoint()?;
+        Ok(self.job.change(update))
+    }
     pub async fn report(&self, line: &str, update: impl FnOnce(&mut View)) -> Result<(), String> {
         let _journal = self.job.journal.lock().await;
         self.checkpoint()?;

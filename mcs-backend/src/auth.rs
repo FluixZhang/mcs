@@ -27,6 +27,7 @@ use tokio::sync::Semaphore;
 const TTL: i64 = 12 * 60 * 60;
 const ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 const COOKIE: &str = "mcs_session";
+pub const ANY_ORIGIN: &str = "*";
 
 pub struct AuthConfig {
     pub allowed_origin: String,
@@ -36,13 +37,31 @@ pub struct AuthConfig {
 pub struct ConfigError(&'static str);
 impl AuthConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let allowed_origin = std::env::var("MCS_ALLOWED_ORIGIN")
-            .map_err(|_| ConfigError("MCS_ALLOWED_ORIGIN is required"))?;
+        let allowed_origin = match std::env::var("MCS_ALLOWED_ORIGIN") {
+            Ok(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    ANY_ORIGIN.to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            }
+            Err(std::env::VarError::NotPresent) => ANY_ORIGIN.to_owned(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ConfigError("invalid allowed origin"));
+            }
+        };
         validate_origin(&allowed_origin)?;
         Ok(Self { allowed_origin })
     }
 }
 fn validate_origin(origin: &str) -> Result<(), ConfigError> {
+    if origin == ANY_ORIGIN {
+        return Ok(());
+    }
+    validate_exact_origin(origin)
+}
+fn validate_exact_origin(origin: &str) -> Result<(), ConfigError> {
     let url = reqwest::Url::parse(origin).map_err(|_| ConfigError("invalid allowed origin"))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -50,7 +69,7 @@ fn validate_origin(origin: &str) -> Result<(), ConfigError> {
         || HeaderValue::from_str(origin).is_err()
     {
         return Err(ConfigError(
-            "allowed origin must be an exact http(s) origin without a path",
+            "allowed origin must be '*' or an exact http(s) origin without a path",
         ));
     }
     Ok(())
@@ -242,6 +261,7 @@ struct Credentials {
 }
 async fn login(
     State(state): State<LoginState>,
+    headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Result<Response, AuthError> {
     if input.username.is_empty()
@@ -294,7 +314,10 @@ async fn login(
         return Err(AuthError::Unauthorized);
     }
     Ok((
-        [(header::SET_COOKIE, cookie(&state.origin, &token, TTL))],
+        [(
+            header::SET_COOKIE,
+            cookie(is_https_request(&state.origin, &headers), &token, TTL),
+        )],
         Json(Actor {
             sub,
             username: input.username,
@@ -302,14 +325,23 @@ async fn login(
     )
         .into_response())
 }
-fn cookie(origin: &str, token: &str, age: i64) -> String {
+fn is_https_request(allowed_origin: &str, headers: &HeaderMap) -> bool {
+    if allowed_origin != ANY_ORIGIN {
+        return allowed_origin.starts_with("https://");
+    }
+    if single_header(headers, "origin").is_some_and(|v| v.starts_with("https://")) {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+fn cookie(secure: bool, token: &str, age: i64) -> String {
     format!(
         "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}",
-        if origin.starts_with("https://") {
-            "; Secure"
-        } else {
-            ""
-        }
+        if secure { "; Secure" } else { "" }
     )
 }
 async fn logout(
@@ -325,16 +357,33 @@ async fn logout(
         .map_err(|_| AuthError::Unavailable)?;
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, cookie(&state.origin, "", 0))],
+        [(
+            header::SET_COOKIE,
+            cookie(is_https_request(&state.origin, &headers), "", 0),
+        )],
     )
         .into_response())
+}
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }
 }
 fn exact(headers: &HeaderMap, name: &str, expected: &str) -> bool {
     let mut values = headers.get_all(name).iter();
     matches!((values.next(),values.next()),(Some(value),None) if value.as_bytes()==expected.as_bytes())
 }
+fn origin_allowed(headers: &HeaderMap, allowed_origin: &str) -> bool {
+    if allowed_origin == ANY_ORIGIN {
+        single_header(headers, "origin").is_some_and(|value| validate_exact_origin(value).is_ok())
+    } else {
+        exact(headers, "origin", allowed_origin)
+    }
+}
 fn write_headers(headers: &HeaderMap, origin: &str) -> bool {
-    exact(headers, "origin", origin) && exact(headers, "x-mcs-request", "1")
+    origin_allowed(headers, origin) && exact(headers, "x-mcs-request", "1")
 }
 /// End long-lived streams after logout, expiry, reset, or storage failure, not only on reconnect.
 #[derive(Clone)]
@@ -427,7 +476,7 @@ pub async fn require_auth(
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
     if (is_write && !write_headers(request.headers(), &state.allowed_origin))
-        || (is_websocket && !exact(request.headers(), "origin", &state.allowed_origin))
+        || (is_websocket && !origin_allowed(request.headers(), &state.allowed_origin))
     {
         return AuthError::Forbidden.into_response();
     }

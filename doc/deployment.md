@@ -22,7 +22,7 @@
 
 | 变量 | 默认值 | 说明与约束 |
 | --- | --- | --- |
-| `MCS_ALLOWED_ORIGIN` | **必填** | 面板对外的精确 `http(s)://host[:port]` Origin（无路径或末尾 `/`、不支持通配符），用于写请求 CSRF 与 WebSocket 握手校验 |
+| `MCS_ALLOWED_ORIGIN` | `*` | 可选；默认 `*` 不限制部署域名与 HTTP/HTTPS 协议（按请求协议自动决定 Cookie `Secure` 属性，仍校验 `Origin` 合法性与 `X-MCS-Request: 1`）。如需锁定单一对外域名，可设为精确 `http(s)://host[:port]`（无路径或末尾 `/`） |
 | `MCS_DATA_PATH` | `/data` | 容器内绝对数据根目录（禁止包含 `..`） |
 | `HOST` | `0.0.0.0` | 监听 IPv4/IPv6 地址文字值（不接受主机名），非法值直接启动失败 |
 | `PORT` | `8080` | 监听端口（`0..65535`，`0` 为系统分配），非法值直接启动失败 |
@@ -53,7 +53,32 @@
 
 `GET /api/health` 执行真实就绪检查（验证 SQLite 数据库连通性）：健康时返回 `200 OK` 及 `{"status":"ok","app":"mcs-backend","version":"...","checks":{"database":"ok"}}`，异常时返回 `503 Service Unavailable`。该接口用于容器与网关探活，不代表特定游戏实例已启动就绪。
 
-### Compose 与网络示例
+### 独立机器直接 HTTP 部署示例（无需 Nginx / HTTPS / 固定域名）
+
+```yaml
+services:
+  mcs:
+    image: mcs:latest
+    container_name: mcs
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      TZ: "Asia/Shanghai"
+      RUST_LOG: "info"
+      MCS_DATA_PATH: "/data"
+      # MCS_ALLOWED_ORIGIN 默认为 "*"，不限制访问域名、IP 与 HTTP/HTTPS
+      # CURSE_FORGE_API_KEY: "..." # 可选，用于访问 CurseForge 社区整合包/模组
+    ports:
+      - "8080:8080"     # Web 管理面板（直接通过 http://<机器IP>:8080 访问）
+      - "25565:25565"   # Minecraft Java 默认游戏端口（按需调整或增加）
+    volumes:
+      - mcs_data:/data  # 使用命名卷可自动匹配容器内 mcs 用户权限；若改用宿主机目录需确保权限匹配
+
+volumes:
+  mcs_data:
+```
+
+### 反代场景 Compose 与网络示例
 
 ```yaml
 services:

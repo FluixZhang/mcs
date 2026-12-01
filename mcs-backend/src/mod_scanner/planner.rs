@@ -307,7 +307,16 @@ pub(super) fn inspect_file(path: &Path, _force: bool, old: Option<CachedFile>) -
             };
         }
     };
-    let hashes = hash_file(path).unwrap_or_default();
+    let hashes = match old.as_ref().filter(|c| {
+        c.hashes.is_valid() && !c.hashes.sha1.is_empty() && !c.hashes.sha256.is_empty()
+    }) {
+        Some(cached) => match hash_file_sha512(path) {
+            Ok(sha512) if sha512 == cached.hashes.sha512 => cached.hashes.clone(),
+            Ok(_) => hash_file(path).unwrap_or_default(),
+            Err(_) => ModHashes::default(),
+        },
+        None => hash_file(path).unwrap_or_default(),
+    };
     let after = read_stat(path).ok();
     let stable = after.as_ref() == Some(&before) && hashes.is_valid();
     HashedFile {

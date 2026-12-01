@@ -382,6 +382,192 @@ impl BridgeArtifactManager {
         Ok(recorded)
     }
 
+    /// Ultra-optimistic replacement: for each intermediate target that ALREADY has at least one
+    /// prior passed association (direct or optimistic) under the current criteria — excluding
+    /// unverified targets and targets with failed direct evidence — replace all prior passed
+    /// associations with an optimistic association to `(id, sha)`.
+    pub(crate) fn replace_passed_with_optimistic_evidence(
+        &self,
+        id: &str,
+        sha: &str,
+        targets: &[VerifiedTarget],
+        low: &str,
+        high: &str,
+    ) -> Result<usize> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let _lock = self
+            .lock
+            .lock()
+            .map_err(|_| invalid("manager lock poisoned"))?;
+        let _guard = StoreGuard::acquire(&self.config.store_dir)?;
+        let Some(bytes) = optional_read(&self.manifest_path(id)?, MAX_MANIFEST)? else {
+            return Ok(0);
+        };
+        let manifest: BridgeArtifactManifest = json(&bytes)?;
+        manifest.validate(self.config.max_jar_bytes)?;
+        if manifest.sha256 != sha || manifest.artifact_id != id {
+            return Ok(0);
+        }
+        let mut db = self.relation_db(true)?.unwrap();
+        let tx = db.transaction().map_err(sql_error)?;
+        let crit = criteria();
+        let now = crate::operation_id::now_ms() as i64;
+        let mut recorded = 0usize;
+
+        for target in targets {
+            if manifest.loader != target.loader
+                || (manifest.wildcard_trial()
+                    && !manifest.trial_target(&target.mc_version, &target.loader_version))
+            {
+                continue;
+            }
+            if target.loader == "forge"
+                && target.mc_version == "1.21.9"
+                && target.loader_version == "59.0.5"
+            {
+                continue;
+            }
+            // Must have at least one prior passed association (direct or optimistic).
+            // Unverified targets and targets with only failed evidence are excluded.
+            let has_prior_passed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM evidence
+                        WHERE mc=? AND loader=? AND build=? AND criteria=? AND passed=1
+                    )",
+                    params![
+                        target.mc_version,
+                        target.loader,
+                        target.loader_version,
+                        crit,
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(sql_error)?;
+            if !has_prior_passed {
+                continue;
+            }
+            // Never override a direct failure of this exact artifact.
+            let has_this_direct_fail: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM evidence
+                        WHERE id=? AND sha=? AND mc=? AND loader=? AND build=? AND criteria=? AND kind='direct' AND passed=0
+                    )",
+                    params![
+                        id,
+                        sha,
+                        target.mc_version,
+                        target.loader,
+                        target.loader_version,
+                        crit,
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(sql_error)?;
+            if has_this_direct_fail {
+                continue;
+            }
+            // If this exact artifact already has a direct pass, keep it and only remove other old passed rows.
+            let has_this_direct_pass: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM evidence
+                        WHERE id=? AND sha=? AND mc=? AND loader=? AND build=? AND criteria=? AND kind='direct' AND passed=1
+                    )",
+                    params![
+                        id,
+                        sha,
+                        target.mc_version,
+                        target.loader,
+                        target.loader_version,
+                        crit,
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(sql_error)?;
+            if has_this_direct_pass {
+                tx.execute(
+                    "DELETE FROM evidence
+                     WHERE mc=? AND loader=? AND build=? AND criteria=? AND passed=1
+                       AND NOT (id=? AND sha=?)",
+                    params![
+                        target.mc_version,
+                        target.loader,
+                        target.loader_version,
+                        crit,
+                        id,
+                        sha,
+                    ],
+                )
+                .map_err(sql_error)?;
+                continue;
+            }
+            // Replace all prior passed associations with the latest artifact's optimistic association.
+            tx.execute(
+                "DELETE FROM evidence
+                 WHERE mc=? AND loader=? AND build=? AND criteria=? AND passed=1",
+                params![
+                    target.mc_version,
+                    target.loader,
+                    target.loader_version,
+                    crit,
+                ],
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO evidence(id,sha,mc,loader,build,criteria,passed,kind,source_low,source_high,recorded_at_ms)
+                 VALUES(?,?,?,?,?,?,1,?,?,?,?)",
+                params![
+                    id,
+                    sha,
+                    target.mc_version,
+                    target.loader,
+                    target.loader_version,
+                    crit,
+                    EvidenceKind::Optimistic.as_str(),
+                    low,
+                    high,
+                    now,
+                ],
+            )
+            .map_err(sql_error)?;
+            recorded += 1;
+        }
+        tx.commit().map_err(sql_error)?;
+        Ok(recorded)
+    }
+
+    /// Remove prior passed associations from other artifacts for `(mc, loader, build)`,
+    /// keeping `(keep_id, keep_sha)` as the sole passed association.
+    pub(crate) fn remove_other_passed_evidence(
+        &self,
+        keep_id: &str,
+        keep_sha: &str,
+        mc: &str,
+        loader: &str,
+        build: &str,
+    ) -> Result<()> {
+        let _lock = self
+            .lock
+            .lock()
+            .map_err(|_| invalid("manager lock poisoned"))?;
+        let _guard = StoreGuard::acquire(&self.config.store_dir)?;
+        let Some(db) = self.relation_db(false)? else {
+            return Ok(());
+        };
+        db.execute(
+            "DELETE FROM evidence
+             WHERE mc=? AND loader=? AND build=? AND criteria=? AND passed=1
+               AND NOT (id=? AND sha=?)",
+            params![mc, loader, build, criteria(), keep_id, keep_sha],
+        )
+        .map_err(sql_error)?;
+        Ok(())
+    }
+
     /// Check whether `(id, sha, mc, loader, build)` already has a direct observation
     /// (pass or fail) under the current capability criteria.
     pub(crate) fn has_direct_evidence(

@@ -18,7 +18,7 @@ mod install_source;
 pub mod relations;
 pub use bundle::{
     utc_timestamp_compact, BridgeBundleManifest, BundleEvidence, BundleImportOutcome,
-    BundleImportReport,
+    BundleImportMode, BundleImportReport,
 };
 pub use relations::{
     EvidenceKind, OptimisticBounds, RankedArtifact, TargetRelationLink, VerifiedTarget,
@@ -1125,7 +1125,7 @@ fn parse_bridge_version(version: &str) -> Option<Vec<u64>> {
 /// segments when possible (a single leading `v` is allowed); otherwise the raw
 /// strings are compared so the order stays total and deterministic even for a
 /// syntactically odd but valid `safe_token` version.
-fn compare_bridge_versions(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_bridge_versions(a: &str, b: &str) -> std::cmp::Ordering {
     match (parse_bridge_version(a), parse_bridge_version(b)) {
         (Some(a), Some(b)) => compare_dotted(&a, &b),
         _ => a.cmp(b),

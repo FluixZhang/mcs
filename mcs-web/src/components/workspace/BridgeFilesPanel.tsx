@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArtifactTargetsDialog } from '../admin/ArtifactTargetsDialog';
-import { exportBridgeBundle, importBridgeBundle } from '../admin/bridgeValidation';
+import {
+  exportBridgeBundle,
+  importBridgeBundle,
+  type BundleImportMode,
+} from '../admin/bridgeValidation';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import type { ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -115,6 +120,8 @@ export function BridgeFilesSection({
   const [viewTargets, setViewTargets] = useState<BridgeArtifact | null>(null);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+  const [importMode, setImportMode] = useState<BundleImportMode>('merge');
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -223,23 +230,30 @@ export function BridgeFilesSection({
   }, []);
 
   const handleImportFile = useCallback(
-    async (file: File) => {
+    async (file: File, mode: BundleImportMode) => {
       setImporting(true);
       setActionError('');
       setNotice('');
       try {
-        const report = await importBridgeBundle(file);
-        const parts = [
+        const report = await importBridgeBundle(file, mode);
+        const parts: string[] = [];
+        if (mode === 'overwrite') {
+          parts.push(
+            `已清除旧工件 ${report.artifacts_removed ?? 0}、旧关联 ${report.evidence_removed ?? 0}`,
+          );
+        }
+        parts.push(
           `新增工件 ${report.artifacts_imported}（跳过 ${report.artifacts_skipped}）`,
           `新增兼容记录 ${report.evidence_imported}（跳过 ${report.evidence_skipped}）`,
-        ];
+        );
         if (report.targets_registered > 0) {
           parts.push(`补充目录版本 ${report.targets_registered}`);
         }
         if (report.conflicts && report.conflicts.length > 0) {
           parts.push(`冲突跳过 ${report.conflicts.length} 项：${report.conflicts[0]}`);
         }
-        setNotice(`导入完成：${parts.join('，')}。`);
+        setPendingImportFile(null);
+        setNotice(`${mode === 'overwrite' ? '覆盖导入完成' : '导入完成'}：${parts.join('，')}。`);
         onRemoved?.();
         await loadArtifacts();
       } catch (err) {
@@ -257,6 +271,85 @@ export function BridgeFilesSection({
     <div data-testid="bridge-files-panel" className="flex flex-col bg-[#242823] text-[#e8ece1]">
       {viewTargets && (
         <ArtifactTargetsDialog id={viewTargets.artifact_id} onClose={() => setViewTargets(null)} />
+      )}
+      {pendingImportFile && (
+        <WorkspaceDialog
+          title="导入 Bridge 工件包"
+          onClose={() => { if (!importing) setPendingImportFile(null); }}
+          footer={
+            <>
+              <button
+                type="button"
+                className="mc-btn mc-btn-gray ui-btn"
+                disabled={importing}
+                onClick={() => setPendingImportFile(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className={`mc-btn ui-btn ${importMode === 'overwrite' ? 'mc-btn-red' : 'mc-btn-green'}`}
+                disabled={importing}
+                onClick={() => void handleImportFile(pendingImportFile, importMode)}
+              >
+                {importing ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                <span>{importing ? '正在导入…' : importMode === 'overwrite' ? '确认覆盖导入' : '开始合并导入'}</span>
+              </button>
+            </>
+          }
+        >
+          <div className="space-y-3 font-mono-code text-xs">
+            <div className="border border-black bg-[#151813] px-3 py-2 text-[#e8ece1]">
+              待导入文件：<strong>{pendingImportFile.name}</strong> ({formatSize(pendingImportFile.size)})
+            </div>
+            <div className="space-y-2">
+              <label
+                className={`flex gap-2.5 border p-2.5 cursor-pointer transition-colors ${
+                  importMode === 'merge'
+                    ? 'border-[#5fd4f0] bg-[#0f232b]'
+                    : 'border-[#2a3124] bg-[#151813] hover:border-[#46543b]'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="bridge-import-mode"
+                  className="mt-0.5 accent-[#38a8c9] shrink-0"
+                  checked={importMode === 'merge'}
+                  disabled={importing}
+                  onChange={() => setImportMode('merge')}
+                />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[#e8ece1]">增量合并模式（默认）</div>
+                  <div className="text-[11px] text-[#8e9988]">
+                    保留现有全部工件与兼容验证关联，仅补充新工件与新记录（可用于导入新版 JAR 后执行「更乐观」验证替换旧关联）。
+                  </div>
+                </div>
+              </label>
+              <label
+                className={`flex gap-2.5 border p-2.5 cursor-pointer transition-colors ${
+                  importMode === 'overwrite'
+                    ? 'border-[#d9534f] bg-[#2a1515]'
+                    : 'border-[#2a3124] bg-[#151813] hover:border-[#46543b]'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="bridge-import-mode"
+                  className="mt-0.5 accent-[#d9534f] shrink-0"
+                  checked={importMode === 'overwrite'}
+                  disabled={importing}
+                  onChange={() => setImportMode('overwrite')}
+                />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[#ff8585]">覆盖模式（清空并替换）</div>
+                  <div className="text-[11px] text-[#d8a2a2]">
+                    先校验导入包完整性，校验通过后清除当前全部旧工件与所有兼容验证关联，再导入新包内容。
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+        </WorkspaceDialog>
       )}
 
       {!embedded && (
@@ -306,7 +399,10 @@ export function BridgeFilesSection({
           onChange={event => {
             const file = event.target.files?.[0];
             event.target.value = '';
-            if (file) void handleImportFile(file);
+            if (file) {
+              setImportMode('merge');
+              setPendingImportFile(file);
+            }
           }}
         />
         <div className="flex items-center gap-1.5">

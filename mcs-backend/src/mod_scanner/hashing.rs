@@ -22,6 +22,29 @@ impl ModHashes {
     }
 }
 
+/// Stream only SHA-512 over a file using a fixed 64 KiB buffer (zero large
+/// heap allocations). Used to verify already-cached mods and during diagnosis.
+pub fn hash_file_sha512(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest as _;
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() { return Err(std::io::Error::other("not a regular mod file")); }
+    let mut hasher = sha2::Sha512::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
 /// Hash a file on disk with every algorithm a provider can look up.
 pub fn hash_file(path: &Path) -> std::io::Result<ModHashes> {
     use std::io::Read;

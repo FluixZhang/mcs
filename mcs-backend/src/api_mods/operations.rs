@@ -13,6 +13,7 @@ use crate::mod_operations::{self, Backend, Context, Kind, Status, View};
 use crate::mod_operations::storage::Directory;
 use crate::mod_scanner::{EnrichmentInput, EnrichmentOutput, ModEnrichment};
 use crate::mod_enrichment::{ApiKeyProvider, EnvApiKeyProvider};
+use futures_util::StreamExt as _;
 use serde_json::Value;
 use std::sync::{Weak, RwLock};
 use tokio::sync::Mutex;
@@ -70,6 +71,15 @@ impl Operations {
     pub(crate) fn bind_external_parent(&self, source:&str, parent:Option<&str>) {
         let mut parents=self.native.external_operation_parents.lock().unwrap();
         if let Some(parent)=parent {parents.insert(source.into(),parent.into());} else {parents.remove(source);}
+    }
+    pub(crate) fn bind_native_parent(&self, view: &View, parent: Option<String>) {
+        if let Some(parent) = parent {
+            let mut parents = self.native.operation_parents.lock().unwrap_or_else(|e| e.into_inner());
+            parents.entry(view.id.clone()).or_insert_with(|| Some(parent.clone()));
+            if let Some(sync_id) = &view.depends_on {
+                parents.entry(sync_id.clone()).or_insert_with(|| Some(parent));
+            }
+        }
     }
     pub(crate) async fn forget_instance(&self, id: &str) {
         self.additions.forget(id);
@@ -300,7 +310,7 @@ impl Backend for Native {
         context.report("开始核对模组文件", |view| { view.phase = "hashing".into(); view.total = total; }).await?;
         let scanner = cache.scanner.clone()
             .with_enrichment(Arc::new(TaskEnrichment { native: cache.enrichment.clone(), context: context.clone() }))
-            .with_journal(Arc::new(TaskJournal(context.clone())));
+            .with_journal(Arc::new(TaskJournal::new(context.clone())));
         if ctx.mods_dir().exists() {
             scanner.scan_now(ScanRequest { loader: ctx.loader, instance_id: ctx.id.clone(), mods_dir: ctx.mods_dir(), instance_dir: ctx.dir.clone(), mode: ScanMode::Sync, trigger: ScanTrigger::Manual })
                 .await.map_err(|e| e.to_string())?;
@@ -336,21 +346,48 @@ impl Backend for Native {
         let mut records = cached_to_records(&ctx, rows, None);
         let total = records.len();
         context.report("开始模组信息分析", |view| { view.phase = "diagnosing".into(); view.total = total; }).await?;
-        for (index, record) in records.iter_mut().enumerate() {
+        let concurrency = std::thread::available_parallelism().map(|n| n.get().clamp(4, 8)).unwrap_or(4);
+        let loader = ctx.loader;
+        let inputs: Vec<_> = records.iter().enumerate()
+            .map(|(index, record)| (index, record.path.clone(), record.hashes.sha512.clone(), record.file.clone()))
+            .collect();
+        let jobs = inputs.into_iter().map(|(index, path, expected, file)| {
+            async move {
+                let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    if crate::mod_scanner::hash_file_sha512(&path).map_err(|e| e.to_string())? != expected {
+                        return Err("模组文件已变化，请重新运行“模组信息分析”".into());
+                    }
+                    let metadata = modmeta::read_diagnostic_metadata(&path, loader);
+                    let provided = metadata.server_provided.clone().unwrap_or_default();
+                    Ok((metadata, provided))
+                }).await.map_err(|e| e.to_string())??;
+                Ok::<_, String>((index, file, res.0, res.1))
+            }
+        });
+        let mut completed = 0usize;
+        let mut last_flush: Option<std::time::Instant> = None;
+        let mut stream = futures_util::stream::iter(jobs).buffer_unordered(concurrency);
+        while let Some(item) = stream.next().await {
             context.checkpoint()?;
-            let path = record.path.clone();
-            let loader = ctx.loader;
-            let expected = record.hashes.sha512.clone();
-            let (metadata, provided) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                if hash_file(&path).map_err(|e| e.to_string())?.sha512 != expected { return Err("模组文件已变化，请重新运行“模组信息分析”".into()); }
-                let metadata = modmeta::read_diagnostic_metadata(&path, loader);
-                let provided = metadata.server_provided.clone().unwrap_or_default();
-                Ok((metadata, provided))
-            }).await.map_err(|e| e.to_string())??;
-            record.metadata = metadata;
-            record.provided = provided;
-            let file = record.file.clone();
-            context.report(&format!("已读取 {file:?}"), |view| { view.current_file = Some(file.clone()); view.completed = index + 1; }).await?;
+            let (index, file, metadata, provided) = item?;
+            records[index].metadata = metadata;
+            records[index].provided = provided;
+            completed += 1;
+            let now = std::time::Instant::now();
+            let should_flush = completed == total
+                || last_flush.is_none_or(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(250));
+            if should_flush {
+                last_flush = Some(now);
+                context.report(&format!("已读取 {completed}/{total} 个模组（{file:?}）"), |view| {
+                    view.current_file = Some(file.clone());
+                    view.completed = completed;
+                }).await?;
+            } else {
+                context.update_progress(|view| {
+                    view.current_file = Some(file.clone());
+                    view.completed = completed;
+                })?;
+            }
         }
         context.checkpoint()?;
         let result = build_entries(&ctx, &records, &load_state(&ctx.dir));
@@ -441,36 +478,74 @@ pub(super) fn verify_inventory(mods: &FsPath, expected: &[(String, String)]) -> 
     if actual != names { return Err("模组目录已变化，请重新运行“模组信息分析”".into()); }
     for (name, expected) in expected {
         sanitize_file(name).map_err(|_| "模组文件名不合法".to_string())?;
-        if hash_file(&mods.join(name)).map_err(|e| e.to_string())?.sha512 != *expected { return Err(format!("{name:?} 已变化，请重新运行“模组信息分析”")); }
+        if crate::mod_scanner::hash_file_sha512(&mods.join(name)).map_err(|e| e.to_string())? != *expected { return Err(format!("{name:?} 已变化，请重新运行“模组信息分析”")); }
     }
     Ok(())
 }
 
-struct TaskJournal(Context);
+struct TaskJournal {
+    context: Context,
+    last_hashing_flush: std::sync::Mutex<Option<std::time::Instant>>,
+}
+impl TaskJournal {
+    fn new(context: Context) -> Self {
+        Self { context, last_hashing_flush: std::sync::Mutex::new(None) }
+    }
+}
 #[async_trait]
 impl ScanJournal for TaskJournal {
     async fn enriched(&self, _instance: &str, file: &str, error: Option<&str>) -> Result<(), String> {
         let line = match error { Some(error) => format!("同步失败 {file:?}：{error}"), None => format!("已同步 {file:?}") };
-        self.0.report(&line, |view| {
+        self.context.report(&line, |view| {
             view.phase = "syncing".into();
             view.current_file = Some(file.into());
             view.completed += 1;
             if error.is_some() { view.failed += 1; }
         }).await
     }
-    fn cancelled(&self) -> bool { self.0.is_cancelled() }
-    fn publication(&self) -> Result<Box<dyn Send>, String> { self.0.publication().map(|guard| Box::new(guard) as Box<dyn Send>) }
+    fn cancelled(&self) -> bool { self.context.is_cancelled() }
+    fn publication(&self) -> Result<Box<dyn Send>, String> { self.context.publication().map(|guard| Box::new(guard) as Box<dyn Send>) }
     async fn record(&self, _event: ScanEvent) -> Result<(), String> { Ok(()) }
-    async fn begin_log(&self, _instance: &str, _id: &str, _header: &str) -> Result<(), String> { self.0.checkpoint() }
-    async fn append_log(&self, _instance: &str, _id: &str, lines: &[String]) -> Result<(), String> { self.0.report(&lines.join("\n"), |_| {}).await }
+    async fn begin_log(&self, _instance: &str, _id: &str, _header: &str) -> Result<(), String> { self.context.checkpoint() }
+    async fn append_log(&self, _instance: &str, _id: &str, lines: &[String]) -> Result<(), String> { self.context.report(&lines.join("\n"), |_| {}).await }
     // The coordinator, not the internal cache scanner, publishes terminal logs.
     async fn finish_log(&self, _instance: &str, _id: &str, _lines: &[String]) -> Result<(), String> { Ok(()) }
     async fn progress(&self, _instance: &str, file: &str, phase: &str) -> Result<(), String> {
-        self.0.report(&format!("核对 {file:?}"), |view| {
-            view.phase = phase.into();
-            view.current_file = Some(file.into());
-            if phase == "hashing" { view.hashed += 1; }
-        }).await
+        if phase == "hashing" {
+            let now = std::time::Instant::now();
+            let should_flush = {
+                let mut last = self.last_hashing_flush.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_none_or(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(250)) {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_flush {
+                let mut hashed = 0usize;
+                let mut total = 0usize;
+                self.context.update_progress(|view| {
+                    view.phase = "hashing".into();
+                    view.current_file = Some(file.into());
+                    view.hashed += 1;
+                    hashed = view.hashed;
+                    total = view.total;
+                })?;
+                self.context.report(&format!("已核对 {hashed}/{total} 个模组（{file:?}）"), |_| {}).await
+            } else {
+                self.context.update_progress(|view| {
+                    view.phase = "hashing".into();
+                    view.current_file = Some(file.into());
+                    view.hashed += 1;
+                }).map(|_| ())
+            }
+        } else {
+            self.context.report(&format!("核对 {file:?}"), |view| {
+                view.phase = phase.into();
+                view.current_file = Some(file.into());
+            }).await
+        }
     }
 }
 
@@ -668,10 +743,76 @@ pub(super) async fn description(State(state): State<Arc<ModsState>>, Path((id, f
     let rows = cache.scanner.list_files(&id).await?;
     let row = rows.into_iter().find(|row| row.file == file).ok_or(ApiError::Mods(ModsError::NotFound))?;
     let path = resolve_mod_file(&ctx, &file)?;
-    let actual = tokio::task::spawn_blocking(move || hash_file(&path)).await.map_err(|error| api_error(error.to_string()))?.map_err(|error| api_error(error.to_string()))?;
-    if actual.sha512 != row.hashes.sha512 { return Err(ApiError::Mods(ModsError::Invalid("文件已变化，请先更新模组信息".into()))); }
+    let actual = tokio::task::spawn_blocking(move || crate::mod_scanner::hash_file_sha512(&path)).await.map_err(|error| api_error(error.to_string()))?.map_err(|error| api_error(error.to_string()))?;
+    if actual != row.hashes.sha512 { return Err(ApiError::Mods(ModsError::Invalid("文件已变化，请先更新模组信息".into()))); }
     let (provider, project_id) = description_project(&row, query.provider.as_deref())?;
     Ok(Json(cache.enrichment.fetch_description(provider, project_id).await.map_err(|error| ApiError::Mods(ModsError::Enrichment(error)))?))
+}
+
+pub(super) async fn download(
+    State(state): State<Arc<ModsState>>,
+    Path((id, file)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt as _;
+    let ctx = load_context(&state.app, &id).await?;
+    let path = resolve_mod_file(&ctx, &file)?;
+    let (std_file, size) = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), ModsError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let opened = options.open(&path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ModsError::NotFound,
+            _ => ModsError::Io(error.to_string()),
+        })?;
+        let meta = opened.metadata().map_err(|error| ModsError::Io(error.to_string()))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(ModsError::Invalid("目标不是有效的普通模组文件".into()));
+        }
+        Ok((opened, meta.len()))
+    })
+    .await
+    .map_err(|error| api_error(error.to_string()))??;
+
+    let stream = futures_util::stream::try_unfold(
+        (tokio::fs::File::from_std(std_file), size),
+        |(mut handle, left)| async move {
+            if left == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let want = left.min(64 * 1024) as usize;
+            let mut buf = vec![0u8; want];
+            let n = handle.read(&mut buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file changed"));
+            }
+            buf.truncate(n);
+            Ok(Some((buf, (handle, left - n as u64))))
+        },
+    );
+
+    let ascii_name: String = file
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .take(180)
+        .collect();
+    let encoded_name: String = file.as_bytes().iter().map(|b| format!("%{b:02X}")).collect();
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"
+    ))
+    .map_err(|_| ApiError::Mods(ModsError::Invalid("模组文件名不合法".into())))?;
+
+    let mut response = Body::from_stream(stream).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    headers.insert(header::CONTENT_LENGTH, size.into());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
 }
 pub(super) async fn one(State(state): State<Arc<ModsState>>, Path((id, file)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
     let Json(body) = information(State(state), Path(id)).await?;

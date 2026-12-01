@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Download, ExternalLink, Loader2 } from 'lucide-react';
+import { ArrowUpCircle, BookOpen, Download, ExternalLink, Loader2 } from 'lucide-react';
 import { renderMarkdownToHtml, sanitizeHtmlLinks } from '../../../utils/markdown-renderer';
 import { AnalysisFindings } from '../AnalysisFindings';
 import { ArchiveIdentities, type ArchiveFact, type DuplicateGroup } from '../ArchiveIdentities';
@@ -177,9 +177,18 @@ export const ModDetailsDialog: React.FC<ModDetailsDialogProps> = ({
             }
             onClick={onUpgrade}
           >
-            <Download size={14} />
+            <ArrowUpCircle size={14} />
             版本升级
           </button>
+          <a
+            href={`${base}/${encodeURIComponent(mod.file)}/download`}
+            download={mod.file}
+            className="ui-btn ui-btn-sm"
+            title={`下载 ${mod.file}`}
+          >
+            <Download size={14} />
+            下载模组文件
+          </a>
         </div>
         {groups.length > 0 && (
           <section className="mt-4 space-y-2.5 border border-[#665638] bg-[#231f18] p-3.5 text-xs">

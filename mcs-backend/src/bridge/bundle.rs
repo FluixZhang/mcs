@@ -49,12 +49,24 @@ pub struct BridgeBundleManifest {
     pub evidence: Vec<BundleEvidence>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleImportMode {
+    #[default]
+    Merge,
+    Overwrite,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BundleImportReport {
     pub artifacts_imported: usize,
     pub artifacts_skipped: usize,
+    #[serde(default)]
+    pub artifacts_removed: usize,
     pub evidence_imported: usize,
     pub evidence_skipped: usize,
+    #[serde(default)]
+    pub evidence_removed: usize,
     pub targets_registered: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
@@ -259,6 +271,17 @@ impl BridgeArtifactManager {
     /// Import a portable ZIP bundle produced by `export_bundle`.
     /// Duplicate artifacts and duplicate/lower-priority evidence rows are skipped.
     pub fn import_bundle(&self, zip_bytes: &[u8]) -> Result<BundleImportOutcome> {
+        self.import_bundle_with_mode(zip_bytes, BundleImportMode::Merge)
+    }
+
+    /// Import a portable ZIP bundle using either `Merge` (dedup/upgrade) or `Overwrite`
+    /// (validate the incoming bundle completely first, then clear all existing artifacts,
+    /// objects, and compatibility evidence before importing the new bundle).
+    pub fn import_bundle_with_mode(
+        &self,
+        zip_bytes: &[u8],
+        mode: BundleImportMode,
+    ) -> Result<BundleImportOutcome> {
         let _guard = self
             .lock
             .lock()
@@ -283,6 +306,133 @@ impl BridgeArtifactManager {
         }
 
         let mut report = BundleImportReport::default();
+
+        if mode == BundleImportMode::Overwrite {
+            // Validate every manifest and JAR before clearing any existing data.
+            let mut staged: Vec<(&BridgeArtifactManifest, Vec<u8>)> =
+                Vec::with_capacity(bundle.artifacts.len());
+            let mut seen_ids = HashSet::new();
+            for manifest in &bundle.artifacts {
+                manifest.validate(self.config.max_jar_bytes)?;
+                if !seen_ids.insert(manifest.artifact_id.as_str()) {
+                    return Err(invalid(format!(
+                        "duplicate artifact_id in bundle: {}",
+                        manifest.artifact_id
+                    )));
+                }
+                let entry_name = format!("objects/{}.jar", manifest.sha256);
+                let jar_bytes =
+                    read_zip_entry_bounded(&mut archive, &entry_name, self.config.max_jar_bytes)?;
+                manifest.verify_release(&jar_bytes)?;
+                staged.push((manifest, jar_bytes));
+            }
+
+            // Clear all existing manifests and objects.
+            let existing_manifests = self.list_locked()?;
+            for m in &existing_manifests {
+                if let Ok(p) = self.manifest_path(&m.artifact_id) {
+                    if p.exists() {
+                        let _ = fs::remove_file(&p);
+                        report.artifacts_removed += 1;
+                    }
+                }
+            }
+            let objects_dir = self.config.store_dir.join("objects");
+            if let Ok(entries) = fs::read_dir(&objects_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            if let Some(con) = open_relations_db(&self.config.store_dir, false)? {
+                let removed = con
+                    .execute("DELETE FROM evidence", [])
+                    .map_err(|e| invalid(format!("relations clear error: {e}")))?;
+                report.evidence_removed = removed;
+            }
+
+            let mut available_pins: HashSet<(String, String)> = HashSet::new();
+            for (manifest, jar_bytes) in staged {
+                let object_path = self.object_path(&manifest.sha256);
+                if !object_path.exists() {
+                    publish_new(&object_path, &jar_bytes, true)?;
+                }
+                let mpath = self.manifest_path(&manifest.artifact_id)?;
+                publish_new(
+                    &mpath,
+                    &serde_json::to_vec(manifest).map_err(|e| invalid(e.to_string()))?,
+                    true,
+                )?;
+                available_pins.insert((manifest.artifact_id.clone(), manifest.sha256.clone()));
+                report.artifacts_imported += 1;
+            }
+
+            let mut verified_targets_set: HashSet<(String, String, String)> = HashSet::new();
+            if !bundle.evidence.is_empty() {
+                let mut con = open_relations_db(&self.config.store_dir, true)?
+                    .ok_or_else(|| invalid("failed to open compatibility database"))?;
+                let tx = con
+                    .transaction()
+                    .map_err(|e| invalid(format!("relations transaction error: {e}")))?;
+                for ev in &bundle.evidence {
+                    if !safe_artifact_id(&ev.artifact_id)
+                        || !digest_string(&ev.sha256)
+                        || ev.mc_version.trim().is_empty()
+                        || ev.loader.trim().is_empty()
+                        || ev.loader_version.trim().is_empty()
+                        || ev.criteria.trim().is_empty()
+                        || !available_pins.contains(&(ev.artifact_id.clone(), ev.sha256.clone()))
+                    {
+                        report.evidence_skipped += 1;
+                        continue;
+                    }
+                    let recorded_ms = if ev.recorded_at_ms > 0 {
+                        ev.recorded_at_ms
+                    } else {
+                        now_ms() as i64
+                    };
+                    tx.execute(
+                        "INSERT OR REPLACE INTO evidence(id, sha, mc, loader, build, criteria, passed, kind, source_low, source_high, recorded_at_ms)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            ev.artifact_id,
+                            ev.sha256,
+                            ev.mc_version,
+                            ev.loader,
+                            ev.loader_version,
+                            ev.criteria,
+                            if ev.passed { 1i64 } else { 0i64 },
+                            kind_as_str(ev.kind),
+                            ev.source_low,
+                            ev.source_high,
+                            recorded_ms,
+                        ],
+                    )
+                    .map_err(|e| invalid(format!("relations insert error: {e}")))?;
+                    report.evidence_imported += 1;
+                    if ev.passed {
+                        verified_targets_set.insert((
+                            ev.mc_version.clone(),
+                            ev.loader.clone(),
+                            ev.loader_version.clone(),
+                        ));
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| invalid(format!("relations commit error: {e}")))?;
+            }
+
+            let mut verified_targets: Vec<(String, String, String)> =
+                verified_targets_set.into_iter().collect();
+            verified_targets.sort();
+            return Ok(BundleImportOutcome {
+                report,
+                verified_targets,
+            });
+        }
+
         let existing_manifests = self.list_locked()?;
         let mut available_pins: HashSet<(String, String)> = existing_manifests
             .iter()
@@ -608,5 +758,131 @@ mod tests {
         assert_eq!(second.report.evidence_imported, 0);
         assert_eq!(second.report.evidence_skipped, 2);
         assert!(second.report.conflicts.is_empty());
+    }
+
+    #[test]
+    fn import_bundle_overwrite_clears_old_artifacts_and_evidence() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let src = BridgeArtifactManager::new(BridgeArtifactConfig {
+            store_dir: src_dir.path().join("store"),
+            max_jar_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        let dst = BridgeArtifactManager::new(BridgeArtifactConfig {
+            store_dir: dst_dir.path().join("store"),
+            max_jar_bytes: 1024 * 1024,
+        })
+        .unwrap();
+
+        let old_m = seed_artifact(&dst, dst_dir.path(), "mc-bridge-neoforge-1.21.4-0.3.1", "0.3.1");
+        dst.record_evidence(
+            &old_m.artifact_id,
+            &old_m.sha256,
+            &VerifiedTarget::direct("1.21.4", "neoforge", "21.4.123"),
+            true,
+        )
+        .unwrap();
+
+        let new_m = seed_artifact(&src, src_dir.path(), "mc-bridge-neoforge-1.21.4-0.3.2", "0.3.2");
+        src.record_evidence(
+            &new_m.artifact_id,
+            &new_m.sha256,
+            &VerifiedTarget::direct("1.21.4", "neoforge", "21.4.123"),
+            true,
+        )
+        .unwrap();
+        let bundle_zip = src.export_bundle().unwrap();
+
+        let res = dst
+            .import_bundle_with_mode(&bundle_zip, BundleImportMode::Overwrite)
+            .unwrap();
+        assert_eq!(res.report.artifacts_removed, 1);
+        assert_eq!(res.report.evidence_removed, 1);
+        assert_eq!(res.report.artifacts_imported, 1);
+        assert_eq!(res.report.evidence_imported, 1);
+
+        let listed = dst.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].artifact_id, new_m.artifact_id);
+    }
+
+    #[test]
+    fn replace_passed_with_optimistic_replaces_only_prior_passed_targets() {
+        let dir = TempDir::new().unwrap();
+        let mgr = BridgeArtifactManager::new(BridgeArtifactConfig {
+            store_dir: dir.path().join("store"),
+            max_jar_bytes: 1024 * 1024,
+        })
+        .unwrap();
+
+        let old_m = seed_artifact(&mgr, dir.path(), "mc-bridge-neoforge-1.21.4-0.3.1", "0.3.1");
+        let new_m = seed_artifact(&mgr, dir.path(), "mc-bridge-neoforge-1.21.4-0.3.2", "0.3.2");
+
+        mgr.record_evidence(
+            &old_m.artifact_id,
+            &old_m.sha256,
+            &VerifiedTarget::direct("1.21.4", "neoforge", "21.4.120"),
+            true,
+        )
+        .unwrap();
+        mgr.record_optimistic_evidence(
+            &old_m.artifact_id,
+            &old_m.sha256,
+            &[VerifiedTarget::optimistic(
+                "1.21.4",
+                "neoforge",
+                "21.4.115",
+                "21.4.100",
+                "21.4.123",
+            )],
+            "21.4.100",
+            "21.4.123",
+        )
+        .unwrap();
+        mgr.record_evidence(
+            &old_m.artifact_id,
+            &old_m.sha256,
+            &VerifiedTarget::direct("1.21.4", "neoforge", "21.4.110"),
+            false,
+        )
+        .unwrap();
+
+        let intermediates = vec![
+            VerifiedTarget::optimistic("1.21.4", "neoforge", "21.4.120", "21.4.100", "21.4.123"),
+            VerifiedTarget::optimistic("1.21.4", "neoforge", "21.4.115", "21.4.100", "21.4.123"),
+            VerifiedTarget::optimistic("1.21.4", "neoforge", "21.4.110", "21.4.100", "21.4.123"),
+            VerifiedTarget::optimistic("1.21.4", "neoforge", "21.4.105", "21.4.100", "21.4.123"),
+        ];
+        let replaced = mgr
+            .replace_passed_with_optimistic_evidence(
+                &new_m.artifact_id,
+                &new_m.sha256,
+                &intermediates,
+                "21.4.100",
+                "21.4.123",
+            )
+            .unwrap();
+        assert_eq!(replaced, 2);
+
+        let pins: HashSet<(String, String)> = [
+            (old_m.artifact_id.clone(), old_m.sha256.clone()),
+            (new_m.artifact_id.clone(), new_m.sha256.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let links = mgr.catalog_links_with_kind(&pins).unwrap();
+        let l120 = links.get(&("1.21.4".into(), "neoforge".into(), "21.4.120".into())).unwrap();
+        assert_eq!(l120.len(), 1);
+        assert_eq!(l120[0].artifact_id, new_m.artifact_id);
+        assert_eq!(l120[0].kind, EvidenceKind::Optimistic);
+
+        let l115 = links.get(&("1.21.4".into(), "neoforge".into(), "21.4.115".into())).unwrap();
+        assert_eq!(l115.len(), 1);
+        assert_eq!(l115[0].artifact_id, new_m.artifact_id);
+        assert_eq!(l115[0].kind, EvidenceKind::Optimistic);
+
+        assert!(!links.contains_key(&("1.21.4".into(), "neoforge".into(), "21.4.110".into())));
+        assert!(!links.contains_key(&("1.21.4".into(), "neoforge".into(), "21.4.105".into())));
     }
 }

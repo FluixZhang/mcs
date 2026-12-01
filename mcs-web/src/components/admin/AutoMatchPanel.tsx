@@ -50,6 +50,9 @@ function jobTitle(job: MatchJob): string {
 export function MatchJobProgress({ job, syncJobs = [] }: { job: MatchJob; syncJobs?: SyncJob[] }) {
   const pct = job.total > 0 ? Math.min(100, Math.round((job.processed / job.total) * 100)) : 0;
   const meta = statusMeta(job.status);
+  const ultraOptimisticEnabled = Boolean(
+    job.effective_options?.ultra_optimistic_match ?? job.ultra_optimistic_match,
+  );
   const optimisticEnabled = job.effective_options?.optimistic_minor_match ?? job.optimistic_minor_match;
   const optimisticCount = job.optimistic_matched ?? 0;
   const cleanup = job.effective_options?.seed_cleanup_policy;
@@ -72,11 +75,15 @@ export function MatchJobProgress({ job, syncJobs = [] }: { job: MatchJob; syncJo
           {validationLabel(job.status)}
         </span>
         <strong className="text-[#e8ece1]">{jobTitle(job)}</strong>
-        {optimisticEnabled && (
+        {ultraOptimisticEnabled ? (
+          <span className="inline-flex items-center gap-0.5 border border-dashed border-[#6b5620] bg-[#2a2312] px-1.5 py-0.2 text-[10px] text-[#e5c158]">
+            <Sparkles size={10} /> 更乐观匹配
+          </span>
+        ) : optimisticEnabled ? (
           <span className="inline-flex items-center gap-0.5 border border-dashed border-[#2b6a82] bg-[#10232b] px-1.5 py-0.2 text-[10px] text-[#6cdbf0]">
             <Sparkles size={10} /> 乐观匹配
           </span>
-        )}
+        ) : null}
         {cleanup && (
           <span className="border border-[#2f372a] bg-[#151813] px-1.5 py-0.2 text-[10px] text-[#8e9988]">
             {cleanupPolicyLabel(cleanup)}

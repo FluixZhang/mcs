@@ -29,6 +29,8 @@ pub(super) struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimistic_minor_match: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra_optimistic_match: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverify_optimistic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_catalog_first: Option<bool>,
@@ -54,6 +56,8 @@ pub(super) struct StoppedLine {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct EffectiveOptions {
     pub(super) optimistic_minor_match: bool,
+    #[serde(default)]
+    pub(super) ultra_optimistic_match: bool,
     pub(super) stop_on_unmatched: bool,
     pub(super) reverify_optimistic: bool,
     pub(super) sync_catalog_first: bool,
@@ -65,6 +69,7 @@ impl Default for EffectiveOptions {
     fn default() -> Self {
         Self {
             optimistic_minor_match: false,
+            ultra_optimistic_match: false,
             stop_on_unmatched: false,
             reverify_optimistic: false,
             sync_catalog_first: false,
@@ -124,6 +129,8 @@ pub(super) struct Job {
     #[serde(default)]
     pub(super) optimistic_minor_match: bool,
     #[serde(default)]
+    pub(super) ultra_optimistic_match: bool,
+    #[serde(default)]
     pub(super) optimistic_matched: usize,
     #[serde(default)]
     pub(super) current_mc_version: Option<String>,
@@ -164,14 +171,16 @@ impl Job {
         excluded_nonstandard: usize,
         effective_options: EffectiveOptions,
     ) -> Self {
-        // Avoid duplicate flattened JSON keys: `Job` owns canonical `scope` and `optimistic_minor_match`.
+        // Avoid duplicate flattened JSON keys: `Job` owns canonical `scope`, `optimistic_minor_match`, and `ultra_optimistic_match`.
         request.scope = None;
         request.optimistic_minor_match = None;
+        request.ultra_optimistic_match = None;
         Self {
             id: crate::operation_id("bridge-auto-match"),
             request,
             scope,
             optimistic_minor_match: effective_options.optimistic_minor_match,
+            ultra_optimistic_match: effective_options.ultra_optimistic_match,
             optimistic_matched: 0,
             current_mc_version: None,
             current_loader: None,
@@ -489,10 +498,18 @@ pub(super) async fn start(
     };
 
     let lab_cfg = lab_config::load(s.app.config_store().as_ref()).await;
+    let ultra_optimistic_match = req
+        .ultra_optimistic_match
+        .unwrap_or(lab_cfg.ultra_optimistic_match_default);
+    let optimistic_minor_match = if ultra_optimistic_match {
+        true
+    } else {
+        req.optimistic_minor_match
+            .unwrap_or(lab_cfg.optimistic_minor_match_default)
+    };
     let effective_options = EffectiveOptions {
-        optimistic_minor_match: req
-            .optimistic_minor_match
-            .unwrap_or(lab_cfg.optimistic_minor_match_default),
+        optimistic_minor_match,
+        ultra_optimistic_match,
         stop_on_unmatched: req
             .stop_on_unmatched
             .unwrap_or(lab_cfg.stop_on_unmatched_default),
@@ -779,7 +796,17 @@ async fn verify_target_direct(
             .as_deref()
             .is_some_and(|l| l != target.loader);
     if target_changed {
-        let ranked = s.ranked_candidates(target).await?;
+        let mut ranked = s.ranked_candidates(target).await?;
+        if job.ultra_optimistic_match {
+            // In ultra-optimistic mode, always prefer the newest bridge_version JAR first
+            // rather than reusing an older already-verified artifact.
+            ranked.sort_by(|a, b| {
+                crate::bridge::artifact::compare_bridge_versions(
+                    &b.candidate.manifest.bridge_version,
+                    &a.candidate.manifest.bridge_version,
+                )
+            });
+        }
         let mut pins: Vec<Pin> = ranked
             .into_iter()
             .filter(|rc| !job.off_catalog || rc.candidate.manifest.wildcard_trial())
@@ -863,6 +890,11 @@ async fn verify_target_direct(
             run_observed(s, run, candidate, Some(&job.id)).await?
         };
         if result.fully_verified() {
+            if job.ultra_optimistic_match {
+                let _ = s
+                    .remove_other_passed_evidence(&pin.id, &pin.sha256, target)
+                    .await;
+            }
             matched_pin = Some(pin);
             break;
         }
@@ -897,7 +929,48 @@ struct LineSeries {
     series: BuildSeries,
 }
 
-fn build_line_series(targets: &[Target]) -> Vec<LineSeries> {
+async fn already_direct_verified_for_job(
+    s: &Lab,
+    job: &Job,
+    target: &Target,
+) -> Result<Option<Pin>, Error> {
+    if !job.ultra_optimistic_match {
+        return Ok(s
+            .direct_verified_artifact(target)
+            .await?
+            .map(|(id, sha256)| Pin { id, sha256 }));
+    }
+    let mut ranked = s.ranked_candidates(target).await?;
+    ranked.retain(|rc| !job.off_catalog || rc.candidate.manifest.wildcard_trial());
+    if ranked.is_empty() {
+        return Ok(None);
+    }
+    ranked.sort_by(|a, b| {
+        crate::bridge::artifact::compare_bridge_versions(
+            &b.candidate.manifest.bridge_version,
+            &a.candidate.manifest.bridge_version,
+        )
+    });
+    let newest_version = ranked[0].candidate.manifest.bridge_version.clone();
+    for rc in ranked {
+        if crate::bridge::artifact::compare_bridge_versions(
+            &rc.candidate.manifest.bridge_version,
+            &newest_version,
+        ) != std::cmp::Ordering::Equal
+        {
+            break;
+        }
+        if rc.verified {
+            return Ok(Some(Pin {
+                id: rc.candidate.manifest.artifact_id,
+                sha256: rc.candidate.manifest.sha256,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn build_line_series(targets: &[Target], ultra_optimistic: bool) -> Vec<LineSeries> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < targets.len() {
@@ -908,12 +981,25 @@ fn build_line_series(targets: &[Target]) -> Vec<LineSeries> {
             line_builds.push(targets[i].loader_version.clone());
             i += 1;
         }
-        for series in optimistic::group_into_series(&line_builds) {
-            out.push(LineSeries {
-                mc_version: mc.clone(),
-                loader: loader.clone(),
-                series,
-            });
+        if ultra_optimistic {
+            if !line_builds.is_empty() {
+                out.push(LineSeries {
+                    mc_version: mc.clone(),
+                    loader: loader.clone(),
+                    series: BuildSeries {
+                        key: Some("__all__".into()),
+                        builds: line_builds,
+                    },
+                });
+            }
+        } else {
+            for series in optimistic::group_into_series(&line_builds) {
+                out.push(LineSeries {
+                    mc_version: mc.clone(),
+                    loader: loader.clone(),
+                    series,
+                });
+            }
         }
     }
     out
@@ -936,7 +1022,7 @@ async fn drive(s: &Lab, job: &mut Job, targets: &[Target]) -> Result<(), Error> 
     job.status = "running".into();
     let mut used_seeds: Vec<Target> = Vec::new();
 
-    let result = if job.optimistic_minor_match && job.scope != "build" {
+    let result = if (job.optimistic_minor_match || job.ultra_optimistic_match) && job.scope != "build" {
         drive_optimistic(s, job, targets, &mut used_seeds).await
     } else {
         drive_linear(s, job, targets, &mut used_seeds).await
@@ -1035,7 +1121,7 @@ async fn drive_optimistic(
     targets: &[Target],
     used_seeds: &mut Vec<Target>,
 ) -> Result<(), Error> {
-    let all_series = build_line_series(targets);
+    let all_series = build_line_series(targets, job.ultra_optimistic_match);
     let mut stopped_keys: HashSet<(String, String)> = job
         .stopped_lines
         .iter()
@@ -1095,10 +1181,16 @@ async fn drive_optimistic(
                 loader_version: build.clone(),
             };
             if job.current_target.is_none() {
-                let ranked = s.ranked_candidates(&target).await?;
-                let already_covered = ranked
-                    .iter()
-                    .any(|rc| rc.verified || (!reverify_optimistic && rc.optimistic_verified));
+                let already_covered = if job.ultra_optimistic_match {
+                    already_direct_verified_for_job(s, job, &target)
+                        .await?
+                        .is_some()
+                } else {
+                    let ranked = s.ranked_candidates(&target).await?;
+                    ranked
+                        .iter()
+                        .any(|rc| rc.verified || (!reverify_optimistic && rc.optimistic_verified))
+                };
                 if already_covered {
                     job.skipped += 1;
                     job.advance();
@@ -1181,7 +1273,7 @@ async fn drive_optimistic(
         // When `reverify_optimistic` is false, use recursive optimistic bisection so a boundary
         // failure or mismatch still optimistically skips matching sub-ranges instead of degrading
         // to O(N) linear probing.
-        if !reverify_optimistic && cp.stage != "fallback" {
+        if (!reverify_optimistic || job.ultra_optimistic_match) && cp.stage != "fallback" {
             let mut ranges = if cp.stage == "bisect" {
                 cp.pending_ranges.clone()
             } else if cp.stage == "low" {
@@ -1228,10 +1320,10 @@ async fn drive_optimistic(
             if !range.hi_tested {
                 let hi_target = resolve_idx(range.hi_idx);
                 let hi_outcome = if job.current_target.is_none() {
-                    if let Some((id, sha256)) = s.direct_verified_artifact(&hi_target).await? {
+                    if let Some(pin) = already_direct_verified_for_job(s, job, &hi_target).await? {
                         job.skipped += 1;
                         job.advance();
-                        ProbeOutcome::Matched(Pin { id, sha256 })
+                        ProbeOutcome::Matched(pin)
                     } else {
                         let res = verify_target_direct(s, job, &hi_target, None, used_seeds).await?;
                         match &res {
@@ -1315,10 +1407,10 @@ async fn drive_optimistic(
             if !range.lo_tested {
                 let lo_target = resolve_idx(range.lo_idx);
                 let lo_pin = if job.current_target.is_none() {
-                    if let Some((id, sha256)) = s.direct_verified_artifact(&lo_target).await? {
+                    if let Some(pin) = already_direct_verified_for_job(s, job, &lo_target).await? {
                         job.skipped += 1;
                         job.advance();
-                        Some(Pin { id, sha256 })
+                        Some(pin)
                     } else {
                         match verify_target_direct(
                             s,
@@ -1389,7 +1481,7 @@ async fn drive_optimistic(
             if let (Some(hi_pin), Some(lo_pin)) = (&range.hi_pin, &range.lo_pin) {
                 if hi_pin == lo_pin {
                     // Boundaries agree on the exact same (artifact_id, sha256):
-                    // propagate optimistic compatibility to all eligible intermediates!
+                    // propagate optimistic compatibility to eligible intermediates.
                     let mut to_associate = Vec::new();
                     for mid_idx in (range.hi_idx + 1)..range.lo_idx {
                         let mid_target = resolve_idx(mid_idx);
@@ -1402,29 +1494,50 @@ async fn drive_optimistic(
                             job.processed += 1;
                             continue;
                         }
-                        let has_direct_any =
-                            s.direct_verified_artifact(&mid_target).await?.is_some();
-                        let has_direct_this = s
-                            .has_direct_evidence(&hi_pin.id, &hi_pin.sha256, &mid_target)
-                            .await?;
-                        if has_direct_any || has_direct_this {
-                            job.skipped += 1;
-                            job.processed += 1;
-                        } else {
+                        if job.ultra_optimistic_match {
+                            // Ultra-optimistic mode: pass all eligible intermediates to
+                            // `replace_passed_with_optimistic_evidence`, which replaces ONLY
+                            // builds that already have a prior passed association (excluding
+                            // unverified builds and failed builds).
                             to_associate.push(mid_target);
+                        } else {
+                            let has_direct_any =
+                                s.direct_verified_artifact(&mid_target).await?.is_some();
+                            let has_direct_this = s
+                                .has_direct_evidence(&hi_pin.id, &hi_pin.sha256, &mid_target)
+                                .await?;
+                            if has_direct_any || has_direct_this {
+                                job.skipped += 1;
+                                job.processed += 1;
+                            } else {
+                                to_associate.push(mid_target);
+                            }
                         }
                     }
                     if !to_associate.is_empty() {
-                        let recorded = s
-                            .record_optimistic_evidence(
+                        let recorded = if job.ultra_optimistic_match {
+                            s.replace_passed_with_optimistic_evidence(
                                 &hi_pin.id,
                                 &hi_pin.sha256,
                                 &to_associate,
                                 &ls.series.builds[range.lo_idx],
                                 &ls.series.builds[range.hi_idx],
                             )
-                            .await?;
+                            .await?
+                        } else {
+                            s.record_optimistic_evidence(
+                                &hi_pin.id,
+                                &hi_pin.sha256,
+                                &to_associate,
+                                &ls.series.builds[range.lo_idx],
+                                &ls.series.builds[range.hi_idx],
+                            )
+                            .await?
+                        };
                         job.optimistic_matched += recorded;
+                        if job.ultra_optimistic_match {
+                            job.skipped += to_associate.len().saturating_sub(recorded);
+                        }
                         job.processed += to_associate.len();
                     }
                     job.series_state = Some(SeriesCheckpoint {
@@ -1484,10 +1597,10 @@ async fn drive_optimistic(
             let mid_idx = range.hi_idx + (range.lo_idx - range.hi_idx) / 2;
             let mid_target = resolve_idx(mid_idx);
             let mid_outcome = if job.current_target.is_none() {
-                if let Some((id, sha256)) = s.direct_verified_artifact(&mid_target).await? {
+                if let Some(pin) = already_direct_verified_for_job(s, job, &mid_target).await? {
                     job.skipped += 1;
                     job.advance();
-                    ProbeOutcome::Matched(Pin { id, sha256 })
+                    ProbeOutcome::Matched(pin)
                 } else {
                     let res = verify_target_direct(
                         s,
