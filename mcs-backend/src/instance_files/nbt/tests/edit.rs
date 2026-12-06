@@ -84,6 +84,121 @@ fn region_edit_is_copy_on_write_and_refuses_unsafe_layouts() {
 }
 
 #[test]
+fn unpadded_final_sector_region_allows_non_first_slot_list_compound_delete_and_rejects_truncation() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let name = "r.0.0.mca";
+    let path = dir.path().join(name);
+    let root = Root::new(File::open(dir.path()).unwrap()).unwrap();
+
+    // Root Compound -> List("Entities", element=Compound, count=2) -> [{id:1}, {id:2}]
+    let list_chunk_nbt = vec![
+        10, 0, 0, // root Compound ""
+        9, 0, 8, b'E', b'n', b't', b'i', b't', b'i', b'e', b's', // TAG_List "Entities"
+        10, // element type: Compound
+        0, 0, 0, 2, // count: 2
+        3, 0, 2, b'i', b'd', 0, 0, 0, 1, 0, // [0]: {id: 1}
+        3, 0, 2, b'i', b'd', 0, 0, 0, 2, 0, // [1]: {id: 2}
+        0, // root TAG_End
+    ];
+    let slot0_payload = encoded(&fixture(), false);
+    let slot5_payload = encoded(&list_chunk_nbt, false);
+
+    // Build an unpadded region file: slot 0 at sector 2 (full 4096 bytes),
+    // slot 5 at sector 3 written without trailing zero-padding to 16384 bytes.
+    let mut region = vec![0u8; 12288];
+    region[0..4].copy_from_slice(&((2u32 << 8) | 1).to_be_bytes());
+    region[5 * 4..5 * 4 + 4].copy_from_slice(&((3u32 << 8) | 1).to_be_bytes());
+    region[8192..8196].copy_from_slice(&(1 + slot0_payload.len() as u32).to_be_bytes());
+    region[8196] = 2;
+    region[8197..8197 + slot0_payload.len()].copy_from_slice(&slot0_payload);
+    // Append slot 5 header + compressed payload WITHOUT padding to 4096 bytes.
+    region.extend_from_slice(&(1 + slot5_payload.len() as u32).to_be_bytes());
+    region.push(2);
+    region.extend_from_slice(&slot5_payload);
+    assert_ne!(region.len() % 4096, 0);
+    fs::write(&path, &region).unwrap();
+
+    let mut query = q(&root, name);
+    let index = run(&root, &query).unwrap();
+    let chunks = index["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks.iter().all(|c| c["valid"] == true), "{chunks:?}");
+
+    // Open slot 5 (non-first slot) and delete the first Compound inside the Entities List.
+    query.snapshot = Some(index["snapshot"].as_str().unwrap().into());
+    query.chunk = Some(5);
+    let chunk5 = run(&root, &query).unwrap();
+    let list_id = chunk5["page"]["children"][0]["id"].as_u64().unwrap() as usize;
+    let mut list_q = q(&root, name);
+    list_q.snapshot = Some(chunk5["snapshot"].as_str().unwrap().into());
+    list_q.node = list_id;
+    let list_page = run(&root, &list_q).unwrap();
+    let first_comp_id = list_page["page"]["children"][0]["id"].as_u64().unwrap() as usize;
+
+    let mut del = request(&query, &chunk5, first_comp_id, "");
+    del.op = Some("remove".into());
+    del.value = None;
+    let updated = prepare(&root, &del).unwrap();
+    assert_eq!(updated.len(), 16384);
+    assert_eq!(&updated[8192..12288], &region[8192..12288]);
+    fs::write(&path, &updated).unwrap();
+
+    // Re-read slot 5: only {id: 2} should remain, then delete it too so count becomes 0.
+    let mut query2 = q(&root, name);
+    let index2 = run(&root, &query2).unwrap();
+    query2.snapshot = Some(index2["snapshot"].as_str().unwrap().into());
+    query2.chunk = Some(5);
+    let chunk5_after = run(&root, &query2).unwrap();
+    let list_id2 = chunk5_after["page"]["children"][0]["id"].as_u64().unwrap() as usize;
+    assert_eq!(chunk5_after["page"]["children"][0]["count"], 1);
+    let mut list_q2 = q(&root, name);
+    list_q2.snapshot = Some(chunk5_after["snapshot"].as_str().unwrap().into());
+    list_q2.node = list_id2;
+    let list_page2 = run(&root, &list_q2).unwrap();
+    let remaining_comp = list_page2["page"]["children"][0]["id"].as_u64().unwrap() as usize;
+    let mut del2 = request(&query2, &chunk5_after, remaining_comp, "");
+    del2.op = Some("remove".into());
+    del2.value = None;
+    let updated2 = prepare(&root, &del2).unwrap();
+    fs::write(&path, &updated2).unwrap();
+    let mut query3 = q(&root, name);
+    let index3 = run(&root, &query3).unwrap();
+    query3.snapshot = Some(index3["snapshot"].as_str().unwrap().into());
+    query3.chunk = Some(5);
+    let chunk5_empty = run(&root, &query3).unwrap();
+    assert_eq!(chunk5_empty["page"]["children"][0]["count"], 0);
+
+    // An unrelated external (.mcc) slot must not block editing an inline slot.
+    let mut with_ext = updated2.clone();
+    with_ext.resize(20480, 0);
+    with_ext[9 * 4..9 * 4 + 4].copy_from_slice(&((4u32 << 8) | 1).to_be_bytes());
+    with_ext[16384..16388].copy_from_slice(&1u32.to_be_bytes());
+    with_ext[16388] = 130; // external zlib (.mcc)
+    fs::write(&path, &with_ext).unwrap();
+    let mut q_ext = q(&root, name);
+    let idx_ext = run(&root, &q_ext).unwrap();
+    q_ext.snapshot = Some(idx_ext["snapshot"].as_str().unwrap().into());
+    q_ext.chunk = Some(0);
+    let ch0 = run(&root, &q_ext).unwrap();
+    let edited_with_ext = prepare(&root, &request(&q_ext, &ch0, 1, "99")).unwrap();
+    assert_eq!(&edited_with_ext[16384..20480], &with_ext[16384..20480]);
+
+    // A genuinely truncated payload in the final sector must still be rejected.
+    let mut truncated = region.clone();
+    truncated.pop();
+    fs::write(&path, &truncated).unwrap();
+    let mut q_trunc = q(&root, name);
+    let idx_trunc = run(&root, &q_trunc).unwrap();
+    let slot5_view = idx_trunc["chunks"].as_array().unwrap().iter().find(|c| c["slot"] == 5).unwrap();
+    assert_eq!(slot5_view["valid"], false);
+    q_trunc.snapshot = Some(idx_trunc["snapshot"].as_str().unwrap().into());
+    q_trunc.chunk = Some(0);
+    let ch0_trunc = run(&root, &q_trunc).unwrap();
+    assert_eq!(prepare(&root, &request(&q_trunc, &ch0_trunc, 1, "7")).unwrap_err().0, 415);
+}
+
+#[test]
 #[ignore = "set NBT_EDIT_AUDIT_REGION to a real inline region containing slot 0"]
 fn real_region_edit_audit_on_scratch_copy() {
     let _guard = TEST_LOCK.lock().unwrap();

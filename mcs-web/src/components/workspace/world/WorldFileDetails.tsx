@@ -29,6 +29,7 @@ function FileContents({
 }) {
   const register = useContext(WorldGuardContext);
   const [imageError, setImageError] = useState('');
+  const [resumeSlot, setResumeSlot] = useState<number>();
   const mode = manual ?? file.default_viewer ?? 'info';
   const option = file.viewers?.find((v) => v.id === mode);
   const available =
@@ -36,6 +37,7 @@ function FileContents({
     (mode === 'text' ? file.capabilities.read : mode === 'image' && file.capabilities.preview_image);
   const select = (mode: ViewerMode | null) => {
     setImageError('');
+    setResumeSlot(undefined);
     onSaved('');
     setManual(mode);
   };
@@ -70,7 +72,11 @@ function FileContents({
           revision={file.revision}
           onGuard={register}
           editBase={stopped ? base : undefined}
-          onReload={reload}
+          initialSlot={resumeSlot}
+          onReload={(slot) => {
+            setResumeSlot(slot);
+            reload();
+          }}
           onSaved={(result) => onSaved(result.audit_pending ? '已保存 · 操作日志待核对' : '已保存')}
         />
       )}

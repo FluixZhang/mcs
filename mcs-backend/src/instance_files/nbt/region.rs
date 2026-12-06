@@ -13,13 +13,33 @@ impl Region {
         let mut header=[0u8;8192];
         f.seek(SeekFrom::Start(0))?;
         f.read_exact(&mut header).map_err(|_| Error(409,"读取区域索引时文件已变化"))?;
+        let aligned_size = size.checked_next_multiple_of(4096).unwrap_or(size);
         let mut slots=Vec::new();
         for slot in 0..1024 {
             let raw=word(&header[slot*4..slot*4+4]);
             if raw==0 { continue; }
             let offset=u64::from(raw>>8); let sectors=u64::from(raw&255);
             let problem=if offset<2 || sectors==0 { Some("区块指向保留索引或没有分配扇区") }
-                else if (offset+sectors)*4096>size { Some("区块扇区超出文件边界") } else { None };
+                else if (offset+sectors)*4096>size {
+                    // Minecraft's RegionFile may omit trailing zero-padding in the final 4 KiB sector.
+                    // Accept it only when the sector span fits the aligned length and the full chunk
+                    // record (header + compressed payload) is already present within `size`.
+                    let start = offset * 4096;
+                    let fits_unpadded = (offset + sectors) * 4096 <= aligned_size
+                        && start.checked_add(5).is_some_and(|min_end| min_end <= size)
+                        && {
+                            let mut head = [0u8; 5];
+                            f.seek(SeekFrom::Start(start)).is_ok()
+                                && f.read_exact(&mut head).is_ok()
+                                && {
+                                    let length = u64::from(word(&head[..4]));
+                                    length >= 1
+                                        && length + 4 <= sectors * 4096
+                                        && start.checked_add(4 + length).is_some_and(|end| end <= size)
+                                }
+                        };
+                    if fits_unpadded { None } else { Some("区块扇区超出文件边界") }
+                } else { None };
             slots.push(Slot { slot,offset,sectors,timestamp:word(&header[4096+slot*4..4100+slot*4]),problem });
         }
         // Bounded at 1024 slots; mark both participants, including nested overlaps.

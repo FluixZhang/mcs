@@ -73,7 +73,7 @@ impl Root {
             let slot = snapshot.metadata["chunk"]["slot"].as_u64().ok_or(Error(400, "需要区块快照"))? as usize;
             let mut file = self.check(&edit.path, &edit.expected_revision, false)?;
             let (mut full, _) = read_stable_limit(&mut file, REGION_EDIT_LIMIT, "区域文件超过编辑大小限制")?;
-            region::Region::replace_inline(&mut full, slot, codec, &encoded, cancel, started)?;
+            region::Region::replace_inline(&mut full, slot, codec, &encoded, REGION_EDIT_LIMIT, cancel, started)?;
             full
         } else { encoded };
         snapshot.verify(self, &edit.expected_revision)?;

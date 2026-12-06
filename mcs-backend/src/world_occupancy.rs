@@ -9,6 +9,7 @@ fn set(bits: &mut Bits, i: usize) { bits[i >> 3] |= 1 << (i & 7); }
 
 fn locations(header: &[u8; 4096], file_len: u64) -> (Bits, Bits) {
     let (mut present, mut invalid) = ([0; 128], [0; 128]);
+    let aligned_len = file_len.checked_next_multiple_of(4096).unwrap_or(file_len);
     let mut spans = Vec::with_capacity(SLOTS);
     for (i, ptr) in header.chunks_exact(4).enumerate() {
         let p = u32::from_be_bytes(ptr.try_into().unwrap());
@@ -16,7 +17,7 @@ fn locations(header: &[u8; 4096], file_len: u64) -> (Bits, Bits) {
         let start = p >> 8;
         let n = p & 255;
         let end = start + n;
-        if start < 2 || n == 0 || u64::from(end) * 4096 > file_len {
+        if start < 2 || n == 0 || u64::from(end) * 4096 > aligned_len {
             set(&mut invalid, i);
         }
         if n > 0 { spans.push((start, end, i)); }
