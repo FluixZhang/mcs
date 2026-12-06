@@ -28,7 +28,15 @@ impl Application {
         .map_err(|_| AppError::Unavailable)?
     }
     pub async fn delete_backup(&self, id: &str, name: String) -> Result<(), AppError> {
-        let _lease = self.manager.lifecycle_lease(id)?;
+        let lease = self.manager.lifecycle_lease(id)?;
+        self.delete_backup_with_lease(id, name, &lease).await
+    }
+    pub(crate) async fn delete_backup_with_lease(
+        &self,
+        id: &str,
+        name: String,
+        _lease: &tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) -> Result<(), AppError> {
         let _gate = self.gate.lock().await;
         self.writable()?;
         let dir = self.store.get_instance(id).await?.metadata.instance_dir;

@@ -50,9 +50,9 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     tokio::spawn(async move {
         app.get(&id).await?;
-        let operation = crate::short_operation::ShortOperation::begin(&app, &id, "backup_delete").await?;
+        let operation = crate::short_operation::ExclusiveShortOperation::begin(&app, &id, "backup_delete").await?;
         let target_name = name.clone();
-        let result = app.delete_backup(&id, name).await;
+        let result = app.delete_backup_with_lease(&id, name, operation.lease()).await;
         let outcome = match &result {
             Ok(()) => crate::short_operation::Outcome::succeeded(json!({
                 "file_name": target_name,

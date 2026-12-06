@@ -32,9 +32,12 @@ struct Fixture {
     routes: Router,
 }
 async fn fixture() -> Fixture {
-    fixture_with_bridge_target(false).await
+    fixture_with_options(false, InstanceState::Stopped, false).await
 }
 async fn fixture_with_bridge_target(bridge_target: bool) -> Fixture {
+    fixture_with_options(bridge_target, InstanceState::Stopped, false).await
+}
+async fn fixture_with_options(bridge_target: bool, state: InstanceState, recovery_required: bool) -> Fixture {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -68,10 +71,10 @@ async fn fixture_with_bridge_target(bridge_target: bool) -> Fixture {
                 jvm_args,
                 env: Default::default(),
             },
-            jvm_options: None, state: InstanceState::Stopped, pid: None, modpack_info: None,
+            jvm_options: None, state, pid: None, modpack_info: None,
             created_at: "1".into(), updated_at: "1".into(),
         },
-        last_error: None, recovery_required: false,
+        last_error: None, recovery_required,
     }).await.unwrap();
     let app = Application::initialize_with_inspector(config, store.clone(), Arc::new(Inspector)).await.unwrap();
     let auth: Arc<dyn Authenticator> = Arc::new(Allow);
@@ -403,5 +406,55 @@ async fn registration_records_only_committed_instance_and_instance_delete_adds_n
     let (status, _) = call(&f, "DELETE", "/api/instances/registered", Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(f.store.list_operations(OperationQuery::default()).await.unwrap().items.is_empty());
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn instance_recover_http_route_succeeds_without_self_conflict_and_respects_active_lease() {
+    let f = fixture_with_options(false, InstanceState::Crashed, true).await;
+
+    let held = f.app.mutation_lease("test").unwrap();
+    let (status, body) = call(&f, "POST", "/api/instances/test/recover", json!({"confirm_stopped": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "state_conflict");
+    assert!(operations(&f).await.is_empty());
+    drop(held);
+
+    let (status, body) = call(&f, "POST", "/api/instances/test/recover", json!({"confirm_stopped": true})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["metadata"]["state"], "stopped");
+    assert_eq!(body["recovery_required"], false);
+    let rows = operations(&f).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "instance_recover");
+    assert_eq!(rows[0].status, OperationStatus::Finished);
+    assert_eq!(rows[0].result.as_ref().unwrap().code, "succeeded");
+    f.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn backup_delete_http_route_succeeds_without_self_conflict_and_respects_active_lease() {
+    let f = fixture().await;
+    let backup_dir = f.dir.join(".mcs/backup");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    let backup = backup_dir.join("world-20261206.zip");
+    std::fs::write(&backup, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+
+    let held = f.app.mutation_lease("test").unwrap();
+    let (status, body) = call(&f, "DELETE", "/api/instances/test/backups/world-20261206.zip", Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "state_conflict");
+    assert!(backup.exists());
+    assert!(operations(&f).await.is_empty());
+    drop(held);
+
+    let (status, body) = call(&f, "DELETE", "/api/instances/test/backups/world-20261206.zip", Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!backup.exists());
+    let rows = operations(&f).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "backup_delete");
+    assert_eq!(rows[0].status, OperationStatus::Finished);
+    assert_eq!(rows[0].result.as_ref().unwrap().code, "succeeded");
     f.app.shutdown().await.unwrap();
 }

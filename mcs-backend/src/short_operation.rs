@@ -122,6 +122,34 @@ impl ShortOperation {
     }
 }
 
+/// Short operation whose underlying executor requires an exclusive lifecycle
+/// lease (e.g. crash recovery or backup deletion). Holding the write lease here
+/// avoids self-conflicting with the shared mutation read lease taken by
+/// [`ShortOperation::begin`] while still excluding concurrent mutations and
+/// lifecycle work through terminal persistence.
+pub(crate) struct ExclusiveShortOperation {
+    inner: ShortOperation,
+    lease: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl ExclusiveShortOperation {
+    pub(crate) async fn begin(app: &Application, instance: &str, kind: &'static str) -> Result<Self, AppError> {
+        let lease = app.lifecycle_lease(instance)?;
+        let inner = ShortOperation::new(instance, kind);
+        app.persist_operation(inner.0.clone()).await?;
+        Ok(Self { inner, lease })
+    }
+
+    pub(crate) fn lease(&self) -> &tokio::sync::OwnedRwLockWriteGuard<()> {
+        &self.lease
+    }
+
+    pub(crate) async fn finish(self, app: &Application, outcome: Outcome) -> bool {
+        let _lease = self.lease;
+        self.inner.finish(app, outcome).await
+    }
+}
+
 #[cfg(test)]
 #[path = "short_operation/tests.rs"]
 mod integration_tests;

@@ -209,8 +209,8 @@ async fn recover(State(app): State<Arc<Application>>, Path(id): Path<String>, pa
     let view_app = app.clone();
     Ok(Json(displayed(&view_app, mutation(async move {
         app.get(&id).await?;
-        let operation = crate::short_operation::ShortOperation::begin(&app, &id, "instance_recover").await?;
-        let result = app.recover(&id).await;
+        let operation = crate::short_operation::ExclusiveShortOperation::begin(&app, &id, "instance_recover").await?;
+        let result = app.recover_with_lease(&id, operation.lease()).await;
         let outcome = match &result {
             Ok(_) => crate::short_operation::Outcome::succeeded(json!({"confirm_stopped": true})),
             Err(error) => crate::short_operation::Outcome::app_error(error),

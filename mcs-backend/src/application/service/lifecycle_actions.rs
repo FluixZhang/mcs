@@ -1,12 +1,16 @@
 //! The lease belongs to the operation, not the HTTP request. Timers never hold
 //! the global gate. Neither interrupted countdowns nor PIDs are ever adopted.
 use super::*;
-use tokio::sync::{oneshot, OwnedRwLockReadGuard};
+use tokio::sync::{oneshot, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 use tokio::time::Instant;
 
 impl Application {
     pub(crate) fn mutation_lease(&self, id: &str) -> Result<OwnedRwLockReadGuard<()>, AppError> {
         Ok(self.manager.mutation_lease(id)?)
+    }
+
+    pub(crate) fn lifecycle_lease(&self, id: &str) -> Result<OwnedRwLockWriteGuard<()>, AppError> {
+        Ok(self.manager.lifecycle_lease(id)?)
     }
 
     pub async fn submit_lifecycle_action(

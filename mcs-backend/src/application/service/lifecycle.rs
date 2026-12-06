@@ -280,7 +280,15 @@ impl Application {
 
     /// Explicit administrative acknowledgement, not automatic adoption or kill.
     pub async fn recover(&self, id: &str) -> Result<StoredInstance, AppError> {
-        let _lease = self.manager.lifecycle_lease(id)?;
+        let lease = self.manager.lifecycle_lease(id)?;
+        self.recover_with_lease(id, &lease).await
+    }
+
+    pub(crate) async fn recover_with_lease(
+        &self,
+        id: &str,
+        _lease: &tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) -> Result<StoredInstance, AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?;
         self.reconcile().await?;
