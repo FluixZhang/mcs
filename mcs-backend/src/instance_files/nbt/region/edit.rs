@@ -54,4 +54,60 @@ impl Region {
         bytes[offset..offset+4].copy_from_slice(&stamp.to_be_bytes());
         Ok(())
     }
+
+    /// Clear a chunk slot in the 8 KiB Anvil header (location + timestamp) so
+    /// Minecraft regenerates that chunk on next load. Returns the companion
+    /// external `.mcc` path if the slot referenced an external chunk.
+    pub(in crate::instance_files::nbt) fn delete_slot(
+        bytes: &mut Vec<u8>,
+        path: &str,
+        slot: usize,
+        max_size: u64,
+        cancel: &AtomicBool,
+        started: Instant,
+    ) -> Result<Option<String>> {
+        check(cancel, started)?;
+        if slot >= 1024 {
+            return Err(Error(400, "区块槽位必须为 0–1023"));
+        }
+        let original_len = bytes.len() as u64;
+        if original_len < 8192 {
+            return Err(Error(415, "区域文件缺少完整 8 KiB 索引"));
+        }
+        let aligned_len = original_len
+            .checked_next_multiple_of(4096)
+            .ok_or(Error(413, "区域文件超过编辑大小限制"))?;
+        if aligned_len > max_size {
+            return Err(Error(413, "区域文件超过 64 MiB 编辑限制"));
+        }
+        let raw = word(&bytes[slot * 4..slot * 4 + 4]);
+        if raw == 0 {
+            return Err(Error(409, "区块槽位已变化或为空"));
+        }
+        let offset = u64::from(raw >> 8);
+        let sectors = u64::from(raw & 255);
+        let mut external_path = None;
+        if offset >= 2 && sectors > 0 {
+            let pos = (offset * 4096) as usize;
+            if (pos as u64).checked_add(5).is_some_and(|end| end <= original_len)
+                && (bytes[pos + 4] & 128) != 0
+            {
+                if let Some((rx, rz)) = region_coordinates(path) {
+                    let wx = rx * 32 + (slot % 32) as i64;
+                    let wz = rz * 32 + (slot / 32) as i64;
+                    let parent = path
+                        .rsplit_once('/')
+                        .map(|p| format!("{}/", p.0))
+                        .unwrap_or_default();
+                    external_path = Some(format!("{parent}c.{wx}.{wz}.mcc"));
+                }
+            }
+        }
+        if bytes.len() < aligned_len as usize {
+            bytes.resize(aligned_len as usize, 0);
+        }
+        bytes[slot * 4..slot * 4 + 4].fill(0);
+        bytes[4096 + slot * 4..4100 + slot * 4].fill(0);
+        Ok(external_path)
+    }
 }

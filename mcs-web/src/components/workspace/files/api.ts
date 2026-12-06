@@ -140,6 +140,11 @@ export function saveNbtValue(base: string, path: string, revision: string, snaps
     path, expected_revision: revision, snapshot, ...target,
   });
 }
+export function deleteNbtChunk(base: string, path: string, revision: string, snapshot: string, chunk: number) {
+  return filesRequest<MutationOutcome>(base, '/nbt', 'PUT', {
+    path, expected_revision: revision, snapshot, op: 'delete_chunk', chunk,
+  });
+}
 export function mutationOutcome(status: number, value: unknown): MutationOutcome {
   const body = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {

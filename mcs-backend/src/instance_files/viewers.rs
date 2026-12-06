@@ -5,7 +5,7 @@ pub(super) fn default_viewer(path: &str) -> &'static str {
     let name=path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
     let ext=name.rsplit('.').next().unwrap_or("");
     if matches!(ext,"png"|"jpg"|"jpeg"|"gif"|"webp") { return "image"; }
-    if matches!(ext,"dat"|"dat_old"|"nbt"|"mca"|"mcr") { return "nbt"; }
+    if matches!(ext,"dat"|"dat_old"|"nbt"|"mca"|"mcr"|"mcc") { return "nbt"; }
     if matches!(ext,"txt"|"log"|"md"|"markdown"|"json"|"json5"|"jsonl"|"ndjson"|"toml"|"yaml"|"yml"
         |"ini"|"cfg"|"conf"|"properties"|"xml"|"svg"|"html"|"htm"|"css"|"scss"|"csv"|"tsv"
         |"sh"|"bat"|"cmd"|"ps1"|"py"|"js"|"ts"|"tsx"|"jsx"|"lua"|"java"|"rs"|"c"|"h"|"cpp"|"hpp"

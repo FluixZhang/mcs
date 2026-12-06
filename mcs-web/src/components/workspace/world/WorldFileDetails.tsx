@@ -30,6 +30,7 @@ function FileContents({
   const register = useContext(WorldGuardContext);
   const [imageError, setImageError] = useState('');
   const [resumeSlot, setResumeSlot] = useState<number>();
+  const [reloadSeq, setReloadSeq] = useState(0);
   const mode = manual ?? file.default_viewer ?? 'info';
   const option = file.viewers?.find((v) => v.id === mode);
   const available =
@@ -67,6 +68,7 @@ function FileContents({
         )
       ) : (
         <NbtPreview
+          key={`${file.path}:${reloadSeq}`}
           base={files}
           path={file.path}
           revision={file.revision}
@@ -75,6 +77,7 @@ function FileContents({
           initialSlot={resumeSlot}
           onReload={(slot) => {
             setResumeSlot(slot);
+            setReloadSeq((n) => n + 1);
             reload();
           }}
           onSaved={(result) => onSaved(result.audit_pending ? '已保存 · 操作日志待核对' : '已保存')}

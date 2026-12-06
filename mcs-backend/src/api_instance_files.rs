@@ -206,10 +206,23 @@ async fn nbt<const WORLD: bool>(
         let _permit = permit;
         if WORLD { root.authorize_editor(&q.path, true)?; }
         let mut result = root.nbt(&q, &cancel, Instant::now())?;
-        let editable = stopped && result["kind"] == "nbt"
-            && result["metadata"]["chunk"]["external"] != true
-            && result["size"].as_u64().is_some_and(|s| s <= fs::NBT_BACKUP_LIMIT)
-            && root.editor_source(&q.path, WORLD).is_ok();
+        let editable = stopped && match result["kind"].as_str() {
+            Some("nbt") => {
+                if let Some(ext_path) = fs::nbt::external_chunk_path(&q.path, &result["metadata"]["chunk"]) {
+                    root.editor_source(&ext_path, WORLD)
+                        .and_then(|f| Ok(f.metadata()?.len() <= fs::NBT_BACKUP_LIMIT))
+                        .unwrap_or(false)
+                } else {
+                    result["size"].as_u64().is_some_and(|s| s <= fs::NBT_BACKUP_LIMIT)
+                        && root.editor_source(&q.path, WORLD).is_ok()
+                }
+            }
+            Some("region") => {
+                result["size"].as_u64().is_some_and(|s| s <= fs::NBT_BACKUP_LIMIT)
+                    && root.editor_source(&q.path, WORLD).is_ok()
+            }
+            _ => false,
+        };
         result["editable"] = json!(editable);
         Ok::<_, Error>(result)
     });
@@ -362,9 +375,8 @@ async fn mutate(
             if matches!(kind, "edit" | "world_text" | "world_nbt" | "files_nbt") {
                 if c.expected_revision.len() > 128 { return Err(Error(400, "revision无效")); }
                 if instance.metadata.state != InstanceState::Stopped { return Err(Error(409, "编辑前请先停止实例")); }
-                let reserve = if c.nbt.is_some() {
-                    root.authorize_editor(&c.path, kind == "world_nbt")?;
-                    let size = root.check(&c.path, &c.expected_revision, false)?.metadata()?.len();
+                let reserve = if let Some(edit) = c.nbt.as_ref() {
+                    let size = root.nbt_edit_backup_reserve(edit, kind == "world_nbt")?;
                     if size > fs::NBT_BACKUP_LIMIT { return Err(Error(413, "NBT 文件超过编辑备份限额")); }
                     size
                 } else { fs::TEXT_LIMIT };

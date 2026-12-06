@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, AlertCircle, ArrowLeft, Ellipsis, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, AlertCircle, ArrowLeft, Ellipsis, RefreshCw, TriangleAlert } from 'lucide-react';
 import type { LeaveGuard } from './FileManager';
 import { WorkspaceDialog } from '../WorkspaceDialog';
-import { filesRequest, failureMessage, outcomeWarning, saveNbtValue, FileFailure, type MutationOutcome, type NbtApiResponse, type NbtMetadata, type NbtNode, type NbtResponse, type RegionChunk } from './api';
+import { deleteNbtChunk, filesRequest, failureMessage, outcomeWarning, saveNbtValue, FileFailure, type MutationOutcome, type NbtApiResponse, type NbtMetadata, type NbtNode, type NbtResponse, type RegionChunk } from './api';
 import { formatMtime } from './FileVisuals';
 
 import { DraftFields, NbtMenu, type MenuPoint } from './NbtActions';
@@ -141,8 +141,11 @@ const NbtSession: React.FC<NbtPreviewProps & { onDraftBase: (base: string | null
   // Region specific state
   const [regionSnapshot, setRegionSnapshot] = useState<string>('');
   const [regionMetadata, setRegionMetadata] = useState<NbtMetadata | null>(null);
+  const [regionPermitted, setRegionPermitted] = useState(false);
   const [chunks, setChunks] = useState<RegionChunk[]>([]);
   const [activeChunkSlot, setActiveChunkSlot] = useState<number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RegionChunk | null>(null);
+  const [deleteError, setDeleteError] = useState('');
 
   // NBT tree specific state
   const [rootNode, setRootNode] = useState<NbtNode | null>(null);
@@ -258,6 +261,7 @@ const NbtSession: React.FC<NbtPreviewProps & { onDraftBase: (base: string | null
         if (data.kind === 'region') {
           setRegionSnapshot(data.snapshot);
           setRegionMetadata(data.metadata);
+          setRegionPermitted(data.editable === true);
           setChunks(data.chunks || []);
           setActiveChunkSlot(null);
         } else {
@@ -496,9 +500,10 @@ const NbtSession: React.FC<NbtPreviewProps & { onDraftBase: (base: string | null
     setExpanded(new Set());
     setMetadata(regionMetadata);
     setSnapshot(regionSnapshot);
+    setPermitted(regionPermitted);
   };
 
-  const mayEdit = editBase === base && permitted && !metadata?.chunk?.external && !needsReload && !!snapshot;
+  const mayEdit = editBase === base && permitted && !needsReload && !!snapshot;
   const handleAction = (action: Action) => {
     if (!current || !mayEdit || busyRef.current || !allowed(action, current, clip, snapshot)) return;
     if (action === 'copy' || action === 'cut') {
@@ -534,6 +539,37 @@ const NbtSession: React.FC<NbtPreviewProps & { onDraftBase: (base: string | null
       // Only a definite validation rejection permits retrying this snapshot.
       if (!(err instanceof FileFailure && [400, 413, 415, 422].includes(err.status))) setNeedsReload(true);
       setSaveError(failureMessage(err));
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const confirmDeleteSlot = async () => {
+    if (!deleteTarget || !editBase || !mayEdit || !regionSnapshot || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setDeleteError('');
+    try {
+      const outcome = await deleteNbtChunk(editBase, path, revision, regionSnapshot, deleteTarget.slot);
+      if (!mountedRef.current) return;
+      setNeedsReload(true);
+      setClip(null);
+      if (outcome.requires_review) {
+        setDeleteError(outcomeWarning(outcome));
+      } else {
+        onSaved?.(outcome);
+        if (outcome.audit_pending) {
+          setDeleteError('槽位已删除，但操作日志待核对。请重新读取。');
+        } else {
+          setDeleteTarget(null);
+          onReload(undefined);
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (!(err instanceof FileFailure && [400, 413, 415, 422].includes(err.status))) setNeedsReload(true);
+      setDeleteError(failureMessage(err));
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setBusy(false);
@@ -657,26 +693,93 @@ const NbtSession: React.FC<NbtPreviewProps & { onDraftBase: (base: string | null
                 <div className="nbt-chunk-time font-mono-code">
                   {formatMtime(chunk.timestamp)}
                 </div>
-                {chunk.valid ? (
-                  <button
-                    type="button"
-                    className="file-button mc-btn mc-btn-gray nbt-chunk-btn"
-                    disabled={busy}
-                    onClick={() => loadChunk(chunk.slot)}
-                  >
-                    查看数据
-                  </button>
-                ) : (
-                  <div className="nbt-chunk-problem font-mono-code" title={chunk.problem || '异常槽位'}>
-                    {chunk.problem || '异常槽位'}
-                  </div>
-                )}
+                <div className="nbt-chunk-actions">
+                  {chunk.valid ? (
+                    <button
+                      type="button"
+                      className="file-button mc-btn mc-btn-gray nbt-chunk-btn"
+                      disabled={busy}
+                      onClick={() => loadChunk(chunk.slot)}
+                    >
+                      查看数据
+                    </button>
+                  ) : (
+                    <div className="nbt-chunk-problem font-mono-code" title={chunk.problem || '异常槽位'}>
+                      {chunk.problem || '异常槽位'}
+                    </div>
+                  )}
+                  {mayEdit && (
+                    <button
+                      type="button"
+                      className="file-button mc-btn mc-btn-red nbt-chunk-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setDeleteError('');
+                        setDeleteTarget(chunk);
+                      }}
+                    >
+                      删除槽位
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
             {chunks.length === 0 && (
               <p className="file-empty font-mono-code">该区域文件未包含任何分配槽位。</p>
             )}
           </div>
+          {deleteTarget && (
+            <WorkspaceDialog
+              compact
+              danger
+              title={`删除区块槽位 · #${deleteTarget.slot}`}
+              onClose={() => { if (!busy) { setDeleteTarget(null); setDeleteError(''); } }}
+              footer={
+                <>
+                  <button
+                    type="button"
+                    className="ui-btn mc-btn mc-btn-gray"
+                    disabled={busy}
+                    onClick={() => { setDeleteTarget(null); setDeleteError(''); }}
+                  >
+                    取消
+                  </button>
+                  {needsReload ? (
+                    <button
+                      type="button"
+                      className="ui-btn mc-btn mc-btn-green"
+                      disabled={busy}
+                      onClick={() => { setDeleteTarget(null); setDeleteError(''); onReload(undefined); }}
+                    >
+                      重新读取
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ui-btn mc-btn mc-btn-red"
+                      disabled={!mayEdit || busy}
+                      onClick={() => void confirmDeleteSlot()}
+                    >
+                      {busy ? '删除中…' : '确认删除槽位'}
+                    </button>
+                  )}
+                </>
+              }
+            >
+              {(path.startsWith('world/') || base.endsWith('/world')) && (
+                <p role="alert" className="file-warning mb-3 flex items-start gap-2">
+                  <TriangleAlert size={16} className="mt-0.5 shrink-0" />
+                  高危操作：将清空该区块在区域文件头部的索引（外置区块会同时删除对应 .mcc 文件），下次进入该区域时游戏会重新生成此区块。
+                </p>
+              )}
+              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+                <div className="contents"><dt>文件</dt><dd className="m-0 break-all font-mono-code">{path}</dd></div>
+                <div className="contents"><dt>区块槽位</dt><dd className="m-0 font-mono-code">#{deleteTarget.slot} [{deleteTarget.x}, {deleteTarget.z}]</dd></div>
+              </dl>
+              {!mayEdit && !needsReload && <p className="file-hint">当前只读，无法删除。</p>}
+              {deleteError && <p className="file-warning" role="alert">{deleteError}</p>}
+            </WorkspaceDialog>
+          )}
         </div>
       )}
 

@@ -101,6 +101,15 @@ impl Region {
         Ok((bytes,codec,sources,meta))
     }
 }
+pub(super) fn external_chunk_path(path: &str, chunk: &Value) -> Option<String> {
+    if chunk["external"] != true {
+        return None;
+    }
+    let x = chunk["world_x"].as_i64()?;
+    let z = chunk["world_z"].as_i64()?;
+    let parent = path.rsplit_once('/').map(|p| format!("{}/", p.0)).unwrap_or_default();
+    Some(format!("{parent}c.{x}.{z}.mcc"))
+}
 fn word(b: &[u8]) -> u32 { u32::from_be_bytes([b[0],b[1],b[2],b[3]]) }
 fn region_coordinates(path: &str) -> Option<(i64,i64)> {
     let name=path.rsplit('/').next()?;

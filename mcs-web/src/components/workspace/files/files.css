@@ -1537,8 +1537,15 @@
   color: #6e7c66;
 }
 
+.nbt-chunk-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: auto;
+}
+
 .nbt-chunk-btn {
-  margin-top: 4px;
+  margin-top: 2px;
   width: 100%;
   font-size: 10.5px;
   padding: 3px 6px;

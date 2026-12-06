@@ -466,13 +466,34 @@ impl Root {
         self.replace_existing(path, expected, content.as_bytes(), &old, true)
     }
     pub fn edit_nbt(&self, edit: &nbt::Edit, world: bool) -> Result<String> {
-        let mut old = self.editor_source(&edit.path, world)?;
+        let prepared = self.prepare_nbt_edit_target(
+            edit,
+            world,
+            &std::sync::atomic::AtomicBool::new(false),
+            std::time::Instant::now(),
+        )?;
+        let mut old = self.editor_source(&prepared.target_path, world)?;
         let (original, meta) = read_stable_limit(&mut old, NBT_BACKUP_LIMIT, "NBT 文件超过编辑备份限额")?;
-        if self.digest(&edit.path, &meta, None) != edit.expected_revision { return Err(Error(409, "文件已变化，请刷新")); }
-        let bytes = self.prepare_nbt_edit(edit, &std::sync::atomic::AtomicBool::new(false), std::time::Instant::now())?;
-        self.check(&edit.path, &edit.expected_revision, false)?;
-        self.backup(&edit.path, &edit.expected_revision, &original)?;
-        self.replace_existing(&edit.path, &edit.expected_revision, &bytes, &old, false)
+        if self.digest(&prepared.target_path, &meta, None) != prepared.target_revision { return Err(Error(409, "文件已变化，请刷新")); }
+        self.check(&prepared.target_path, &prepared.target_revision, false)?;
+        self.backup(&prepared.target_path, &prepared.target_revision, &original)?;
+        let rev = self.replace_existing(&prepared.target_path, &prepared.target_revision, &prepared.bytes, &old, false)?;
+        if let Some(ext_path) = prepared.remove_external {
+            if let Ok(mut ext_file) = self.editor_source(&ext_path, world) {
+                if let Ok((ext_bytes, ext_meta)) = read_stable_limit(&mut ext_file, NBT_BACKUP_LIMIT, "NBT 文件超过编辑备份限额") {
+                    let ext_rev = self.digest(&ext_path, &ext_meta, None);
+                    let _ = self.backup(&ext_path, &ext_rev, &ext_bytes);
+                    if let Ok((parent, _, name)) = self.edit_parent(&ext_path) {
+                        if let Ok(c_name) = cs(&name) {
+                            if unsafe { libc::unlinkat(parent.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+                                let _ = parent.sync_all();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(rev)
     }
     fn replace_existing(&self, path: &str, expected: &str, bytes: &[u8], old: &File, text: bool) -> Result<String> {
         let (p, parent_path, n) = self.edit_parent(path)?;

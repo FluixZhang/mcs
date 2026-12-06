@@ -153,6 +153,9 @@ impl Root {
     }
 }
 fn next_id() -> String { format!("nbt-{:x}",NEXT_ID.fetch_add(1,Ordering::Relaxed)) }
+pub fn external_chunk_path(path: &str, chunk: &Value) -> Option<String> {
+    region::external_chunk_path(path, chunk)
+}
 pub(super) fn is_region(path: &str) -> bool {
     path.rsplit('.').next().is_some_and(|ext|ext.eq_ignore_ascii_case("mca")||ext.eq_ignore_ascii_case("mcr"))
 }
