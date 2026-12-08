@@ -25,6 +25,8 @@ async function openApp(t, loader, lookup, status = {}, mc_version = '1.21.1', ba
     let json;
     if (path === '/api/workspace/snapshot') json = workspaceSnapshot([instance]);
     else if (path.endsWith('/world/status')) json = {instance_state:'stopped',installation_state:'absent',...status,data_ready:false,dimensions:[{id:'minecraft:the_end',map_name:null,disk_path:'DIM1'}]};
+    else if (path.endsWith('/world/regions')) json = {regions:[],truncated:false};
+    else if (path.endsWith('/world/occupancy/batch')) json = {items:[]};
     else if (path.endsWith('/world/occupancy')) json = {present:'00'.repeat(128),invalid:'00'.repeat(128)};
     else if (path.endsWith('/mods')) json = {...instance,mods:[],counts:{total:0,synced:0,pending:0}};
     else if (path.endsWith('/mods/additions/tasks')) json = {tasks:[]};

@@ -24,6 +24,8 @@ async function fixture(t, { state = 'stopped', failure } = {}) {
     const path = url.pathname.replace('/api/instances/fixture/', ''), q = Object.fromEntries(url.searchParams);
     const json = (body, status = 200) => route.fulfill({ json: body, status });
     if (path === 'world/status') return json({ instance_state: state, world_root: 'world', dimensions: [{ id: dimension, disk_path: disk, map_name: null }] });
+    if (path === 'world/regions') return json({ regions: [], truncated: false });
+    if (path === 'world/occupancy/batch') return json({ items: [] });
     if (path === 'world/occupancy') return json({ present: '00'.repeat(128), invalid: '00'.repeat(128) });
     requests.push({ method: req.method(), path, q });
     if (req.method() === 'PUT' && path === 'world/nbt') {

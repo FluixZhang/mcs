@@ -36,6 +36,8 @@ async function selectChunk(t, { state = 'RUNNING', recovery = false, status = {}
     // Non-aligned negative block coordinates distinguish chunk floor from truncation.
     if (path.endsWith('/nether/settings')) return route.fulfill({ json: { spawn: { x: -1, z: -17 }, zoom: { max: 4, def: 4 } } });
     if (path.endsWith('/markers')) return route.fulfill({ json: [] });
+    if (path.endsWith('/regions')) return route.fulfill({ json: { regions: [], truncated: false } });
+    if (path.endsWith('/occupancy/batch')) return route.fulfill({ json: { items: [] } });
     if (path.endsWith('/occupancy')) return route.fulfill({ json: { present: '00'.repeat(128), invalid: '00'.repeat(128) } });
     return route.fulfill({ status: 404, json: { message: 'not found' } });
   });

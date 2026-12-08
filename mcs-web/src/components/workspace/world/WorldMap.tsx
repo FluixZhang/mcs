@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Crosshair, Minus, Plus } from 'lucide-react';
+import { Crosshair, Maximize2, Minus, Plus } from 'lucide-react';
 import { coords, limit, projection, type Camera, type Point } from './geometry';
 import type { Dimension, MapMeta, WorldSettings } from './worldApi';
-import { RegionMask } from './RegionMask';
-import { regionWindow } from './occupancy';
+import { RegionMask, type RegionIndexSummary } from './RegionMask';
+import { fitRegionsCamera, visibleRegionBounds } from './occupancy';
 import { TileLayer, tileUrl } from './TileLayer';
 import { MapOverlays } from './MapOverlays';
 
@@ -77,8 +77,8 @@ export function WorldMap({
       return next;
     });
   }, []);
-  const min = saneZoom(meta?.min_zoom, 0),
-    max = Math.max(min, saneZoom(meta?.max_zoom, 4));
+  const min = meta ? saneZoom(meta.min_zoom, 0) : -3,
+    max = Math.max(0, saneZoom(meta?.max_zoom, 4));
   const ceiling = max + Math.min(saneZoom(meta?.extra_zoom, 2), 8);
   const spawn = {
     x: within(meta?.spawn_x ?? 0),
@@ -89,34 +89,38 @@ export function WorldMap({
     [size, setSize] = useState({ w: 0, h: 0 });
   const [hover, setHover] = useState<Point | null>(null),
     [grid, setGrid] = useState(true);
+  const [regionSummary, setRegionSummary] = useState<RegionIndexSummary | null>(null);
   const ref = useRef<HTMLDivElement>(null),
     drag = useRef<{ id: number; x: number; y: number; camera: Camera; moved: boolean } | null>(null);
   const patternId = useId(),
     g = useMemo(() => projection(camera, max, size.w, size.h), [camera, max, size]);
-  const regions = regionWindow(g.left, g.top, size.w, size.h, g.scale);
+  const bounds = useMemo(
+    () => visibleRegionBounds(g.left, g.top, size.w, size.h, g.scale),
+    [g.left, g.top, size.w, size.h, g.scale],
+  );
   const regionsPerTile = 2 ** (max - g.native);
-  const isTileAbsent = (rx: number, rz: number) =>
-    !map ||
-    missing.has(
-      tileUrl(
-        tileBase,
-        g.native,
-        Math.floor(rx / regionsPerTile),
-        Math.floor(rz / regionsPerTile),
-        tileEpoch,
+  const isTileAbsent = useCallback(
+    (rx: number, rz: number) =>
+      !map ||
+      missing.has(
+        tileUrl(
+          tileBase,
+          g.native,
+          Math.floor(rx / regionsPerTile),
+          Math.floor(rz / regionsPerTile),
+          tileEpoch,
+        ),
       ),
-    );
-  // Some squaremap defaults show dozens of regions. Start at a useful detail level
-  // without raising the header-read budget or overriding subsequent wheel zoom.
-  function spawnCamera(w: number, h: number) {
+    [map, missing, tileBase, g.native, regionsPerTile, tileEpoch],
+  );
+  useEffect(() => {
+    if (!coverage || !dim.disk_path) setRegionSummary(null);
+  }, [coverage, dim.disk_path]);
+  // Start at a legible detail level (at least 8px per chunk) without overriding
+  // subsequent wheel zoom.
+  function spawnCamera() {
     let zoom = spawn.zoom;
-    while (zoom < ceiling) {
-      const scale = 2 ** (zoom - max);
-      if (
-        scale >= 0.5 &&
-        !regionWindow(spawn.x - w / (2 * scale), spawn.z - h / (2 * scale), w, h, scale).limited
-      )
-        break;
+    while (zoom < ceiling && 2 ** (zoom - max) < 0.5) {
       zoom++;
     }
     return { ...spawn, zoom };
@@ -130,7 +134,7 @@ export function WorldMap({
       setSize({ w, h });
       if (!framed && w > 0 && h > 0) {
         framed = true;
-        setCamera(spawnCamera(w, h));
+        setCamera(spawnCamera());
       }
     };
     update();
@@ -183,7 +187,7 @@ export function WorldMap({
               d={`M0 ${pixels} V0 H${pixels}`}
               fill="none"
               stroke={color}
-              strokeWidth={step === 512 ? 2 : 1}
+              strokeWidth={step === 512 ? (pixels < 16 ? 1 : 2) : 1}
             />
           </pattern>
         </defs>
@@ -203,10 +207,32 @@ export function WorldMap({
               aria-label="出生点"
               title="回到出生点"
               className="ui-btn ui-btn-sm ui-btn-icon"
-              onClick={() => setCamera(spawnCamera(size.w, size.h))}
+              onClick={() => setCamera(spawnCamera())}
             >
               <Crosshair size={14} />
             </button>
+            {regionSummary?.extent && (
+              <button
+                type="button"
+                aria-label="适配已保存区域"
+                title={`适配全部 ${regionSummary.extent.count} 个已保存区域`}
+                className="ui-btn ui-btn-sm ui-btn-icon"
+                onClick={() => {
+                  if (!regionSummary.extent || size.w <= 0 || size.h <= 0) return;
+                  const next = fitRegionsCamera(
+                    regionSummary.extent,
+                    size.w,
+                    size.h,
+                    min,
+                    max,
+                    ceiling,
+                  );
+                  setCamera({ x: within(next.x), z: within(next.z), zoom: next.zoom });
+                }}
+              >
+                <Maximize2 size={14} />
+              </button>
+            )}
             <button
               type="button"
               aria-label="缩小"
@@ -300,20 +326,20 @@ export function WorldMap({
             onMissing={onMissing}
           />
         )}
-        {coverage && dim.disk_path && regions.active && (
-          <svg className="world-disk-mask" width="100%" height="100%" aria-label="存档区块分布">
-            <RegionMask
-              key={`${dim.id}:${tileEpoch}`}
-              base={base}
-              id={dim.id}
-              left={g.left}
-              top={g.top}
-              scale={g.scale}
-              {...size}
-              regions={regions}
-              isTileAbsent={isTileAbsent}
-            />
-          </svg>
+        {coverage && dim.disk_path && bounds.active && (
+          <RegionMask
+            key={`${dim.id}:${tileEpoch}`}
+            base={base}
+            id={dim.id}
+            left={g.left}
+            top={g.top}
+            scale={g.scale}
+            {...size}
+            bounds={bounds}
+            hasMap={Boolean(map)}
+            isTileAbsent={isTileAbsent}
+            onSummary={setRegionSummary}
+          />
         )}
         {coverage && !dim.disk_path && <div className="world-unknown" />}
         <svg aria-hidden="true" width="100%" height="100%">
@@ -357,7 +383,16 @@ export function WorldMap({
           <span data-kind="empty" title="有瓦片时暗化，无瓦片时显示背景">
             无已保存区块
           </span>
-          {dim.disk_path && regions.limited && <small role="status">仅检查中心区域，外围分布未知</small>}
+          {dim.disk_path && regionSummary?.state === 'ready' && (
+            <small>
+              {regionSummary.extent
+                ? `已发现 ${regionSummary.extent.count} 个区域文件${regionSummary.truncated ? '（已达索引上限）' : ''}`
+                : '暂无已保存区域'}
+            </small>
+          )}
+          {dim.disk_path && regionSummary?.state === 'error' && (
+            <small role="status">区域目录读取失败，分布未知</small>
+          )}
           {!dim.disk_path && <small>无关联存档，区块分布未知</small>}
           <details>
             <summary>其他状态</summary>

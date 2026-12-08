@@ -25,6 +25,8 @@ async function fixture(t, opts = {}) {
     if (get && path.endsWith('/files') && q.get('path') === 'world') return json({ entries: [file('notes.txt','text'), file('level.dat','nbt'), file('icon.png','image'),file('session.lock','info'), { ...file('escape','text'), path: 'world/../config' }] });
     if (get && path.endsWith('/files/image')) return route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1kAAAAASUVORK5CYII=', 'base64') });
     if (get && path.endsWith('/world/text')) return json({ content, revision, path: docPath, editable: true, newline: 'crlf', bom: true, encoding: 'utf-8' });
+    if (get && path.endsWith('/world/regions')) return json({ regions: [], truncated: false });
+    if (get && path.endsWith('/world/occupancy/batch')) return json({ items: [] });
     if (get && path.endsWith('/world/occupancy')) return json({ present: '00'.repeat(128), invalid: '00'.repeat(128) });
     if (get && path.endsWith('/world/region')) return json({ path: 'world/region/r.0.0.mca', revision: 'metadata' });
     if (get && path.endsWith('/files/nbt') && q.get('path').endsWith('.mca') && !q.has('chunk')) return json({ kind: 'region', snapshot: 'region-snapshot', chunks: [{ slot: 0, valid: true }] });

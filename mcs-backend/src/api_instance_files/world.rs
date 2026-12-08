@@ -31,7 +31,12 @@ pub(super) fn routes() -> Router<Arc<Application>> {
             "/api/instances/:id/world/render-chunk",
             axum::routing::post(render::chunk).layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
+        .route("/api/instances/:id/world/regions", get(regions))
         .route("/api/instances/:id/world/occupancy", get(occupancy))
+        .route(
+            "/api/instances/:id/world/occupancy/batch",
+            get(occupancy_batch),
+        )
         .route("/api/instances/:id/world/region", get(region))
         .route("/api/instances/:id/world/map/:kind", get(global))
         .route("/api/instances/:id/world/map/:map/:kind", get(per_world))
@@ -242,6 +247,89 @@ impl Storage {
     }
 }
 
+const WORLD_REGION_LIMIT: u32 = 58_594;
+
+fn dimension_directory(root: &Root, dimension: &str, storage: Storage) -> Result<String> {
+    let (ns, key) = dimension
+        .split_once(':')
+        .ok_or(Error(400, "需要维度标识"))?;
+    if !component(ns)
+        || !valid_map(key)
+        || key.split('/').count() > 7
+        || key
+            .split('/')
+            .skip(1)
+            .any(|s| matches!(s, "region" | "data" | "entities" | "poi"))
+    {
+        return Err(Error(400, "维度标识无效"));
+    }
+    let storage = storage.name();
+    let modern = format!("world/dimensions/{ns}/{key}");
+    // Resolve the dimension before falling back: a modern data-only dimension
+    // must not accidentally expose a stale legacy sibling at the same coordinates.
+    let legacy = match dimension {
+        "minecraft:overworld" => Some("world"),
+        "minecraft:the_nether" => Some("world/DIM-1"),
+        "minecraft:the_end" => Some("world/DIM1"),
+        _ => None,
+    };
+    for (base, is_modern) in std::iter::once((modern.as_str(), true))
+        .chain(legacy.map(|base| (base, false)))
+    {
+        let markers = ["region", "entities", "poi", "data"].into_iter()
+            .filter(|&m| m != storage && (m != "data" || is_modern));
+        for marker in std::iter::once(storage).chain(markers) {
+            match root.open(&format!("{base}/{marker}")) {
+                Ok(f) if f.metadata()?.is_dir() => return Ok(format!("{base}/{storage}")),
+                Ok(_) if marker == storage => return Err(Error(415, "区域路径不是目录")),
+                Ok(_) | Err(Error(404, _)) => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Err(Error(404, "维度不存在"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DimensionQuery {
+    dimension: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OccupancyBatchQuery {
+    dimension: String,
+    coords: String,
+}
+
+fn parse_batch_coords(raw: &str) -> Result<Vec<(i32, i32)>> {
+    if raw.is_empty() {
+        return Err(Error(400, "缺少区域坐标"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut count = 0usize;
+    for part in raw.split(';') {
+        count += 1;
+        if count > crate::world_occupancy::MAX_BATCH_REGIONS {
+            return Err(Error(400, "单次查询区域数量超限"));
+        }
+        let (xs, zs) = part
+            .split_once(',')
+            .ok_or(Error(400, "区域坐标格式无效"))?;
+        let rx: i32 = xs.parse().map_err(|_| Error(400, "区域坐标格式无效"))?;
+        let rz: i32 = zs.parse().map_err(|_| Error(400, "区域坐标格式无效"))?;
+        if rx.unsigned_abs() > WORLD_REGION_LIMIT || rz.unsigned_abs() > WORLD_REGION_LIMIT {
+            return Err(Error(400, "区域坐标超出世界边界"));
+        }
+        if seen.insert((rx, rz)) {
+            out.push((rx, rz));
+        }
+    }
+    Ok(out)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegionQuery {
@@ -252,49 +340,24 @@ struct RegionQuery {
 }
 impl RegionQuery {
     fn directory(&self, root: &Root) -> Result<String> {
-        if self.rx.unsigned_abs() > 58_594 || self.rz.unsigned_abs() > 58_594 {
+        if self.rx.unsigned_abs() > WORLD_REGION_LIMIT
+            || self.rz.unsigned_abs() > WORLD_REGION_LIMIT
+        {
             return Err(Error(400, "区域坐标超出世界边界"));
         }
-        let (ns, key) = self
-            .dimension
-            .split_once(':')
-            .ok_or(Error(400, "需要维度标识"))?;
-        if !component(ns)
-            || !valid_map(key)
-            || key.split('/').count() > 7
-            || key
-                .split('/')
-                .skip(1)
-                .any(|s| matches!(s, "region" | "data" | "entities" | "poi"))
-        {
-            return Err(Error(400, "维度标识无效"));
-        }
-        let storage = self.storage.unwrap_or_default().name();
-        let modern = format!("world/dimensions/{ns}/{key}");
-        // Resolve the dimension before falling back: a modern data-only dimension
-        // must not accidentally expose a stale legacy sibling at the same coordinates.
-        let legacy = match self.dimension.as_str() {
-            "minecraft:overworld" => Some("world"),
-            "minecraft:the_nether" => Some("world/DIM-1"),
-            "minecraft:the_end" => Some("world/DIM1"),
-            _ => None,
-        };
-        for (base, is_modern) in std::iter::once((modern.as_str(), true))
-            .chain(legacy.map(|base| (base, false)))
-        {
-            let markers = ["region", "entities", "poi", "data"].into_iter()
-                .filter(|&m| m != storage && (m != "data" || is_modern));
-            for marker in std::iter::once(storage).chain(markers) {
-                match root.open(&format!("{base}/{marker}")) {
-                    Ok(f) if f.metadata()?.is_dir() => return Ok(format!("{base}/{storage}")),
-                    Ok(_) if marker == storage => return Err(Error(415, "区域路径不是目录")),
-                    Ok(_) | Err(Error(404, _)) => (),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Err(Error(404, "维度不存在"))
+        dimension_directory(root, &self.dimension, self.storage.unwrap_or_default())
     }
+}
+async fn regions(
+    State(app): State<Arc<Application>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<DimensionQuery>,
+) -> Result<Response> {
+    asset(app, id, move |r| {
+        let dir = dimension_directory(&r, &q.dimension, Storage::Region)?;
+        Ok(value(crate::world_occupancy::list_regions(&r, &dir)?))
+    })
+    .await
 }
 async fn occupancy(
     State(app): State<Arc<Application>>,
@@ -311,6 +374,18 @@ async fn occupancy(
             q.rx,
             q.rz,
         )?))
+    })
+    .await
+}
+async fn occupancy_batch(
+    State(app): State<Arc<Application>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<OccupancyBatchQuery>,
+) -> Result<Response> {
+    let coords = parse_batch_coords(&q.coords)?;
+    asset(app, id, move |r| {
+        let dir = dimension_directory(&r, &q.dimension, Storage::Region)?;
+        Ok(value(crate::world_occupancy::batch(&r, &dir, &coords)?))
     })
     .await
 }

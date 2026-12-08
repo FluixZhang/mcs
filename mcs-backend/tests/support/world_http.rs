@@ -237,6 +237,82 @@ async fn occupancy_distinguishes_missing_invalid_and_unreadable() {
 }
 
 #[tokio::test]
+async fn regions_index_and_batch_occupancy_cover_valid_missing_and_corrupt_files() {
+    let f = Fixture::new().await;
+    let dim = f.dir.join("world/dimensions/example/caves");
+    let region = dim.join("region");
+    assert_eq!(
+        get(&f, "regions?dimension=example%3Acaves").await.status(),
+        404
+    );
+    fs::create_dir_all(dim.join("data")).unwrap();
+    assert_eq!(
+        document(&f, "regions?dimension=example%3Acaves").await,
+        json!({ "regions": [], "truncated": false })
+    );
+    assert_eq!(
+        document(
+            &f,
+            "occupancy/batch?dimension=example%3Acaves&coords=0,0;1,-1"
+        )
+        .await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::create_dir(&region).unwrap();
+    let mut valid = vec![0; 3 * 4096];
+    valid[..8].copy_from_slice(&[0, 0, 2, 1, 0, 0, 3, 1]);
+    fs::write(region.join("r.0.0.mca"), valid).unwrap();
+    fs::write(region.join("r.-1.2.mca"), [0; 128]).unwrap(); // truncated
+    fs::write(region.join("r.01.0.mca"), [0; 8192]).unwrap(); // non-canonical
+    symlink("nonexistent", region.join("r.2.0.mca")).unwrap(); // symlink
+
+    assert_eq!(
+        document(&f, "regions?dimension=example%3Acaves").await,
+        json!({ "regions": [[0, 0], [2, 0], [-1, 2]], "truncated": false })
+    );
+
+    let batch = document(
+        &f,
+        "occupancy/batch?dimension=example%3Acaves&coords=0,0;-1,2;2,0;5,5;0,0",
+    )
+    .await;
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["rx"], 0);
+    assert_eq!(items[0]["rz"], 0);
+    assert_eq!(items[0]["status"], "ok");
+    assert_eq!(
+        items[0]["present"],
+        format!("01{}", "00".repeat(127))
+    );
+    assert_eq!(
+        items[0]["invalid"],
+        format!("02{}", "00".repeat(127))
+    );
+    assert_eq!(items[1]["status"], "error");
+    assert_eq!(items[2]["status"], "error");
+    assert_eq!(items[3]["status"], "ok");
+    assert_eq!(items[3]["present"], "00".repeat(128));
+
+    // Reject empty, malformed, out-of-bounds, and oversized batches.
+    let too_many = (0..65)
+        .map(|i| format!("{i},0"))
+        .collect::<Vec<_>>()
+        .join(";");
+    for bad in [
+        "occupancy/batch?dimension=example%3Acaves&coords=",
+        "occupancy/batch?dimension=example%3Acaves&coords=abc",
+        "occupancy/batch?dimension=example%3Acaves&coords=99999,0",
+        &format!("occupancy/batch?dimension=example%3Acaves&coords={too_many}"),
+    ] {
+        assert_eq!(get(&f, bad).await.status(), 400, "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn world_http_does_not_proxy_arbitrary_paths_or_linked_artifacts() {
     let f = Fixture::new().await;
     let tiles = f.dir.join("squaremap/web/tiles");

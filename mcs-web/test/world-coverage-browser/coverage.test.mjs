@@ -18,7 +18,15 @@ async function waitForRequest(predicate) {
     await delay(10);
   }
 }
-async function fixture(t, tile, occupancy, def = 4) {
+
+async function waitForMaskReady(page) {
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.world-disk-mask');
+    return el && el.dataset.indexState === 'ready' && el.dataset.loading === 'false';
+  });
+}
+
+async function fixture(t, { tile, regions, batch, def = 4 }) {
   const session = await harness.openSession();
   t.after(() => session.close());
   const { page } = session;
@@ -42,7 +50,8 @@ async function fixture(t, tile, occupancy, def = 4) {
     if (p.endsWith('/map/settings')) return route.fulfill({ json: { worlds: [] } });
     if (p.endsWith('/markers')) return route.fulfill({ json: [] });
     if (p.includes('/tiles/')) return tile(route);
-    if (p.endsWith('/world/occupancy')) return occupancy(route, url.searchParams);
+    if (p.endsWith('/world/regions')) return regions(route, url.searchParams);
+    if (p.endsWith('/world/occupancy/batch')) return batch(route, url.searchParams);
     throw new Error(`Unexpected request: ${p}`);
   });
   await page.goto(
@@ -58,6 +67,7 @@ async function fixture(t, tile, occupancy, def = 4) {
   await page.mouse.move(0, 0);
   return page;
 }
+
 // Sample the composited map, not just labels or component state.
 async function pixels(page, points) {
   const png = await page.locator('.world-map').screenshot();
@@ -81,15 +91,30 @@ const bg = [23, 30, 25];
 test('disk coverage above opaque and transparent terrain, missing, pending and failed tiles', async (t) => {
   let reply,
     requests = 0;
-  const page = await fixture(
-    t,
-    (route) => {
+  const page = await fixture(t, {
+    tile: (route) => {
       requests++;
       reply = (opts) => route.fulfill(opts);
     },
-    (route) => route.fulfill({ json: { present: '05' + zeros.slice(2), invalid: '08' + zeros.slice(2) } }),
-  );
-  await page.locator('.world-disk-mask path[data-kind="present"]').waitFor();
+    regions: (route) => route.fulfill({ json: { regions: [[0, 0]], truncated: false } }),
+    batch: (route, q) => {
+      const items = q
+        .get('coords')
+        .split(';')
+        .map((c) => {
+          const [rx, rz] = c.split(',').map(Number);
+          return {
+            rx,
+            rz,
+            status: 'ok',
+            present: rx === 0 && rz === 0 ? '05' + zeros.slice(2) : zeros,
+            invalid: rx === 0 && rz === 0 ? '08' + zeros.slice(2) : zeros,
+          };
+        });
+      return route.fulfill({ json: { items } });
+    },
+  });
+  await waitForMaskReady(page);
   const points = [
     [5, 5],
     [8, 7],
@@ -99,11 +124,11 @@ test('disk coverage above opaque and transparent terrain, missing, pending and f
   assert.notDeepEqual(pending[2], bg);
   await reply({ status: 404 });
   await page.locator('.world-tile[data-kind="missing"]').waitFor();
-  const [gray, stripe, empty] = await pixels(page, points);
-  assert.equal(gray[0], gray[2]);
-  assert.equal(stripe[0], stripe[2]);
-  assert.notDeepEqual(gray, stripe);
+  const [absentChunk, , empty] = await pixels(page, points);
+  // Missing tile renders disk-only saved chunks in clean terrain green (G > R and G > B).
+  assert.ok(absentChunk[1] > absentChunk[0] && absentChunk[1] > absentChunk[2], 'disk-only saved chunk is terrain green');
   assert.deepEqual(empty, bg);
+
   const refresh = page.getByRole('button', { name: '刷新世界和地图' });
   async function refreshAndReply(n, opts, kind) {
     await refresh.click();
@@ -125,7 +150,8 @@ test('disk coverage above opaque and transparent terrain, missing, pending and f
     return c.toDataURL().split(',')[1];
   });
   await refreshAndReply(4, { contentType: 'image/png', body: Buffer.from(red, 'base64') }, 'ready');
-  await page.locator('.world-disk-mask path[data-kind="present"]').waitFor();
+  await waitForMaskReady(page);
+  await delay(180); // allow 140ms tile fade-in animation to complete
   const samples = [...points, [37, 5], [40, 7], [53, 5]];
   const [clearSave, clearStripe, dimmed, saved, stripeOnPng, invalid] = await pixels(page, samples);
   assert.notDeepEqual(clearSave, bg);
@@ -134,6 +160,7 @@ test('disk coverage above opaque and transparent terrain, missing, pending and f
   assert.ok(saved[0] > saved[1] && stripeOnPng[0] > stripeOnPng[1], 'terrain still visible through hatching');
   assert.ok(dimmed[0] > 80 && dimmed[0] < 180, 'empty terrain clearly darkened');
   assert.ok(invalid[0] > 230 && invalid[1] > 45 && invalid[1] < 85, 'invalid overlay is red');
+
   const toggle = page.getByRole('switch', { name: '区块分布', exact: true });
   await toggle.focus();
   await page.keyboard.press('Space');
@@ -141,7 +168,7 @@ test('disk coverage above opaque and transparent terrain, missing, pending and f
   assert.deepEqual(await pixels(page, samples), [bg, bg, ...samples.slice(2).map(() => [255, 0, 0])]);
   await page.keyboard.press('Space');
   assert.ok(await toggle.isChecked());
-  await page.locator('.world-disk-mask path[data-kind="present"]').waitFor();
+  await waitForMaskReady(page);
   assert.deepEqual(await pixels(page, samples), [
     clearSave,
     clearStripe,
@@ -152,36 +179,70 @@ test('disk coverage above opaque and transparent terrain, missing, pending and f
   ]);
 });
 
-test('disk-only dimension needs no tiles; failed, pending and unmapped disk evidence stays unknown', async (t) => {
+test('disk-only dimension needs no tiles, isolates bad regions, and never applies a viewport cutout mask', async (t) => {
   const pending = [],
     diskReads = [];
-  const page = await fixture(
-    t,
-    (route) => route.fulfill({ status: 404 }),
-    (route, q) => {
+  const page = await fixture(t, {
+    tile: (route) => route.fulfill({ status: 404 }),
+    regions: (route, q) => {
       diskReads.push(q.get('dimension'));
-      if (q.get('dimension') === 'disk:only' && q.get('rx') === '0' && q.get('rz') === '0') {
-        pending.push(route);
+      return route.fulfill({
+        json: {
+          regions: [
+            [0, 0],
+            [-1, 0],
+          ],
+          truncated: false,
+        },
+      });
+    },
+    batch: (route, q) => {
+      diskReads.push(q.get('dimension'));
+      if (q.get('dimension') === 'disk:only') {
+        pending.push({ route, coords: q.get('coords') });
         return;
       }
-      return route.fulfill({ json: { present: zeros, invalid: zeros } });
+      return route.fulfill({ json: { items: [] } });
     },
-  );
+  });
   const dims = page.getByLabel('维度', { exact: true });
   await dims.selectOption('disk:only');
   await page.getByText('暂无 squaremap 瓦片', { exact: true }).waitFor();
   await page.getByRole('switch', { name: '区块分布', exact: true }).check();
   assert.equal(await page.locator('.world-tile').count(), 0);
-  assert.notDeepEqual(await pixels(page, [[140, 140]]), [bg]);
   await waitForRequest(() => pending.length > 0);
-  await pending[0].fulfill({ status: 404 }); // region absence would be a successful zero bitmap
+  // Report (0,0) as unreadable error and (-1,0) as valid saved terrain.
+  await pending[0].route.fulfill({
+    json: {
+      items: [
+        { rx: 0, rz: 0, status: 'error' },
+        { rx: -1, rz: 0, status: 'ok', present: 'ff'.repeat(128), invalid: zeros },
+      ],
+    },
+  });
   await page.getByText('区块分布读取中…').waitFor({ state: 'hidden' });
-  assert.equal(await page.getByText('部分区块分布不可读').count(), 0);
-  assert.notDeepEqual(await pixels(page, [[140, 140]]), [bg]);
-  for (let i = 0; i < 4; i++) await page.getByRole('button', { name: '缩小' }).click();
-  await page.getByText('仅检查中心区域，外围分布未知').waitFor();
-  await page.locator('.world-disk-mask [data-kind="unchecked"]').waitFor();
-  assert.notDeepEqual(await pixels(page, [[12, 12]]), [bg]);
+  await waitForMaskReady(page);
+  // (0,0) occupies bottom-right quadrant ([128..256, 128..256]) and must stay unknown (purple),
+  // while (-1,0) occupies bottom-left quadrant ([0..128, 128..256]) and renders terrain green.
+  const [badRegionPx, goodRegionPx, emptyCornerPx] = await pixels(page, [
+    [140, 140],
+    [60, 140],
+    [12, 12],
+  ]);
+  assert.notDeepEqual(badRegionPx, bg);
+  assert.ok(goodRegionPx[1] > goodRegionPx[0] && goodRegionPx[1] > goodRegionPx[2], 'valid region renders green');
+  assert.deepEqual(emptyCornerPx, bg, 'non-existent region stays clean background without purple mask');
+
+  // Zoom all the way out: NO central cutout mask or "仅检查中心区域" notice appears.
+  for (let i = 0; i < 6; i++) {
+    const btn = page.getByRole('button', { name: '缩小' });
+    if (await btn.isEnabled()) await btn.click();
+  }
+  await delay(100);
+  assert.equal(await page.getByText('仅检查中心区域，外围分布未知').count(), 0);
+  assert.equal(await page.locator('[data-kind="unchecked"]').count(), 0);
+  assert.deepEqual(await pixels(page, [[12, 12]]), [bg], 'outer empty space has no dynamic viewport mask');
+
   await dims.selectOption('map:only');
   await page.getByRole('switch', { name: '区块分布', exact: true }).check();
   await page.getByText('无关联存档，区块分布未知').waitFor();
@@ -190,47 +251,59 @@ test('disk-only dimension needs no tiles; failed, pending and unmapped disk evid
   assert.ok(!diskReads.includes('map:only'));
 });
 
-test('common viewport starts with readable coverage, then checks only 16 central regions when zoomed out', async (t) => {
-  const calls = [];
-  const page = await fixture(
-    t,
-    (route) => route.fulfill({ status: 404 }),
-    (route, q) => {
-      calls.push([Number(q.get('rx')), Number(q.get('rz'))]);
-      return route.fulfill({ json: { present: '01' + zeros.slice(2), invalid: zeros } });
+test('wide zoomed-out world loads all >16 regions via batch without central mask and supports fit-to-regions', async (t) => {
+  // 25 regions in a 5x5 grid spanning [-2..2, -2..2].
+  const allRegions = [];
+  for (let rz = -2; rz <= 2; rz++) {
+    for (let rx = -2; rx <= 2; rx++) allRegions.push([rx, rz]);
+  }
+  const batchCalls = [];
+  const loadedCoords = new Set();
+  const page = await fixture(t, {
+    tile: (route) => route.fulfill({ status: 404 }),
+    regions: (route) => route.fulfill({ json: { regions: allRegions, truncated: false } }),
+    batch: (route, q) => {
+      const coords = q.get('coords').split(';');
+      batchCalls.push(coords.length);
+      const items = coords.map((c) => {
+        loadedCoords.add(c);
+        const [rx, rz] = c.split(',').map(Number);
+        return { rx, rz, status: 'ok', present: 'ff'.repeat(128), invalid: zeros };
+      });
+      return route.fulfill({ json: { items } });
     },
-    0,
-  );
-  await page.locator('.world-disk-mask [data-kind="present"]').first().waitFor({ state: 'attached' });
+    def: 0,
+  });
+  await waitForMaskReady(page);
   assert.equal(await page.locator('[data-kind="unchecked"]').count(), 0);
-  assert.ok(calls.length > 0 && calls.length <= 16);
+  assert.equal(await page.getByText('仅检查中心区域，外围分布未知').count(), 0);
+
   const map = page.locator('.world-map');
   const [width, height] = await map.evaluate((el) => [el.clientWidth, el.clientHeight]);
   assert.equal(width, 1024);
   assert.equal(height, 640);
-  // Default framing puts region 0,0 and its first saved slot in view. Verify real pixels.
-  const pos = await page.locator('path[data-kind="present"]').evaluateAll((paths) => {
-    return paths
-      .map((p) => p.getBoundingClientRect())
-      .find((r) => r.x > 10 && r.y > 120 && r.x < 900 && r.y < 600)
-      ?.toJSON();
-  });
-  assert.ok(pos && pos.width >= 8, 'individual chunks legible at the initial zoom');
-  const bounds = await map.boundingBox();
-  const x = Math.floor(pos.x - bounds.x),
-    y = Math.floor(pos.y - bounds.y);
-  assert.notDeepEqual(await pixels(page, [[x + 2, y + 2]]), [bg]);
-  assert.deepEqual(await pixels(page, [[x + Math.ceil(pos.width) + 2, y + 2]]), [bg]);
+
+  // Fit all 25 saved regions into view and verify every single one is loaded in a single batch (<= 64).
+  await page.getByRole('button', { name: '适配已保存区域' }).click();
+  await waitForRequest(() => loadedCoords.size === 25);
+  await waitForMaskReady(page);
+  assert.equal(loadedCoords.size, 25, 'all 25 regions loaded, no 16-region cap');
+  assert.ok(batchCalls.length <= 3, 'regions fetched in batches, not 25 individual calls');
+
+  // Zoom all the way out to zoom 0 and confirm outer region (-2, -2) renders green while empty corner is clean bg.
   for (let n = 0; n < 4; n++) {
     const button = page.getByRole('button', { name: '缩小' });
     if (await button.isEnabled()) await button.click();
   }
-  await page.getByText('仅检查中心区域，外围分布未知').waitFor();
-  calls.length = 0;
-  await page.getByRole('button', { name: '刷新世界和地图' }).click();
-  await waitForRequest(() => calls.length >= 16);
-  await delay(250);
-  assert.equal(calls.length, 16);
-  assert.ok(calls.some(([rx, rz]) => rx === 0 && rz === 0));
-  assert.ok(!(await map.getByText(/放大/).count()));
+  await waitForMaskReady(page);
+  assert.equal(await page.getByText('仅检查中心区域，外围分布未知').count(), 0);
+  // At zoom 0 centered at (256, 256), scale = 1/16, 1 region = 32px.
+  // Region (-2, -2) is at x = (-1024 - (256 - 8192)) / 16 = 432px, y = (-1024 - (256 - 5120)) / 16 = 240px.
+  // Far top-left corner (12, 12) is outside all 25 regions and must be clean background.
+  const [outerRegionPx, emptyFarCornerPx] = await pixels(page, [
+    [448, 256],
+    [12, 12],
+  ]);
+  assert.ok(outerRegionPx[1] > outerRegionPx[0] && outerRegionPx[1] > outerRegionPx[2], 'outer region beyond 4x4 still renders terrain green');
+  assert.deepEqual(emptyFarCornerPx, bg, 'empty far area stays clean background');
 });

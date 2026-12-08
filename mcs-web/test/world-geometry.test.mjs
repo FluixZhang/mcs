@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { coords, projection } from '../src/components/workspace/world/geometry.ts';
-import { maskPath } from '../src/components/workspace/world/occupancy.ts';
+import {
+  decodeRegionCoverage,
+  fitRegionsCamera,
+  maskPath,
+  regionExtent,
+  visibleRegionBounds,
+} from '../src/components/workspace/world/occupancy.ts';
 
 test('negative block, chunk, region and header slot use floor division', () => {
   assert.deepEqual(coords({ x: -0.01, z: -0.01 }), {
@@ -48,4 +54,34 @@ test('occupancy uses little bit order per byte, and groups chunk runs on individ
   assert.equal(maskPath('ff'.repeat(128)).split('M').length - 1, 32);
   assert.throws(() => maskPath('11'));
   assert.throws(() => maskPath('x'.repeat(256)));
+});
+test('visibleRegionBounds covers full viewport without central cap and fitRegionsCamera frames extent', () => {
+  const b = visibleRegionBounds(-2048, -1024, 1024, 640, 1 / 16);
+  assert.equal(b.active, true);
+  assert.equal(b.minX, -4);
+  assert.equal(b.minZ, -2);
+  assert.equal(b.maxX, 27);
+  assert.equal(b.maxZ, 17);
+  assert.equal(visibleRegionBounds(0, 0, 0, 100, 1).active, false);
+
+  const ext = regionExtent([
+    [-2, -1],
+    [1, 2],
+  ]);
+  assert.deepEqual(ext, { minRx: -2, maxRx: 1, minRz: -1, maxRz: 2, count: 2 });
+  const cam = fitRegionsCamera(ext, 1024, 640, -3, 4, 6);
+  assert.equal(cam.x, 0);
+  assert.equal(cam.z, 512);
+  assert.equal(cam.zoom, 2);
+});
+test('decodeRegionCoverage builds runs and OR-preserving mipmaps', () => {
+  const cov = decodeRegionCoverage('03' + '00'.repeat(126) + '80', '04' + '00'.repeat(127));
+  assert.equal(cov.presentCount, 3);
+  assert.equal(cov.invalidCount, 1);
+  assert.equal(cov.mips[0].present[0], 2);
+  assert.equal(cov.mips[0].present[15 * 16 + 15], 1);
+  assert.equal(cov.mips[0].invalid[1], 1);
+  assert.equal(cov.mips[2].present[0], 2);
+  assert.equal(cov.mips[2].present[15], 1);
+  assert.equal(cov.mips[2].invalid[0], 1);
 });
