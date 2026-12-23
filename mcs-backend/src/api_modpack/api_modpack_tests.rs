@@ -228,7 +228,10 @@ async fn test_loader_body_failures_are_502_not_empty_success() {
             let upstream = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0u8; 4096];
-                stream.read(&mut request).await.unwrap();
+                // Only the request line/headers matter to this fake upstream, so
+                // observe the read amount instead of treating any read as whole.
+                let read = stream.read(&mut request).await.unwrap();
+                assert!(read > 0, "client closed before sending a request");
                 // Headers succeed; the declared body never completes. This
                 // reproduces EOF/total-deadline failures after HTTP 200.
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<metadata>").await.unwrap();
