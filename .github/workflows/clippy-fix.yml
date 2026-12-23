@@ -51,6 +51,8 @@ jobs:
         if: always()
         working-directory: mcs-backend
         run: |
+          # Force a real re-check of this package: cargo does not replay cached warnings.
+          cargo clean -p mcs-backend
           cargo clippy --all-targets > /tmp/clippy-out.txt 2>&1 || true
           tail -5 /tmp/clippy-out.txt
           echo "--- remaining lints"
