@@ -55,8 +55,9 @@ jobs:
     name: Backend (clippy, tests)
     runs-on: ubuntu-latest
     env:
-      # clippy-driver/rustc overflows its 8 MiB thread stack while resolving this
-      # crate's deeply nested axum/tower types.
+      # rustc/clippy-driver on the newest stable overflows its thread stack while
+      # resolving this crate's deeply nested axum/tower types, so build on the
+      # declared MSRV (rust-version = 1.89).
       RUST_MIN_STACK: '268435456'
     steps:
       - name: Checkout repository
@@ -75,8 +76,8 @@ jobs:
           npm ci
           npm run build
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain(MSRV)
+        uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: clippy
 
