@@ -1,0 +1,74 @@
+name: Clippy fix (temporary)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - chore/clippy-warnings
+
+permissions:
+  contents: read
+
+jobs:
+  fix:
+    name: Apply machine-applicable clippy fixes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js for embedded frontend assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcs-web/package-lock.json
+
+      - name: Build frontend assets for rust-embed
+        working-directory: mcs-web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust toolchain (MSRV)
+        uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mcs-backend
+
+      - name: cargo clippy --fix (pass 1)
+        working-directory: mcs-backend
+        run: cargo clippy --fix --allow-dirty --allow-staged --all-targets || true
+
+      - name: cargo clippy --fix (pass 2)
+        working-directory: mcs-backend
+        run: cargo clippy --fix --allow-dirty --allow-staged --all-targets || true
+
+      - name: Remaining warnings
+        if: always()
+        working-directory: mcs-backend
+        run: |
+          cargo clippy --all-targets > /tmp/clippy-out.txt 2>&1 || true
+          tail -5 /tmp/clippy-out.txt
+          echo "--- remaining lints"
+          grep -oE 'index\.html#[a-z_]+' /tmp/clippy-out.txt | sed 's/.*#//' | sort | uniq -c | sort -rn | tee /tmp/remaining.txt || true
+
+      - name: Collect diff
+        if: always()
+        run: |
+          git diff > /tmp/clippy-fix.patch
+          wc -l /tmp/clippy-fix.patch
+          git diff --stat | tail -30
+
+      - name: Upload patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clippy-fix-patch
+          path: |
+            /tmp/clippy-fix.patch
+            /tmp/remaining.txt
+          if-no-files-found: warn
