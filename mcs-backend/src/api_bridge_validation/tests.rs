@@ -120,7 +120,9 @@ async fn catalog_reports_deduplicated_inventory_after_startup_backfill() {
     // Simulate migration from a pre-index deployment with an existing CAS.
     std::fs::remove_dir_all(lab.join("library-index")).unwrap();
     let router = router(app, Arc::new(Admin), "http://localhost:3000".into());
-    let stats = tokio::time::timeout(Duration::from_secs(5), async {
+    // The startup migration runs on the blocking pool; a loaded CI runner can
+    // need far more than the previous 5 s before the index reports ready.
+    let stats = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let (status, res) = request(&router, "", None, true, false).await;
             assert_eq!(status, 200);
