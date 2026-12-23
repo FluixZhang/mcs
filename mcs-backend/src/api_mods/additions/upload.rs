@@ -106,7 +106,7 @@ async fn receive_upload_inner(
     // Verify single-link regular file
     staging_dir
         .ensure_single_link_regular(&file_name)
-        .inspect_err(|e| {
+        .inspect_err(|_| {
             let _ = staging_dir.unlink_file(&file_name);
         })?;
 

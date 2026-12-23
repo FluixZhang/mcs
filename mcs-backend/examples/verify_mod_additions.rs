@@ -24,6 +24,10 @@
 //! 9. Real Modrinth Chipped integration (--community) with dynamic canonical BAscRYKm + MC 1.21.1 + loader
 //!    version resolution for BOTH Fabric and NeoForge, dependency preview, strict nlink == 1, and sha512 verification.
 
+// The verification harness mirrors the router helpers it exercises and takes
+// their explicit parameters on purpose; both lints are style-only here.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 use std::{
     collections::{BTreeMap, HashMap},
     io::{Cursor, Write},

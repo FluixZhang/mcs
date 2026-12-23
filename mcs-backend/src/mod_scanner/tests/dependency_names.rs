@@ -101,7 +101,7 @@ async fn sync_dependency_names_fetches_all_batches_in_one_sync() {
         let rows=h.scanner.list_files("inst").await.unwrap();assert_eq!(rows.len(),17);
         assert!(rows.iter().all(|r|r.enrichment.file_metadata[0].dependency_names.len()==130));
     }
-    let count=17*128+2;
+    let count: usize=17*128+2;
     assert_eq!(transport.calls.load(Ordering::SeqCst),count.div_ceil(64));
     let requests=transport.requests.lock().unwrap();let ids:Vec<_>=requests.iter().flat_map(|r|r.as_array().unwrap().iter().map(|v|v.as_u64().unwrap())).collect();
     assert_eq!(ids.len(),count);assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(),count);
