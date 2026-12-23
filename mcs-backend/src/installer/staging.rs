@@ -807,9 +807,7 @@ pub(crate) fn classify_client_only_mod_for_loader(jar_path: &Path, loader: Optio
         // loader accepts `fabric.mod.json` files serde_json rejects (raw control
         // characters inside strings), and misreading one would leave a client-only mod
         // enabled on the server.
-        let Some(value) = parse_fabric_mod_json(&bytes) else {
-            return None;
-        };
+        let value = parse_fabric_mod_json(&bytes)?;
         if value.get("environment").and_then(|e| e.as_str()) == Some("client") {
             return Some(ModClientOnlyReason::FabricEnvironmentClient);
         }

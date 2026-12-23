@@ -384,7 +384,7 @@ pub(super) async fn resume(
         record.worker_active = true;
         record.snapshot["status"] = json!("running");
         record.snapshot["stage"] = json!("resuming");
-        record.snapshot.as_object_mut().map(|m| { m.remove("error"); m.remove("blocker"); });
+        if let Some(m) = record.snapshot.as_object_mut() { m.remove("error"); m.remove("blocker"); }
         push_log(record, "resuming", "info", "人工上传文件已补齐，继续安装；安装器会再次校验全部文件。");
         state.persist(&id, record).map_err(unavailable)?;
         task_snapshot(record)

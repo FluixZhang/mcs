@@ -400,18 +400,20 @@ struct McVersionsQuery {
     include_historical: Option<String>,
 }
 
-fn parse_include_historical(raw: Option<&str>) -> Result<bool, Response> {
+fn parse_include_historical(raw: Option<&str>) -> Result<bool, Box<Response>> {
     match raw.map(str::trim) {
         None | Some("") | Some("false") | Some("0") => Ok(false),
         Some("true") | Some("1") => Ok(true),
-        Some(other) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid_request",
-                "message": format!("invalid boolean value for include_historical: {other}"),
-            })),
-        )
-            .into_response()),
+        Some(other) => Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_request",
+                    "message": format!("invalid boolean value for include_historical: {other}"),
+                })),
+            )
+                .into_response(),
+        )),
     }
 }
 
@@ -422,7 +424,7 @@ async fn get_mc_versions_handler(
 ) -> Response {
     let include_historical = match parse_include_historical(query.include_historical.as_deref()) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let policy_summary = crate::server_versions::policy::summary();
     if let Some(svc) = &state.server_versions {

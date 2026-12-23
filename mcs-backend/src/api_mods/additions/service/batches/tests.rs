@@ -85,7 +85,7 @@ async fn selection_is_metadata_only_and_optional_intent_survives_becoming_requir
     graph.rebuild(&full,&[opt.clone(),parent.clone()],"1.20.1",Some(ModLoaderType::Fabric),&[],false,&rx).await.unwrap();
     let selected = graph.nodes.iter().find(|n|n.item.item_id==opt).unwrap();
     assert_eq!(selected.item.role,Role::Required); assert!(selected.item.locked && selected.item.user_selected);
-    graph.rebuild(&full,&[opt.clone()],"1.20.1",Some(ModLoaderType::Fabric),&[],false,&rx).await.unwrap();
+    graph.rebuild(&full,std::slice::from_ref(&opt),"1.20.1",Some(ModLoaderType::Fabric),&[],false,&rx).await.unwrap();
     let selected = graph.nodes.iter().find(|n|n.item.item_id==opt).unwrap();
     assert_eq!(selected.item.role,Role::Optional); assert!(!selected.item.locked && selected.item.user_selected);
     assert_eq!(graph.files().len(),4); assert!(!graph.nodes.iter().find(|n|n.item.item_id==parent).unwrap().item.selected);
@@ -93,7 +93,7 @@ async fn selection_is_metadata_only_and_optional_intent_survives_becoming_requir
     let leaf = graph.nodes.iter().find(|n|n.item.project_id.as_deref()==Some("Leaf")).unwrap().item.item_id.clone();
     graph.rebuild(&full,&[],"1.20.1",Some(ModLoaderType::Fabric),&[],false,&rx).await.unwrap();
     assert!(!graph.items().iter().any(|i|i.item_id==leaf), "historical required node must not masquerade as an optional offer");
-    assert!(graph.validate_intent(&[leaf.clone()]).is_err());
+    assert!(graph.validate_intent(std::slice::from_ref(&leaf)).is_err());
     graph.rebuild(&full,&[opt],"1.20.1",Some(ModLoaderType::Fabric),&[],false,&rx).await.unwrap();
     assert!(graph.items().iter().any(|i|i.item_id==leaf && i.locked));
 }
@@ -309,7 +309,7 @@ async fn unversioned_dependency_prefers_unique_installed_version_and_never_impli
     // Deliberately no latest/compatible lookup fixture: choosing latest fails.
     let old=installed("Req","OldV",bytes); let (_tx,rx)=tokio::sync::watch::channel(false);
     let mut graph=Graph::new(&request()).unwrap();
-    graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),&[old.clone()],true,&rx).await.unwrap();
+    graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),std::slice::from_ref(&old),true,&rx).await.unwrap();
     let req=graph.items().into_iter().find(|i|i.project_id.as_deref()==Some("Req")).unwrap();
     assert_eq!(req.identity.unwrap().version_id,"OldV"); assert_eq!(req.needs_acquisition,Some(false)); assert_eq!(graph.files().len(),1);
     let mut spare = old.clone(); spare.enabled = false; spare.file = "spare.jar.disabled".into();
@@ -325,7 +325,7 @@ async fn unversioned_dependency_prefers_unique_installed_version_and_never_impli
     }
     let pinned=catalog(&[("Root",bytes,json!([reference("Req","required")])),("Req",bytes,json!([]))]);
     let mut graph=Graph::new(&request()).unwrap();
-    assert!(graph.rebuild(&pinned,&[],"1.20.1",Some(ModLoaderType::Fabric),&[old.clone()],true,&rx).await.unwrap_err().contains("不同精确版本"));
+    assert!(graph.rebuild(&pinned,&[],"1.20.1",Some(ModLoaderType::Fabric),std::slice::from_ref(&old),true,&rx).await.unwrap_err().contains("不同精确版本"));
     let mut graph=Graph::new(&request()).unwrap();
     graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),&[installed("Root","RootV",bytes),old],true,&rx).await.unwrap();
     assert!(graph.complete && graph.files().is_empty());
@@ -633,9 +633,9 @@ async fn installed_conflict_is_checked_in_preview_and_again_when_readiness_estab
     let bytes=b"exact fixture";let fixture=catalog(&[("Root",bytes,json!([reference("Req","incompatible")]))]);
     let row=installed("Req","ReqV",bytes);let (_tx,rx)=tokio::sync::watch::channel(false);
     let mut graph=Graph::new(&request()).unwrap();
-    assert!(graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),&[row.clone()],true,&rx).await.unwrap_err().contains("冲突对象已启用"));
+    assert!(graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),std::slice::from_ref(&row),true,&rx).await.unwrap_err().contains("冲突对象已启用"));
     let mut graph=Graph::new(&request()).unwrap();graph.rebuild(&fixture,&[],"1.20.1",Some(ModLoaderType::Fabric),&[],false,&rx).await.unwrap();
-    assert!(graph.check_conflicts(&[row.clone()],true).is_err());
+    assert!(graph.check_conflicts(std::slice::from_ref(&row),true).is_err());
     let mut disabled=row;disabled.enabled=false;assert!(graph.check_conflicts(&[disabled],true).is_ok());
 }
 #[tokio::test]

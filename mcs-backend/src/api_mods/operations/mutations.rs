@@ -81,7 +81,7 @@ async fn mutate(state: Arc<ModsState>, id: String, file: String, action: Action,
             let mut audit = audit::Audit::begin(&state.app, &id, action.kind()).await?;
             let result: Result<String, ApiError> = async {
                 sanitize_file(&file)?;
-                audit.plan(&[file.clone()]);
+                audit.plan(std::slice::from_ref(&file));
                 if split_state(&file).is_some_and(|(name, _)| name == BRIDGE_COMPANION) { return Err(ApiError::Mods(ModsError::BridgeProtected { action: "修改" })); }
                 let cache = ops.native.cache(&ctx, false).await.map_err(api_error)?;
                 if matches!(action, Action::Enable) && !force {

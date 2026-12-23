@@ -230,9 +230,9 @@ fn patch_decisions_require_exact_conflicts_and_summary_does_not_embed_plan() {
         size: 1,
         conflict: true,
     };
-    assert!(validate_decisions(&[item.clone()], &[]).is_err());
+    assert!(validate_decisions(std::slice::from_ref(&item), &[]).is_err());
     assert!(validate_decisions(
-        &[item.clone()],
+        std::slice::from_ref(&item),
         &[Decision {
             path: "config/a".into(),
             resolution: "overwrite".into()

@@ -206,70 +206,6 @@ pub fn load_commit_journal(instance_dir: &Path) -> Result<Option<CommitJournal>,
         .map_err(|e| e.to_string())
 }
 
-// Test-only, task-scoped one-shot failure. No process-wide fault switch, and
-// dropping the guard (including unwinding) removes only its own registration.
-#[cfg(test)]
-pub(super) mod journal_write_fault {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
-
-    fn faults() -> &'static Mutex<HashMap<String, Arc<AtomicUsize>>> {
-        static FAULTS: OnceLock<Mutex<HashMap<String, Arc<AtomicUsize>>>> = OnceLock::new();
-        FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    pub struct Guard { task: String, remaining: Arc<AtomicUsize> }
-    impl Guard {
-        pub fn triggered(&self) -> bool { self.remaining.load(Ordering::SeqCst) == 0 }
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let mut faults = faults().lock().unwrap();
-            if faults.get(&self.task).is_some_and(|current| Arc::ptr_eq(current, &self.remaining)) { faults.remove(&self.task); }
-        }
-    }
-    pub fn fail_on_write(task: &str, nth: usize) -> Guard {
-        assert!(nth > 0);
-        let remaining = Arc::new(AtomicUsize::new(nth));
-        let mut faults = faults().lock().unwrap();
-        assert!(!faults.contains_key(task), "duplicate journal fault registration");
-        faults.insert(task.into(), remaining.clone());
-        Guard { task: task.into(), remaining }
-    }
-    #[test]
-    fn fault_is_task_scoped_once_and_unwinding_clears_registration() {
-        let guard = fail_on_write("fault-scope-a", 1);
-        assert!(check("fault-scope-b").is_ok());
-        assert!(!guard.triggered());
-        assert!(check("fault-scope-a").is_err());
-        assert!(guard.triggered());
-        assert!(check("fault-scope-a").is_ok());
-        drop(guard);
-        assert!(std::panic::catch_unwind(|| {
-            let _guard = fail_on_write("fault-unwind", 1);
-            panic!("fixture unwind");
-        }).is_err());
-        assert!(check("fault-unwind").is_ok());
-        let replacement = fail_on_write("fault-unwind", 1);
-        assert!(check("fault-unwind").is_err());
-        assert!(replacement.triggered());
-    }
-
-    pub fn check(task: &str) -> Result<(), String> {
-        // Serialize decrements with registration/removal, using APIs available at MSRV 1.89.
-        let faults = faults().lock().unwrap();
-        if let Some(count) = faults.get(task) {
-            let remaining = count.load(Ordering::SeqCst);
-            if remaining > 0 {
-                count.store(remaining - 1, Ordering::SeqCst);
-                if remaining == 1 {
-                    return Err(format!("injected journal write failure for {task}"));
-                }
-            }
-        }
-        Ok(())
-    }
-}
 
 pub fn save_commit_journal_with_root(root: &File, journal: &CommitJournal) -> Result<(), String> {
     #[cfg(test)]
@@ -339,4 +275,69 @@ pub fn pending_commit(instance_dir: &Path) -> Result<bool, String> {
         Err(e) => return Err(format!("无法打开实例根目录: {e}")),
     };
     pending_commit_with_root(&root)
+}
+
+// Test-only, task-scoped one-shot failure. No process-wide fault switch, and
+// dropping the guard (including unwinding) removes only its own registration.
+#[cfg(test)]
+pub(super) mod journal_write_fault {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
+
+    fn faults() -> &'static Mutex<HashMap<String, Arc<AtomicUsize>>> {
+        static FAULTS: OnceLock<Mutex<HashMap<String, Arc<AtomicUsize>>>> = OnceLock::new();
+        FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub struct Guard { task: String, remaining: Arc<AtomicUsize> }
+    impl Guard {
+        pub fn triggered(&self) -> bool { self.remaining.load(Ordering::SeqCst) == 0 }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut faults = faults().lock().unwrap();
+            if faults.get(&self.task).is_some_and(|current| Arc::ptr_eq(current, &self.remaining)) { faults.remove(&self.task); }
+        }
+    }
+    pub fn fail_on_write(task: &str, nth: usize) -> Guard {
+        assert!(nth > 0);
+        let remaining = Arc::new(AtomicUsize::new(nth));
+        let mut faults = faults().lock().unwrap();
+        assert!(!faults.contains_key(task), "duplicate journal fault registration");
+        faults.insert(task.into(), remaining.clone());
+        Guard { task: task.into(), remaining }
+    }
+    #[test]
+    fn fault_is_task_scoped_once_and_unwinding_clears_registration() {
+        let guard = fail_on_write("fault-scope-a", 1);
+        assert!(check("fault-scope-b").is_ok());
+        assert!(!guard.triggered());
+        assert!(check("fault-scope-a").is_err());
+        assert!(guard.triggered());
+        assert!(check("fault-scope-a").is_ok());
+        drop(guard);
+        assert!(std::panic::catch_unwind(|| {
+            let _guard = fail_on_write("fault-unwind", 1);
+            panic!("fixture unwind");
+        }).is_err());
+        assert!(check("fault-unwind").is_ok());
+        let replacement = fail_on_write("fault-unwind", 1);
+        assert!(check("fault-unwind").is_err());
+        assert!(replacement.triggered());
+    }
+
+    pub fn check(task: &str) -> Result<(), String> {
+        // Serialize decrements with registration/removal, using APIs available at MSRV 1.89.
+        let faults = faults().lock().unwrap();
+        if let Some(count) = faults.get(task) {
+            let remaining = count.load(Ordering::SeqCst);
+            if remaining > 0 {
+                count.store(remaining - 1, Ordering::SeqCst);
+                if remaining == 1 {
+                    return Err(format!("injected journal write failure for {task}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }

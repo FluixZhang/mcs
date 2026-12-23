@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn unlinked_standalone_server_pack_stays_its_own_release() {
         let server = CurseForgeArtifactFetcher::parse_file_item(&server_file_json(), 715572);
-        let versions = build_versions(&[server.clone()], &std::collections::HashMap::new());
+        let versions = build_versions(std::slice::from_ref(&server), &std::collections::HashMap::new());
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].resources.len(), 1);
         assert_eq!(versions[0].resources[0].role, VersionResourceRole::Server);

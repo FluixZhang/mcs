@@ -195,7 +195,7 @@ mod tests {
         let project = Key { provider: "modrinth".into(), kind: "project".into(), id: "unversioned".into() };
         let backend = fake(vec![Node { key: project.clone(), project_id: Some(project.id.clone()), version_id: None, file_id: None, title: Some("Project".into()), dependencies: None, status: "project_only".into(), error: None }]);
         let root = root(vec![PlatformDependency { project_id: Some(project.id.clone()), version_id: None, kind: DependencyKind::Optional }, dep("missing")]);
-        let reports = resolve(&backend, &[root.clone()], Budget::default()).await;
+        let reports = resolve(&backend, std::slice::from_ref(&root), Budget::default()).await;
         assert!(!reports[&key("root")].complete);
         assert!(reports[&key("root")].nodes.iter().find(|n| n.key == project).unwrap().version_id.is_none());
         let limited = fake(vec![]); let result = resolve(&limited, &[root], Budget { queries: 0, ..Default::default() }).await;

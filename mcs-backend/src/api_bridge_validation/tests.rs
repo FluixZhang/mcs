@@ -327,7 +327,6 @@ async fn resync_preserves_evidence_and_recovers_abandoned_runs() {
         elapsed_ms: 12000,
         exit_code: Some(1),
         log_tail: Some("loader rejected dependencies".into()),
-        ..Default::default()
     };
     let finished = record_result(
         Run {

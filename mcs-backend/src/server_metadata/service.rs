@@ -927,10 +927,15 @@ impl ServerMetadataService {
                 // Return fresh or stale usable answer if fetch failed transiently?
                 // Only if fetch succeeded or we had an unexpired usable answer; otherwise propagate error
                 // when there is NO usable prior answer.
-                if fetch_res.is_ok() || ans.payload_json.is_some() {
-                    Ok(ans)
-                } else {
-                    Err(fetch_res.unwrap_err())
+                match fetch_res {
+                    Ok(_) => Ok(ans),
+                    Err(error) => {
+                        if ans.payload_json.is_some() {
+                            Ok(ans)
+                        } else {
+                            Err(error)
+                        }
+                    }
                 }
             }
             _ => Err(fetch_res.err().unwrap_or_else(|| MetadataError::Upstream {

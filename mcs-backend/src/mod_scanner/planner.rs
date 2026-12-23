@@ -163,6 +163,9 @@ pub(super) struct ParseJob {
     pub(super) old_same_path: Option<CachedFile>,
 }
 
+// The short-lived per-row scan plan. Boxing the Reuse payload would add an
+// allocation per scanned row on the hot path; the enum never outlives a scan.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedKind {
     /// Leave the row's parsed content untouched; optionally refresh the stat.
     Touch { update_stat: bool },

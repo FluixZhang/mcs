@@ -347,14 +347,14 @@ mod tests {
         let mr = OfficialArtifactOrigin::Modrinth;
         let edge = parsed("https://edge.forgecdn.net/files/8211/462/fabulously-optimized-5.13.0.zip");
         let mediafilez = parsed("https://mediafilez.forgecdn.net/files/8211/462/fabulously-optimized-5.13.0.zip");
-        assert!(validate_official_hop(cf, &mediafilez, &[edge.clone()]).is_ok());
+        assert!(validate_official_hop(cf, &mediafilez, std::slice::from_ref(&edge)).is_ok());
         for host in cf.hosts() {
             let next = parsed(&format!("https://{host}:443/next"));
-            assert!(validate_official_hop(cf, &next, &[edge.clone()]).is_ok());
+            assert!(validate_official_hop(cf, &next, std::slice::from_ref(&edge)).is_ok());
             assert!(validate_official_url(mr, &next).is_err());
         }
         let cdn = parsed("https://cdn.modrinth.com/a");
-        assert!(validate_official_hop(mr, &cdn.join("/b").unwrap(), &[cdn.clone()]).is_ok());
+        assert!(validate_official_hop(mr, &cdn.join("/b").unwrap(), std::slice::from_ref(&cdn)).is_ok());
         assert!(validate_official_hop(cf, &cdn, &[edge]).is_err());
         assert!(validate_official_hop(mr, &mediafilez, &[cdn]).is_err());
     }

@@ -113,7 +113,9 @@ async fn project_names_batches_are_separate_across_providers_and_mr_ids_are_case
     let root=tempfile::tempdir().unwrap();let transport=Arc::new(Transport::default());let svc=service(root.path(),transport.clone(),true,true,true);
     let requests:Vec<_>=(1..=40).flat_map(|n|[request(Provider::CurseForge,&n.to_string()),request(Provider::Modrinth,&format!("Test{n}"))]).collect();
     assert_eq!(svc.direct_project_names(requests).await.len(),80);
-    let calls=transport.calls.lock().unwrap();assert_eq!(calls.len(),2);assert_eq!(calls.iter().map(|(_,ids)|ids.as_array().unwrap().len()).sum::<usize>(),80);drop(calls);
+    {
+        let calls=transport.calls.lock().unwrap();assert_eq!(calls.len(),2);assert_eq!(calls.iter().map(|(_,ids)|ids.as_array().unwrap().len()).sum::<usize>(),80);
+    }
     let wrong=Arc::new(Transport{response:Some(json!([{"id":"abcd1234","title":"Wrong case"}])),..Default::default()});
     let svc=service(root.path(),wrong,true,true,true);
     let result=svc.direct_project_names(vec![request(Provider::Modrinth,"AbCd1234")]).await;assert!(result[0].name.is_none());

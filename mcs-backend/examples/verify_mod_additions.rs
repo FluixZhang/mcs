@@ -505,6 +505,7 @@ fn verify_install_items(plan: &Value, mods: &Path) -> Result<Value, Box<dyn std:
 /// 1. Synchronous HTTP 400 or 409.
 /// 2. Asynchronous Task failed with error details.
 /// 3. Plan generated with non-empty blockers and subsequent commit rejected with 409.
+///
 /// Strictly asserts status != 404, specific error keywords are present, and mods/ directory is unmodified.
 async fn assert_upload_rejected(
     router: &Router,

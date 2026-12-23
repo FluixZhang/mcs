@@ -155,7 +155,7 @@ impl Parser<'_> {
     fn push(&mut self, node: Node) -> Result<usize> {
         if self.nodes.len() >= MAX_NODES { return Err(count_budget()); }
         if self.nodes.len() == self.nodes.capacity() {
-            let target = self.nodes.capacity().saturating_mul(2).max(256).min(MAX_NODES);
+            let target = self.nodes.capacity().saturating_mul(2).clamp(256, MAX_NODES);
             self.nodes.try_reserve_exact(target - self.nodes.len()).map_err(|_| allocation_budget())?;
         }
         let id = self.nodes.len(); self.nodes.push(node); Ok(id)

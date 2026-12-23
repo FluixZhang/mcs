@@ -58,7 +58,7 @@ impl Root {
         }
         let file = confined(&self.fd, path, libc::O_PATH)?;
         let meta = file.metadata()?;
-        if !meta.is_dir() && !(meta.is_file() && meta.nlink() == 1) {
+        if !(meta.is_dir() || meta.is_file() && meta.nlink() == 1) {
             return Err(Error(403, "链接或特殊文件不能删除"));
         }
         check_permissions(&file)?;
