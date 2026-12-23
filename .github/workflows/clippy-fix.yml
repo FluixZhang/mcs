@@ -71,4 +71,5 @@ jobs:
           path: |
             /tmp/clippy-fix.patch
             /tmp/remaining.txt
+            /tmp/clippy-out.txt
           if-no-files-found: warn

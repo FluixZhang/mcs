@@ -267,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.start_instance(&id).await?;
     let restart = async {
         let deadline = Instant::now() + Duration::from_secs(150);
-        while !manager.bridge_telemetry(&id).await.ok().flatten().is_some_and(|s| !s.stale) {
+        while manager.bridge_telemetry(&id).await.ok().flatten().is_none_or(|s| s.stale) {
             if Instant::now() > deadline {
                 return Err("restart readiness timed out");
             }

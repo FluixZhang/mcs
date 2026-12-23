@@ -242,7 +242,7 @@ pub fn assess(matches: &[&ProviderMatch], sha1: &str, sha512: &str, size: u64, l
         let provider = if platform.minecraft_provider.as_deref() == Some("modrinth") { "Modrinth" } else { "CurseForge" };
         platform.warnings.push(MetadataWarning { code: "jar_platform_disagreement".into(), field: "minecraft".into(), message: format!("版本说明不同，采用 {provider} 记录") });
     }
-    let mc = platform.minecraft_compatible.or_else(|| if mc_conflict { None } else { local_mc });
+    let mc = platform.minecraft_compatible.or(if mc_conflict { None } else { local_mc });
     let family = platform.loader_compatible.or_else(|| if loader_conflict { None } else { coherent.then_some(true) });
     let local_side = coherent.then_some(local.environment).flatten();
     // Loader admission is not evidence of server functionality.

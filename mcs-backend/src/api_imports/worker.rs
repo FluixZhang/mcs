@@ -1246,7 +1246,7 @@ fn log_progress(coordinator: &Coordinator, install_id: &str, event: &InstallProg
             if event.is_cache_hit { ", cache hit" } else { "" }
         )
     } else {
-        format!("{}", event.resource_name)
+        event.resource_name.to_string()
     };
     let fraction = if event.total > 0 {
         (event.current.min(event.total) as f64 / event.total as f64).clamp(0.0, 1.0)

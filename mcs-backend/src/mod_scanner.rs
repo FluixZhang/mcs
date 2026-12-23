@@ -206,8 +206,8 @@ impl ModScanner {
         self.ensure_available()?;
         let (task, fresh) = self.register_task(&req.instance_id, req.mode.as_str(), req.trigger.as_str());
         if !fresh { return Ok(task); }
-        self.insert_run(&req, &task.scan_id, task.started_ms, &task.scan_id).await.map_err(|error| {
-            self.finish_task(&req.instance_id, &task.task_id); error
+        self.insert_run(&req, &task.scan_id, task.started_ms, &task.scan_id).await.inspect_err(|error| {
+            self.finish_task(&req.instance_id, &task.task_id);
         })?;
         let this = self.clone();
         let task_for_run = task.clone();
@@ -230,8 +230,8 @@ impl ModScanner {
         let (task, fresh) = self.register_task(&req.instance_id, "refresh", "refresh");
         if !fresh { return Ok(task); }
         let scan_req = refresh_scan_request(&req);
-        self.insert_run(&scan_req, &task.scan_id, task.started_ms, &task.scan_id).await.map_err(|error| {
-            self.finish_task(&req.instance_id, &task.task_id); error
+        self.insert_run(&scan_req, &task.scan_id, task.started_ms, &task.scan_id).await.inspect_err(|error| {
+            self.finish_task(&req.instance_id, &task.task_id);
         })?;
         let this = self.clone();
         let task_for_run = task.clone();

@@ -161,11 +161,10 @@ impl DiskCasArtifactCache {
             let _ = tokio::fs::remove_file(dest_path).await;
         }
 
-        if strategy == DeliveryStrategy::HardlinkWithCopyFallback {
-            if std::fs::hard_link(source_cached, dest_path).is_ok() {
+        if strategy == DeliveryStrategy::HardlinkWithCopyFallback
+            && std::fs::hard_link(source_cached, dest_path).is_ok() {
                 return Ok(());
             }
-        }
 
         tokio::fs::copy(source_cached, dest_path).await?;
         Ok(())

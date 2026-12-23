@@ -7,7 +7,7 @@ impl Service {
     }
     fn local_writer(&self,r:&Record,plan:Option<&str>,execution:Option<&str>)->Option<Task> {
         let owns=|task:&Task|task.instance_id==r.instance_id && (task.id==r.source_task_id || execution==Some(task.id.as_str()) || plan.is_some_and(|id|task.plan_id.as_deref()==Some(id)));
-        if let Some(task)=self.instances.lock().unwrap().get(&r.instance_id).and_then(|s|s.active_job.as_ref()).map(|j|j.public_view()).filter(&owns) { return Some(task); }
+        if let Some(task)=self.instances.lock().unwrap().get(&r.instance_id).and_then(|s|s.active_job.as_ref()).map(|j|j.public_view()).filter(owns) { return Some(task); }
         self.draining_jobs.lock().unwrap().iter().filter(|j|!*j.drained_rx.borrow()).map(|j|j.public_view()).find(owns)
     }
     pub(super) fn project_local(&self,instance:&StoredInstance,root:&File,r:&Record)->Result<Operation,String> {

@@ -47,7 +47,7 @@ fn select_installations(current: &InstanceMetadata, instances: &[&InstanceMetada
             version_id: installed.version_id.clone(),
             version_name: installed.version_name.clone(),
             mc_version: metadata.mc_version.clone(),
-            loader: metadata.loader.clone(),
+            loader: metadata.loader,
             loader_version: metadata.loader_version.clone(),
             state: metadata.state,
             current: metadata.id == current.id,

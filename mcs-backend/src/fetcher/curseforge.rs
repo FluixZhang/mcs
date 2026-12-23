@@ -580,13 +580,11 @@ fn normalize_game_versions(raw: &[String]) -> (Vec<String>, Vec<ModLoaderType>) 
             } else if lower.contains("quilt") {
                 clean_loaders.push(ModLoaderType::Quilt);
             }
-        } else if gv.starts_with("1.")
-            || gv.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
-        {
-            if !clean_game_versions.contains(gv) {
+        } else if (gv.starts_with("1.")
+            || gv.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+            && !clean_game_versions.contains(gv) {
                 clean_game_versions.push(gv.clone());
             }
-        }
     }
     (clean_game_versions, clean_loaders)
 }

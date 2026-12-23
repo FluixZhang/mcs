@@ -117,7 +117,7 @@ fn parse_major_version(full_version: &str) -> Option<u32> {
         }
     } else {
         // 现代 Java: "17.0.10" 或 "21.0.3+9" -> 取 "17" 或 "21"
-        let main_part = clean.split(|c| c == '.' || c == '+' || c == '-').next()?;
+        let main_part = clean.split(['.', '+', '-']).next()?;
         return main_part.parse().ok();
     }
     None

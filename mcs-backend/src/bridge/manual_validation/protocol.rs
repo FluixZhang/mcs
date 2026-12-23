@@ -333,7 +333,7 @@ fn jvm(s: &Value) -> Result<Value> {
         "jvm_threads",
         "jvm_uptime_ms",
     ] {
-        if !s[key].as_u64().is_some_and(|n| n > 0) {
+        if s[key].as_u64().is_none_or(|n| n == 0) {
             return Err(format!("missing live {key}").into());
         }
         result[key] = s[key].clone();

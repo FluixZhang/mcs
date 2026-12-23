@@ -497,12 +497,10 @@ async fn publish_libraries(
             return Err(std::io::Error::other("Unexpected Fabric library directory"));
         }
         match tokio::fs::create_dir(&dest).await {
+            // An already-present directory is the expected idempotent case.
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && tokio::fs::symlink_metadata(&dest).await?.is_dir() =>
-            {
-                ()
-            }
+                    && tokio::fs::symlink_metadata(&dest).await?.is_dir() => {}
             result => result?,
         }
         let mut entries = tokio::fs::read_dir(source).await?;

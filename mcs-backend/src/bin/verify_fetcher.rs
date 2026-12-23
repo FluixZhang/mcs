@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             let ver_idx = args.iter().position(|a| a == "--version" || a == "-v");
-            let game_version = ver_idx.and_then(|i| args.get(i + 1)).map(|s| s.clone());
+            let game_version = ver_idx.and_then(|i| args.get(i + 1)).cloned();
 
             let query = ModpackSearchQuery {
                 keyword: keyword.map(|s| s.to_string()),

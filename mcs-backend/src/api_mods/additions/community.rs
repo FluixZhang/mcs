@@ -520,7 +520,7 @@ pub async fn run_community_install(
     let attempted = Arc::new(std::sync::Mutex::new(None));
     let attempted_in_worker = attempted.clone();
     let commit_result: Result<Vec<String>, (Vec<String>, String)> = app
-        .mod_files_write(&instance_id, &pinned_root, move |stored| async move {
+        .mod_files_write(&instance_id, pinned_root, move |stored| async move {
             if environment_fingerprint(&stored, &root_for_commit).map_err(AppError::Invalid)? != expected_environment {
                 return Err(AppError::Conflict("运行环境在确认后变化，请重新准备".into()));
             }
@@ -613,7 +613,7 @@ pub async fn run_community_install(
         staging_dir.commit();
         // The durable completed journal already records the outcome. Leaving it
         // present on cleanup failure is preferable to masking that failure.
-        if storage::clear_commit_journal_with_root(&pinned_root).is_err() {
+        if storage::clear_commit_journal_with_root(pinned_root).is_err() {
             append_log("文件已写入，但安装记录未能清理".into()).await;
         }
     }
@@ -672,7 +672,7 @@ pub async fn run_community_install(
                 journal.in_progress = true;
                 journal.changed_files = partial_installed.clone();
                 journal.failed_files = vec![err.clone()];
-                if storage::save_commit_journal_with_root(&pinned_root, &journal).is_err() {
+                if storage::save_commit_journal_with_root(pinned_root, &journal).is_err() {
                     append_log("安装记录更新失败，请核对已写入的文件".into()).await;
                 }
             }

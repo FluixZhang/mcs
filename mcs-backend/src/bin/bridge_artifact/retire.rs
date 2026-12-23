@@ -215,163 +215,6 @@ pub(super) fn run(a: &[String]) -> R<()> {
     );
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::{tempdir, TempDir};
-    fn fixture() -> (TempDir, Vec<String>) {
-        let t = tempdir().unwrap();
-        let data = t.path();
-        for d in [
-            "state",
-            "instances",
-            "backups",
-            "bridge-artifacts/manifests",
-            "bridge-artifacts/objects",
-        ] {
-            fs::create_dir_all(data.join(d)).unwrap();
-        }
-        for l in [
-            "instances/.mcs-supervisor.lock",
-            "state/mcs.supervisor.lock",
-        ] {
-            File::create(data.join(l)).unwrap();
-        }
-        let db = Connection::open(data.join("state/mcs.sqlite3")).unwrap();
-        db.execute_batch("CREATE TABLE instances(id,canonical_dir,recovery_required);CREATE TABLE runs(ended_at);CREATE TABLE operations(status,cleanup);").unwrap();
-        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::<u8>::new()));
-        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(br#"{"id":"mcs_bridge","version":"1.0"}"#)
-            .unwrap();
-        let jar = zip.finish().unwrap().into_inner();
-        let sha = hash(&jar);
-        let m = serde_json::json!({"schema":1,"artifact_id":"bridge-test","bridge_version":"1.0","protocol":1,"loader":"fabric","mc_versions":["1.20"],"loader_versions":["0.14"],"java_major":17,"sha256":sha,"size":jar.len(),"file":"test.jar"});
-        fs::write(
-            data.join("bridge-artifacts/manifests/bridge-test.json"),
-            m.to_string(),
-        )
-        .unwrap();
-        fs::write(
-            data.join(format!("bridge-artifacts/objects/{sha}.jar")),
-            jar,
-        )
-        .unwrap();
-        let args = vec![
-            "apply".into(),
-            data.to_str().unwrap().into(),
-            "bridge-test".into(),
-            sha,
-        ];
-        (t, args)
-    }
-    #[test]
-    fn locked_live_run_and_recovery_are_refused() {
-        let (t, a) = fixture();
-        for l in [
-            "instances/.mcs-supervisor.lock",
-            "state/mcs.supervisor.lock",
-        ] {
-            let _held = lock(t.path().join(l)).unwrap();
-            assert!(run(&a).unwrap_err().to_string().contains("offline lock"));
-        }
-        let c = Connection::open(t.path().join("state/mcs.sqlite3")).unwrap();
-        c.execute_batch("insert into runs values(NULL)").unwrap();
-        assert!(run(&a).is_err());
-        c.execute_batch("delete from runs;insert into instances values('i','/data/instances/i',1)")
-            .unwrap();
-        assert!(run(&a).is_err());
-    }
-    #[test]
-    fn unregistered_id_or_sha_and_broken_receipts_block() {
-        let (t, a) = fixture();
-        let d = t.path().join("instances/unregistered/.mcs");
-        fs::create_dir_all(&d).unwrap();
-        for (id, sha) in [("bridge-test", "bad"), ("different", a[3].as_str())] {
-            let r = serde_json::json!({"schema":1,"instance_id":"unregistered","artifact_id":id,"bridge_version":"1.0","mod_id":"mcs_bridge","protocol":1,"sha256":sha,"size":1,"file":MANAGED_JAR});
-            fs::write(d.join("bridge-install.json"), r.to_string()).unwrap();
-            assert!(run(&a)
-                .unwrap_err()
-                .to_string()
-                .contains("receipt reference"));
-        }
-        fs::write(d.join("bridge-install.json"), "{}").unwrap();
-        assert!(run(&a).is_err());
-        assert_eq!(fs::read_dir(t.path().join("backups")).unwrap().count(), 0);
-    }
-    #[tokio::test]
-    async fn guarded_uninstall_checks_pins_then_preserves_rollback_pair() {
-        let (temp, prior) = fixture();
-        let root = temp.path();
-        let id = "demo";
-        let sha = &prior[3];
-        let dir = root.join("instances").join(id);
-        let mcs = dir.join(".mcs");
-        fs::create_dir_all(&mcs).unwrap();
-        fs::create_dir(dir.join("mods")).unwrap();
-        let metadata = serde_json::json!({"id":id,"name":id,"state":"stopped","instance_dir":dir,
-            "mc_version":"1.20","loader":"fabric","loader_version":"0.14","created_at":"1","updated_at":"1",
-            "launch_spec":{"working_dir":dir,"jvm_args":[],"env":{},"java_path":"/must/not/execute/java"}});
-        let db = Connection::open(root.join("state/mcs.sqlite3")).unwrap();
-        db.execute_batch("ALTER TABLE instances ADD COLUMN metadata TEXT").unwrap();
-        db.execute("INSERT INTO instances VALUES(?,?,0,?)", rusqlite::params![id,dir.to_str(),metadata.to_string()]).unwrap();
-        let bytes = fs::read(root.join(format!("bridge-artifacts/objects/{sha}.jar"))).unwrap();
-        let receipt = serde_json::json!({"schema":1,"instance_id":id,"artifact_id":"bridge-test","bridge_version":"1.0","mod_id":"mcs_bridge","protocol":1,"sha256":sha,"size":bytes.len(),"file":MANAGED_JAR}).to_string();
-        fs::write(dir.join("mods").join(MANAGED_JAR), &bytes).unwrap();
-        fs::write(mcs.join("bridge-install.json"), &receipt).unwrap();
-        let mut args = [prior[1].clone(),id.into(),prior[2].clone(),"0".repeat(64)];
-        assert!(uninstall_checked(&args, |_| Ok(())).await.is_err());
-        assert!(mcs.join("bridge-install.json").exists() && !mcs.join("bridge-disabled").exists());
-        assert_eq!(fs::read_dir(root.join("backups")).unwrap().count(), 0);
-        args[3] = sha.clone();
-        assert!(uninstall_checked(&args, |_| Err("process using instance".into())).await.is_err());
-        uninstall_checked(&args, |_| Ok(())).await.unwrap();
-        let backup = root.join(format!("backups/bridge-uninstall-{id}-{sha}"));
-        assert_eq!(fs::read(backup.join("test.jar")).unwrap(), bytes);
-        assert_eq!(fs::read_to_string(backup.join("bridge-install.json")).unwrap(), receipt);
-        assert_eq!(fs::read(mcs.join("bridge-disabled")).unwrap(), b"1\n");
-        assert!(!mcs.join("bridge-install.json").exists() && !dir.join("mods").join(MANAGED_JAR).exists());
-    }
-    #[test]
-    fn check_is_non_destructive_apply_is_restorable() {
-        let (t, mut a) = fixture();
-        let data = t.path();
-        a[0] = "check".into();
-        run(&a).unwrap();
-        assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), 0);
-        a[0] = "apply".into();
-        run(&a).unwrap();
-        let backup = fs::read_dir(data.join("backups"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let manager =
-            BridgeArtifactManager::new(BridgeArtifactConfig::new(data.join("bridge-artifacts")))
-                .unwrap();
-        assert!(manager.list().unwrap().is_empty());
-        assert_eq!(
-            manager
-                .import(backup.join("manifest.json"), backup.join("test.jar"))
-                .unwrap()
-                .sha256,
-            a[3]
-        );
-        assert!(run(&a).is_err());
-        assert_eq!(manager.list().unwrap().len(), 1);
-    }
-    #[test]
-    fn bad_digest_or_unreadable_catalog_refused() {
-        let (t, mut a) = fixture();
-        let sha = a[3].clone();
-        a[3] = "wrong".into();
-        assert!(run(&a).is_err());
-        a[3] = sha;
-        fs::write(t.path().join("bridge-artifacts/manifests/bad.json"), "{}").unwrap();
-        assert!(run(&a).is_err());
-    }
-}
 
 /// Digest-pin release admission while the same supervisor/registry guards are held.
 /// Import only immutable schema-2 hints. The out-of-band index digest pins *all*
@@ -638,4 +481,161 @@ pub(super) async fn upgrade(a: &[String]) -> R<()> {
     }
     println!("{id}: {from} {old_sha} -> {to} {new_sha}; verified; no game started");
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::{tempdir, TempDir};
+    fn fixture() -> (TempDir, Vec<String>) {
+        let t = tempdir().unwrap();
+        let data = t.path();
+        for d in [
+            "state",
+            "instances",
+            "backups",
+            "bridge-artifacts/manifests",
+            "bridge-artifacts/objects",
+        ] {
+            fs::create_dir_all(data.join(d)).unwrap();
+        }
+        for l in [
+            "instances/.mcs-supervisor.lock",
+            "state/mcs.supervisor.lock",
+        ] {
+            File::create(data.join(l)).unwrap();
+        }
+        let db = Connection::open(data.join("state/mcs.sqlite3")).unwrap();
+        db.execute_batch("CREATE TABLE instances(id,canonical_dir,recovery_required);CREATE TABLE runs(ended_at);CREATE TABLE operations(status,cleanup);").unwrap();
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::<u8>::new()));
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"id":"mcs_bridge","version":"1.0"}"#)
+            .unwrap();
+        let jar = zip.finish().unwrap().into_inner();
+        let sha = hash(&jar);
+        let m = serde_json::json!({"schema":1,"artifact_id":"bridge-test","bridge_version":"1.0","protocol":1,"loader":"fabric","mc_versions":["1.20"],"loader_versions":["0.14"],"java_major":17,"sha256":sha,"size":jar.len(),"file":"test.jar"});
+        fs::write(
+            data.join("bridge-artifacts/manifests/bridge-test.json"),
+            m.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            data.join(format!("bridge-artifacts/objects/{sha}.jar")),
+            jar,
+        )
+        .unwrap();
+        let args = vec![
+            "apply".into(),
+            data.to_str().unwrap().into(),
+            "bridge-test".into(),
+            sha,
+        ];
+        (t, args)
+    }
+    #[test]
+    fn locked_live_run_and_recovery_are_refused() {
+        let (t, a) = fixture();
+        for l in [
+            "instances/.mcs-supervisor.lock",
+            "state/mcs.supervisor.lock",
+        ] {
+            let _held = lock(t.path().join(l)).unwrap();
+            assert!(run(&a).unwrap_err().to_string().contains("offline lock"));
+        }
+        let c = Connection::open(t.path().join("state/mcs.sqlite3")).unwrap();
+        c.execute_batch("insert into runs values(NULL)").unwrap();
+        assert!(run(&a).is_err());
+        c.execute_batch("delete from runs;insert into instances values('i','/data/instances/i',1)")
+            .unwrap();
+        assert!(run(&a).is_err());
+    }
+    #[test]
+    fn unregistered_id_or_sha_and_broken_receipts_block() {
+        let (t, a) = fixture();
+        let d = t.path().join("instances/unregistered/.mcs");
+        fs::create_dir_all(&d).unwrap();
+        for (id, sha) in [("bridge-test", "bad"), ("different", a[3].as_str())] {
+            let r = serde_json::json!({"schema":1,"instance_id":"unregistered","artifact_id":id,"bridge_version":"1.0","mod_id":"mcs_bridge","protocol":1,"sha256":sha,"size":1,"file":MANAGED_JAR});
+            fs::write(d.join("bridge-install.json"), r.to_string()).unwrap();
+            assert!(run(&a)
+                .unwrap_err()
+                .to_string()
+                .contains("receipt reference"));
+        }
+        fs::write(d.join("bridge-install.json"), "{}").unwrap();
+        assert!(run(&a).is_err());
+        assert_eq!(fs::read_dir(t.path().join("backups")).unwrap().count(), 0);
+    }
+    #[tokio::test]
+    async fn guarded_uninstall_checks_pins_then_preserves_rollback_pair() {
+        let (temp, prior) = fixture();
+        let root = temp.path();
+        let id = "demo";
+        let sha = &prior[3];
+        let dir = root.join("instances").join(id);
+        let mcs = dir.join(".mcs");
+        fs::create_dir_all(&mcs).unwrap();
+        fs::create_dir(dir.join("mods")).unwrap();
+        let metadata = serde_json::json!({"id":id,"name":id,"state":"stopped","instance_dir":dir,
+            "mc_version":"1.20","loader":"fabric","loader_version":"0.14","created_at":"1","updated_at":"1",
+            "launch_spec":{"working_dir":dir,"jvm_args":[],"env":{},"java_path":"/must/not/execute/java"}});
+        let db = Connection::open(root.join("state/mcs.sqlite3")).unwrap();
+        db.execute_batch("ALTER TABLE instances ADD COLUMN metadata TEXT").unwrap();
+        db.execute("INSERT INTO instances VALUES(?,?,0,?)", rusqlite::params![id,dir.to_str(),metadata.to_string()]).unwrap();
+        let bytes = fs::read(root.join(format!("bridge-artifacts/objects/{sha}.jar"))).unwrap();
+        let receipt = serde_json::json!({"schema":1,"instance_id":id,"artifact_id":"bridge-test","bridge_version":"1.0","mod_id":"mcs_bridge","protocol":1,"sha256":sha,"size":bytes.len(),"file":MANAGED_JAR}).to_string();
+        fs::write(dir.join("mods").join(MANAGED_JAR), &bytes).unwrap();
+        fs::write(mcs.join("bridge-install.json"), &receipt).unwrap();
+        let mut args = [prior[1].clone(),id.into(),prior[2].clone(),"0".repeat(64)];
+        assert!(uninstall_checked(&args, |_| Ok(())).await.is_err());
+        assert!(mcs.join("bridge-install.json").exists() && !mcs.join("bridge-disabled").exists());
+        assert_eq!(fs::read_dir(root.join("backups")).unwrap().count(), 0);
+        args[3] = sha.clone();
+        assert!(uninstall_checked(&args, |_| Err("process using instance".into())).await.is_err());
+        uninstall_checked(&args, |_| Ok(())).await.unwrap();
+        let backup = root.join(format!("backups/bridge-uninstall-{id}-{sha}"));
+        assert_eq!(fs::read(backup.join("test.jar")).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(backup.join("bridge-install.json")).unwrap(), receipt);
+        assert_eq!(fs::read(mcs.join("bridge-disabled")).unwrap(), b"1\n");
+        assert!(!mcs.join("bridge-install.json").exists() && !dir.join("mods").join(MANAGED_JAR).exists());
+    }
+    #[test]
+    fn check_is_non_destructive_apply_is_restorable() {
+        let (t, mut a) = fixture();
+        let data = t.path();
+        a[0] = "check".into();
+        run(&a).unwrap();
+        assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), 0);
+        a[0] = "apply".into();
+        run(&a).unwrap();
+        let backup = fs::read_dir(data.join("backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manager =
+            BridgeArtifactManager::new(BridgeArtifactConfig::new(data.join("bridge-artifacts")))
+                .unwrap();
+        assert!(manager.list().unwrap().is_empty());
+        assert_eq!(
+            manager
+                .import(backup.join("manifest.json"), backup.join("test.jar"))
+                .unwrap()
+                .sha256,
+            a[3]
+        );
+        assert!(run(&a).is_err());
+        assert_eq!(manager.list().unwrap().len(), 1);
+    }
+    #[test]
+    fn bad_digest_or_unreadable_catalog_refused() {
+        let (t, mut a) = fixture();
+        let sha = a[3].clone();
+        a[3] = "wrong".into();
+        assert!(run(&a).is_err());
+        a[3] = sha;
+        fs::write(t.path().join("bridge-artifacts/manifests/bad.json"), "{}").unwrap();
+        assert!(run(&a).is_err());
+    }
 }

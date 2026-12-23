@@ -651,9 +651,8 @@ pub(super) fn loader_version_from_args(inst: &InstanceMetadata) -> Result<Option
             continue;
         };
         let path = std::path::Path::new(path);
-        if !path
-            .file_name()
-            .is_some_and(|name| name == "unix_args.txt")
+        if path
+            .file_name().is_none_or(|name| name != "unix_args.txt")
         {
             continue;
         }

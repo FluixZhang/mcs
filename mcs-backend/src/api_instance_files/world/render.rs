@@ -60,7 +60,7 @@ pub(super) async fn chunk(
     let _lease = app.mutation_lease(&id)?;
     let (fd, instance, run) = app.world_read_context(&id, true).await?;
     if instance.metadata.state != InstanceState::Running
-        || !instance.metadata.pid.is_some_and(|pid| pid > 0)
+        || instance.metadata.pid.is_none_or(|pid| pid == 0)
         || instance.recovery_required
         || run.is_none()
     {

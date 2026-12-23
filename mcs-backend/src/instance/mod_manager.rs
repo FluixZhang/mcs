@@ -107,12 +107,10 @@ impl ModManager {
             } else {
                 file_name.to_string()
             }
+        } else if file_name.ends_with(".jar") {
+            format!("{}.disabled", file_name)
         } else {
-            if file_name.ends_with(".jar") {
-                format!("{}.disabled", file_name)
-            } else {
-                file_name.to_string()
-            }
+            file_name.to_string()
         };
 
         let dest = mods_dir.join(&new_file_name);
