@@ -409,6 +409,7 @@ async fn check(request: RequestBuilder, expected: u16) -> Value {
     let response = request.send().await.unwrap();
     let status = response.status();
     let text = response.text().await.unwrap();
+    eprintln!("DIAG {described} -> {} (expected {expected})", status.as_u16());
     assert_eq!(status.as_u16(), expected, "{described} response: {text}");
     serde_json::from_str(&text).expect("API must return JSON")
 }
@@ -1146,6 +1147,8 @@ async fn recovery_acknowledgement_commit_failure_does_not_split_manager_and_stor
     fs::remove_file(crash_file).unwrap();
     failures.fail_recovered.store(true, Ordering::SeqCst);
     h.action("recover-failure", "recover", 503).await;
+    let diag = h.store.get_instance("recover-failure").await.unwrap();
+    eprintln!("DIAG after first recover: state={:?} recovery_required={}", diag.metadata.state, diag.recovery_required);
     assert_eq!(
         h.store
             .get_instance("recover-failure")
@@ -1158,7 +1161,11 @@ async fn recovery_acknowledgement_commit_failure_does_not_split_manager_and_stor
     // The manager has already acknowledged the crash. Requests must flush that
     // pending acknowledgement, not invoke it twice or start from stale SQLite.
     h.action("recover-failure", "recover", 503).await;
+    let diag = h.store.get_instance("recover-failure").await.unwrap();
+    eprintln!("DIAG after second recover: state={:?} recovery_required={}", diag.metadata.state, diag.recovery_required);
     h.action("recover-failure", "start", 503).await;
+    let diag = h.store.get_instance("recover-failure").await.unwrap();
+    eprintln!("DIAG after start(503): state={:?} recovery_required={}", diag.metadata.state, diag.recovery_required);
     failures.fail_recovered.store(false, Ordering::SeqCst);
     let recovered = h.detail("recover-failure").await;
     assert_eq!(recovered["metadata"]["state"], "stopped");
