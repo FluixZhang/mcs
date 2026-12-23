@@ -208,14 +208,8 @@ async fn recover(State(app): State<Arc<Application>>, Path(id): Path<String>, pa
     if !confirmation.confirm_stopped { return Err(ApiError(AppError::Invalid("Explicit confirm_stopped=true is required".into()))); }
     let view_app = app.clone();
     Ok(Json(displayed(&view_app, mutation(async move {
-        match app.get(&id).await {
-            Ok(_) => eprintln!("DIAG recover-handler[{id}] get ok"),
-            Err(error) => { eprintln!("DIAG recover-handler[{id}] get failed: {error}"); return Err(error); }
-        }
-        let operation = match crate::short_operation::ExclusiveShortOperation::begin(&app, &id, "instance_recover").await {
-            Ok(operation) => { eprintln!("DIAG recover-handler[{id}] begin ok"); operation }
-            Err(error) => { eprintln!("DIAG recover-handler[{id}] begin failed: {error}"); return Err(error); }
-        };
+        app.get(&id).await?;
+        let operation = crate::short_operation::ExclusiveShortOperation::begin(&app, &id, "instance_recover").await?;
         let result = app.recover_with_lease(&id, operation.lease()).await;
         let outcome = match &result {
             Ok(_) => crate::short_operation::Outcome::succeeded(json!({"confirm_stopped": true})),

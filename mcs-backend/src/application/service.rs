@@ -398,7 +398,6 @@ impl Application {
 
     async fn flush_pending(&self) -> Result<(), AppError> {
         let pending: Vec<_> = self.pending.lock().await.values().cloned().collect();
-        eprintln!("DIAG flush_pending entries={} states={:?}", pending.len(), pending.iter().map(|c| (c.instance.metadata.id.clone(), c.instance.metadata.state, c.instance.recovery_required, c.run.is_some())).collect::<Vec<_>>());
         for commit in pending {
             if let Some(run) = &commit.run {
                 self.store.save_state(&commit.instance, run).await?;

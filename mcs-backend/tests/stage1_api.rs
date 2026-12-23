@@ -409,7 +409,6 @@ async fn check(request: RequestBuilder, expected: u16) -> Value {
     let response = request.send().await.unwrap();
     let status = response.status();
     let text = response.text().await.unwrap();
-    eprintln!("DIAG {described} -> {} (expected {expected})", status.as_u16());
     assert_eq!(status.as_u16(), expected, "{described} response: {text}");
     serde_json::from_str(&text).expect("API must return JSON")
 }
@@ -1001,6 +1000,28 @@ impl ApplicationStore for FailingStore {
     async fn save_run(&self, run: RunRecord) -> Result<(), mcs_backend::application::StoreError> {
         self.inner.save_run(run).await
     }
+    // The operation-storage defaults report the capability as unavailable, so a
+    // wrapping fault store must forward them or every short operation fails with
+    // 503 before its own fault injection is even reached.
+    async fn save_operation(
+        &self,
+        operation: mcs_backend::application::Operation,
+    ) -> Result<(), mcs_backend::application::StoreError> {
+        self.inner.save_operation(operation).await
+    }
+    async fn operation_detail(
+        &self,
+        instance: &str,
+        id: &str,
+    ) -> Result<mcs_backend::application::OperationDetail, mcs_backend::application::StoreError> {
+        self.inner.operation_detail(instance, id).await
+    }
+    async fn list_operations(
+        &self,
+        query: mcs_backend::application::OperationQuery,
+    ) -> Result<mcs_backend::application::OperationPage, mcs_backend::application::StoreError> {
+        self.inner.list_operations(query).await
+    }
     async fn list_runs(
         &self,
         id: &str,
@@ -1147,8 +1168,6 @@ async fn recovery_acknowledgement_commit_failure_does_not_split_manager_and_stor
     fs::remove_file(crash_file).unwrap();
     failures.fail_recovered.store(true, Ordering::SeqCst);
     h.action("recover-failure", "recover", 503).await;
-    let diag = h.store.get_instance("recover-failure").await.unwrap();
-    eprintln!("DIAG after first recover: state={:?} recovery_required={}", diag.metadata.state, diag.recovery_required);
     assert_eq!(
         h.store
             .get_instance("recover-failure")
@@ -1161,11 +1180,7 @@ async fn recovery_acknowledgement_commit_failure_does_not_split_manager_and_stor
     // The manager has already acknowledged the crash. Requests must flush that
     // pending acknowledgement, not invoke it twice or start from stale SQLite.
     h.action("recover-failure", "recover", 503).await;
-    let diag = h.store.get_instance("recover-failure").await.unwrap();
-    eprintln!("DIAG after second recover: state={:?} recovery_required={}", diag.metadata.state, diag.recovery_required);
     h.action("recover-failure", "start", 503).await;
-    let diag = h.store.get_instance("recover-failure").await.unwrap();
-    eprintln!("DIAG after start(503): state={:?} recovery_required={}", diag.metadata.state, diag.recovery_required);
     failures.fail_recovered.store(false, Ordering::SeqCst);
     let recovered = h.detail("recover-failure").await;
     assert_eq!(recovered["metadata"]["state"], "stopped");
