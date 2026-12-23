@@ -91,13 +91,18 @@ impl Application {
         actor_sub: &str,
     ) -> Result<StoredInstance, AppError> {
         self.writable()?;
-        self.reconcile().await?;
+        if let Err(error) = self.reconcile().await {
+            eprintln!("DIAG start[{id}] reconcile failed: {error}");
+            return Err(error);
+        }
         let mut instance = self.store.get_instance(id).await?;
         if instance.recovery_required || instance.metadata.state != InstanceState::Stopped {
+            eprintln!("DIAG start[{id}] rejected state={:?} recovery_required={}", instance.metadata.state, instance.recovery_required);
             return Err(AppError::Conflict(
                 "Instance is not stopped or requires explicit recovery".into(),
             ));
         }
+        eprintln!("DIAG start[{id}] state ok");
         let (_admission, bridge_policy) = self.mod_launch_lease(&instance).await?;
         self.check_mod_additions_before_start(&instance).await?;
         // The instance is provably stopped here, so the manager's stopped-state
@@ -291,8 +296,12 @@ impl Application {
     ) -> Result<StoredInstance, AppError> {
         let _guard = self.gate.lock().await;
         self.writable()?;
-        self.reconcile().await?;
+        if let Err(error) = self.reconcile().await {
+            eprintln!("DIAG recover[{id}] reconcile failed: {error}");
+            return Err(error);
+        }
         let mut instance = self.store.get_instance(id).await?;
+        eprintln!("DIAG recover[{id}] state={:?}", instance.metadata.state);
         if instance
             .last_error
             .as_deref()
@@ -325,6 +334,7 @@ impl Application {
             }
         }
         instance.metadata = self.manager.acknowledge_crash(id).await?;
+        eprintln!("DIAG recover[{id}] acknowledged state={:?}", instance.metadata.state);
         instance.recovery_required = false;
         instance.metadata.updated_at = now();
         self.pending.lock().await.insert(
