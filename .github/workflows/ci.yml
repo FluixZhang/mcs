@@ -55,7 +55,9 @@ jobs:
     name: Backend (clippy, tests)
     runs-on: ubuntu-latest
     env:
-      RUST_MIN_STACK: '33554432'
+      # clippy-driver/rustc overflows its 8 MiB thread stack while resolving this
+      # crate's deeply nested axum/tower types.
+      RUST_MIN_STACK: '268435456'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,16 +87,11 @@ jobs:
 
       - name: Run Clippy
         working-directory: mcs-backend
-        run: |
-          # clippy-driver overflows the default 8 MiB main-thread stack on this crate.
-          ulimit -s unlimited
-          cargo clippy --all-targets
+        run: cargo clippy --all-targets
 
       - name: Run tests
         working-directory: mcs-backend
-        run: |
-          ulimit -s unlimited
-          cargo test --all-targets
+        run: cargo test --all-targets
 
       - name: Build release binaries
         working-directory: mcs-backend
