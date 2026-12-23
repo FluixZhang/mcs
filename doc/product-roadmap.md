@@ -30,7 +30,7 @@
 | 模组与整合包 | CurseForge / Modrinth 整合包与模组浏览、本地 ZIP/MRPACK 导入、社区模组安装 v2、文件级升级、依赖视图与诊断、仅客户端模组显式停用、受限模组人工上传 | 持续跟进上游平台协议与元数据同步 |
 | 统一操作与工作区 | 统一操作与事件记录、工作区快照与 WebSocket 实时同步、History API URL 路由（`/instances/:id/:tab`、`/admin`） | 进一步细化长任务可观测性与清理体验 |
 | Bridge 与兼容性 | 私有 UDS 协议、Fabric / Forge / NeoForge 多加载器适配、系统管理内实测兼容性验证与自动匹配 | 持续扩展新 MC / Loader 版本实测覆盖 |
-| 部署与工程化 | 本地认证与 CSRF、多阶段非 root `Dockerfile`、`/api/health` SQLite 就绪检查、Gitea CI 工作流 | 独立公网游戏 TCP/UDP 网关方案（按实际部署环境审批） |
+| 部署与工程化 | 本地认证与 CSRF、多阶段非 root `Dockerfile`、`/api/health` SQLite 就绪检查、GitHub Actions 工作流 | 独立公网游戏 TCP/UDP 网关方案（按实际部署环境审批） |
 
 ## 3. 明确排除项
 

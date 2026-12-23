@@ -130,4 +130,4 @@ Minecraft Java 游戏协议为 TCP（UDP Query、语音模组等另行考虑）�
 - **数据备份**：升级前停服备份 `state/mcs.sqlite3`（不可忽略 WAL）；不支持直接用旧版二进制打开更高 schema 版本的数据库。
 - **生命周期与恢复**：实例优雅停服、容器重建后不重复拉起 Java；异常残留进程隔离为 `recovery_required`，经管理员核查后通过 `confirm_stopped` 恢复。
 - **备份验证**：世界备份须实际执行一次恢复演练并确认存档可正常加载（见[世界备份](world-backups.md)）。
-- **CI 验证**：`.gitea/workflows/ci.yml` 在代码变更时自动运行前端（`npm ci`、`tsc --noEmit`、`test:unit`、`build`）与后端（`cargo test --all-targets`、`cargo clippy --all-targets`）检查。
+- **CI 验证**：`.github/workflows/ci.yml` 在代码变更时自动运行前端（`npm ci`、`tsc --noEmit`、`test:unit`、`build`）与后端（`cargo test --all-targets`、`cargo clippy --all-targets`）检查。

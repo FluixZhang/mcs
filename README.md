@@ -17,7 +17,7 @@
 - **实例与世界运维**：支持控制台流式交互、游戏消息归档（`.mcs/messages/`）、实例文件浏览/搜索/编辑与只读 NBT/Region 预览、世界管理（squaremap 地图与区块索引）、定时与手动世界备份、定时/倒计时关停与重启。
 - **模组与整合包生态**：外部资源拉取统一收敛到 `ArtifactFetcher`（Vanilla / Paper / Modrinth / CurseForge）及 CAS 磁盘缓存；交付到实例目录时去硬链接以保证实例隔离；支持社区模组浏览、版本升级、依赖诊断、仅客户端模组显式停用与受限模组人工补齐。
 - **多加载器伴生 Bridge**：`mc-bridge` 独立子模块提供私有 UDS 协议（无认证、目录/Socket 权限隔离），支持 Fabric / Forge / NeoForge 实测兼容性验证与工件管理；基础运维不依赖 Bridge。
-- **标准化容器与健康检查**：多阶段 `Dockerfile`（Node 构建前端 → Rust 构建后端与探针 → `ubuntu:noble` 非 root `mcs` 用户运行时），内置 `HEALTHCHECK` 探测 `GET /api/health`（含 SQLite 连通性就绪检查）；配置 Gitea CI 工作流（`.gitea/workflows/ci.yml`）覆盖前端类型检查/单测/构建与后端测试/Clippy。
+- **标准化容器与健康检查**：多阶段 `Dockerfile`（Node 构建前端 → Rust 构建后端与探针 → `ubuntu:noble` 非 root `mcs` 用户运行时），内置 `HEALTHCHECK` 探测 `GET /api/health`（含 SQLite 连通性就绪检查）；GitHub Actions 工作流（`.github/workflows/ci.yml`）覆盖前端类型检查/单测/构建与后端测试/Clippy，并把镜像发布到 `ghcr.io/fluixzhang/mcs`（main 推 `latest`，tag 推同名标签）。
 - **凭据与配置治理**：敏感凭据通过 `secret` 模块由环境变量加载（如 `CURSE_FORGE_API_KEY`），`SecretValue` 自动脱敏为 `[REDACTED]`；非敏感运行参数统一由 `ConfigStore`（`$MCS_DATA_PATH/config/overrides.json`）管理。
 
 ## 目录结构
@@ -26,7 +26,7 @@
 mcs/
 ├── mcs-backend/       # Rust API、本地认证、Supervisor、SQLite、安装器、模组/世界/文件/监控
 ├── mcs-web/           # React + TypeScript + Tailwind 前端与 MC 风格组件
-├── mc-bridge/         # 服务端伴生模组（Git 子模块：https://gitea.fluix.site/fluix/mc-bridge.git）
+├── mc-bridge/         # 服务端伴生模组（Git 子模块：https://github.com/FluixZhang/mc-bridge.git）
 ├── doc/               # 架构、部署、认证、API 契约与各功能专题文档
 ├── tools/             # Bridge 发布/验证与运维辅助工具
 └── test-scripts/      # 集成与烟测脚本
@@ -60,8 +60,8 @@ mcs/
 (cd mcs-backend && cargo build --release --bin mcs-backend)
 ```
 
-容器镜像可通过仓库根目录的 `Dockerfile` 执行多阶段完整构建。启动前请配置 `MCS_ALLOWED_ORIGIN` 与 `MCS_DATA_PATH`，详见 [mcs-backend/README.md](mcs-backend/README.md) 和 [doc/deployment.md](doc/deployment.md)。
+容器镜像可通过仓库根目录的 `Dockerfile` 执行多阶段完整构建，也可直接使用 CI 发布的 `ghcr.io/fluixzhang/mcs:latest`。启动前请配置 `MCS_ALLOWED_ORIGIN` 与 `MCS_DATA_PATH`，详见 [mcs-backend/README.md](mcs-backend/README.md) 和 [doc/deployment.md](doc/deployment.md)。
 
 ## 凭据与数据安全
 
-禁止向仓库提交 auth cookie、API key、Gitea token、私钥、真实存档或运行数据。Git remote 不携带凭据；所有运行时配置与数据存放在持久数据目录而非源码目录。
+禁止向仓库提交 auth cookie、API key、仓库访问令牌、私钥、真实存档或运行数据。Git remote 不携带凭据；所有运行时配置与数据存放在持久数据目录而非源码目录。
