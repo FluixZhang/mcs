@@ -401,10 +401,15 @@ impl Drop for Harness {
     }
 }
 async fn check(request: RequestBuilder, expected: u16) -> Value {
+    let described = request
+        .try_clone()
+        .and_then(|builder| builder.build().ok())
+        .map(|built| format!("{} {}", built.method(), built.url()))
+        .unwrap_or_else(|| "<unknown request>".into());
     let response = request.send().await.unwrap();
     let status = response.status();
     let text = response.text().await.unwrap();
-    assert_eq!(status.as_u16(), expected, "response: {text}");
+    assert_eq!(status.as_u16(), expected, "{described} response: {text}");
     serde_json::from_str(&text).expect("API must return JSON")
 }
 #[tokio::test]
