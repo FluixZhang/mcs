@@ -591,12 +591,7 @@ fn has_active_job(root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
     };
-    let mut examined = 0usize;
-    for entry in entries.flatten() {
-        if examined >= JOB_SCAN_LIMIT {
-            break;
-        }
-        examined += 1;
+    for entry in entries.flatten().take(JOB_SCAN_LIMIT) {
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -872,7 +867,7 @@ mod tests {
         assert!(by_key("download_cache").exists);
         assert_eq!(by_key("download_cache").total_bytes, 4096);
         assert_eq!(by_key("download_cache").file_count, 1);
-        assert!(by_key("install_staging").exists == false);
+        assert!(!by_key("install_staging").exists);
         assert!(!by_key("java_runtimes").clean_hint.is_empty());
         // The total is the sum of the measured areas.
         assert_eq!(summary.total_bytes, 4096 + 1024 + 512);
@@ -921,7 +916,7 @@ mod tests {
         // The link is unlinked but its target is untouched.
         assert!(!roots.upload_cache.join("escape").exists());
         assert!(outside.join("precious.dat").exists());
-        assert_eq!(std::fs::read(&outside.join("precious.dat")).unwrap().len(), 4096);
+        assert_eq!(std::fs::read(outside.join("precious.dat")).unwrap().len(), 4096);
     }
 
     #[test]

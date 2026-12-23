@@ -71,6 +71,7 @@ impl Root {
 
     /// Prepare a replacement only. The caller must authorize the path, acquire
     /// the stopped-instance mutation lease, and recheck the revision at commit.
+    #[cfg(test)]
     pub fn prepare_nbt_edit(&self, edit: &Edit, cancel: &AtomicBool, started: Instant) -> Result<Vec<u8>> {
         Ok(self.prepare_nbt_edit_inner(edit, None, cancel, started)?.bytes)
     }

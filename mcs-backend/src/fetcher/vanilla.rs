@@ -32,7 +32,7 @@ impl VanillaArtifactFetcher {
         let versions = manifest
             .get("versions")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| FetcherError::NotFound(format!("Invalid version manifest: missing 'versions'")))?;
+            .ok_or_else(|| FetcherError::NotFound("Invalid version manifest: missing 'versions'".to_string()))?;
 
         let version_entry = versions
             .iter()

@@ -455,7 +455,7 @@ async fn install_server(
     let mut attempts = 0u32;
     loop {
         attempts += 1;
-        let mut cmd = tokio::process::Command::new(&java);
+        let mut cmd = tokio::process::Command::new(java);
         cmd.args([
             &format!("-XX:ActiveProcessorCount={cpus}"),
             "-Xmx1024M",

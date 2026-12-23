@@ -678,7 +678,7 @@ async fn embedded_icon_is_validated_and_content_addressed() {
     let svc = service(config(tmp.path()), Arc::new(MockTransport::new()));
     let icon = svc.store_embedded_icon(&png()).await.unwrap();
     let key = icon.asset_key.clone().unwrap();
-    assert_eq!(key, lower_hex(&sha2::Sha256::digest(&png())));
+    assert_eq!(key, lower_hex(&sha2::Sha256::digest(png())));
     // Idempotent: storing the same bytes twice is fine.
     let again = svc.store_embedded_icon(&png()).await.unwrap();
     assert_eq!(again.asset_key, Some(key.clone()));
@@ -929,9 +929,11 @@ async fn platform_hint_selects_preferred_provider_and_icon() {
 #[tokio::test]
 async fn embedded_icon_used_when_no_provider_icon() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut enrichment = Enrichment::default();
-    enrichment.modrinth = Some(ProviderMatch { provider: Provider::Modrinth, project_id: "p".into(), ..Default::default() });
-    enrichment.preferred = Some(Provider::Modrinth);
+    let enrichment = Enrichment {
+        modrinth: Some(ProviderMatch { provider: Provider::Modrinth, project_id: "p".into(), ..Default::default() }),
+        preferred: Some(Provider::Modrinth),
+        ..Default::default()
+    };
     let placeholder = resolve_icon(&enrichment, None);
     assert_eq!(placeholder.source, IconSource::Placeholder);
 

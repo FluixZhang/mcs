@@ -580,13 +580,11 @@ fn normalize_game_versions(raw: &[String]) -> (Vec<String>, Vec<ModLoaderType>) 
             } else if lower.contains("quilt") {
                 clean_loaders.push(ModLoaderType::Quilt);
             }
-        } else if gv.starts_with("1.")
-            || gv.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
-        {
-            if !clean_game_versions.contains(gv) {
+        } else if (gv.starts_with("1.")
+            || gv.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+            && !clean_game_versions.contains(gv) {
                 clean_game_versions.push(gv.clone());
             }
-        }
     }
     (clean_game_versions, clean_loaders)
 }
@@ -724,7 +722,7 @@ mod tests {
     #[test]
     fn unlinked_standalone_server_pack_stays_its_own_release() {
         let server = CurseForgeArtifactFetcher::parse_file_item(&server_file_json(), 715572);
-        let versions = build_versions(&[server.clone()], &std::collections::HashMap::new());
+        let versions = build_versions(std::slice::from_ref(&server), &std::collections::HashMap::new());
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].resources.len(), 1);
         assert_eq!(versions[0].resources[0].role, VersionResourceRole::Server);

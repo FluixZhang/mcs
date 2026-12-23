@@ -1,3 +1,10 @@
+// Installer/fetcher/VFS plumbing threads every trusted input (pinned directory
+// fds, byte budgets, expected revisions, staging roots) through explicit
+// parameters instead of a struct a caller could build inconsistently, so the
+// deep signatures and the resulting closure/map types are deliberate. Both
+// lints are stylistic; keep the explicit form.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 pub mod instance;
 pub mod installer;
 pub mod fetcher;

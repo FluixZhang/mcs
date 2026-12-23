@@ -24,6 +24,10 @@
 //! 9. Real Modrinth Chipped integration (--community) with dynamic canonical BAscRYKm + MC 1.21.1 + loader
 //!    version resolution for BOTH Fabric and NeoForge, dependency preview, strict nlink == 1, and sha512 verification.
 
+// The verification harness mirrors the router helpers it exercises and takes
+// their explicit parameters on purpose; both lints are style-only here.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 use std::{
     collections::{BTreeMap, HashMap},
     io::{Cursor, Write},
@@ -505,6 +509,7 @@ fn verify_install_items(plan: &Value, mods: &Path) -> Result<Value, Box<dyn std:
 /// 1. Synchronous HTTP 400 or 409.
 /// 2. Asynchronous Task failed with error details.
 /// 3. Plan generated with non-empty blockers and subsequent commit rejected with 409.
+///
 /// Strictly asserts status != 404, specific error keywords are present, and mods/ directory is unmodified.
 async fn assert_upload_rejected(
     router: &Router,
@@ -862,7 +867,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(task_fab["status"], "succeeded", "upload inspection task must succeed");
     assert_eq!(task_fab["phase"], "plan_ready");
     let plan = &task_fab["plan"];
-    assert!(plan["blockers"].as_array().map_or(false, |b| b.is_empty()), "valid mod must have zero blockers");
+    assert!(plan["blockers"].as_array().is_some_and(|b| b.is_empty()), "valid mod must have zero blockers");
     let plan_id = plan["plan_id"].as_str().ok_or("missing plan_id")?;
     let token = plan["confirmation_token"].as_str().ok_or("missing confirmation_token")?;
 
@@ -1368,7 +1373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let prep_fab_task = wait_addition_task(&router, "verify-fabric-1211", prep_fab_id, 120).await?;
         assert_eq!(prep_fab_task["status"], "succeeded", "Fabric prepare task must succeed");
         let chip_fab_plan = &prep_fab_task["plan"];
-        assert!(chip_fab_plan["blockers"].as_array().map_or(false, |b| b.is_empty()), "Fabric Chipped plan must have no blockers");
+        assert!(chip_fab_plan["blockers"].as_array().is_some_and(|b| b.is_empty()), "Fabric Chipped plan must have no blockers");
         let fab_items = chip_fab_plan["install_items"].as_array().ok_or("missing install_items")?;
         assert!(!fab_items.is_empty(), "install items must not be empty");
         assert_eq!(chip_fab_plan["target_mod"]["project_id"], "BAscRYKm");
@@ -1422,7 +1427,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let prep_neo_task = wait_addition_task(&router, "verify-neoforge-1211", prep_neo_id, 120).await?;
         assert_eq!(prep_neo_task["status"], "succeeded", "NeoForge prepare task must succeed");
         let chip_neo_plan = &prep_neo_task["plan"];
-        assert!(chip_neo_plan["blockers"].as_array().map_or(false, |b| b.is_empty()), "NeoForge Chipped plan must have no blockers");
+        assert!(chip_neo_plan["blockers"].as_array().is_some_and(|b| b.is_empty()), "NeoForge Chipped plan must have no blockers");
         let neo_items = chip_neo_plan["install_items"].as_array().ok_or("missing install_items")?;
         assert!(!neo_items.is_empty(), "install items must not be empty");
         assert_eq!(chip_neo_plan["target_mod"]["project_id"], "BAscRYKm");

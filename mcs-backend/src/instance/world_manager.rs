@@ -466,8 +466,8 @@ async fn scan_all_dimensions(
     if let Ok(mut root_read) = tokio::fs::read_dir(&world_dir).await {
         while let Ok(Some(entry)) = root_read.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("DIM") && name != "DIM-1" && name != "DIM1" {
-                if entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
+            if name.starts_with("DIM") && name != "DIM-1" && name != "DIM1"
+                && entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
                     let p = entry.path();
                     let (r_count, e_count, size) = scan_dimension_stats(&p, "region").await;
                     let friendly_name = match name.as_str() {
@@ -487,7 +487,6 @@ async fn scan_all_dimensions(
                         total_size_bytes: size,
                     });
                 }
-            }
         }
     }
 

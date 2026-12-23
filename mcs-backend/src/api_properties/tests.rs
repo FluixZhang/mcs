@@ -444,7 +444,7 @@ async fn get_returns_schema_entries_and_absent_key_is_null() {
     assert!(difficulty.options.as_ref().unwrap().iter().any(|option| option.value == "peaceful"));
 
     // Serialized shape matches the frontend contract.
-    let value = serde_json::to_value(&max_players).unwrap();
+    let value = serde_json::to_value(max_players).unwrap();
     assert_eq!(value["type"], "int");
     assert_eq!(value["group"], "gameplay");
     assert_eq!(value["has_value"], false);

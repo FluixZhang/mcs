@@ -114,6 +114,7 @@ pub struct EnrichInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum EnrichStatus {
     /// At least one provider matched.
     Resolved,
@@ -122,17 +123,14 @@ pub enum EnrichStatus {
     /// A provider could not be reached / returned an error.
     Error,
     /// Enrichment disabled or the input had no usable hash.
+    #[default]
     Skipped,
 }
 
-impl Default for EnrichStatus {
-    fn default() -> Self {
-        EnrichStatus::Skipped
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum IconStatus {
     /// Present and within TTL; reused without a request.
     Stored,
@@ -143,14 +141,10 @@ pub enum IconStatus {
     /// Download/revalidation failed.
     Failed,
     /// No icon URL was available.
+    #[default]
     Missing,
 }
 
-impl Default for IconStatus {
-    fn default() -> Self {
-        IconStatus::Missing
-    }
-}
 
 /// A locally stored icon (content-addressed by `sha256`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

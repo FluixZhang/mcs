@@ -654,15 +654,19 @@ async fn real_file_workflow_revisions_streaming_and_durable_audit() {
         assert!(!f.dir.join(from).exists());
         assert_eq!(fs::read(f.dir.join(to)).unwrap(), saved.as_bytes());
     }
+    // Documented behaviour: deleting a directory removes its contents with it.
     let rev = f.entry_revision("data").await;
-    f.json(
-        "POST",
-        "/delete",
-        json!({"path":"data","expected_revision":rev,"confirmed":true}),
-        409,
-    )
-    .await;
-    for path in ["data/moved.txt", "data", "config/empty.txt", "config"] {
+    operations.push(
+        f.json(
+            "POST",
+            "/delete",
+            json!({"path":"data","expected_revision":rev,"confirmed":true}),
+            200,
+        )
+        .await,
+    );
+    assert!(!f.dir.join("data").exists());
+    for path in ["config/empty.txt", "config"] {
         let rev = f.entry_revision(path).await;
         operations.push(
             f.json(

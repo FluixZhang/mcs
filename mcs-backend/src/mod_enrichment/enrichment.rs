@@ -171,8 +171,8 @@ impl EnrichmentService {
         // Both exact-file providers are independent. Never wait for one before
         // starting the other, and never follow dependency URLs from either result.
         let (modrinth, curseforge) = tokio::join!(
-            self.modrinth_lookup(&sha512_group, &sha1_group, &inputs),
-            self.curseforge_lookup(&murmur_group, &inputs),
+            self.modrinth_lookup(&sha512_group, &sha1_group, inputs),
+            self.curseforge_lookup(&murmur_group, inputs),
         );
         let mut icon_jobs = Vec::with_capacity(pending.len());
         for &idx in &pending {

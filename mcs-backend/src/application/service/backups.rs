@@ -146,7 +146,7 @@ impl Application {
         if live {
             let runs = self.active.lock().await;
             if inst.metadata.pid.is_none()
-                || !runs.get(id).is_some_and(|r| r.pid == inst.metadata.pid)
+                || runs.get(id).is_none_or(|r| r.pid != inst.metadata.pid)
             {
                 return Err(AppError::Conflict("无法确认运行中的实例".into()));
             }

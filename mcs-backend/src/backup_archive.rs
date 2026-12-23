@@ -664,7 +664,7 @@ fn validate_entries(
     zip: &mut ZipArchive<File>,
     limits: ArchiveLimits,
 ) -> Result<Vec<PlannedEntry>> {
-    if zip.len() == 0 || zip.len() > limits.max_entries {
+    if zip.is_empty() || zip.len() > limits.max_entries {
         return Err(BackupError::LimitExceeded);
     }
     let mut entries = BTreeMap::<String, PlannedEntry>::new();

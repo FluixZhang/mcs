@@ -260,7 +260,7 @@ fn dormant_required_consumers(
     for row in report["mods"].as_array().into_iter().flatten() {
         let Some(file) = row["file"].as_str() else { continue };
         if file == target || row["enabled"] != false
-            || !split_state(file).is_some_and(|(_, state)| !state.enabled())
+            || split_state(file).is_none_or(|(_, state)| state.enabled())
             || inventory.binary_search_by(|(name, _)| name.as_str().cmp(file)).is_err()
         { continue; }
         if row["dependencies"].as_array().into_iter().flatten().any(|dep| {

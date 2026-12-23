@@ -106,9 +106,8 @@ async fn receive_upload_inner(
     // Verify single-link regular file
     staging_dir
         .ensure_single_link_regular(&file_name)
-        .map_err(|e| {
+        .inspect_err(|_| {
             let _ = staging_dir.unlink_file(&file_name);
-            e
         })?;
 
     let dest = staging_dir.file_path(&file_name);

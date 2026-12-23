@@ -47,7 +47,7 @@ fn select_installations(current: &InstanceMetadata, instances: &[&InstanceMetada
             version_id: installed.version_id.clone(),
             version_name: installed.version_name.clone(),
             mc_version: metadata.mc_version.clone(),
-            loader: metadata.loader.clone(),
+            loader: metadata.loader,
             loader_version: metadata.loader_version.clone(),
             state: metadata.state,
             current: metadata.id == current.id,
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn unverified_local_and_missing_project_identity_do_not_merge_instances() {
         for (provider, project) in [(ModpackProvider::Local, "local"), (ModpackProvider::Modrinth, "")] {
-            let current = instance("current", provider.clone(), project, "v1");
+            let current = instance("current", provider, project, "v1");
             let same_name = instance("another", provider, project, "v1");
             let result = select_installations(&current, &[&current, &same_name]);
             assert_eq!(result.scope, "current_instance");

@@ -199,8 +199,8 @@ fn filesystem_usage(path: &Path) -> FilesystemUsage {
     }
     let v = unsafe { buf.assume_init() };
     FilesystemUsage {
-        total_bytes: (v.f_blocks as u64).saturating_mul(v.f_frsize as u64),
-        available_bytes: (v.f_bavail as u64).saturating_mul(v.f_frsize as u64),
+        total_bytes: v.f_blocks.saturating_mul(v.f_frsize),
+        available_bytes: v.f_bavail.saturating_mul(v.f_frsize),
     }
 }
 

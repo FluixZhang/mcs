@@ -730,6 +730,18 @@ impl BridgeConfig {
     }
 }
 
+/// Boolean lookup avoids quadratic validation when a frame contains many suggestions.
+fn utf16_boundaries(buffer: &str) -> Vec<bool> {
+    let mut boundaries = vec![false; buffer.encode_utf16().count() + 1];
+    boundaries[0] = true;
+    let mut offset = 0;
+    for ch in buffer.chars() {
+        offset += ch.len_utf16();
+        boundaries[offset] = true;
+    }
+    boundaries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,13 +1208,15 @@ mod tests {
     async fn empty_expected_identity_versions_fail_before_binding() {
         let dir = tempfile::tempdir().unwrap();
         for missing in ["mc_version", "bridge_version"] {
-            let mut config = BridgeConfig::default();
-            config.identity = BridgeIdentity {
-                run_id: "r".into(),
-                loader: "neoforge".into(),
-                loader_version: "20.4.237".into(),
-                mc_version: "1.20.4".into(),
-                bridge_version: "0.1.1".into(),
+            let mut config = BridgeConfig {
+                identity: BridgeIdentity {
+                    run_id: "r".into(),
+                    loader: "neoforge".into(),
+                    loader_version: "20.4.237".into(),
+                    mc_version: "1.20.4".into(),
+                    bridge_version: "0.1.1".into(),
+                },
+                ..BridgeConfig::default()
             };
             if missing == "mc_version" {
                 config.identity.mc_version.clear();
@@ -1345,14 +1359,3 @@ mod tests {
     }
 }
 
-/// Boolean lookup avoids quadratic validation when a frame contains many suggestions.
-fn utf16_boundaries(buffer: &str) -> Vec<bool> {
-    let mut boundaries = vec![false; buffer.encode_utf16().count() + 1];
-    boundaries[0] = true;
-    let mut offset = 0;
-    for ch in buffer.chars() {
-        offset += ch.len_utf16();
-        boundaries[offset] = true;
-    }
-    boundaries
-}

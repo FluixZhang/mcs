@@ -87,7 +87,7 @@ pub(super) fn reserve(work: &Path, needed: u64) -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     let v = unsafe { buf.assume_init() };
-    if (v.f_bavail as u64).saturating_mul(v.f_frsize as u64) < needed {
+    if v.f_bavail.saturating_mul(v.f_frsize) < needed {
         return Err("Insufficient free space for exact seed provisioning".into());
     }
     Ok(())

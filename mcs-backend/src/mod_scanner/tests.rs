@@ -175,10 +175,12 @@ async fn cancelled_sync_keeps_only_completed_information_for_retry() {
     journal.0.store(false, Ordering::SeqCst);
     let retry = harness.scan(ScanMode::Sync).await;
     assert_eq!(retry.counts.hashed, 2, "retry must hash both actual files again");
-    let calls = provider.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[1], calls[2], "only the unfinished file is queried again");
-    assert_ne!(calls[0], calls[2]);
+    {
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], calls[2], "only the unfinished file is queried again");
+        assert_ne!(calls[0], calls[2]);
+    }
     assert_eq!(harness.files().await.len(), 2);
 }
 

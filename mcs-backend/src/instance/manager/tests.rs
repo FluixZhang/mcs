@@ -452,8 +452,10 @@ fn runtime_root_is_private_configurable_and_rejects_symlink_parents() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("runtime");
-    let mut config = BridgeConfig::default();
-    config.runtime_root = root.clone();
+    let config = BridgeConfig {
+        runtime_root: root.clone(),
+        ..Default::default()
+    };
     let manager = ModpackInstanceManager::new_with_bridge_config(config);
     assert_eq!(manager.bridge_runtime_root, root);
     ensure_private_runtime_root(&root).unwrap();

@@ -62,7 +62,7 @@ fn project(summary: &TaskSummary, slot: Option<&InstanceSlot>, root: Option<&Fil
 
 fn orphaned_batch_stage(summary: &TaskSummary, slot: Option<&InstanceSlot>) -> bool {
     summary.kind == TaskKind::CommunityBatch && summary.batch_id.is_some() && summary.status.active()
-        && !slot.and_then(|s| s.active_job.as_ref()).is_some_and(|j| j.view().id == summary.id)
+        && slot.and_then(|s| s.active_job.as_ref()).is_none_or(|j| j.view().id != summary.id)
 }
 impl Service {
     pub fn get_task_for_actor(&self, instance: &StoredInstance, task_id: &str, actor: &str) -> Option<Task> {
@@ -106,7 +106,7 @@ impl Service {
             task.error = Some("获取阶段的运行进程已结束，授权未恢复；发布结果仍以提交任务和恢复记录为准".into());
         }
         if task.kind == TaskKind::Install && task.batch_id.is_some() && task.status.active()
-            && !slot.and_then(|s| s.active_job.as_ref()).is_some_and(|j| j.view().id == task.id) && self.draining_install(instance_id, &task.id).is_none() {
+            && slot.and_then(|s| s.active_job.as_ref()).is_none_or(|j| j.view().id != task.id) && self.draining_install(instance_id, &task.id).is_none() {
             let projection = self.orphaned_batch_install(&TaskSummary::from(&task), root.as_ref(), identity);
             task.status = TaskStatus::Failed; task.phase = projection.task_phase().into();
             task.changed_files = Some(projection.changed_files); task.error = projection.message.map(str::to_owned);
@@ -155,7 +155,7 @@ impl Service {
                 summary.error = Some("获取阶段的运行进程已结束，授权未恢复；发布结果仍以提交任务和恢复记录为准".into());
             }
             if summary.kind == TaskKind::Install && summary.batch_id.is_some() && summary.status.active()
-                && !slot.and_then(|s| s.active_job.as_ref()).is_some_and(|j| j.view().id == summary.id) && self.draining_install(instance_id, &summary.id).is_none() {
+                && slot.and_then(|s| s.active_job.as_ref()).is_none_or(|j| j.view().id != summary.id) && self.draining_install(instance_id, &summary.id).is_none() {
                 let projection = self.orphaned_batch_install(summary, root.as_ref(), identity);
                 summary.status = TaskStatus::Failed; summary.phase = projection.task_phase().into();
                 summary.changed_files = Some(projection.changed_files); summary.error = projection.message.map(str::to_owned);

@@ -32,9 +32,9 @@ pub struct LoaderLaunchConfig {
 /// `<year>.<release>.<patch>.<build>` for calendar releases (26.1 means 26.1.0).
 pub(crate) fn neoforge_release_prefix(mc_version: &str) -> Option<String> {
     let parts = mc_version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
-    let (major, minor, patch) = match parts.as_slice() {
-        &[major, minor] => (major, minor, 0),
-        &[major, minor, patch] => (major, minor, patch),
+    let (major, minor, patch) = match *parts.as_slice() {
+        [major, minor] => (major, minor, 0),
+        [major, minor, patch] => (major, minor, patch),
         _ => return None,
     };
     let prefix = match major {
@@ -124,7 +124,7 @@ impl LoaderInstaller {
             }
             None => false,
         };
-        let active_catalog = use_manifest.then(|| catalog.as_deref()).flatten();
+        let active_catalog = use_manifest.then_some(catalog.as_deref()).flatten();
         let install_timeout = match config_store {
             Some(store) => loader_install_timeout(store).await,
             None => LOADER_INSTALL_TIMEOUT,

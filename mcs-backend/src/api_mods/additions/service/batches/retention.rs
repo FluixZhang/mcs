@@ -204,11 +204,13 @@ mod tests {
         for _ in 0..10 { let id=secure_random_token();svc.retain_request(&instance,&root,&id,&secure_random_token(),false).unwrap();svc.release_request_reservation(&id);ids.push(id); }
         let dir=StorageDir::open_with_root(&root,true).unwrap().unwrap();
         dir.write_json(&format!("batch-{}.json",ids[0]),&serde_json::json!({"replacement":"must survive"}),512*1024).unwrap();
-        let mut state=svc.batches.retention.lock().unwrap(); let ledger=state.as_mut().unwrap();
-        for entry in &mut ledger.entries { entry.keep_until_ms=0; entry.ino=entry.ino.wrapping_add(1); }
-        svc.sweep_history(ledger, "").unwrap(); assert_eq!(ledger.entries.len(),2,"at most eight expired batches per sweep");
-        assert!(dir.path().join(format!("batch-{}.json",ids[0])).exists());
-        drop(state); app.shutdown().await.unwrap();
+        {
+            let mut state=svc.batches.retention.lock().unwrap(); let ledger=state.as_mut().unwrap();
+            for entry in &mut ledger.entries { entry.keep_until_ms=0; entry.ino=entry.ino.wrapping_add(1); }
+            svc.sweep_history(ledger, "").unwrap(); assert_eq!(ledger.entries.len(),2,"at most eight expired batches per sweep");
+            assert!(dir.path().join(format!("batch-{}.json",ids[0])).exists());
+        }
+        app.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn retirement_reclaims_linked_stage_tasks_and_unconsumed_plan_but_never_pending_journal() {
@@ -229,15 +231,17 @@ mod tests {
         let journal=CommitJournal { includes_squaremap_config: false,task_id:"retirement-fixture".into(),plan_id:plan_id.clone(),started_ms:0,finished_ms:None,in_progress:true,
             planned_files:vec!["root.jar".into()],changed_files:vec![],failed_files:vec![],refresh_error:None};
         additions::storage::save_commit_journal_with_root(&root,&journal).unwrap();
-        let mut state=svc.batches.retention.lock().unwrap();let ledger=state.as_mut().unwrap();ledger.entries[0].keep_until_ms=0;
-        let receipts=ledger.entries[0].requests.clone();
-        let tasks:Vec<_>=receipts.iter().filter_map(|id|dir.read_json::<Receipt>(&format!("request-{id}.json"),16*1024).unwrap().map(|r|r.view.task_id)).collect();
-        svc.sweep_history(ledger,"").unwrap();assert_eq!(ledger.entries.len(),1);assert!(dir.path().join(&plan_name).exists());
-        additions::storage::clear_commit_journal_with_root(&root).unwrap();
-        svc.sweep_history(ledger,"").unwrap();assert!(ledger.entries.is_empty());
-        assert!(!dir.path().join(&plan_name).exists());assert!(!dir.path().join(format!("batch-{}.json",view.batch_id)).exists());
-        for id in receipts {assert!(!dir.path().join(format!("request-{id}.json")).exists());}
-        for id in tasks {assert!(!dir.path().join(format!("{id}.json")).exists());}
-        drop(state);app.shutdown().await.unwrap();
+        {
+            let mut state=svc.batches.retention.lock().unwrap();let ledger=state.as_mut().unwrap();ledger.entries[0].keep_until_ms=0;
+            let receipts=ledger.entries[0].requests.clone();
+            let tasks:Vec<_>=receipts.iter().filter_map(|id|dir.read_json::<Receipt>(&format!("request-{id}.json"),16*1024).unwrap().map(|r|r.view.task_id)).collect();
+            svc.sweep_history(ledger,"").unwrap();assert_eq!(ledger.entries.len(),1);assert!(dir.path().join(&plan_name).exists());
+            additions::storage::clear_commit_journal_with_root(&root).unwrap();
+            svc.sweep_history(ledger,"").unwrap();assert!(ledger.entries.is_empty());
+            assert!(!dir.path().join(&plan_name).exists());assert!(!dir.path().join(format!("batch-{}.json",view.batch_id)).exists());
+            for id in receipts {assert!(!dir.path().join(format!("request-{id}.json")).exists());}
+            for id in tasks {assert!(!dir.path().join(format!("{id}.json")).exists());}
+        }
+        app.shutdown().await.unwrap();
     }
 }

@@ -80,17 +80,13 @@ const MAX_NESTED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MEMBERS: usize = 100_000;
 const MAX_NESTED: usize = 256;
 
+#[derive(Default)]
 pub(super) struct InspectionBudget {
     input: u64,
     expanded: u64,
     metadata: u64,
     members: usize,
     nested: usize,
-}
-impl Default for InspectionBudget {
-    fn default() -> Self {
-        Self { input: 0, expanded: 0, metadata: 0, members: 0, nested: 0 }
-    }
 }
 
 fn charge(used: &mut u64, count: u64, limit: u64, label: &str) -> Result<(), String> {

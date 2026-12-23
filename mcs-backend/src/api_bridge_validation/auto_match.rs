@@ -349,7 +349,7 @@ async fn start_with_sync(
     {
         Ok(j) => j,
         Err(err) => {
-            let _ = s.cancel_sync(&sync_job.id);
+            s.cancel_sync(&sync_job.id);
             return Err(err);
         }
     };

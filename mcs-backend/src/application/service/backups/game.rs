@@ -230,10 +230,9 @@ pub(super) fn command_answer(bytes: &[u8], answers: &[&str]) -> bool {
     // Only timestamp decoration may precede the thread, not another logger/chat.
     let prefix = prefix.trim();
     if !prefix.is_empty()
-        && !prefix
+        && prefix
             .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .is_some_and(|stamp| !stamp.contains(['[', ']']))
+            .and_then(|s| s.strip_suffix(']')).is_none_or(|stamp| stamp.contains(['[', ']']))
     {
         return false;
     }

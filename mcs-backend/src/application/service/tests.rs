@@ -448,9 +448,9 @@ async fn lifecycle_sequence_records_start_stop_crash_in_order() {
     // Newest first. Chronologically: start, stop, start, crash.
     assert_eq!(kinds, vec!["crash", "start", "stop", "start"]);
     assert_eq!(events[3].message, "实例已启动");
-    assert_eq!(events[3].details["pid"].is_number(), true);
+    assert!(events[3].details["pid"].is_number());
     assert_eq!(events[2].message, "实例已停止");
-    assert_eq!(events[2].details["pid"].is_number(), true);
+    assert!(events[2].details["pid"].is_number());
     assert_eq!(events[1].message, "实例已启动");
     assert_eq!(events[0].details["outcome"], "crashed");
     assert!(

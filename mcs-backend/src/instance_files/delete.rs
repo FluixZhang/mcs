@@ -58,7 +58,7 @@ impl Root {
         }
         let file = confined(&self.fd, path, libc::O_PATH)?;
         let meta = file.metadata()?;
-        if !meta.is_dir() && !(meta.is_file() && meta.nlink() == 1) {
+        if !(meta.is_dir() || meta.is_file() && meta.nlink() == 1) {
             return Err(Error(403, "链接或特殊文件不能删除"));
         }
         check_permissions(&file)?;
@@ -126,7 +126,13 @@ impl Root {
             return Err(Error(428, "需要revision"));
         }
         let target = confined(&self.fd, path, libc::O_PATH)?;
-        if self.digest(path, &target.metadata()?, None) != expected {
+        let meta = target.metadata()?;
+        // Fail closed on links and special files before comparing revisions: the
+        // refusal must not depend on whether the supplied revision happened to match.
+        if !(meta.is_dir() || meta.is_file() && meta.nlink() == 1) {
+            return Err(Error(403, "链接或特殊文件不能删除"));
+        }
+        if self.digest(path, &meta, None) != expected {
             return Err(Error(409, "删除目标已变化，请刷新"));
         }
         let parent = path.rsplit_once('/').map_or(".", |(dir, _)| dir);

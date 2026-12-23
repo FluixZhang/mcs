@@ -101,11 +101,11 @@ fn face(bytes: &[u8]) -> Option<[u8; PIXELS]> {
     let pixel = |x, y| {
         let i: usize = (64 * y + x) * n;
         let p = &pixels[i..i + n];
-        match p {
-            &[r, g, b, a] => [r, g, b, a],
-            &[r, g, b] => [r, g, b, 255],
-            &[g, a] => [g, g, g, a],
-            &[g] => [g, g, g, 255],
+        match *p {
+            [r, g, b, a] => [r, g, b, a],
+            [r, g, b] => [r, g, b, 255],
+            [g, a] => [g, g, g, a],
+            [g] => [g, g, g, 255],
             _ => unreachable!(),
         }
     };

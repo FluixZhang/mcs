@@ -315,6 +315,12 @@ impl VanillaPipeline {
     }
 }
 
+fn chrono_like_now() -> String {
+    let now = std::time::SystemTime::now();
+    let d = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("timestamp:{}", d.as_secs())
+}
+
 #[cfg(test)]
 mod foundation_tests {
     use super::*;
@@ -348,9 +354,4 @@ mod foundation_tests {
         assert!(place_base(&fetcher, &meta, &second).await.unwrap());
         assert_eq!(std::fs::read(second).unwrap(), bytes);
     }
-}
-fn chrono_like_now() -> String {
-    let now = std::time::SystemTime::now();
-    let d = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    format!("timestamp:{}", d.as_secs())
 }

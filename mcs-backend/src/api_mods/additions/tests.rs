@@ -201,7 +201,7 @@ fn test_commit_journal_and_pending_commit_detection() {
     let instance_dir = temp_dir.path();
 
     // 1. Initially no pending commit
-    assert_eq!(pending_commit(instance_dir).unwrap(), false);
+    assert!(!pending_commit(instance_dir).unwrap());
 
     // 2. Write in-progress journal
     let journal = CommitJournal { includes_squaremap_config: false,
@@ -218,11 +218,11 @@ fn test_commit_journal_and_pending_commit_detection() {
     save_commit_journal(instance_dir, &journal).unwrap();
 
     // 3. Now pending_commit returns true (simulating crash during write)
-    assert_eq!(pending_commit(instance_dir).unwrap(), true);
+    assert!(pending_commit(instance_dir).unwrap());
 
     // 4. Mark journal finished (clear it)
     clear_commit_journal(instance_dir).unwrap();
-    assert_eq!(pending_commit(instance_dir).unwrap(), false);
+    assert!(!pending_commit(instance_dir).unwrap());
 }
 
 #[test]
@@ -536,7 +536,7 @@ fn cached_inventory_requires_complete_current_hash_correspondence() {
         metadata: Default::default(), provided: vec![], enrichment: Default::default(), is_bridge: false,
         missing_ms: None, first_seen_ms: 0, last_seen_ms: 0, parser_version: crate::mod_scanner::PARSER_VERSION, last_generation: 1,
     };
-    assert!(super::community::check_cached_inventory(&[record.clone()], &physical).is_ok());
+    assert!(super::community::check_cached_inventory(std::slice::from_ref(&record), &physical).is_ok());
     assert!(super::community::check_cached_inventory(&[record.clone(), record.clone()], &physical).is_err());
     let mut stale = record.clone(); stale.hashes.sha512 = "c".repeat(128);
     assert!(super::community::check_cached_inventory(&[stale], &physical).is_err());
